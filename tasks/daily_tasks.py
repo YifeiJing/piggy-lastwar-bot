@@ -171,7 +171,7 @@ class GameLaunchTask(BaseTask):
                 self.just_launched = True
                 return True
 
-        if (not self.check_exists(os.path.join(ASSETS_DIR, 'world_btn.png')) and not self.check_exists(os.path.join(ASSETS_DIR, 'base_btn.png'))):
+        if (not self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'world_btn.png')) and not self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'base_btn.png')) and not self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'logout_notification.png'))):
             print('[-] Game not running and no icon found')
             return False
         return True
