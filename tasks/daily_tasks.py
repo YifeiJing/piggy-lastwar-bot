@@ -260,6 +260,8 @@ class DigTask(BaseTask):
             return False
         self._notify(f'[Dig Task] Go to {'Excavator' if dig_type is DigType.Excavator else 'Drone'}')
         # the excavator is always in the centor
+        # add some buffer time for navigation
+        time.sleep(0.5)
         self.driver.tap(450, 740, jitter=3, sleep_time=1)
         # sometimes the next scene loaded extremely slow...
         # while(not self.wait_and_click(os.path.join(ASSETS_DIR, 'dig_btn.png'), timeout=2) and not self.wait_and_click(os.path.join(ASSETS_DIR, 'fix_btn.png'), timeout=2)):
@@ -269,7 +271,7 @@ class DigTask(BaseTask):
             if tried_times == 15:
                 self._notify('[Dig Task] Stuck at sending out squad... Re-trying')
                 self._image_notify('Failed screen', self.driver.screenshot())
-
+                self.navigate_to_dig_location()
                 return self.go_to_dig()
             tried_times += 1
             img = self.driver.screenshot()
