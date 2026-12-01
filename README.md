@@ -3,6 +3,21 @@
 Modular, lightweight automation toolkit tailored for Windows Android Emulators,
 driven either over ADB (WSL2-friendly) or directly through MuMu Player's IPC.
 
+# Pre-requisites
+- [Mumu simulator](https://mumu.163.com): Must be Chinese version. Global version does not support IPC. The game should be in Traditonal Chinese version.
+- Windows OS 10/11: better to have standalone graphic cards if you are in a heavily active aliance. My machine with Nvidia 4070ti collects treasures in 0.1 - 0.2s.
+- Telegram: It acts as the user interface
+
+## Abilities
+- Excavator/Drone digging and treasure collecting
+![Excavator digging example](docs/excavator_treasure_capture.PNG)
+- Aliance help
+![Aliance help stats](docs/stats_capture.PNG)
+- Rally participation: DE, DW, ZB
+![ZB rally example](docs/rally_zb_capture.PNG)
+- Lucky gifts collecting
+![Luckg gifts example](docs/luck_gift_capture.PNG)
+
 ## Structure
 - `core/`: Low-overhead screencap and human-like input tap/swipe drivers
   (`adb_driver.py`, `mumu_driver.py`).
