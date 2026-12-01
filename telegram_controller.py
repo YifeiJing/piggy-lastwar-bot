@@ -158,7 +158,27 @@ class TelegramController:
                 continue
             targets.append(chat_id)
         return targets
-
+    
+    def send_image(self, user_id: str, img, name):
+        if self._loop is None:
+            print(f'[TG] (not sent, bot not ready)')
+            return
+        prefix = f'[{user_id}] ' if len(self.engines) > 1 and user_id else ''
+        if name:
+            caption = f'{prefix}📸 {name}'
+        else:
+            caption = f'{prefix}📸'
+        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if not ok:
+            return False
+        
+        for chat_id in self._route_to_chats(user_id):
+            future = asyncio.run_coroutine_threadsafe(
+                self.application.bot.send_photo(chat_id=chat_id, photo=BytesIO(buf.tobytes()), caption=caption),
+                self._loop,
+            )
+            future.add_done_callback(_log_send_result)
+            
     def send_capture(self, user_id: str, capture_name: str, name: str = ''):
         """Called from an engine thread to push a reward capture photo.
 
@@ -233,6 +253,11 @@ class TelegramController:
             '/swipe <x1> <y1> <x2> <y2> [ms] — swipe\n'
             '/back — Android back button\n'
             '/resetstats — reset counters\n'
+            '/setde <enabled> <level> — set Doom Elite preference\n'
+            '/setdw <enabled> <level> — set Doom Walker preference\n'
+            '/setzb <enabled> <level> — set Zombie Boss preference\n'
+            '/setzbwhitelist <enabled> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
+            '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
             + user_cmds +
             '/help — this text'
         )
@@ -325,7 +350,7 @@ class TelegramController:
             self._active_user[chat_id] = uid
             await msg.reply_text(f'✅ Now watching: {uid}')
         elif cmd == '/status':
-            await msg.reply_text(f'📊 Engine: {engine.status}\n{engine.stats.format_stats()}')
+            await msg.reply_text(f'📊 Engine: {engine.status}\n{engine.stats.format_stats()}\n{engine.format_settings()}')
             if not await self._send_screenshot(chat_id, driver):
                 await msg.reply_text('❌ Screenshot failed (device not reachable?)')
         elif cmd == '/screenshot':
@@ -344,9 +369,7 @@ class TelegramController:
         elif cmd == '/stats':
             await msg.reply_text(engine.stats.format_stats())
         elif cmd == '/report':
-            await msg.reply_text(f'📊 Engine: {engine.status}\n{engine.stats.format_stats()}')
-            if not await self._send_screenshot(chat_id, driver):
-                await msg.reply_text('❌ Screenshot failed (device not reachable?)')
+            await msg.reply_text(f'📊 Engine: {engine.status}\n{engine.stats.format_stats()}\n{engine.format_settings()}')
         elif cmd == '/history':
             try:
                 n = int(args[0]) if args else 10
@@ -394,6 +417,8 @@ class TelegramController:
                 return
             driver.tap(x, y)
             await msg.reply_text(f'✅ Tapped ({x}, {y})')
+            if not await self._send_screenshot(chat_id, driver, annotated=True):
+                await msg.reply_text('❌ Screenshot failed (device not reachable?)')
         elif cmd == '/swipe':
             try:
                 x1, y1, x2, y2 = (int(a) for a in args[:4])
@@ -409,6 +434,54 @@ class TelegramController:
         elif cmd == '/resetstats':
             engine.reset_stats()
             await msg.reply_text('✅ Stats reset')
+        elif cmd == '/setde':
+            if len(args) < 2:
+                await msg.reply_text('Usage: /setde <enabled> <level>')
+                return
+            enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
+            try:
+                level = int(args[1])
+            except ValueError:
+                await msg.reply_text('Level must be an integer.')
+                return
+            engine.set_DE_preference(enabled, level)
+            await msg.reply_text(f'✅ Doom Elite set to enabled={enabled}, level={level}')
+        elif cmd == '/setdw':
+            if len(args) < 2:
+                await msg.reply_text('Usage: /setdw <enabled> <level>')
+                return
+            enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
+            try:
+                level = int(args[1])
+            except ValueError:
+                await msg.reply_text('Level must be an integer.')
+                return
+            engine.set_DW_preference(enabled, level)
+            await msg.reply_text(f'✅ Doom Walker set to enabled={enabled}, level={level}')
+        elif cmd == '/setzb':
+            if len(args) < 2:
+                await msg.reply_text('Usage: /setzb <enabled> <level>')
+                return
+            enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
+            try:
+                level = int(args[1])
+            except ValueError:
+                await msg.reply_text('Level must be an integer.')
+                return
+            engine.set_ZB_preference(enabled, level)
+            await msg.reply_text(f'✅ Zombie Boss set to enabled={enabled}, level={level}')
+        elif cmd == '/setzbwhitelist':
+            if len(args) < 2:
+                await msg.reply_text('Usage: /setzbwhitelist <enabled> <name>')
+                return
+            enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
+            name = args[1]
+            engine.set_ZB_whitelist(enabled, name)
+        elif cmd == '/setdig':
+            if not args:
+                await msg.reply_text('Usage: /setdig <strategy>')
+                return
+            engine.set_dig_strategy(args[0].lower())
         else:
             await msg.reply_text(f'❓ Unknown command.\n{self.help_text(chat_id)}')
 
