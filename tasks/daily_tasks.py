@@ -137,7 +137,11 @@ class ExitStuckStateTask(BaseTask):
             print("[*] Starting: Exit stuck state... [teleport]")
             self.driver.tap(810, 1420)
             return True
-
+        if (self.ocr_engine.check_text_exists(screen, '已與伺服器斷開連接', scan_area=(150,600,750,800))):
+            print("[*] Disconnected to server")
+            self.driver.tap(450, 850)
+            return True
+        
         if (self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.92) is None
                 and self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.92) is None):
             print("[*] Starting: Exit stuck state... [base]")
