@@ -258,6 +258,7 @@ class TelegramController:
             '/setzb <enabled> <level> — set Zombie Boss preference\n'
             '/setzbwhitelist <enabled> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
             '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
+            '/setinterval <value> - set the cycle interval seconds'
             + user_cmds +
             '/help — this text'
         )
@@ -482,6 +483,18 @@ class TelegramController:
                 await msg.reply_text('Usage: /setdig <strategy>')
                 return
             engine.set_dig_strategy(args[0].lower())
+        elif cmd == '/setinterval':
+            if len(args) < 1:
+                await msg.reply_text('Usage: /setinterval <value>')
+                return
+            
+            try:
+                value = float(args[0])
+            except ValueError:
+                await msg.reply_text('Value must be a float.')
+                return
+            engine.set_cycle_interval(value)
+            await msg.reply_text(f'✅ Cycle interval set to {value}s')
         else:
             await msg.reply_text(f'❓ Unknown command.\n{self.help_text(chat_id)}')
 

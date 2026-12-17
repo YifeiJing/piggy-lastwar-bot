@@ -14,6 +14,7 @@ ACCOUNTS = [
         # 'launch' always runs and cannot be disabled.
         # List only the tasks you want active for this account:
         # 'enabled_tasks': ['help', 'dig'],
+        # 'cycle_interval: 3,
         # 'rally_preference' : [
         #     {
         #         'name': 'DE', # Doom Elite
