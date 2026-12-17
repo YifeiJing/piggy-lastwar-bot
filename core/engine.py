@@ -139,6 +139,12 @@ class BotEngine:
         """fn(name, img) is called."""
         self._image_notifier = fn
 
+    def set_cycle_interval(self, v):
+        self.cycle_interval = v
+
+    def get_cycle_interval(self):
+        return self.cycle_interval
+    
     @property
     def status(self) -> str:
         if self.pause_event.is_set():

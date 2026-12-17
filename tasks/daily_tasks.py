@@ -189,10 +189,14 @@ class DigTask(BaseTask):
         self.capture_dump_dir = DUMP_DIR
         self.dig_detector = GameObjectDetector(os.path.join(MODEL_DIR, 'dig_model.onnx'))
 
-    def determine_dig_type(self, img) -> DigType:
+    def determine_dig_type(self, img, retry_cnt = 3) -> DigType:
         res = self.dig_detector.detect(img)
         if len(res) == 0:
-            return DigType.UN
+            time.sleep(0.3)
+            new_image = self.driver.screenshot()
+            if retry_cnt == 1:
+                return DigType.UN
+            return self.determine_dig_type(new_image, retry_cnt-1)
         if res[0]['class_id'] == 0:
             return DigType.Drone
         elif res[0]['class_id'] == 1:
@@ -340,6 +344,8 @@ class DigTask(BaseTask):
                         time.sleep(seconds - 1)
                     for i in range(pre_tap_times):
                         self.driver.tap(445, 730, jitter=2, sleep_time=0.1)
+                    # In case pre-tap ended too early
+                    self.wait_and_click(os.path.join(ASSETS_DIR, 'gift_available.png'), timeout=2, interval=0.07, scan_area=gift_scan_area)   
                     return True
                 else:
                     time.sleep(4)                            
