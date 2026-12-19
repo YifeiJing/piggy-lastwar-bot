@@ -10,7 +10,7 @@ from enum import Enum
 import cv2
 import numpy as np
 
-from config import ASSETS_DIR, ACCOUNTS
+from config import ASSETS_DIR, ACCOUNTS, LOG_DIR
 from core.adb_driver import AdbDriver
 from core.cancel import TaskKilled, create_kill_event
 from core.logger import ActivityLogger
@@ -19,10 +19,13 @@ from tasks.daily_tasks import (
     DigTask,
     ExitStuckStateTask,
     GameLaunchTask,
+    GatherGoldTask,
+    LearnSquadsTask,
     LuckyGiftTask,
     SendChatFlowerTask,
     JoinRallyTask,
-    CongratulationsTask
+    CongratulationsTask,
+    build_squad_preview_image,
 )
 from vision.matcher import TemplateMatcher
 from vision.ocr import OCREngine
@@ -34,12 +37,15 @@ TASK_MAP = {
     'launch': GameLaunchTask,
     'flower': SendChatFlowerTask,
     'rally': JoinRallyTask,
-    'congratulations': CongratulationsTask
+    'congratulations': CongratulationsTask,
+    'gather': GatherGoldTask,
+    'learn_squads': LearnSquadsTask,
 }
 
 # Tasks that participate in the automatic cycle and can be toggled on/off.
-# 'launch' is not included — it always runs at the top of every cycle.
-CYCLE_TASKS = frozenset({'help', 'dig', 'lucky_gift', 'rally', 'congratulations'})
+# 'launch' and 'learn_squads' are not included — 'launch' runs automatically,
+# and 'learn_squads' is manual/on-demand only.
+CYCLE_TASKS = frozenset({'help', 'dig', 'lucky_gift', 'rally', 'congratulations', 'gather'})
 
 # Priority-ordered trigger detection for the automatic cycle: task name →
 # notification template + match threshold (mirrors what each task uses).
@@ -69,12 +75,15 @@ class Stats:
         self.dig_count = 0
         self.lucky_gift_count = 0
         self.congratulations_count = 0
+        self.gather_count = 0
+
     def format_stats(self) -> str:
         return (
             f"Alliance Help Executed: {self.alliance_help_count}\n"
             f"Digging Executed: {self.dig_count}\n"
             f"Lucky Gift Collected: {self.lucky_gift_count}\n"
-            f"Congratulations Gifts Collected: {self.congratulations_count}"
+            f"Congratulations Gifts Collected: {self.congratulations_count}\n"
+            f"Gold Mines Gathered: {self.gather_count}"
         )
 
     def print_stats(self):
@@ -88,6 +97,7 @@ class Stats:
         self.dig_count = 0
         self.lucky_gift_count = 0
         self.congratulations_count = 0
+        self.gather_count = 0
 
 class BotEngine:
     """Controllable game loop: pause/stop events + a queue for remotely
@@ -103,6 +113,11 @@ class BotEngine:
     BLACK_FRAME_MAX_THRESHOLD = 15.0
     MAX_CONSECUTIVE_BLACK_FRAMES = 3
     DEFAULT_FROZEN_SCREEN_TIMEOUT = 1200.0
+    GATHER_SUCCESS_COOLDOWN = 15.0
+    GATHER_FAIL_COOLDOWN = 600.0
+    SQUAD_IDS = (1, 2, 3, 4)
+    SQUAD_SCAN_AREA = (10, 340, 115, 760)
+    SQUAD_TEMPLATE_MIN_STD = 25.0
     LOGOUT_OCR_KEYWORDS = (
         '其他裝置', '其他設備', '其他设备', '在其他', '異地', '异地',
         '重新登錄', '重新登录', '頂號', '顶号', 'another device', 'logged in',
@@ -113,7 +128,8 @@ class BotEngine:
                  logger: ActivityLogger = None, user_id: str = '',
                  enabled_tasks=None, recover_mode: str = None,
                  game_package: str = None,
-                 frozen_screen_timeout: float = DEFAULT_FROZEN_SCREEN_TIMEOUT):
+                 frozen_screen_timeout: float = DEFAULT_FROZEN_SCREEN_TIMEOUT,
+                 gather_squads=None, gather_levels=None):
         self.user_id = user_id
         self.driver = driver
         self.stats = Stats()
@@ -135,7 +151,11 @@ class BotEngine:
         self._photo_notifier = None
         self._image_notifier = None
         self._thread = None
-        self.team_state = TeamState.IDLE
+        self.squad_states = {sid: TeamState.IDLE for sid in self.SQUAD_IDS}
+        self.team_state = self.squad_states[1]
+        self._squad_templates = {}
+        self._pending_squad_confirm = False
+        self._gather_cooldown_until = 0.0
         self._consecutive_screenshot_failures = 0
         self._consecutive_errors = 0
         self._consecutive_stuck = 0
@@ -155,6 +175,16 @@ class BotEngine:
         self._rally_preference = copy.deepcopy(matched_acc.get('rally_preference', [])) if matched_acc else []
         self._dig_strategy = matched_acc.get('dig_strategy', 'check_and_tap') if matched_acc else 'check_and_tap'
 
+        raw_gather_squads = gather_squads if gather_squads is not None else (
+            matched_acc.get('gather_squads', [2, 3]) if matched_acc else [2, 3]
+        )
+        self._gather_squads = list(raw_gather_squads) if raw_gather_squads else [2, 3]
+
+        raw_gather_levels = gather_levels if gather_levels is not None else (
+            matched_acc.get('gather_levels', [10, 9, 8, 7]) if matched_acc else [10, 9, 8, 7]
+        )
+        self._gather_levels = list(raw_gather_levels) if raw_gather_levels else [10, 9, 8, 7]
+
         raw_mode = recover_mode if recover_mode is not None else (
             matched_acc.get('recover', 'safe') if matched_acc else 'safe'
         )
@@ -170,14 +200,91 @@ class BotEngine:
             else (matched_acc.get('game_package', 'com.fun.lastwar.gp') if matched_acc else 'com.fun.lastwar.gp')
         )
 
+        self._load_initial_squad_templates()
+
         # create all task instances here
-        self._task_instances = {name: TASK_MAP[name](self.driver) for name in TASK_MAP}
+        self._task_instances = {}
+        for name in TASK_MAP:
+            self._task_instances[name] = self._build_task_instance(name)
         if 'rally' in self._task_instances:
             self._task_instances['rally']._rally_preference = self._rally_preference
         if 'dig' in self._task_instances:
             self._task_instances['dig'].dig_strategy = self._dig_strategy
         for task in self._task_instances.values():
             self._wire_task_notifiers(task)
+
+    def _squad_template_path(self, squad_id: int) -> str:
+        uid_slug = (self.user_id or 'default').replace('/', '_').replace('\\', '_')
+        return os.path.join(LOG_DIR, f'squad_{uid_slug}_{squad_id}.png')
+
+    @classmethod
+    def _is_valid_squad_template(cls, img) -> bool:
+        """Reject empty or low-contrast/flat-gray crops so corrupted captures never overwrite valid avatars."""
+        if img is None or getattr(img, 'size', 0) == 0:
+            return False
+        return float(img.std()) >= cls.SQUAD_TEMPLATE_MIN_STD
+
+    def _load_initial_squad_templates(self):
+        """Load per-account learned squad leader portraits, falling back to assets/."""
+        for sid in self.SQUAD_IDS:
+            candidates = [
+                self._squad_template_path(sid),
+                os.path.join(ASSETS_DIR, f'squad_{sid}_leader.png'),
+            ]
+            if sid == 1:
+                candidates.append(os.path.join(ASSETS_DIR, 'quad_leader.png'))
+            for path in candidates:
+                if os.path.exists(path):
+                    img = cv2.imread(path, cv2.IMREAD_COLOR)
+                    if self._is_valid_squad_template(img):
+                        self._squad_templates[sid] = img
+                        break
+                    print(f"[!] Ignoring invalid/flat Squad {sid} template: {path}")
+
+    def set_squad_template(self, squad_id: int, template_img):
+        """Update and persist a learned leader avatar template for Squads 1..4."""
+        if squad_id not in self.SQUAD_IDS:
+            return
+        if not self._is_valid_squad_template(template_img):
+            std = float(template_img.std()) if template_img is not None and getattr(template_img, 'size', 0) > 0 else 0.0
+            print(
+                f"[!] Rejected invalid/flat Squad {squad_id} avatar template "
+                f"(std={std:.1f} < {self.SQUAD_TEMPLATE_MIN_STD:.1f})"
+            )
+            return
+        copied = template_img.copy()
+        with self._config_lock:
+            self._squad_templates[squad_id] = copied
+        try:
+            out_path = self._squad_template_path(squad_id)
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            cv2.imwrite(out_path, copied)
+        except Exception as e:
+            print(f"[-] Failed to persist Squad {squad_id} avatar: {e}")
+        print(f"[*] Learned Squad {squad_id} leader avatar")
+
+    def _build_task_instance(self, name: str):
+        cls = TASK_MAP[name]
+        if name == 'gather':
+            try:
+                return cls(
+                    self.driver,
+                    gather_squads=list(self._gather_squads),
+                    gather_levels=list(self._gather_levels),
+                    on_avatar_learned=self.set_squad_template,
+                )
+            except TypeError:
+                return cls(self.driver)
+        if name == 'learn_squads':
+            try:
+                return cls(
+                    self.driver,
+                    gather_levels=list(self._gather_levels),
+                    on_avatar_learned=self.set_squad_template,
+                )
+            except TypeError:
+                return cls(self.driver)
+        return cls(self.driver)
 
     def _wire_task_notifiers(self, task):
         if hasattr(task, 'set_notifier'):
@@ -339,6 +446,43 @@ class BotEngine:
                 self._task_instances['dig'].dig_strategy = strategy
         self._notify(f"✅ Dig strategy updated to: {strategy}")
 
+    def format_squads(self) -> str:
+        with self._config_lock:
+            states = dict(self.squad_states)
+            templates = dict(self._squad_templates)
+            gather_squads = list(self._gather_squads)
+            gather_levels = list(self._gather_levels)
+        lines = ['Squad status:']
+        for sid in self.SQUAD_IDS:
+            st = states.get(sid, TeamState.IDLE)
+            icon = '🟢' if st is TeamState.IDLE else '🟠'
+            if sid == 1:
+                role = 'Rally/Dig'
+            elif sid in gather_squads:
+                role = 'Gather'
+            else:
+                role = 'Reserve'
+            avatar = 'tracked' if sid in templates else 'untracked'
+            lines.append(f'{icon} Squad {sid} ({role}): {st.name} [{avatar}]')
+        if gather_levels:
+            lv_str = (
+                f"Lv.{gather_levels[0]}→{gather_levels[-1]}"
+                if len(gather_levels) > 1
+                else f"Lv.{gather_levels[0]}"
+            )
+            sq_str = ','.join(str(s) for s in gather_squads)
+            lines.append(f'Gather config: Gold {lv_str}, Squads {sq_str}')
+        return '\n'.join(lines)
+
+    def build_squad_preview(self):
+        with self._config_lock:
+            templates = dict(self._squad_templates)
+            states = dict(self.squad_states)
+        try:
+            return build_squad_preview_image(templates, states, squad_ids=self.SQUAD_IDS)
+        except TypeError:
+            return build_squad_preview_image(templates, states)
+
     def format_tasks(self) -> str:
         recent = self._recent_restart_count()
         with self._config_lock:
@@ -346,6 +490,8 @@ class BotEngine:
             rally_snapshot = copy.deepcopy(self._rally_preference)
             dig_strategy = getattr(self._task_instances.get('dig'), 'dig_strategy', self._dig_strategy)
             mode = self._recover_mode
+            gather_squads = list(self._gather_squads)
+            gather_levels = list(self._gather_levels)
 
         lines = []
         for name in sorted(CYCLE_TASKS):
@@ -365,11 +511,19 @@ class BotEngine:
             elif name == 'dig':
                 # print the dig strategy if enabled
                 desc = f" - Strategy: {dig_strategy}"
+            elif name == 'gather':
+                lv_str = (
+                    f"Lv.{gather_levels[0]}→{gather_levels[-1]}"
+                    if len(gather_levels) > 1
+                    else (f"Lv.{gather_levels[0]}" if gather_levels else '')
+                )
+                sq_str = ','.join(str(s) for s in gather_squads)
+                desc = f" - Gold {lv_str}, Squads {sq_str}"
 
             lines.append(f'{icon} {name} {desc}')
 
         recover_icon = '✅' if mode != 'off' else '❌'
-        recover_line = f"{recover_icon} Recover: {mode}"
+        recover_line = f"{recover_icon} recover: {mode}"
         if recent > 0:
             recover_line += f" ({recent}/{self.MAX_RESTARTS_PER_HOUR} restarts/hr)"
         return 'Cycle tasks:\n' + '\n'.join(lines) + '\n' + recover_line
@@ -396,6 +550,8 @@ class BotEngine:
         self._last_frame_change_ts = time.monotonic()
         self._logout_locked = False
         self._driver_disconnected_notified = False
+        self._pending_squad_confirm = True
+        self._gather_cooldown_until = 0.0
         self.stop_event.clear()
         self.pause_event.clear()
         self.is_fresh_start = True
@@ -430,6 +586,10 @@ class BotEngine:
             return
         self.command_queue.put(('run', name))
         self._notify(f"🕒 Task '{name}' queued — it will run when the current task finishes.")
+
+    def queue_task(self, name: str):
+        """Alias for run_task()."""
+        return self.run_task(name)
 
     def enable_task(self, name: str):
         if name not in CYCLE_TASKS:
@@ -519,6 +679,8 @@ class BotEngine:
             dig_strategy = self._dig_strategy
         if name == 'rally':
             task = TASK_MAP[name](self.driver, rally_pref)
+        elif name in ('gather', 'learn_squads'):
+            task = self._build_task_instance(name)
         else:
             task = TASK_MAP[name](self.driver)
             if name == 'dig':
@@ -529,9 +691,17 @@ class BotEngine:
         try:
             result = task.run()
             if result:
+                if name == 'gather':
+                    self.stats.gather_count += 1
                 self._record_task(name, task)
                 self._notify_capture(name, task)
-            self._notify(f"✅ Task '{name}' {'succeeded.' if result else 'failed.'}")
+                if name == 'learn_squads':
+                    self._notify(self.format_squads())
+                    preview = self.build_squad_preview()
+                    if preview is not None:
+                        self._image_notify('squads', preview)
+            icon = '✅' if result else '❌'
+            self._notify(f"{icon} Task '{name}' {'succeeded.' if result else 'failed.'}")
         except TaskKilled:
             self._notify(f"🗡️ Task '{name}' killed.")
         except Exception as e:
@@ -552,6 +722,8 @@ class BotEngine:
             self.logger.log_rally(getattr(task, 'last_join_info', None))
         elif name == 'congratulations':
             self.logger.log_congratulations(getattr(task, 'last_capture_id', None))
+        elif name == 'gather':
+            self.logger.log_gather(getattr(task, 'last_gather_info', None))
         elif name == 'launch':
             # Only record when the game was actually started, not every
             # cycle's "already running" check.
@@ -592,14 +764,27 @@ class BotEngine:
             self.current_task = None
 
     def _update_squad_state(self, screen):
-        prev = self.team_state
-        pos = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'quad_leader.png'), scan_area=(2, 290, 350, 740))
-        if pos:
-            self.team_state = TeamState.RALLYING
-        else:
-            self.team_state = TeamState.IDLE
-        if self.team_state is not prev:
-            print(f"[*] Squad state: {prev.name} -> {self.team_state.name} (quad_leader={pos})")
+        sidebar_roi = self.SQUAD_SCAN_AREA
+        with self._config_lock:
+            templates = dict(self._squad_templates)
+        for sid in self.SQUAD_IDS:
+            prev = self.squad_states.get(sid, TeamState.IDLE)
+            tmpl = templates.get(sid)
+            if tmpl is not None and hasattr(self.matcher, 'find_template_img'):
+                pos = self.matcher.find_template_img(
+                    screen, tmpl, threshold=0.80, scan_area=sidebar_roi
+                )
+            elif sid == 1:
+                pos = self.matcher.find_template(
+                    screen, os.path.join(ASSETS_DIR, 'quad_leader.png'), scan_area=sidebar_roi
+                )
+            else:
+                pos = None
+            new_state = (TeamState.RALLYING if sid == 1 else TeamState.MOVING) if pos else TeamState.IDLE
+            self.squad_states[sid] = new_state
+            if new_state is not prev:
+                print(f"[*] Squad {sid} state: {prev.name} -> {new_state.name} (pos={pos})")
+        self.team_state = self.squad_states[1]
 
     def _check_logout(self, screen, check_ocr: bool = False) -> bool:
         """Invoke _detect_logout safely, tolerating 1-arg subclass overrides."""
@@ -881,6 +1066,42 @@ class BotEngine:
                 return
             self.is_fresh_start = False
             self._update_squad_state(screen)
+            if self._pending_squad_confirm:
+                on_world = (
+                    self.matcher.find_template(
+                        screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82
+                    )
+                    is not None
+                )
+                if on_world:
+                    self._pending_squad_confirm = False
+                    has_search_btn = (
+                        self.matcher.find_template(
+                            screen,
+                            os.path.join(ASSETS_DIR, 'search_btn.png'),
+                            threshold=0.80,
+                            scan_area=(0, 1180, 130, 1310),
+                        )
+                        is not None
+                    )
+                    if has_search_btn and 'learn_squads' in self._task_instances:
+                        print('[*] Auto-learning Squad 1-4 leader avatars on /start...')
+                        self._reset_frozen_watchdog()
+                        try:
+                            self._task_instances['learn_squads'].run()
+                        except TaskKilled:
+                            raise
+                        except Exception as e:
+                            print(f"[-] Auto-learn squads on /start failed: {e}")
+                        fresh_screen = self.driver.screenshot()
+                        if fresh_screen is not None:
+                            screen = fresh_screen
+                            self._update_squad_state(screen)
+                        self._reset_frozen_watchdog()
+                    self._notify(self.format_squads())
+                    preview = self.build_squad_preview()
+                    if preview is not None:
+                        self._image_notify('squads', preview)
             with self._config_lock:
                 enabled_snapshot = set(self.enabled_tasks)
             for name, asset, threshold, scan_area in CYCLE_DETECTORS:
@@ -905,15 +1126,52 @@ class BotEngine:
                         self.stats.lucky_gift_count += 1
                     elif name == 'rally':
                         prev = self.team_state
+                        self.squad_states[1] = TeamState.RALLYING
                         self.team_state = TeamState.RALLYING
                         if self.team_state is not prev:
-                            print(f"[*] Squad state: {prev.name} -> {self.team_state.name} (joined rally)")
+                            print(f"[*] Squad 1 state: {prev.name} -> {self.team_state.name} (joined rally)")
                     elif name == 'congratulations':
                         self.stats.congratulations_count += 1
                     self._record_task(name, task)
                     self._notify_capture(name, task)
                 self._reset_frozen_watchdog()
                 return  # one action per cycle; next cycle rescans
+
+            # Lowest-priority cycle task: gather gold mines on World Map when any
+            # configured gather squad (default Squads 2 & 3) is IDLE.
+            if 'gather' in enabled_snapshot and time.monotonic() >= self._gather_cooldown_until:
+                on_world_map = (
+                    self.matcher.find_template(
+                        screen,
+                        os.path.join(ASSETS_DIR, 'search_btn.png'),
+                        threshold=0.80,
+                        scan_area=(0, 1180, 130, 1310),
+                    )
+                    is not None
+                )
+                if on_world_map:
+                    with self._config_lock:
+                        gather_squads = list(self._gather_squads)
+                    idle_squads = [
+                        sid for sid in gather_squads
+                        if self.squad_states.get(sid, TeamState.IDLE) is TeamState.IDLE
+                    ]
+                    if idle_squads:
+                        print(f"[Engine] Triggering gather (idle squads: {idle_squads})")
+                        self._reset_frozen_watchdog()
+                        task = self._task_instances['gather']
+                        if task.run():
+                            self._consecutive_stuck = 0
+                            self.stats.gather_count += 1
+                            dispatched = getattr(task, 'dispatched_squad', None)
+                            if dispatched in self.squad_states:
+                                self.squad_states[dispatched] = TeamState.MOVING
+                            self._record_task('gather', task)
+                            self._gather_cooldown_until = time.monotonic() + self.GATHER_SUCCESS_COOLDOWN
+                        else:
+                            self._gather_cooldown_until = time.monotonic() + self.GATHER_FAIL_COOLDOWN
+                        self._reset_frozen_watchdog()
+                        return
         elif mode == 'safe' and not self.is_fresh_start and self._is_on_launcher(launch_task, screen):
             self.stats.print_stats()
             self.stop_event.set()
@@ -975,12 +1233,6 @@ class BotEngine:
             print('[Engine] Detected logout state via logout_notification.png')
             return True
         if check_ocr:
-            confirm_path = os.path.join(ASSETS_DIR, 'logout_confirm_btn.png')
-            if os.path.exists(confirm_path):
-                pos_confirm = self.matcher.find_template(screen, confirm_path)
-                if pos_confirm:
-                    print('[Engine] Detected logout state via logout_confirm_btn.png')
-                    return True
             try:
                 texts = self.ocr_engine.extract_texts(screen, scan_area=self.LOGOUT_OCR_SCAN_AREA)
             except Exception as e:

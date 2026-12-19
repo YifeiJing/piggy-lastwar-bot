@@ -181,7 +181,7 @@ class TestStateMachine(EngineTestCase):
 
         e.run_task('help')
         self.assertTrue(wait_for(
-            lambda: any("✅ Task 'help' failed." == m for m in self.messages), timeout=5))
+            lambda: any("❌ Task 'help' failed." == m for m in self.messages), timeout=5))
 
 
 class StuckEngine(BotEngine):
@@ -445,7 +445,7 @@ class TestRallyWiring(EngineTestCase):
 
         e.run_task('rally')
         self.assertTrue(wait_for(
-            lambda: any("✅ Task 'rally' failed." == m for m in self.messages), timeout=5))
+            lambda: any("❌ Task 'rally' failed." == m for m in self.messages), timeout=5))
         self.assertEqual(seen, [e._rally_preference])
 
     def test_rally_toggle_control(self):
@@ -494,7 +494,7 @@ class TestActivityRecording(EngineTestCase):
 
         e.run_task('help')
         self.assertTrue(wait_for(
-            lambda: any("✅ Task 'help' failed." == m for m in self.messages), timeout=5))
+            lambda: any("❌ Task 'help' failed." == m for m in self.messages), timeout=5))
 
         self.assertEqual(self._read_records(), [])
 
@@ -587,7 +587,7 @@ class TestActivityRecording(EngineTestCase):
 
         e.run_task('dig')
         self.assertTrue(wait_for(
-            lambda: any("✅ Task 'dig' failed." == m for m in self.messages), timeout=5))
+            lambda: any("❌ Task 'dig' failed." == m for m in self.messages), timeout=5))
         time.sleep(0.3)
         self.assertEqual(photos, [])
 
@@ -749,7 +749,7 @@ class TestRecoverAndLogoutGuards(EngineTestCase):
         e = self._build(RecoverDriver(), mode='safe')
         self.assertEqual(e.recover_mode, 'safe')
         self.assertIn('✅ Recover: safe', e.format_recover_status())
-        self.assertIn('✅ Recover: safe', e.format_tasks())
+        self.assertIn('✅ recover: safe', e.format_tasks())
 
         self.assertTrue(e.set_recover_mode('FULL'))
         self.assertEqual(e.recover_mode, 'full')
@@ -758,12 +758,12 @@ class TestRecoverAndLogoutGuards(EngineTestCase):
         status = e.format_recover_status()
         self.assertIn('✅ Recover: full', status)
         self.assertIn('0/3', status)
-        self.assertIn('✅ Recover: full', e.format_tasks())
+        self.assertIn('✅ recover: full', e.format_tasks())
 
         self.assertTrue(e.set_recover_mode('off'))
         self.assertEqual(e.recover_mode, 'off')
         self.assertIn('❌ Recover: off', e.format_recover_status())
-        self.assertIn('❌ Recover: off', e.format_tasks())
+        self.assertIn('❌ recover: off', e.format_tasks())
 
     def test_stuck_escalation_off_vs_safe_vs_full(self):
         engine_mod.ExitStuckStateTask = make_task_class(False)
@@ -1127,6 +1127,353 @@ class TestPhase2EngineFeatures(EngineTestCase):
         self.assertEqual(drv_lo.taps, [])
         self.assertEqual(drv_lo.backs, 0)
         self.assertEqual(drv_lo.restarts, [])
+
+
+class TestSquadTrackingAndGatherScheduling(EngineTestCase):
+    def setUp(self):
+        super().setUp()
+        self._orig_log_dir = engine_mod.LOG_DIR
+        engine_mod.LOG_DIR = self._tmp.name
+
+    def tearDown(self):
+        engine_mod.LOG_DIR = self._orig_log_dir
+        super().tearDown()
+
+    def make_engine(self):
+        return BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='squad_test_user', recover_mode='safe',
+            gather_squads=[2, 3], gather_levels=[10, 9, 8, 7],
+        )
+
+    def test_unified_squad_states_persistence_and_team_state_sync(self):
+        rng = np.random.RandomState(42)
+        t1 = rng.randint(0, 256, (47, 58, 3), dtype=np.uint8)
+        t2 = rng.randint(0, 256, (47, 58, 3), dtype=np.uint8)
+        t3 = rng.randint(0, 256, (47, 58, 3), dtype=np.uint8)
+        t4 = rng.randint(0, 256, (47, 58, 3), dtype=np.uint8)
+
+        e = self.make_engine()
+        self.assertEqual(BotEngine.SQUAD_IDS, (1, 2, 3, 4))
+        self.assertEqual(BotEngine.SQUAD_SCAN_AREA, (10, 340, 115, 760))
+        e.set_squad_template(1, t1)
+        e.set_squad_template(2, t2)
+        e.set_squad_template(3, t3)
+        e.set_squad_template(4, t4)
+
+        # Persisted PNGs reload on a fresh engine for the same user_id
+        e_reload = self.make_engine()
+        self.assertEqual(set(e_reload._squad_templates.keys()), {1, 2, 3, 4})
+
+        # Place Squad 1 & Squad 2 portraits inside sidebar ROI (10, 340, 115, 760),
+        # and place a decoy Squad 3 portrait at x=180..238 (outside x2=115) which MUST NOT match
+        TeamState = engine_mod.TeamState
+        screen1 = np.zeros((1600, 900, 3), dtype=np.uint8)
+        screen1[350:397, 25:83] = t1
+        screen1[440:487, 25:83] = t2
+        screen1[440:487, 180:238] = t3
+        e_reload._update_squad_state(screen1)
+        self.assertEqual(e_reload.squad_states[1], TeamState.RALLYING)
+        self.assertEqual(e_reload.squad_states[2], TeamState.MOVING)
+        self.assertEqual(e_reload.squad_states[3], TeamState.IDLE)
+        self.assertEqual(e_reload.squad_states[4], TeamState.IDLE)
+        self.assertEqual(e_reload.team_state, TeamState.RALLYING)
+
+        # Next frame: Squad 3 + Squad 4 (near bottom of SQUAD_SCAN_AREA) -> S1 returns to IDLE
+        screen2 = np.zeros((1600, 900, 3), dtype=np.uint8)
+        screen2[510:557, 25:83] = t3
+        screen2[680:727, 25:83] = t4
+        e_reload._update_squad_state(screen2)
+        self.assertEqual(e_reload.squad_states[1], TeamState.IDLE)
+        self.assertEqual(e_reload.squad_states[2], TeamState.IDLE)
+        self.assertEqual(e_reload.squad_states[3], TeamState.MOVING)
+        self.assertEqual(e_reload.squad_states[4], TeamState.MOVING)
+        self.assertEqual(e_reload.team_state, TeamState.IDLE)
+
+        txt = e_reload.format_squads()
+        self.assertIn('Squad 1 (Rally/Dig): IDLE [tracked]', txt)
+        self.assertIn('Squad 2 (Gather): IDLE [tracked]', txt)
+        self.assertIn('Squad 3 (Gather): MOVING [tracked]', txt)
+        self.assertIn('Squad 4 (Reserve): MOVING [tracked]', txt)
+        self.assertIn('Gather config: Gold Lv.10→7, Squads 2,3', txt)
+        preview = e_reload.build_squad_preview()
+        self.assertIsNotNone(preview)
+        self.assertEqual(preview.shape, (130, 480, 3))
+
+    def test_post_start_squad_confirm_sends_once_on_first_world_map_frame(self):
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame, frame, frame])
+        e = BotEngine(drv, cycle_interval=0.1, logger=self.logger, user_id='confirm_user', enabled_tasks=set())
+        e._sleep = lambda _s: None
+        msgs, imgs = [], []
+        e.set_notifier(msgs.append)
+        e.set_image_notifier(lambda name, img: imgs.append(name))
+        rng = np.random.RandomState(11)
+        e.set_squad_template(1, rng.randint(0, 256, (40, 58, 3), dtype=np.uint8))
+
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        world_flag = {'on_world': False}
+
+        class WorldFlagMatcher:
+            def find_template(self, screen, path, threshold=0.82, scan_area=None):
+                if os.path.basename(path) == 'base_btn.png' and world_flag['on_world']:
+                    return (60, 1500)
+                return None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        e.matcher = WorldFlagMatcher()
+        e.start_loop()
+        self.assertTrue(e._pending_squad_confirm)
+
+        # Cycle 1: not on World Map -> no squad confirm yet
+        e._cycle_tasks()
+        self.assertTrue(e._pending_squad_confirm)
+        self.assertEqual(imgs, [])
+
+        # Cycle 2: on World Map -> sends squad status + preview once
+        world_flag['on_world'] = True
+        e._cycle_tasks()
+        self.assertFalse(e._pending_squad_confirm)
+        self.assertEqual(imgs, ['squads'])
+        self.assertTrue(any('Squad status:' in m for m in msgs))
+
+        # Cycle 3: still on World Map -> does NOT resend
+        e._cycle_tasks()
+        self.assertEqual(imgs, ['squads'])
+
+    def test_post_start_auto_learns_all_4_squads_once_when_search_btn_visible(self):
+        rng = np.random.RandomState(99)
+        templates = {sid: rng.randint(0, 256, (47, 58, 3), dtype=np.uint8) for sid in (1, 2, 3, 4)}
+        frame_before = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        frame_after = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        frame_after[680:727, 20:78] = templates[4]  # Squad 4 visible on refreshed World Map
+
+        drv = RecoverDriver(frames=[frame_before, frame_after, frame_after])
+        e = BotEngine(drv, cycle_interval=0.1, logger=self.logger, user_id='autolearn_user', enabled_tasks=set())
+        e._sleep = lambda _s: None
+        msgs, imgs = [], []
+        e.set_notifier(msgs.append)
+        e.set_image_notifier(lambda name, img: imgs.append((name, img.shape)))
+
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        learn_calls = []
+
+        class SpyLearnSquads:
+            def run(self):
+                learn_calls.append(True)
+                for sid, tmpl in templates.items():
+                    e.set_squad_template(sid, tmpl)
+                return dict(templates)
+
+        e._task_instances['learn_squads'] = SpyLearnSquads()
+
+        from vision.matcher import TemplateMatcher
+
+        class WorldAndSearchMatcher:
+            def find_template(self, screen, path, threshold=0.82, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'base_btn.png':
+                    return (60, 1500)
+                if name == 'search_btn.png':
+                    return (65, 1245)
+                return None
+
+            def find_template_img(self, screen, tmpl, threshold=0.80, scan_area=None):
+                return TemplateMatcher.find_template_img(screen, tmpl, threshold=threshold, scan_area=scan_area)
+
+        e.matcher = WorldAndSearchMatcher()
+        e.start_loop()
+
+        # Cycle 1: auto-learns Squads 1..4 once, refreshes _update_squad_state, sends 4-tile preview
+        e._cycle_tasks()
+        self.assertEqual(len(learn_calls), 1)
+        self.assertFalse(e._pending_squad_confirm)
+        self.assertEqual(e.squad_states[4], engine_mod.TeamState.MOVING)
+        self.assertEqual(imgs, [('squads', (130, 480, 3))])
+        squad_msgs = [m for m in msgs if 'Squad status:' in m]
+        self.assertEqual(len(squad_msgs), 1)
+        for sid in (1, 2, 3, 4):
+            self.assertIn(f'Squad {sid} ', squad_msgs[0])
+            self.assertIn('[tracked]', squad_msgs[0])
+
+        # Cycle 2: does NOT re-run learn_squads or resend preview
+        e._cycle_tasks()
+        self.assertEqual(len(learn_calls), 1)
+        self.assertEqual(len(imgs), 1)
+
+    def test_squad_template_rejects_flat_gray_and_ignores_corrupted_cache_on_load(self):
+        import cv2
+
+        rng = np.random.RandomState(77)
+        valid_t3 = rng.randint(0, 256, (40, 58, 3), dtype=np.uint8)
+        flat_gray = np.full((40, 58, 3), 128, dtype=np.uint8)
+
+        e = self.make_engine()
+        self.assertTrue(BotEngine._is_valid_squad_template(valid_t3))
+        self.assertFalse(BotEngine._is_valid_squad_template(flat_gray))
+        self.assertFalse(BotEngine._is_valid_squad_template(None))
+
+        # Saving valid template works; subsequent flat-gray update is rejected without overwrite
+        e.set_squad_template(3, valid_t3)
+        e.set_squad_template(3, flat_gray)
+        self.assertTrue(np.array_equal(e._squad_templates[3], valid_t3))
+
+        # Overwrite persisted cache on disk with flat gray -> fresh engine must ignore it
+        # and fall back to assets/squad_3_leader.png
+        corrupt_path = e._squad_template_path(3)
+        cv2.imwrite(corrupt_path, flat_gray)
+        asset_dir = os.path.join(self._tmp.name, 'fake_assets')
+        os.makedirs(asset_dir, exist_ok=True)
+        asset_t3 = np.random.RandomState(88).randint(0, 256, (40, 58, 3), dtype=np.uint8)
+        cv2.imwrite(os.path.join(asset_dir, 'squad_3_leader.png'), asset_t3)
+        orig_assets = engine_mod.ASSETS_DIR
+        engine_mod.ASSETS_DIR = asset_dir
+        try:
+            e_reload = self.make_engine()
+            self.assertIn(3, e_reload._squad_templates)
+            self.assertTrue(np.array_equal(e_reload._squad_templates[3], asset_t3))
+        finally:
+            engine_mod.ASSETS_DIR = orig_assets
+
+    def test_gather_strictly_lower_priority_than_cycle_detectors(self):
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='prio_user', enabled_tasks={'help', 'gather'},
+        )
+        e._sleep = lambda _s: None
+        e.stop_event.clear()
+        engine_mod.GameLaunchTask = make_task_class(True)
+
+        ran = []
+
+        class SpyHelp:
+            def run(self, trigger_pos=None):
+                ran.append('help')
+                return True
+
+        class SpyGather:
+            dispatched_squad = 2
+            last_gather_info = 'Squad 2 -> Gold Lv.10'
+
+            def run(self, trigger_pos=None):
+                ran.append('gather')
+                return True
+
+        e._task_instances['help'] = SpyHelp()
+        e._task_instances['gather'] = SpyGather()
+
+        class BothVisibleMatcher:
+            def find_template(self, screen, path, threshold=0.82, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'help_btn.png':
+                    return (700, 1100)
+                if name == 'search_btn.png':
+                    return (65, 1245)
+                return None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        e.matcher = BothVisibleMatcher()
+        e._cycle_tasks()
+        self.assertEqual(ran, ['help'])
+        self.assertEqual(e.stats.alliance_help_count, 1)
+        self.assertEqual(e.stats.gather_count, 0)
+
+    def test_gather_triggers_on_world_map_when_idle_and_respects_cooldowns(self):
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='gather_sched_user', enabled_tasks={'gather'},
+            gather_squads=[2, 3], gather_levels=[10, 9, 8, 7],
+        )
+        e._sleep = lambda _s: None
+        e.stop_event.clear()
+        engine_mod.GameLaunchTask = make_task_class(True)
+
+        gather_results = [True, False]
+        gather_calls = []
+
+        class SpyGather:
+            def __init__(self):
+                self.dispatched_squad = None
+                self.last_gather_info = None
+
+            def run(self, trigger_pos=None):
+                gather_calls.append(True)
+                ok = gather_results.pop(0)
+                if ok:
+                    self.dispatched_squad = 2
+                    self.last_gather_info = 'Squad 2 -> Gold Lv.10'
+                else:
+                    self.dispatched_squad = None
+                    self.last_gather_info = None
+                return ok
+
+        e._task_instances['gather'] = SpyGather()
+        # Keep manual squad_states control by making _update_squad_state a no-op here
+        e._update_squad_state = lambda _scr: None
+
+        world_visible = {'search': False}
+
+        class SearchMatcher:
+            def find_template(self, screen, path, threshold=0.82, scan_area=None):
+                if os.path.basename(path) == 'search_btn.png' and world_visible['search']:
+                    return (65, 1245)
+                return None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        e.matcher = SearchMatcher()
+
+        # 1. Not on World Map -> does not run
+        e._cycle_tasks()
+        self.assertEqual(len(gather_calls), 0)
+
+        # 2. On World Map, but both Squad 2 & 3 are MOVING -> does not run
+        TeamState = engine_mod.TeamState
+        world_visible['search'] = True
+        e.squad_states[2] = TeamState.MOVING
+        e.squad_states[3] = TeamState.MOVING
+        e._cycle_tasks()
+        self.assertEqual(len(gather_calls), 0)
+
+        # 3. Squad 2 IDLE -> runs, succeeds, marks S2 MOVING, logs DB, sets 15s cooldown
+        e.squad_states[2] = TeamState.IDLE
+        e.squad_states[3] = TeamState.IDLE
+        before = time.monotonic()
+        e._cycle_tasks()
+        self.assertEqual(len(gather_calls), 1)
+        self.assertEqual(e.stats.gather_count, 1)
+        self.assertEqual(e.squad_states[2], TeamState.MOVING)
+        self.assertGreater(e._gather_cooldown_until - before, 10.0)
+        self.assertLess(e._gather_cooldown_until - before, 30.0)
+        recs = self.logger.fetch_all()
+        self.assertTrue(any(r['event'] == 'gather' and r['info'] == 'Squad 2 -> Gold Lv.10' for r in recs))
+
+        # 4. Still within 15s cooldown (even though S3 is IDLE) -> skipped
+        e._cycle_tasks()
+        self.assertEqual(len(gather_calls), 1)
+
+        # 5. Cooldown expired & gather fails -> sets 600s (10 min) backoff
+        self.assertEqual(BotEngine.GATHER_SUCCESS_COOLDOWN, 15.0)
+        self.assertEqual(BotEngine.GATHER_FAIL_COOLDOWN, 600.0)
+        e._gather_cooldown_until = 0.0
+        before_fail = time.monotonic()
+        e._cycle_tasks()
+        self.assertEqual(len(gather_calls), 2)
+        self.assertGreater(e._gather_cooldown_until - before_fail, 550.0)
+        self.assertLess(e._gather_cooldown_until - before_fail, 650.0)
 
 
 if __name__ == '__main__':

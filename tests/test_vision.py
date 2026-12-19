@@ -56,6 +56,40 @@ class TestTemplateMatcher(unittest.TestCase):
         self.assertIsNotNone(pos)
         self.assertEqual(pos, (135, 230))
 
+    def test_find_template_img_bgr_gray_roi_scale_and_guards(self):
+        # BGR screen + BGR template
+        screen = np.zeros((300, 300, 3), dtype=np.uint8)
+        screen[80:120, 100:160] = self.tpl
+        pos = TemplateMatcher.find_template_img(screen, self.tpl, threshold=0.9)
+        self.assertEqual(pos, (130, 100))
+
+        # Grayscale screen + grayscale template
+        gray_screen = cv2.cvtColor(screen, cv2.COLOR_BGR2GRAY)
+        gray_tpl = cv2.cvtColor(self.tpl, cv2.COLOR_BGR2GRAY)
+        self.assertEqual(
+            TemplateMatcher.find_template_img(gray_screen, gray_tpl, threshold=0.9),
+            (130, 100),
+        )
+
+        # Scaled ROI (scale=0.5)
+        scaled_screen = np.zeros((800, 450, 3), dtype=np.uint8)
+        scaled_tpl = cv2.resize(self.tpl, (30, 20), interpolation=cv2.INTER_AREA)
+        scaled_screen[220:240, 120:150] = scaled_tpl
+        self.assertEqual(
+            TemplateMatcher.find_template_img(
+                scaled_screen, self.tpl, threshold=0.8, scan_area=(200, 400, 400, 600), scale=0.5
+            ),
+            (135, 230),
+        )
+
+        # Guard cases: None, empty, oversized template, OOB scan_area
+        self.assertIsNone(TemplateMatcher.find_template_img(None, self.tpl))
+        self.assertIsNone(TemplateMatcher.find_template_img(screen, None))
+        self.assertIsNone(TemplateMatcher.find_template_img(np.zeros((0, 0, 3), dtype=np.uint8), self.tpl))
+        self.assertIsNone(TemplateMatcher.find_template_img(screen, np.zeros((0, 0, 3), dtype=np.uint8)))
+        self.assertIsNone(TemplateMatcher.find_template_img(np.zeros((10, 10, 3), dtype=np.uint8), self.tpl))
+        self.assertIsNone(TemplateMatcher.find_template_img(screen, self.tpl, scan_area=(500, 500, 600, 600)))
+
 
 class _FakeSession:
     def __init__(self, output):

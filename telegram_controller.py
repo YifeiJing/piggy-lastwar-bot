@@ -355,7 +355,9 @@ class TelegramController:
             '/pause — pause the auto loop\n'
             '/resume — resume the auto loop\n'
             '/kill — abort the running task (dead-loop rescue)\n'
-            '/tasks — show which cycle tasks are enabled\n'
+            '/tasks — show enabled cycle tasks (dig, lucky_gift, rally, congratulations, help, gather)\n'
+            '/squads — show Squad 1-4 live state + tracked leader avatar preview\n'
+            '/learnsquads — re-capture Squad 1-4 leader avatars from Dispatch screen\n'
             '/enable <task> — enable a cycle task\n'
             '/disable <task> — disable a cycle task\n'
             '/stop — stop the auto loop\n'
@@ -411,7 +413,7 @@ class TelegramController:
             '/status', '/stats', '/report', '/history', '/record',
             '/tasks', '/enable', '/disable', '/ocr',
             '/resetstats', '/setde', '/setdw', '/setzb', '/setzbwhitelist',
-            '/setdig', '/recover',
+            '/setdig', '/recover', '/squads', '/learnsquads',
         }
         _driver_cmds = {'/status', '/screenshot', '/capture', '/ocr', '/tap', '/swipe', '/back'}
 
@@ -642,6 +644,25 @@ class TelegramController:
                 )
             elif not getattr(engine, '_notifier', None):
                 await msg.reply_text(f'✅ Recover mode set to: {mode}')
+        elif cmd == '/squads':
+            await msg.reply_text(engine.format_squads())
+            preview = await asyncio.to_thread(engine.build_squad_preview)
+            if preview is not None:
+                img_bytes = await asyncio.to_thread(_encode_jpeg, preview, 85)
+                if img_bytes is not None:
+                    await self.application.bot.send_photo(
+                        chat_id=chat_id,
+                        photo=BytesIO(img_bytes),
+                        caption='👥 Tracked Squad 1-4 Leader Avatars',
+                    )
+        elif cmd == '/learnsquads':
+            if hasattr(engine, 'queue_task'):
+                engine.queue_task('learn_squads')
+            else:
+                engine.run_task('learn_squads')
+            await msg.reply_text(
+                '🔍 Queued squad avatar learning (will capture Squad 1-4 portraits from Dispatch screen)...'
+            )
         else:
             await msg.reply_text(f'❓ Unknown command.\n{self.help_text(chat_id)}')
 

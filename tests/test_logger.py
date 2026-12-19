@@ -172,6 +172,21 @@ class TestFileLogging(unittest.TestCase):
         self.assertLessEqual(len(out_trunc), 80)
         self.assertIn('line_149_payload', out_trunc)
 
+    def test_log_gather_stores_event_info_and_returns_row_id(self):
+        db_path = os.path.join(self._tmp.name, 'gather.db')
+        logger = ActivityLogger(db_path, user_id='player1')
+        try:
+            row_id = logger.log_gather('Squad 2 -> Gold Lv.10')
+            self.assertIsInstance(row_id, int)
+            self.assertGreater(row_id, 0)
+            rec = logger.fetch_by_id(row_id)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec['event'], 'gather')
+            self.assertEqual(rec['info'], 'Squad 2 -> Gold Lv.10')
+            self.assertIsNone(rec['capture'])
+        finally:
+            logger.close()
+
 
 if __name__ == '__main__':
     unittest.main()

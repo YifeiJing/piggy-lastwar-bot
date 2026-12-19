@@ -172,22 +172,14 @@ class TestExitStuckStateTask(unittest.TestCase):
         self.assertEqual(driver.screenshots, 1)
         self.assertEqual(driver.taps, [(60, 1500)])
 
-    def test_gather_stuck_taps_cancel_from_same_frame(self):
+    def test_gather_conflict_taps_cancel_from_same_frame(self):
         driver = FakeDriver()
         task = self._make_task(driver, {
-            'gather_location_confirm_frame.png': (200, 200),
-            'gather_location_cancel_btn.png': (400, 700),
+            'gather_conflict_cancel_btn.png': (296, 1103),
         })
         self.assertTrue(task.run())
         self.assertEqual(driver.screenshots, 1)
-        self.assertEqual(driver.taps, [(400, 700)])
-
-    def test_gather_stuck_without_cancel_returns_false(self):
-        driver = FakeDriver()
-        task = self._make_task(driver, {'gather_location_confirm_frame.png': (200, 200)})
-        self.assertFalse(task.run())
-        self.assertEqual(driver.screenshots, 1)
-        self.assertEqual(driver.taps, [])
+        self.assertEqual(driver.taps, [(296, 1103)])
 
     def test_base_stuck_opens_and_exits_shop(self):
         driver = FakeDriver()
@@ -849,6 +841,510 @@ class TestPhase2TaskFeatures(unittest.TestCase):
         finally:
             dt_mod.GoToChatTask = orig_chat
         self.assertEqual(seen_ev, [custom_ev])
+
+
+class TestGatherGoldAndLearnSquads(unittest.TestCase):
+    def setUp(self):
+        kill_event.clear()
+
+    def tearDown(self):
+        kill_event.clear()
+
+    def test_extract_hero_leader_template_and_preview_image(self):
+        rng = np.random.RandomState(17)
+        frame = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        frame[718:766, 195:265] = rng.randint(0, 256, (48, 70, 3), dtype=np.uint8)
+        tmpl = dt_mod.extract_hero_leader_template(frame)
+        self.assertIsNotNone(tmpl)
+        self.assertEqual(tmpl.shape, (40, 58, 3))
+        self.assertEqual(tmpl.dtype, np.uint8)
+
+        # Flat-gray / empty hero slots must return None (never overwrite valid avatars)
+        flat_gray = np.full((1600, 900, 3), 128, dtype=np.uint8)
+        self.assertIsNone(dt_mod.extract_hero_leader_template(flat_gray))
+        self.assertIsNone(dt_mod.extract_hero_leader_template(None))
+        self.assertIsNone(dt_mod.extract_hero_leader_template(np.zeros((100, 100, 3), dtype=np.uint8)))
+
+        # Empty slot 1 (x=195) falls through to occupied slot 2 (x=305)
+        frame_slot2 = np.full((1600, 900, 3), 120, dtype=np.uint8)
+        frame_slot2[718:766, 305:375] = rng.randint(0, 256, (48, 70, 3), dtype=np.uint8)
+        tmpl2 = dt_mod.extract_hero_leader_template(frame_slot2)
+        self.assertIsNotNone(tmpl2)
+        self.assertEqual(tmpl2.shape, (40, 58, 3))
+
+        # Preview strip defaults to 4 tiles (S1..S4 -> 480x130); custom squad_ids scales width
+        from core.engine import TeamState
+        preview = dt_mod.build_squad_preview_image(
+            {1: tmpl, 2: tmpl},
+            {1: TeamState.IDLE, 2: TeamState.MOVING, 3: TeamState.IDLE, 4: TeamState.IDLE},
+        )
+        self.assertIsNotNone(preview)
+        self.assertEqual(preview.shape, (130, 480, 3))
+        preview3 = dt_mod.build_squad_preview_image(
+            {1: tmpl}, {1: TeamState.IDLE}, squad_ids=(1, 2, 3)
+        )
+        self.assertEqual(preview3.shape, (130, 360, 3))
+
+        # Both empty -> None
+        self.assertIsNone(dt_mod.build_squad_preview_image({}, {}))
+
+    def test_gather_level_fallback_direct_taps_single_ocr_busy_s2_dispatches_s3_never_taps_s1(self):
+        class GatherDriver(FakeDriver):
+            def __init__(self):
+                rng = np.random.RandomState(23)
+                frame = np.full((1600, 900, 3), 30, dtype=np.uint8)
+                frame[718:766, 195:265] = rng.randint(0, 256, (48, 70, 3), dtype=np.uint8)
+                super().__init__(screen=frame)
+
+        driver = GatherDriver()
+        learned = []
+        notified = []
+        task = dt_mod.GatherGoldTask(
+            driver,
+            gather_squads=[2, 3],
+            gather_levels=[10, 9, 8, 7],
+            on_avatar_learned=lambda sid, t: learned.append((sid, t)),
+        )
+        task.set_notifier(notified.append)
+        task._sleep = lambda _s: None
+
+        # Track direct-tap search attempts: 1st = Lv.10 (not found), 2nd = Lv.9 (not found), 3rd = Lv.8 (found)
+        state = {'search_confirm_taps': 0, 'in_dispatch': False, 'popup_open': False}
+        orig_tap = driver.tap
+
+        def tracking_tap(x, y, jitter=0, sleep_time=0):
+            orig_tap(x, y, jitter=jitter, sleep_time=sleep_time)
+            if (x, y) == dt_mod.SEARCH_CONFIRM_POS:
+                state['search_confirm_taps'] += 1
+            elif (x, y) == (450, 700):
+                state['in_dispatch'] = True
+                state['popup_open'] = False
+            elif (x, y) == (65, 1245):
+                state['popup_open'] = True
+
+        driver.tap = tracking_tap
+
+        class GatherMatcher:
+            def find_template(self, screen, path, threshold=0.82, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'search_btn.png':
+                    return (65, 1245)
+                if name == 'search_confirm_btn.png':
+                    return dt_mod.SEARCH_CONFIRM_POS if state['popup_open'] else None
+                if name == 'gather_mine_btn.png':
+                    # Lv.10 & Lv.9 -> not found; Lv.8 (3rd confirm tap) -> found
+                    return (450, 700) if state['search_confirm_taps'] >= 3 else None
+                if name == 'send_out_btn.png':
+                    return (450, 1520) if state['in_dispatch'] else None
+                if name == 'squad_idle_zz.png' and state['in_dispatch']:
+                    # Squad 1 idle, Squad 2 busy, Squad 3 idle
+                    if scan_area in ((96, 1395, 146, 1445), (468, 1395, 518, 1445)):
+                        return (scan_area[0] + 10, 1410)
+                    return None
+                if name == 'squad_busy_arrow.png' and state['in_dispatch']:
+                    if scan_area == (282, 1395, 332, 1445):
+                        return (295, 1410)
+                    return None
+                return None
+
+        ocr_calls = []
+
+        class GatherOCR:
+            def extract_texts(self, screen, scan_area=None):
+                ocr_calls.append(scan_area)
+                if scan_area == dt_mod.SEARCH_LEVEL_OCR_AREA:
+                    return ['Lv.10']
+                return []
+
+        task.matcher = GatherMatcher()
+        task.ocr_engine = GatherOCR()
+
+        # Shorten poll timeout for fast unit test
+        orig_poll = task._poll_template
+
+        def fast_poll(template_path, timeout=4.0, threshold=0.80, scan_area=None, interval=0.3):
+            return orig_poll(template_path, timeout=0.05, threshold=threshold, scan_area=scan_area, interval=0.01)
+
+        task._poll_template = fast_poll
+
+        self.assertTrue(task.run())
+        self.assertEqual(task.dispatched_squad, 3)
+        self.assertEqual(task.last_gather_info, 'Squad 3 -> Gold Lv.8')
+        # Level OCR runs ONLY ONCE (Lv.10 initial read); Lv.9 & Lv.8 step via direct '-' taps
+        self.assertEqual(ocr_calls, [dt_mod.SEARCH_LEVEL_OCR_AREA])
+        self.assertIn(dt_mod.SEARCH_GATHER_TAB_POS, driver.taps)
+        self.assertIn(dt_mod.SEARCH_GOLD_CARD_POS, driver.taps)
+        self.assertEqual(driver.taps.count(dt_mod.SEARCH_MINUS_POS), 2)
+        self.assertEqual(driver.taps.count(dt_mod.SEARCH_CONFIRM_POS), 3)
+        self.assertEqual(len(learned), 1)
+        self.assertEqual(learned[0][0], 3)
+        self.assertEqual(learned[0][1].shape, (40, 58, 3))
+        # Squad 3 tapped, send_out tapped, Squad 1 & Squad 2 NEVER tapped
+        self.assertIn((543, 1445), driver.taps)
+        self.assertIn((450, 1520), driver.taps)
+        self.assertNotIn((171, 1445), driver.taps)
+        self.assertNotIn((357, 1445), driver.taps)
+        self.assertTrue(any('Squad 3 sent to Lv.8 Gold Mine' in m for m in notified))
+
+    def test_gather_all_configured_squads_busy_returns_false_and_cleans_up_ui(self):
+        driver = FakeDriver(screen=np.full((1600, 900, 3), 50, dtype=np.uint8))
+        task = dt_mod.GatherGoldTask(driver, gather_squads=[2, 3], gather_levels=[10])
+        task._sleep = lambda _s: None
+        cleanup_calls = []
+        task._cleanup_gather_ui = lambda: cleanup_calls.append(True)
+        task._ensure_world_map = lambda: (65, 1245)
+        task._poll_template = lambda *a, **kw: (450, 1270)
+        task._select_gather_gold_card = lambda: None
+        disp_frame = np.full((1600, 900, 3), 50, dtype=np.uint8)
+        task._open_mine_dispatch_for_level = lambda target_lv, skip_occupied=True: disp_frame
+
+        class AllBusyMatcher:
+            def find_template(self, screen, path, threshold=0.82, scan_area=None):
+                name = os.path.basename(path)
+                # Even though Squad 1 is idle, Squads 2 & 3 are both busy
+                if name == 'squad_idle_zz.png' and scan_area == (96, 1395, 146, 1445):
+                    return (110, 1410)
+                if name == 'squad_busy_arrow.png' and scan_area in (
+                    (282, 1395, 332, 1445),
+                    (468, 1395, 518, 1445),
+                ):
+                    return (scan_area[0] + 10, 1410)
+                if name == 'send_out_btn.png':
+                    return (450, 1520)
+                return None
+
+        task.matcher = AllBusyMatcher()
+        self.assertFalse(task.run())
+        self.assertIsNone(task.dispatched_squad)
+        self.assertNotIn((171, 1445), driver.taps)  # Squad 1 never touched
+        self.assertNotIn((450, 1520), driver.taps)  # send_out never tapped
+        self.assertEqual(cleanup_calls, [True])
+
+    def test_learn_squads_captures_1_to_4_never_sends_out_and_always_cleans_up(self):
+        # 4 distinct high-contrast hero portraits when each squad card is tapped
+        frames = []
+        for seed in (101, 202, 303, 404):
+            rng = np.random.RandomState(seed)
+            f = np.full((1600, 900, 3), 25, dtype=np.uint8)
+            f[718:766, 195:265] = rng.randint(0, 256, (48, 70, 3), dtype=np.uint8)
+            frames.append(f)
+
+        class SeqDriver(FakeDriver):
+            def __init__(self):
+                super().__init__(screen=frames[0])
+                self._idx = 0
+
+            def tap(self, x, y, jitter=0, sleep_time=0):
+                super().tap(x, y, jitter=jitter, sleep_time=sleep_time)
+                if (x, y) == (171, 1445):
+                    self._idx = 0
+                elif (x, y) == (357, 1445):
+                    self._idx = 1
+                elif (x, y) == (543, 1445):
+                    self._idx = 2
+                elif (x, y) == (728, 1445):
+                    self._idx = 3
+
+            def screenshot(self):
+                return frames[self._idx]
+
+        driver = SeqDriver()
+        learned_cb = []
+        task = dt_mod.LearnSquadsTask(driver, on_avatar_learned=lambda sid, t: learned_cb.append(sid))
+        task._sleep = lambda _s: None
+        cleanup_calls = []
+        task._cleanup_gather_ui = lambda: cleanup_calls.append(True)
+
+        ocr_calls = []
+
+        class SingleLevelOCR:
+            def extract_texts(self, screen, scan_area=None):
+                ocr_calls.append(scan_area)
+                if scan_area == dt_mod.SEARCH_LEVEL_OCR_AREA:
+                    return ['Lv.7']
+                raise AssertionError(f'Unexpected OCR area: {scan_area}')
+
+            def get_text_position(self, *a, **kw):
+                raise AssertionError('Unexpected get_text_position in LearnSquadsTask')
+
+            def check_text_exists(self, *a, **kw):
+                raise AssertionError('Unexpected check_text_exists in LearnSquadsTask')
+
+        state = {'confirm_taps': 0, 'in_dispatch': False}
+        orig_tap = driver.tap
+
+        def tracking_tap(x, y, jitter=0, sleep_time=0):
+            orig_tap(x, y, jitter=jitter, sleep_time=sleep_time)
+            if (x, y) == dt_mod.SEARCH_CONFIRM_POS:
+                state['confirm_taps'] += 1
+            elif (x, y) == (450, 960):
+                state['in_dispatch'] = True
+
+        driver.tap = tracking_tap
+
+        class LearnMatcher:
+            def find_template(self, screen, path, threshold=0.82, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'search_btn.png':
+                    return (65, 1245)
+                if name == 'search_confirm_btn.png':
+                    return dt_mod.SEARCH_CONFIRM_POS
+                if name == 'gather_mine_btn.png' and scan_area == dt_mod.GATHER_MINE_BTN_AREA:
+                    # 1st confirm finds no farm -> steps down via '-' -> 2nd confirm finds farm
+                    return (450, 960) if state['confirm_taps'] >= 2 else None
+                if name == 'squad_idle_zz.png' and state['in_dispatch']:
+                    return (scan_area[0] + 10, 1410) if scan_area else (100, 1410)
+                if name == 'send_out_btn.png' and state['in_dispatch']:
+                    return (450, 1520)
+                return None
+
+        task.ocr_engine = SingleLevelOCR()
+        task.matcher = LearnMatcher()
+        orig_poll = task._poll_template
+
+        def fast_poll(template_path, timeout=4.0, threshold=0.80, scan_area=None, interval=0.3):
+            return orig_poll(template_path, timeout=0.05, threshold=threshold, scan_area=scan_area, interval=0.01)
+
+        task._poll_template = fast_poll
+
+        res = task.run()
+        self.assertEqual(ocr_calls, [dt_mod.SEARCH_LEVEL_OCR_AREA])  # 1-shot level OCR only
+        self.assertEqual(set(res.keys()), {1, 2, 3, 4})
+        for sid in (1, 2, 3, 4):
+            self.assertEqual(res[sid].shape, (40, 58, 3))
+        self.assertEqual(learned_cb, [1, 2, 3, 4])
+        self.assertIn(dt_mod.SEARCH_GATHER_TAB_POS, driver.taps)  # 採集 tab
+        self.assertIn(dt_mod.SEARCH_FARM_CARD_POS, driver.taps)   # 農田 card
+        self.assertEqual(driver.taps.count(dt_mod.SEARCH_PLUS_POS), 3)  # Lv.7 -> Lv.10 (+3)
+        self.assertIn(dt_mod.SEARCH_MINUS_POS, driver.taps)       # stepped down 1 level
+        self.assertEqual(driver.taps.count(dt_mod.SEARCH_CONFIRM_POS), 2)
+        self.assertIn((450, 960), driver.taps)                    # gather_mine_btn.png
+        self.assertIn((171, 1445), driver.taps)
+        self.assertIn((357, 1445), driver.taps)
+        self.assertIn((543, 1445), driver.taps)
+        self.assertIn((728, 1445), driver.taps)
+        self.assertNotIn((450, 1520), driver.taps)  # NEVER sends out
+        self.assertEqual(cleanup_calls, [True])     # ALWAYS cleans up in finally
+
+        # If Dispatch screen disappeared before capture, _is_dispatch_screen guards against bogus captures
+        task_dismissed = dt_mod.LearnSquadsTask(driver)
+        task_dismissed._sleep = lambda _s: None
+        task_dismissed._cleanup_gather_ui = lambda: None
+        task_dismissed._ensure_world_map = lambda: (65, 1245)
+        task_dismissed._poll_template = lambda *a, **kw: dt_mod.SEARCH_CONFIRM_POS
+        task_dismissed._select_gather_farm_card = lambda: None
+        task_dismissed._open_farm_dispatch = lambda: frames[0]
+        task_dismissed._is_dispatch_screen = lambda _scr: False
+        task_dismissed.matcher = LearnMatcher()
+        self.assertEqual(task_dismissed.run(), {})
+
+    def test_gather_march_conflict_retries_twice_on_lv10_then_falls_back_to_lv9_and_dispatches_s2(self):
+        frame = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        frame[718:775, 195:265] = (80, 160, 210)
+        driver = FakeDriver(screen=frame)
+        notified = []
+        task = dt_mod.GatherGoldTask(driver, gather_squads=[2, 3], gather_levels=[10, 9, 8, 7])
+        task.set_notifier(notified.append)
+        task._sleep = lambda _s: None
+        task._ensure_world_map = lambda: (65, 1245)
+        task._poll_template = lambda *a, **kw: (449, 1495)
+        task._select_gather_gold_card = lambda: None
+
+        searched_levels = []
+        task._open_mine_dispatch_for_level = lambda target_lv, skip_occupied=True: (
+            searched_levels.append(target_lv) or frame
+        )
+        close_calls = []
+        task._close_dispatch_to_world = lambda: close_calls.append(True)
+
+        send_out_count = {'n': 0}
+        orig_tap = driver.tap
+
+        def tracking_tap(x, y, **kwargs):
+            orig_tap(x, y, **kwargs)
+            if (x, y) == (450, 1520):
+                send_out_count['n'] += 1
+
+        driver.tap = tracking_tap
+
+        class ConflictMatcher:
+            def find_template(self, screen, path, threshold=0.82, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'squad_idle_zz.png' and scan_area == (282, 1395, 332, 1445):
+                    return (295, 1410)  # Squad 2 idle
+                if name == 'send_out_btn.png':
+                    return (450, 1520)
+                if name == 'gather_conflict_cancel_btn.png':
+                    # First 2 dispatches (Lv.10 attempts 1 & 2) hit march conflict; 3rd (Lv.9) succeeds
+                    if send_out_count['n'] <= 2 and scan_area == dt_mod.GATHER_CONFLICT_CANCEL_AREA:
+                        return (296, 1103)
+                    return None
+                return None
+
+        task.matcher = ConflictMatcher()
+        task.ocr_engine = type(
+            'ConflictOCR', (),
+            {'extract_texts': lambda self, scr, area=None: ['有其他指揮官正在向目標行軍']},
+        )()
+
+        self.assertTrue(task.run())
+        self.assertEqual(searched_levels, [10, 10, 9])
+        self.assertEqual(task.dispatched_squad, 2)
+        self.assertEqual(task.last_gather_info, 'Squad 2 -> Gold Lv.9')
+        self.assertEqual(driver.taps.count((296, 1103)), 2)  # 取消 tapped twice
+        self.assertEqual(len(close_calls), 2)
+        self.assertNotIn((171, 1445), driver.taps)           # Squad 1 never touched
+        self.assertTrue(any('Squad 2 sent to Lv.9 Gold Mine' in m for m in notified))
+
+    def test_exit_stuck_dismisses_gather_conflict_cancel_btn(self):
+        driver = FakeDriver(screen=np.full((1600, 900, 3), 60, dtype=np.uint8))
+        task = ExitStuckStateTask(driver)
+
+        class ConflictOnlyMatcher:
+            def find_template(self, screen, path, threshold=0.82, scan_area=None):
+                if os.path.basename(path) == 'gather_conflict_cancel_btn.png':
+                    self.last_area = scan_area
+                    return (296, 1103)
+                return None
+
+        class ExplodingOCR:
+            def get_text_position(self, *a, **kw):
+                raise AssertionError('OCR must not run when gather_conflict_cancel_btn matches')
+
+            def check_text_exists(self, *a, **kw):
+                raise AssertionError('OCR must not run when gather_conflict_cancel_btn matches')
+
+        matcher = ConflictOnlyMatcher()
+        task.matcher = matcher
+        task.ocr_engine = ExplodingOCR()
+
+        self.assertTrue(task.run(screen=driver.screen))
+        self.assertEqual(driver.taps, [(296, 1103)])
+        self.assertEqual(matcher.last_area, dt_mod.GATHER_CONFLICT_CANCEL_AREA)
+
+    def test_gather_modal_black_zone_confirm_and_chained_conflict(self):
+        frame = np.full((1600, 900, 3), 50, dtype=np.uint8)
+
+        # 1. Normal dispatch (no modal): zero OCR, zero taps, returns False
+        drv1 = FakeDriver(screen=frame)
+        t1 = dt_mod.GatherGoldTask(drv1)
+        t1._sleep = lambda _s: None
+        t1.matcher = type('NoModal', (), {'find_template': lambda self, *a, **kw: None})()
+        t1.ocr_engine = type(
+            'NoOCR', (),
+            {'extract_texts': lambda self, *a, **kw: (_ for _ in ()).throw(AssertionError('No OCR expected'))},
+        )()
+        self.assertFalse(t1._dismiss_march_conflict())
+        self.assertEqual(drv1.taps, [])
+
+        # 2. Black-zone warning alone: taps green 確定 (602, 1103), second check sees no modal -> False
+        drv2 = FakeDriver(screen=frame)
+        t2 = dt_mod.GatherGoldTask(drv2)
+        t2._sleep = lambda _s: None
+        checks2 = {'n': 0}
+
+        class BlackZoneMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                checks2['n'] += 1
+                return (296, 1103) if checks2['n'] == 1 else None
+
+        ocr_areas2 = []
+        t2.matcher = BlackZoneMatcher()
+        t2.ocr_engine = type(
+            'BZOCR', (),
+            {'extract_texts': lambda self, scr, area=None: ocr_areas2.append(area) or ['注意！黑色區域中採集的部隊可能會被其他部隊攻擊，您是否要繼續前往採集？']},
+        )()
+        self.assertFalse(t2._dismiss_march_conflict())
+        self.assertEqual(drv2.taps, [dt_mod.GATHER_CONFLICT_CONFIRM_POS])
+        self.assertEqual(ocr_areas2, [dt_mod.GATHER_MODAL_TEXT_AREA])
+
+        # 3. Black-zone warning followed immediately by other-commander conflict -> confirm then cancel -> True
+        drv3 = FakeDriver(screen=frame)
+        t3 = dt_mod.GatherGoldTask(drv3)
+        t3._sleep = lambda _s: None
+        t3.matcher = type('AlwaysModal', (), {'find_template': lambda self, *a, **kw: (296, 1103)})()
+        ocr_seq = [
+            ['注意！黑色區域中採集的部隊可能會被其他部隊攻擊'],
+            ['有其他指揮官正在向目標行軍，確定要繼續行軍嗎？'],
+        ]
+        t3.ocr_engine = type(
+            'SeqOCR', (),
+            {'extract_texts': lambda self, scr, area=None: ocr_seq.pop(0)},
+        )()
+        self.assertTrue(t3._dismiss_march_conflict())
+        self.assertEqual(drv3.taps, [dt_mod.GATHER_CONFLICT_CONFIRM_POS, (296, 1103)])
+
+    def test_adjust_search_level_ocr_failure_falls_back_to_plus_9_then_minus(self):
+        frame = np.full((1600, 900, 3), 50, dtype=np.uint8)
+        driver = FakeDriver(screen=frame)
+        task = dt_mod.GatherGoldTask(driver)
+        task._sleep = lambda _s: None
+        task.ocr_engine = type('EmptyOCR', (), {'extract_texts': lambda self, *a, **kw: ['no-digits']})()
+
+        result_lv = task._adjust_search_level(target_lv=8, current_lv=None)
+        self.assertEqual(result_lv, 8)
+        self.assertEqual(driver.taps.count(dt_mod.SEARCH_PLUS_POS), 9)
+        self.assertEqual(driver.taps.count(dt_mod.SEARCH_MINUS_POS), 2)
+
+    def test_wait_for_dispatch_screen_handles_pre_dispatch_black_zone_and_conflict(self):
+        frame_modal = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        frame_disp = np.full((1600, 900, 3), 90, dtype=np.uint8)
+
+        # 1. Pre-Dispatch black-zone warning -> taps (602, 1103) once -> next frame opens Dispatch
+        drv_bz = FakeDriver(screen=frame_modal)
+        t_bz = dt_mod.GatherGoldTask(drv_bz)
+        t_bz._sleep = lambda _s: None
+        orig_tap = drv_bz.tap
+
+        def tap_opens_dispatch(x, y, **kwargs):
+            orig_tap(x, y, **kwargs)
+            if (x, y) == dt_mod.GATHER_CONFLICT_CONFIRM_POS:
+                drv_bz.screen = frame_disp
+
+        drv_bz.tap = tap_opens_dispatch
+
+        class PreDispMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                name = os.path.basename(path)
+                if scr is frame_disp and name == 'send_out_btn.png':
+                    return (450, 1520)
+                if scr is frame_modal and name == 'gather_conflict_cancel_btn.png' and scan_area == dt_mod.GATHER_CONFLICT_CANCEL_AREA:
+                    return (296, 1103)
+                return None
+
+        t_bz.matcher = PreDispMatcher()
+        t_bz.ocr_engine = type(
+            'BZOCR', (),
+            {'extract_texts': lambda self, scr, area=None: ['注意！黑色區域中採集的部隊可能會被其他部隊攻擊，您是否要繼續前往採集？']},
+        )()
+        res = t_bz._wait_for_dispatch_screen(timeout=1.0)
+        self.assertIs(res, frame_disp)
+        self.assertEqual(drv_bz.taps, [dt_mod.GATHER_CONFLICT_CONFIRM_POS])
+
+        # 2. Pre-Dispatch other-commander conflict -> taps cancel (296, 1103) and returns None immediately
+        drv_cf = FakeDriver(screen=frame_modal)
+        t_cf = dt_mod.GatherGoldTask(drv_cf)
+        t_cf._sleep = lambda _s: None
+        t_cf.matcher = PreDispMatcher()
+        t_cf.ocr_engine = type(
+            'CFOCR', (),
+            {'extract_texts': lambda self, scr, area=None: ['有其他指揮官正在向目標行軍，確定要繼續行軍嗎？']},
+        )()
+        self.assertIsNone(t_cf._wait_for_dispatch_screen(timeout=4.0))
+        self.assertEqual(drv_cf.taps, [(296, 1103)])
+        self.assertEqual(drv_cf.screenshots, 1)
+
+        # 3. Normal Dispatch frame -> returns immediately with zero OCR
+        drv_ok = FakeDriver(screen=frame_disp)
+        t_ok = dt_mod.GatherGoldTask(drv_ok)
+        t_ok._sleep = lambda _s: None
+        t_ok.matcher = PreDispMatcher()
+        t_ok.ocr_engine = type(
+            'NoOCR', (),
+            {'extract_texts': lambda self, *a, **kw: (_ for _ in ()).throw(AssertionError('Zero OCR expected'))},
+        )()
+        self.assertIs(t_ok._wait_for_dispatch_screen(timeout=1.0), frame_disp)
+        self.assertEqual(drv_ok.taps, [])
 
 
 if __name__ == '__main__':

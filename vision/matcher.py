@@ -79,18 +79,20 @@ class TemplateMatcher:
             cls._template_cache.clear()
 
     @staticmethod
-    def find_template(
+    def find_template_img(
         screen: np.ndarray,
-        template_path: str,
+        template_img: np.ndarray,
         threshold: float = 0.82,
         scan_area: Optional[Tuple[int, int, int, int]] = None,
         scale: float = 1.0,
     ) -> Optional[Tuple[int, int]]:
         if screen is None or getattr(screen, 'size', 0) == 0 or scale <= 0:
             return None
+        if template_img is None or getattr(template_img, 'size', 0) == 0:
+            return None
 
-        template = TemplateMatcher._load_template(template_path, grayscale=True)
-        if template is None or getattr(template, 'size', 0) == 0:
+        template = _to_gray(template_img)
+        if template is None or template.size == 0:
             return None
 
         offset_x, offset_y = 0, 0
@@ -128,6 +130,29 @@ class TemplateMatcher:
             center_y = max_loc[1] + t_h // 2 + offset_y
             return center_x, center_y
         return None
+
+    @staticmethod
+    def find_template(
+        screen: np.ndarray,
+        template_path: str,
+        threshold: float = 0.82,
+        scan_area: Optional[Tuple[int, int, int, int]] = None,
+        scale: float = 1.0,
+    ) -> Optional[Tuple[int, int]]:
+        if screen is None or getattr(screen, 'size', 0) == 0 or scale <= 0:
+            return None
+
+        template = TemplateMatcher._load_template(template_path, grayscale=True)
+        if template is None:
+            return None
+
+        return TemplateMatcher.find_template_img(
+            screen,
+            template,
+            threshold=threshold,
+            scan_area=scan_area,
+            scale=scale,
+        )
 
     @staticmethod
     def find_all_templates(

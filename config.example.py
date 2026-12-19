@@ -19,6 +19,8 @@ ACCOUNTS = [
         # Recovery mode: 'off', 'safe' (press_back/reconnect only), or 'full' (also restarts app)
         'recover': 'safe',
         'game_package': 'com.fun.lastwar.gp',
+        'gather_squads': [2, 3],
+        'gather_levels': [10, 9, 8, 7],
         # 'rally_preference' : [
         #     {
         #         'name': 'DE', # Doom Elite

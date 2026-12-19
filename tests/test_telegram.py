@@ -251,6 +251,8 @@ class RecordingEngine:
         self.reset_calls = 0
         self.recover_mode = 'safe'
         self.recover_calls = []
+        self.queued_tasks = []
+        self.preview_img = np.full((130, 360, 3), 90, dtype=np.uint8)
         self._notifier = None
 
     def set_ZB_whitelist(self, enabled, name):
@@ -269,6 +271,18 @@ class RecordingEngine:
     def format_recover_status(self):
         icon = '✅' if self.recover_mode != 'off' else '❌'
         return f'{icon} Recover: {self.recover_mode}\nGame package: com.fun.lastwar.gp\nRestarts (last 1h): 0/3'
+
+    def format_squads(self):
+        return 'Squad status:\n🟢 Squad 1 (Rally/Dig): IDLE [tracked]'
+
+    def build_squad_preview(self):
+        return self.preview_img
+
+    def queue_task(self, name):
+        self.queued_tasks.append(name)
+
+    def run_task(self, name):
+        self.queued_tasks.append(name)
 
 
 class TestDispatchGuardsAndBounds(unittest.TestCase):
@@ -302,6 +316,8 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
             ('/setzbwhitelist', ['on', 'Alice']),
             ('/setdig', ['pre_tap']),
             ('/recover', ['safe']),
+            ('/squads', []),
+            ('/learnsquads', []),
             ('/ocr', []),
             ('/status', []),
         ]:
@@ -402,6 +418,39 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
 
         self.assertEqual(seen_n, [30, 100, 1])
         self.assertIn('/logs', ctrl.help_text())
+
+    def test_squads_and_learnsquads_commands_and_help_text(self):
+        ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
+        fake_bot = FakeBot()
+        ctrl.application.bot = fake_bot
+
+        # /squads with preview image -> replies status text + sends photo
+        msg = FakeMessage()
+        self._run(ctrl._dispatch('/squads', [], msg, 100))
+        self.assertTrue(any('Squad status:' in r for r in msg.replies))
+        self.assertEqual(len(fake_bot.photos), 1)
+        photo_io, caption = fake_bot.photos[0]
+        self.assertGreater(len(photo_io.getvalue()), 0)
+        self.assertIn('Squad', caption)
+
+        # /squads with no preview image -> replies status text only
+        self.eng_a.preview_img = None
+        msg_no_img = FakeMessage()
+        self._run(ctrl._dispatch('/squads', [], msg_no_img, 100))
+        self.assertTrue(any('Squad status:' in r for r in msg_no_img.replies))
+        self.assertEqual(len(fake_bot.photos), 1)
+
+        # /learnsquads queues learn_squads task
+        msg_learn = FakeMessage()
+        self._run(ctrl._dispatch('/learnsquads', [], msg_learn, 100))
+        self.assertEqual(self.eng_a.queued_tasks, ['learn_squads'])
+        self.assertTrue(any('Queued squad avatar learning' in r for r in msg_learn.replies))
+
+        # Help text documents /squads, /learnsquads, and gather
+        help_txt = ctrl.help_text()
+        self.assertIn('/squads', help_txt)
+        self.assertIn('/learnsquads', help_txt)
+        self.assertIn('gather', help_txt)
 
 
 if __name__ == '__main__':

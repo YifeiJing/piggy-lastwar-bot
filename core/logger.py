@@ -247,13 +247,17 @@ class ActivityLogger:
     def log_rally(self, info: Optional[str] = None):
         self._insert('rally', None, info)
 
-    def _insert(self, event: str, capture: Optional[str], info: Optional[str] = None):
+    def log_gather(self, info: Optional[str] = None) -> int:
+        return self._insert('gather', None, info)
+
+    def _insert(self, event: str, capture: Optional[str], info: Optional[str] = None) -> int:
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 'INSERT INTO activity (time, user_id, event, capture, info) VALUES (?, ?, ?, ?, ?)',
                 (time.strftime('%Y-%m-%d %H:%M:%S'), self.user_id, event, capture, info),
             )
             self._conn.commit()
+            return int(cur.lastrowid or 0)
 
     def fetch_all(self, limit: Optional[int] = None):
         """Records scoped to this logger's user_id, oldest first.
