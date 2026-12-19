@@ -50,6 +50,52 @@ def _load_capture_jpeg(path: str, quality: int = 80):
     return 'ok', data
 
 
+def _parse_level_range_args(level_args):
+    """Parse level args like ['210,220'], ['210，220'], ['210', '220'], or ['210'].
+
+    Returns (min_lv, max_lv, err):
+      - Single level N: (None, N, None)
+      - Range (A, B):   (A, B, None)
+      - Invalid input:  (None, None, err_str) where err_str may be '' for generic usage.
+    """
+    raw = ' '.join(level_args).replace('，', ',').replace(',', ' ')
+    tokens = [t for t in raw.split() if t]
+    if len(tokens) not in (1, 2):
+        return None, None, ''
+    try:
+        parsed = [int(t) for t in tokens]
+    except ValueError:
+        return None, None, ''
+    if len(parsed) == 2:
+        min_lv, max_lv = parsed
+        if min_lv < 1 or max_lv < min_lv:
+            return None, None, f'❌ Invalid level range ({min_lv}-{max_lv}). Must satisfy 1 <= min <= max.'
+        return min_lv, max_lv, None
+    level = parsed[0]
+    if level < 1:
+        return None, None, '❌ Level must be >= 1.'
+    return None, level, None
+
+
+def _parse_rally_squads_args(squad_args):
+    """Parse rally squad args like ['2,3'], ['2，3'], ['1', '2'] -> unique ints in 1..4, or None."""
+    raw = ' '.join(squad_args).replace('，', ',').replace(',', ' ')
+    tokens = [t for t in raw.split() if t]
+    if not tokens:
+        return None
+    squads = []
+    for tok in tokens:
+        try:
+            val = int(tok)
+        except ValueError:
+            return None
+        if val not in (1, 2, 3, 4):
+            return None
+        if val not in squads:
+            squads.append(val)
+    return squads or None
+
+
 class TelegramController:
     """Telegram remote control: commands either mutate engine state directly
     (instant) or are queued for the engine thread (/run). Manual taps/swipes
@@ -375,8 +421,8 @@ class TelegramController:
             '/tasks — show enabled cycle tasks (dig, lucky_gift, rally, congratulations, help, gather)\n'
             '/squads — show Squad 1-4 live state + tracked leader avatar preview\n'
             '/learnsquads — re-capture Squad 1-4 leader avatars from Dispatch screen\n'
-            '/enable <task> — enable a cycle task\n'
-            '/disable <task> — disable a cycle task\n'
+            '/enable <task> — enable a cycle task (dig, help, lucky_gift, congratulations, gather) or rally sub-task (de, dw, zb — uses saved settings, disables gather & recalls gathering squads; direct /enable rally is disabled; enabling gather disables rally & all rally sub-tasks)\n'
+            '/disable <task> — disable a cycle task (rally disables all DE/DW/ZB sub-tasks) or rally sub-task (de, dw, zb)\n'
             '/stop — stop the auto loop\n'
             '/start — start/resume the auto loop\n'
             '/stats — today\'s counters\n'
@@ -388,9 +434,9 @@ class TelegramController:
             '/swipe <x1> <y1> <x2> <y2> [ms] — swipe\n'
             '/back — Android back button\n'
             '/resetstats — reset counters\n'
-            '/setde <enabled> <level> — set Doom Elite preference\n'
-            '/setdw <enabled> <level> — set Doom Walker preference\n'
-            '/setzb <enabled> <level> — set Zombie Boss preference\n'
+            '/setde <enabled> <min,max> | squads <2,3> — set Doom Elite preference (default Squads 2/3, e.g. /setde yes 15,30)\n'
+            '/setdw <enabled> <min,max> | squads <1> — set Doom Walker preference (e.g. /setdw yes 210,220)\n'
+            '/setzb <enabled> <level> | squads <1> — set Zombie Boss preference\n'
             '/setzbwhitelist <enabled> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
             '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
             '/recover [off|safe|full] — recovery mode (safe = press_back/reconnect only, never kicks phone; full = also restarts app up to 3/hr, still hard-stops on logout)\n'
@@ -558,12 +604,12 @@ class TelegramController:
             await msg.reply_text(engine.format_tasks())
         elif cmd == '/enable':
             if not args:
-                await msg.reply_text('Usage: /enable <task>')
+                await msg.reply_text('Usage: /enable <dig|help|lucky_gift|congratulations|gather|de|dw|zb>')
                 return
             engine.enable_task(args[0].lower())
         elif cmd == '/disable':
             if not args:
-                await msg.reply_text('Usage: /disable <task>')
+                await msg.reply_text('Usage: /disable <dig|help|lucky_gift|congratulations|gather|rally|de|dw|zb>')
                 return
             engine.disable_task(args[0].lower())
         elif cmd == '/kill':
@@ -602,30 +648,51 @@ class TelegramController:
         elif cmd == '/resetstats':
             engine.reset_stats()
             await msg.reply_text('✅ Stats reset')
-        elif cmd == '/setde':
+        elif cmd in ('/setde', '/setdw', '/setzb') and args and args[0].lower() == 'squads':
+            rally_meta = {
+                '/setde': ('DE', 'Doom Elite', '2,3'),
+                '/setdw': ('DW', 'Doom Walker', '1'),
+                '/setzb': ('ZB', 'Zombie Boss', '1'),
+            }
+            rally_code, label, example = rally_meta[cmd]
+            squads = _parse_rally_squads_args(args[1:])
+            if squads is None:
+                await msg.reply_text(f'Usage: {cmd} squads <1..4, e.g. {example}>')
+                return
+            ok = engine.set_rally_squads(rally_code, squads)
+            if ok is False:
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f'❌ Invalid squads. Usage: {cmd} squads <1..4, e.g. {example}>')
+            elif not getattr(engine, '_notifier', None):
+                await msg.reply_text(f'✅ {label} squads set to {squads}')
+        elif cmd in ('/setde', '/setdw'):
+            is_de = (cmd == '/setde')
+            label = 'Doom Elite' if is_de else 'Doom Walker'
+            usage = (
+                'Usage: /setde <enabled> <min,max>\nExample: /setde yes 15,30'
+                if is_de else
+                'Usage: /setdw <enabled> <min,max>\nExample: /setdw yes 210,220'
+            )
             if len(args) < 2:
-                await msg.reply_text('Usage: /setde <enabled> <level>')
+                await msg.reply_text(usage)
                 return
             enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
-            try:
-                level = int(args[1])
-            except ValueError:
-                await msg.reply_text('Level must be an integer.')
+            min_lv, max_lv, err = _parse_level_range_args(args[1:])
+            if err is not None:
+                await msg.reply_text(f'{err}\n{usage}' if err else usage)
                 return
-            engine.set_DE_preference(enabled, level)
-            await msg.reply_text(f'✅ Doom Elite set to enabled={enabled}, level={level}')
-        elif cmd == '/setdw':
-            if len(args) < 2:
-                await msg.reply_text('Usage: /setdw <enabled> <level>')
-                return
-            enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
-            try:
-                level = int(args[1])
-            except ValueError:
-                await msg.reply_text('Level must be an integer.')
-                return
-            engine.set_DW_preference(enabled, level)
-            await msg.reply_text(f'✅ Doom Walker set to enabled={enabled}, level={level}')
+            setter = engine.set_DE_preference if is_de else engine.set_DW_preference
+            if min_lv is not None:
+                try:
+                    res = setter(enabled, min_lv, max_lv)
+                except TypeError:
+                    res = setter(enabled, max_lv)
+                if res is not False:
+                    await msg.reply_text(f'✅ {label} set to enabled={enabled}, level={min_lv}-{max_lv}')
+            else:
+                res = setter(enabled, max_lv)
+                if res is not False:
+                    await msg.reply_text(f'✅ {label} set to enabled={enabled}, level={max_lv}')
         elif cmd == '/setzb':
             if len(args) < 2:
                 await msg.reply_text('Usage: /setzb <enabled> <level>')

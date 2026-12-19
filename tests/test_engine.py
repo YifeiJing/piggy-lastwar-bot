@@ -451,11 +451,17 @@ class TestRallyWiring(EngineTestCase):
     def test_rally_toggle_control(self):
         e = self.engine
         e.disable_task('rally')
-        self.assertIn("⏸️ Cycle task 'rally' disabled.", self.messages)
+        self.assertTrue(any("Cycle task 'rally' disabled" in m for m in self.messages), self.messages)
         self.assertIn('❌ rally', e.format_tasks())
+        # Direct enable_task('rally') is rejected without enabling rally or disabling gather
         e.enable_task('rally')
-        self.assertIn("✅ Cycle task 'rally' enabled.", self.messages)
-        self.assertIn('✅ rally', e.format_tasks())
+        self.assertTrue(any("Direct '/enable rally' is disabled" in m for m in self.messages), self.messages)
+        self.assertNotIn('rally', e.enabled_tasks)
+        self.assertIn('gather', e.enabled_tasks)
+        # Enabling a specific rally sub-task (or via set_DE_preference) activates rally & disables gather
+        self.assertTrue(e.set_DE_preference(True, 15, 30))
+        self.assertNotIn('gather', e.enabled_tasks)
+        self.assertIn('✅ rally  - DE (Lv 15-30, S2/3) enabled', e.format_tasks())
 
 
 class TestActivityRecording(EngineTestCase):
@@ -1191,11 +1197,18 @@ class TestSquadTrackingAndGatherScheduling(EngineTestCase):
         self.assertEqual(e_reload.team_state, TeamState.IDLE)
 
         txt = e_reload.format_squads()
-        self.assertIn('Squad 1 (Rally/Dig): IDLE [tracked]', txt)
-        self.assertIn('Squad 2 (Gather): IDLE [tracked]', txt)
-        self.assertIn('Squad 3 (Gather): MOVING [tracked]', txt)
+        self.assertIn('Squad 1 (DW/ZB): IDLE [tracked]', txt)
+        self.assertIn('Squad 2 (DE/Gather): IDLE [tracked]', txt)
+        self.assertIn('Squad 3 (DE/Gather): MOVING [tracked]', txt)
         self.assertIn('Squad 4 (Reserve): MOVING [tracked]', txt)
         self.assertIn('Gather config: Gold Lv.10→7, Squads 2,3', txt)
+        # Reconfigure gather squads to [2, 4] -> verifies DE vs DE/Gather vs Gather labels
+        self.assertTrue(e_reload.set_gather_squads([2, 4]))
+        txt_alt = e_reload.format_squads()
+        self.assertIn('Squad 1 (DW/ZB): IDLE [tracked]', txt_alt)
+        self.assertIn('Squad 2 (DE/Gather): IDLE [tracked]', txt_alt)
+        self.assertIn('Squad 3 (DE): MOVING [tracked]', txt_alt)
+        self.assertIn('Squad 4 (Gather): MOVING [tracked]', txt_alt)
         preview = e_reload.build_squad_preview()
         self.assertIsNotNone(preview)
         self.assertEqual(preview.shape, (130, 480, 3))
@@ -2242,8 +2255,8 @@ class TestSquadSidebarClassification(EngineTestCase):
             self.assertEqual(e.squad_states[2], TeamState.MOVING)
             self.assertEqual([y for y, _ in ocr_calls], [420, 520])
             txt1 = e.format_squads(refresh=False)
-            self.assertIn('🟠 Squad 1 (Rally/Dig): GATHERING (採集中 02:45:10) [tracked]', txt1)
-            self.assertIn('🟠 Squad 2 (Gather): MOVING (行軍中 00:00:15) [tracked]', txt1)
+            self.assertIn('🟠 Squad 1 (DW/ZB): GATHERING (採集中 02:45:10) [tracked]', txt1)
+            self.assertIn('🟠 Squad 2 (DE/Gather): MOVING (行軍中 00:00:15) [tracked]', txt1)
 
             # 2. Steady 3s cycle -> ZERO extra OCR calls
             now[0] = 103.0
@@ -2272,8 +2285,8 @@ class TestSquadSidebarClassification(EngineTestCase):
             txt_live = e.format_squads(refresh=True)
             self.assertEqual(len(live_shots), 1)
             self.assertEqual([y for y, _ in ocr_calls[3:]], [420, 520])
-            self.assertIn('🟠 Squad 1 (Rally/Dig): GATHERING (採集中 02:44:19) [tracked]', txt_live)
-            self.assertIn('🟠 Squad 2 (Gather): GATHERING (採集中 05:00:00) [tracked]', txt_live)
+            self.assertIn('🟠 Squad 1 (DW/ZB): GATHERING (採集中 02:44:19) [tracked]', txt_live)
+            self.assertIn('🟠 Squad 2 (DE/Gather): GATHERING (採集中 05:00:00) [tracked]', txt_live)
 
             # 6. Squad 1 disappears -> transitions to IDLE and clears stale detail
             visible_positions[1] = None
@@ -2281,7 +2294,427 @@ class TestSquadSidebarClassification(EngineTestCase):
             self.assertEqual(e.squad_states[1], TeamState.IDLE)
             self.assertEqual(e.team_state, TeamState.IDLE)
             self.assertEqual(e.squad_status_details[1], '')
-            self.assertIn('🟢 Squad 1 (Rally/Dig): IDLE [tracked]', e.format_squads(refresh=False))
+            self.assertIn('🟢 Squad 1 (DW/ZB): IDLE [tracked]', e.format_squads(refresh=False))
+
+
+class TestRallyDEAndMutualExclusion(EngineTestCase):
+    def test_stats_rally_breakdown_format_and_reset_in_cycle_and_manual_run(self):
+        from tasks.daily_tasks import MonsterType
+
+        TeamState = engine_mod.TeamState
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='stats_rally_u', enabled_tasks={'rally'}, recover_mode='safe',
+        )
+        e.set_rally_preference([
+            {'name': 'DE', 'enabled': True, 'level': [20, 30], 'whitelist': []},
+            {'name': 'ZB', 'enabled': True, 'level': 70, 'whitelist': []},
+        ])
+        e._update_squad_state = lambda _scr: None
+        e.stop_event.clear()
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        class RallyTriggerMatcher:
+            def find_template(self, scr, path, threshold=0.8, scan_area=None):
+                if os.path.basename(path) == 'party_notification_btn.png':
+                    return (820, 1020)
+                return None
+
+        e.matcher = RallyTriggerMatcher()
+
+        # 1. Cycle DE rally dispatched on Squad 3 -> increments DE, marks Squad 3 RALLYING, keeps Squad 1 IDLE
+        seen_avail = []
+
+        class FakeCycleDERally:
+            def __init__(self):
+                self.dispatched_squad = 3
+                self.last_joined_type = MonsterType.DE
+                self.last_join_info = 'Doom Elite Lv.30'
+
+            def run(self, trigger_pos=None, available_squads=None):
+                seen_avail.append(set(available_squads) if available_squads is not None else None)
+                return (MonsterType.DE, 30, True, 'Lead')
+
+        e._task_instances['rally'] = FakeCycleDERally()
+        e._cycle_tasks()
+        self.assertEqual(seen_avail, [{1, 2, 3, 4}])
+        self.assertEqual(e.stats.rally_de_count, 1)
+        self.assertEqual(e.squad_states[3], TeamState.RALLYING)
+        self.assertEqual(e.squad_states[1], TeamState.IDLE)
+        self.assertEqual(e.team_state, TeamState.IDLE)
+
+        # 2. Manual _run_task_once('rally') joining ZB on Squad 1 -> increments ZB & marks Squad 1 RALLYING
+        class FakeManualZBRally:
+            def __init__(self, driver, rally_pref=None):
+                self.dispatched_squad = 1
+                self.last_joined_type = MonsterType.ZB
+                self.last_join_info = 'Zombie Boss Lv.65'
+
+            def run(self):
+                return (MonsterType.ZB, 65, True, 'LeadZB')
+
+        orig_rally = engine_mod.TASK_MAP['rally']
+        engine_mod.TASK_MAP['rally'] = FakeManualZBRally
+        try:
+            e._run_task_once('rally')
+        finally:
+            engine_mod.TASK_MAP['rally'] = orig_rally
+
+        self.assertEqual(e.stats.rally_zb_count, 1)
+        self.assertEqual(e.squad_states[1], TeamState.RALLYING)
+        self.assertEqual(e.team_state, TeamState.RALLYING)
+
+        # String recording + format_stats + reset
+        e.stats.record_rally('dw')
+        formatted = e.stats.format_stats()
+        self.assertIn('Rallies Joined: 3 (DE: 1, DW: 1, ZB: 1)', formatted)
+        e.reset_stats()
+        self.assertIn('Rallies Joined: 0 (DE: 0, DW: 0, ZB: 0)', e.stats.format_stats())
+
+    def test_set_de_preference_ranges_validation_and_format_tasks_subtask_awareness(self):
+        e = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='de_pref_u', enabled_tasks={'rally', 'gather'}, recover_mode='safe',
+        )
+        # All rally sub-tasks off -> ❌ rally - disabled (all sub-tasks off)
+        e.set_rally_preference([{'name': 'DE', 'enabled': False, 'level': [30, 30], 'whitelist': []}])
+        self.assertIn('❌ rally  - disabled (all sub-tasks off)', e.format_tasks())
+
+        # Range formats
+        self.assertTrue(e.set_DE_preference(True, 15, 30))
+        self.assertEqual(e._rally_preference[0]['level'], [15, 30])
+        self.assertIn('✅ rally  - DE (Lv 15-30, S2/3) enabled', e.format_tasks())
+
+        self.assertTrue(e.set_DE_preference(True, [20, 25]))
+        self.assertEqual(e._rally_preference[0]['level'], [20, 25])
+
+        self.assertTrue(e.set_DE_preference(True, '10，20'))
+        self.assertEqual(e._rally_preference[0]['level'], [10, 20])
+
+        self.assertTrue(e.set_DE_preference(True, 30))
+        self.assertEqual(e._rally_preference[0]['level'], 30)
+
+        # Invalid inputs rejected without mutating stored value
+        for args in ((True, 30, 15), (True, 0, 10), (True, True, 30), (True, 'bad')):
+            self.assertFalse(e.set_DE_preference(*args), args)
+        self.assertEqual(e._rally_preference[0]['level'], 30)
+
+        # Gather with all sub-tasks empty/off -> ❌ gather - disabled (all sub-tasks off)
+        e.enable_task('gather')
+        e._gather_squads = []
+        e._gather_levels = []
+        e._monday_gather_enabled = False
+        self.assertIn('❌ gather  - disabled (all sub-tasks off)', e.format_tasks())
+
+    def test_enable_rally_and_gather_mutual_exclusion_and_queued_recall(self):
+        from unittest import mock
+
+        TeamState = engine_mod.TeamState
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='mutex_u', enabled_tasks={'gather'}, recover_mode='safe',
+        )
+        msgs = []
+        e.set_notifier(msgs.append)
+
+        # 1. Direct enable_task('rally') is rejected without touching gather
+        e.enable_task('rally')
+        self.assertNotIn('rally', e.enabled_tasks)
+        self.assertIn('gather', e.enabled_tasks)
+        self.assertTrue(e.command_queue.empty())
+
+        # 2. enable_task('de') enables DE + rally, auto-disables gather, and queues recall_gathering
+        e.set_rally_preference([{'name': 'DE', 'enabled': False, 'level': [20, 30], 'whitelist': ['Lead']}])
+        msgs.clear()
+        e.enable_task('de')
+        self.assertIn('rally', e.enabled_tasks)
+        self.assertNotIn('gather', e.enabled_tasks)
+        self.assertTrue(any("Auto-disabled 'gather'" in m and 'Queued recall' in m for m in msgs), msgs)
+
+        # Drain queued recall_gathering: Squad 1 is RALLYING (skipped), Squad 2 & 3 are GATHERING (recalled)
+        recalled_sids = []
+
+        def fake_update(scr, force_ocr=False):
+            e.squad_positions = {1: (58, 380), 2: (58, 450), 3: (58, 520), 4: None}
+            if not recalled_sids:
+                e.squad_states = {
+                    1: TeamState.RALLYING,
+                    2: TeamState.GATHERING,
+                    3: TeamState.GATHERING,
+                    4: TeamState.IDLE,
+                }
+            elif len(recalled_sids) == 1:
+                e.squad_states[2] = TeamState.MOVING
+
+        class FakeRecallTask:
+            def __init__(self, driver, squad_id, pos, screen=None, avatar_template=None):
+                self.squad_id = squad_id
+
+            def run(self):
+                recalled_sids.append(self.squad_id)
+                return True
+
+        e._update_squad_state = fake_update
+        with mock.patch.object(engine_mod, 'RecallGatheringSquadTask', FakeRecallTask):
+            e._drain_commands()
+
+        self.assertEqual(recalled_sids, [2, 3])
+        self.assertEqual(e.squad_states[2], TeamState.MOVING)
+        self.assertEqual(e.squad_states[3], TeamState.MOVING)
+        self.assertTrue(any('Recalled gathering squad(s): Squad 2, Squad 3' in m for m in msgs), msgs)
+
+        # 3. enable_task('gather') auto-disables rally AND all DE/DW/ZB sub-tasks (keeping saved level/whitelist)
+        msgs.clear()
+        e.enable_task('gather')
+        self.assertIn('gather', e.enabled_tasks)
+        self.assertNotIn('rally', e.enabled_tasks)
+        self.assertFalse(e._rally_preference[0]['enabled'])
+        self.assertEqual(e._rally_preference[0]['level'], [20, 30])
+        self.assertEqual(e._rally_preference[0]['whitelist'], ['Lead'])
+        self.assertTrue(any("Auto-disabled 'rally'" in m for m in msgs), msgs)
+
+    def test_eligible_rally_check_gates_de_on_squad_2_3_and_dw_zb_on_squad_1(self):
+        TeamState = engine_mod.TeamState
+        e = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='elig_u', enabled_tasks={'rally'}, recover_mode='safe',
+        )
+
+        # DE only: needs Squad 2 or 3 IDLE (Squad 1 & 4 IDLE is NOT enough)
+        e.set_rally_preference([{'name': 'DE', 'enabled': True, 'level': [20, 30], 'whitelist': []}])
+        e.squad_states = {1: TeamState.IDLE, 2: TeamState.GATHERING, 3: TeamState.GATHERING, 4: TeamState.IDLE}
+        e.team_state = TeamState.IDLE
+        self.assertEqual(e._eligible_rally_check(), (False, {1, 4}))
+
+        e.squad_states[3] = TeamState.IDLE
+        self.assertEqual(e._eligible_rally_check(), (True, {1, 3, 4}))
+
+        # DW/ZB only: needs Squad 1 IDLE
+        e.set_rally_preference([{'name': 'ZB', 'enabled': True, 'level': 70, 'whitelist': []}])
+        e.squad_states = {1: TeamState.RALLYING, 2: TeamState.IDLE, 3: TeamState.IDLE, 4: TeamState.IDLE}
+        e.team_state = TeamState.RALLYING
+        self.assertEqual(e._eligible_rally_check(), (False, {2, 3, 4}))
+
+        e.squad_states[1] = TeamState.IDLE
+        e.team_state = TeamState.IDLE
+        self.assertEqual(e._eligible_rally_check(), (True, {1, 2, 3, 4}))
+
+        # Both DE & ZB enabled with Squad 1 busy and Squad 2 idle -> eligible with {2, 4}
+        e.set_rally_preference([
+            {'name': 'DE', 'enabled': True, 'level': [20, 30], 'whitelist': []},
+            {'name': 'ZB', 'enabled': True, 'level': 70, 'whitelist': []},
+        ])
+        e.squad_states = {1: TeamState.RALLYING, 2: TeamState.IDLE, 3: TeamState.GATHERING, 4: TeamState.IDLE}
+        e.team_state = TeamState.RALLYING
+        self.assertEqual(e._eligible_rally_check(), (True, {2, 4}))
+
+    def test_enabling_de_dw_or_zb_auto_enables_rally_only_when_rally_was_off(self):
+        # 1. Each of DE, DW, ZB auto-enables rally, disables gather, queues recall, and shows ✅ rally
+        for label, setter in (
+            ('DE', lambda eng: eng.set_DE_preference(True, 15, 30)),
+            ('DW', lambda eng: eng.set_DW_preference(True, 170)),
+            ('ZB', lambda eng: eng.set_ZB_preference(True, 70)),
+        ):
+            e = BotEngine(
+                RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+                user_id=f'auto_rally_{label}', enabled_tasks={'gather'}, recover_mode='safe',
+            )
+            e.set_rally_preference([])
+            msgs = []
+            e.set_notifier(msgs.append)
+
+            setter(e)
+
+            self.assertIn('rally', e.enabled_tasks, label)
+            self.assertNotIn('gather', e.enabled_tasks, label)
+            self.assertIn('✅ rally', e.format_tasks(), label)
+            self.assertEqual(e.command_queue.get_nowait(), ('recall_gathering', None), label)
+            self.assertTrue(any("Cycle task 'rally' enabled." in m for m in msgs), (label, msgs))
+
+            # 2. Enabling a second sub-task while rally is ALREADY active does NOT re-queue recall or re-emit
+            msgs.clear()
+            if label == 'DE':
+                e.set_DW_preference(True, 180)
+            else:
+                e.set_DE_preference(True, 20, 30)
+            self.assertTrue(e.command_queue.empty(), label)
+            self.assertFalse(any("Cycle task 'rally' enabled." in m for m in msgs), (label, msgs))
+
+        # 3. Disabling a sub-task (enabled=False) does NOT enable rally or disable gather
+        e_off = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='auto_rally_off', enabled_tasks={'gather'}, recover_mode='safe',
+        )
+        e_off.set_rally_preference([])
+        e_off.set_DE_preference(False, 15, 30)
+        e_off.set_DW_preference(False, 170)
+        e_off.set_ZB_preference(False, 70)
+        self.assertNotIn('rally', e_off.enabled_tasks)
+        self.assertIn('gather', e_off.enabled_tasks)
+        self.assertTrue(e_off.command_queue.empty())
+
+    def test_set_dw_preference_ranges_validation_and_format_tasks(self):
+        e = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='dw_pref_u', enabled_tasks={'rally'}, recover_mode='safe',
+        )
+        e.set_rally_preference([
+            {'name': 'DE', 'enabled': True, 'level': [30, 30], 'whitelist': []},
+            {'name': 'DW', 'enabled': False, 'level': 170, 'whitelist': []},
+        ])
+
+        self.assertTrue(e.set_DW_preference(True, 210, 220))
+        dw_pref = [p for p in e._rally_preference if p['name'] == 'DW'][0]
+        self.assertEqual(dw_pref['level'], [210, 220])
+        tasks_txt = e.format_tasks()
+        self.assertIn('DE (Lv 30-30, S2/3)', tasks_txt)
+        self.assertIn('DW (Lv 210-220, S1)', tasks_txt)
+
+        self.assertTrue(e.set_DW_preference(True, [200, 215]))
+        self.assertEqual(dw_pref['level'], [200, 215])
+
+        self.assertTrue(e.set_DW_preference(True, '190，205'))
+        self.assertEqual(dw_pref['level'], [190, 205])
+
+        self.assertTrue(e.set_DW_preference(True, 210))
+        self.assertEqual(dw_pref['level'], 210)
+
+        # Invalid ranges/types rejected without mutating stored value
+        for bad in ((True, 220, 210), (True, 0, 10), (True, True, 220), (True, 'bad')):
+            self.assertFalse(e.set_DW_preference(*bad), bad)
+        self.assertEqual(dw_pref['level'], 210)
+
+    def test_enable_disable_rally_subtasks_preserves_saved_settings_and_rejects_direct_rally(self):
+        e = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='subtask_toggle_u', enabled_tasks={'gather'}, recover_mode='safe',
+        )
+        e.set_rally_preference([
+            {'name': 'DE', 'enabled': False, 'level': [18, 28], 'whitelist': ['LeadDE']},
+            {'name': 'DW', 'enabled': False, 'level': [205, 215], 'whitelist': ['LeadDW']},
+            {'name': 'ZB', 'enabled': False, 'level': 68, 'whitelist': ['VIP']},
+        ])
+        msgs = []
+        e.set_notifier(msgs.append)
+
+        # 1. Direct enable_task('rally') rejected with zero state mutation
+        e.enable_task('rally')
+        self.assertNotIn('rally', e.enabled_tasks)
+        self.assertIn('gather', e.enabled_tasks)
+        self.assertTrue(e.command_queue.empty())
+        self.assertTrue(all(not p['enabled'] for p in e._rally_preference))
+
+        # 2. enable_task('de') activates rally, preserves saved level & whitelist, disables gather & queues recall
+        e.enable_task('de')
+        self.assertIn('rally', e.enabled_tasks)
+        self.assertNotIn('gather', e.enabled_tasks)
+        self.assertEqual(e.command_queue.get_nowait(), ('recall_gathering', None))
+        de_p = [p for p in e._rally_preference if p['name'] == 'DE'][0]
+        self.assertTrue(de_p['enabled'])
+        self.assertEqual(de_p['level'], [18, 28])
+        self.assertEqual(de_p['whitelist'], ['LeadDE'])
+
+        # 3. enable_task('dw') & enable_task('zb') while rally is already active preserve settings & do NOT re-queue recall
+        e.enable_task('dw')
+        e.enable_task('zb')
+        self.assertTrue(e.command_queue.empty())
+        dw_p = [p for p in e._rally_preference if p['name'] == 'DW'][0]
+        zb_p = [p for p in e._rally_preference if p['name'] == 'ZB'][0]
+        self.assertTrue(dw_p['enabled'])
+        self.assertEqual(dw_p['level'], [205, 215])
+        self.assertEqual(dw_p['whitelist'], ['LeadDW'])
+        self.assertTrue(zb_p['enabled'])
+        self.assertEqual(zb_p['level'], 68)
+        self.assertEqual(zb_p['whitelist'], ['VIP'])
+
+        # 4. disable_task('de') and ('dw') keep rally ON while ZB remains enabled
+        e.disable_task('de')
+        self.assertFalse(de_p['enabled'])
+        self.assertIn('rally', e.enabled_tasks)
+        e.disable_task('dw')
+        self.assertFalse(dw_p['enabled'])
+        self.assertIn('rally', e.enabled_tasks)
+
+        # 5. disable_task('zb') turns off last sub-task -> discards 'rally' while keeping saved settings
+        e.disable_task('zb')
+        self.assertFalse(zb_p['enabled'])
+        self.assertNotIn('rally', e.enabled_tasks)
+        self.assertEqual(zb_p['level'], 68)
+        self.assertEqual(zb_p['whitelist'], ['VIP'])
+
+        # 6. disable_task('rally') turns off rally AND all DE/DW/ZB sub-tasks keeping saved levels & whitelists
+        e.enable_task('de')
+        e.enable_task('zb')
+        self.assertIn('rally', e.enabled_tasks)
+        self.assertTrue(de_p['enabled'] and zb_p['enabled'])
+        e.disable_task('rally')
+        self.assertNotIn('rally', e.enabled_tasks)
+        self.assertTrue(all(not p['enabled'] for p in e._rally_preference))
+        self.assertEqual(de_p['level'], [18, 28])
+        self.assertEqual(de_p['whitelist'], ['LeadDE'])
+        self.assertEqual(dw_p['level'], [205, 215])
+        self.assertEqual(zb_p['level'], 68)
+        self.assertEqual(zb_p['whitelist'], ['VIP'])
+
+    def test_set_rally_squads_dynamic_roles_format_tasks_and_eligible_check(self):
+        TeamState = engine_mod.TeamState
+        e = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='rally_sq_u', enabled_tasks={'rally'}, recover_mode='safe',
+            gather_squads=[2, 3], gather_levels=[10, 9, 8, 7],
+        )
+        e.set_rally_preference([
+            {'name': 'DE', 'enabled': True, 'level': [30, 30], 'squads': [2, 3], 'whitelist': []},
+            {'name': 'DW', 'enabled': True, 'level': [210, 220], 'squads': [1], 'whitelist': []},
+            {'name': 'ZB', 'enabled': True, 'level': 70, 'squads': [1], 'whitelist': []},
+        ])
+
+        # Valid updates (dedup, Chinese comma, case-insensitive rally name)
+        self.assertTrue(e.set_rally_squads('de', [2, 4, 2]))
+        self.assertTrue(e.set_rally_squads('DW', '1，4'))
+        self.assertTrue(e.set_rally_squads('zb', [3]))
+        by_name = {p['name']: p for p in e._rally_preference}
+        self.assertEqual(by_name['DE']['squads'], [2, 4])
+        self.assertEqual(by_name['DW']['squads'], [1, 4])
+        self.assertEqual(by_name['ZB']['squads'], [3])
+
+        # Invalid inputs rejected without mutating saved squads
+        for bad_name, bad_sq in (
+            ('BAD', [1]),
+            ('DE', []),
+            ('DE', [0]),
+            ('DE', [5]),
+            ('DE', [True]),
+            ('DE', 2),
+        ):
+            self.assertFalse(e.set_rally_squads(bad_name, bad_sq), (bad_name, bad_sq))
+        self.assertEqual(by_name['DE']['squads'], [2, 4])
+
+        # Dynamic format_squads() role labels reflect custom rally + gather squads
+        sq_txt = e.format_squads(refresh=False)
+        self.assertIn('Squad 1 (DW):', sq_txt)
+        self.assertIn('Squad 2 (DE/Gather):', sq_txt)
+        self.assertIn('Squad 3 (ZB/Gather):', sq_txt)
+        self.assertIn('Squad 4 (DW/DE):', sq_txt)
+
+        # format_tasks() renders S... suffixes
+        tasks_txt = e.format_tasks()
+        self.assertIn('DE (Lv 30-30, S2/4)', tasks_txt)
+        self.assertIn('DW (Lv 210-220, S1/4)', tasks_txt)
+        self.assertIn('ZB (Lv 70, S3)', tasks_txt)
+
+        # _eligible_rally_check() respects custom squads (DW=[1,4] only)
+        e.set_rally_preference([{'name': 'DW', 'enabled': True, 'level': [210, 220], 'squads': [1, 4], 'whitelist': []}])
+        e.squad_states = {1: TeamState.RALLYING, 2: TeamState.IDLE, 3: TeamState.IDLE, 4: TeamState.GATHERING}
+        e.team_state = TeamState.RALLYING
+        self.assertEqual(e._eligible_rally_check(), (False, {2, 3}))
+        e.squad_states[4] = TeamState.IDLE
+        self.assertEqual(e._eligible_rally_check(), (True, {2, 3, 4}))
 
 
 if __name__ == '__main__':

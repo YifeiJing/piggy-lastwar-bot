@@ -730,15 +730,123 @@ class LuckyGiftTask(BaseTask):
             if navigated and not succeeded:
                 self.return_to_home()
 
+DEFAULT_RALLY_SQUADS = {
+    'DE': (2, 3),
+    'DW': (1,),
+    'ZB': (1,),
+}
+DE_RALLY_SQUADS = DEFAULT_RALLY_SQUADS['DE']
+
+
+def parse_rally_squads(pref, rally_name=None):
+    """Parse configured rally squads into a tuple of unique ints in {1, 2, 3, 4}.
+
+    Accepts list/tuple of ints or comma/'，'-separated string; rejects bools and
+    out-of-range values. Falls back to DEFAULT_RALLY_SQUADS[name] (or (1,)) when
+    missing, empty, or invalid."""
+    name = rally_name
+    if name is None and isinstance(pref, dict):
+        name = pref.get('name')
+    key = str(name).strip().upper() if name is not None else ''
+    default = DEFAULT_RALLY_SQUADS.get(key, (1,))
+
+    if not isinstance(pref, dict):
+        return default
+    raw = pref.get('squads')
+    if raw is None:
+        return default
+
+    if isinstance(raw, str):
+        items = [p.strip() for p in re.split(r'[,，\s]+', raw.strip()) if p.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return default
+
+    cleaned = []
+    for item in items:
+        if isinstance(item, bool):
+            continue
+        try:
+            val = int(item)
+        except (TypeError, ValueError):
+            continue
+        if val in (1, 2, 3, 4) and val not in cleaned:
+            cleaned.append(val)
+
+    return tuple(cleaned) if cleaned else default
+
+
+def parse_rally_level_range(pref):
+    """Parse rally preference level into (min_level, max_level).
+
+    Supports:
+    - {'min_level': a, 'max_level': b}
+    - {'level': [a, b]} or {'level': (a, b)}
+    - {'level': 'a,b'} or {'level': 'a，b'}
+    - {'level': N} -> (1, N) if N > 0 else (0, 0)
+    """
+    if not isinstance(pref, dict):
+        return 0, 0
+    if 'min_level' in pref and 'max_level' in pref:
+        try:
+            return int(pref['min_level']), int(pref['max_level'])
+        except (TypeError, ValueError):
+            return 0, 0
+    raw = pref.get('level', 0)
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        try:
+            return int(raw[0]), int(raw[1])
+        except (TypeError, ValueError):
+            return 0, 0
+    if isinstance(raw, str) and (',' in raw or '，' in raw):
+        parts = re.split(r'[,，]', raw, maxsplit=1)
+        if len(parts) == 2:
+            try:
+                return int(parts[0].strip()), int(parts[1].strip())
+            except ValueError:
+                return 0, 0
+    try:
+        val = int(raw or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+    return (1, val) if val > 0 else (0, 0)
+
+
 class JoinRallyTask(BaseTask):
     def __init__(self, driver, rally_preference=None, kill_event=None):
         super().__init__(driver, kill_event=kill_event)
         self._rally_preference = rally_preference if rally_preference is not None else []
         self.last_join_info = None
+        self.last_joined_type = None
+        self.dispatched_squad = None
         self._last_join_positions = []
 
     def _has_enabled_preference(self) -> bool:
         return any(pref.get('enabled') for pref in (self._rally_preference or []))
+
+    def _wait_for_send_out_screen(self, timeout: float = 5.0):
+        """Poll until send_out_btn.png appears on the Dispatch screen (without tapping)."""
+        send_out_path = os.path.join(ASSETS_DIR, 'send_out_btn.png')
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            self._raise_if_killed()
+            screen = self.driver.screenshot()
+            if screen is not None:
+                if self.matcher.find_template(screen, send_out_path, threshold=0.82) is not None:
+                    return screen
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self._sleep(min(0.4, remaining))
+
+    def _dismiss_profile_card_if_present(self):
+        screen_tap_join = self.driver.screenshot()
+        if screen_tap_join is not None and self.ocr_engine.check_text_exists(screen_tap_join, '名片', (200, 0, 350, 100)):
+            # Rally filled before joining and tapped through to profile card; dismiss it
+            self.driver.tap(850, 25)
+            self._sleep(0.3)
+            self.driver.tap(50, 1500)
 
     def analyze_rally_info(self):
         frames = [30, 225, 862, 615, 36, 644, 860, 1025]
@@ -810,8 +918,10 @@ class JoinRallyTask(BaseTask):
                 return False
             self._sleep(min(0.25, remaining))
 
-    def run(self, trigger_pos=None):
+    def run(self, trigger_pos=None, available_squads=None):
         self._raise_if_killed()
+        self.last_joined_type = None
+        self.dispatched_squad = None
         if not self._has_enabled_preference():
             print("[Rally] Skipping: no rally preference enabled")
             return False
@@ -842,6 +952,7 @@ class JoinRallyTask(BaseTask):
             analyze_rally_res = self.analyze_rally_info()
             prefs = self._rally_preference or []
             current_target = -1
+            target_squads = (1,)
             join_whitelist = False
             for i in range(len(analyze_rally_res)):
                 if join_whitelist:
@@ -853,49 +964,65 @@ class JoinRallyTask(BaseTask):
                 if m_type is MonsterType.DE:
                     for pref in prefs:
                         if pref.get('name') == 'DE' and pref.get('enabled'):
+                            allowed_squads = parse_rally_squads(pref, 'DE')
+                            if available_squads is not None and not any(s in available_squads for s in allowed_squads):
+                                continue
                             for name in (pref.get('whitelist') or []):
                                 if name in m_lead:
                                     join_whitelist = True
                                     current_target = i
+                                    target_squads = allowed_squads
                                     break
                             if join_whitelist:
                                 break
-                            max_level = pref.get('level', 0)
-                            if current_target != -1:
-                                if analyze_rally_res[current_target][0] is MonsterType.DE:
-                                    if m_level <= max_level and m_level > analyze_rally_res[current_target][1]:
-                                        current_target = i
-                            else:
-                                if m_level <= max_level:
+                            min_lv, max_lv = parse_rally_level_range(pref)
+                            if min_lv <= m_level <= max_lv:
+                                if current_target != -1:
+                                    if analyze_rally_res[current_target][0] is MonsterType.DE:
+                                        if m_level > analyze_rally_res[current_target][1]:
+                                            current_target = i
+                                            target_squads = allowed_squads
+                                else:
                                     current_target = i
+                                    target_squads = allowed_squads
                 elif m_type is MonsterType.DW:
                     for pref in prefs:
                         if pref.get('name') == 'DW' and pref.get('enabled'):
+                            allowed_squads = parse_rally_squads(pref, 'DW')
+                            if available_squads is not None and not any(s in available_squads for s in allowed_squads):
+                                continue
                             for name in (pref.get('whitelist') or []):
                                 if name in m_lead:
                                     join_whitelist = True
                                     current_target = i
+                                    target_squads = allowed_squads
                                     break
                             if join_whitelist:
                                 break
-                            max_level = pref.get('level', 0)
-                            if current_target != -1:
-                                if analyze_rally_res[current_target][0] is MonsterType.DW:
-                                    if m_level <= max_level and m_level > analyze_rally_res[current_target][1]:
+                            min_lv, max_lv = parse_rally_level_range(pref)
+                            if min_lv <= m_level <= max_lv:
+                                if current_target != -1:
+                                    if analyze_rally_res[current_target][0] is MonsterType.DW:
+                                        if m_level > analyze_rally_res[current_target][1]:
+                                            current_target = i
+                                            target_squads = allowed_squads
+                                    elif analyze_rally_res[current_target][0] is MonsterType.DE:
                                         current_target = i
-                                elif analyze_rally_res[current_target][0] is MonsterType.DE:
-                                    if m_level <= max_level:
-                                        current_target = i
-                            else:
-                                if m_level <= max_level:
+                                        target_squads = allowed_squads
+                                else:
                                     current_target = i
+                                    target_squads = allowed_squads
                 elif m_type is MonsterType.ZB:
                     for pref in prefs:
                         if pref.get('name') == 'ZB' and pref.get('enabled'):
+                            allowed_squads = parse_rally_squads(pref, 'ZB')
+                            if available_squads is not None and not any(s in available_squads for s in allowed_squads):
+                                continue
                             for name in (pref.get('whitelist') or []):
                                 if name in m_lead:
                                     join_whitelist = True
                                     current_target = i
+                                    target_squads = allowed_squads
                                     break
                             if join_whitelist:
                                 break
@@ -904,12 +1031,15 @@ class JoinRallyTask(BaseTask):
                                 if analyze_rally_res[current_target][0] is MonsterType.ZB:
                                     if m_level <= max_level and m_level > analyze_rally_res[current_target][1]:
                                         current_target = i
+                                        target_squads = allowed_squads
                                 else:
                                     if m_level <= max_level:
                                         current_target = i
+                                        target_squads = allowed_squads
                             else:
                                 if m_level <= max_level:
                                     current_target = i
+                                    target_squads = allowed_squads
 
             if current_target != -1:
                 monster = analyze_rally_res[current_target]
@@ -924,7 +1054,65 @@ class JoinRallyTask(BaseTask):
                 )
                 self.driver.tap(join_pos[0], join_pos[1])
 
+                if target_squads != (1,):
+                    disp = self._wait_for_send_out_screen(timeout=5.0)
+                    if disp is None:
+                        print(f"[Rally] Timed out waiting for send_out_btn.png after tapping {join_pos}")
+                        self._dismiss_profile_card_if_present()
+                        return False
+
+                    idle_path = os.path.join(ASSETS_DIR, 'squad_idle_zz.png')
+                    busy_path = os.path.join(ASSETS_DIR, 'squad_busy_arrow.png')
+                    chosen = None
+                    for sid in target_squads:
+                        slot = DISPATCH_SQUAD_SLOTS.get(sid)
+                        if slot is None:
+                            continue
+                        _, cx = slot
+                        badge_area = (cx - 75, 1390, cx + 75, 1450)
+                        is_idle = self.matcher.find_template(
+                            disp, idle_path, threshold=0.78, scan_area=badge_area
+                        ) is not None
+                        is_busy = self.matcher.find_template(
+                            disp, busy_path, threshold=0.78, scan_area=badge_area
+                        ) is not None
+                        if is_idle and not is_busy:
+                            chosen = (sid, cx)
+                            break
+
+                    if chosen is None:
+                        print(
+                            f"[Rally] Skipping {monster[0].name} rally: "
+                            f"configured squads {target_squads} are all busy"
+                        )
+                        return False
+
+                    chosen_sid, cx = chosen
+                    self.driver.tap(cx, 1445, jitter=2, sleep_time=0.2)
+                    self._sleep(0.3)
+                    if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=3):
+                        self.dispatched_squad = chosen_sid
+                        self.last_joined_type = monster[0]
+                        self.last_join_info = f'{monster[0].value} Lv.{monster[1]}'
+                        print(
+                            f"[Rally] Joined {monster[0].name} rally with Squad {chosen_sid}: "
+                            f"{monster[0].value} Lv.{monster[1]}, lead={monster[3]!r}"
+                        )
+                        self._notify(
+                            f'Joining rally: {monster[0].value}, Lv.{monster[1]}, '
+                            f'lead: {monster[3]} (Squad {chosen_sid})'
+                        )
+                        succeeded = True
+                        return monster
+                    print(
+                        f"[Rally] Timed out tapping send_out_btn.png for "
+                        f"{monster[0].name} Squad {chosen_sid}"
+                    )
+                    return False
+
                 if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=5):
+                    self.dispatched_squad = 1
+                    self.last_joined_type = monster[0]
                     self.last_join_info = f'{monster[0].value} Lv.{monster[1]}'
                     print(f"[Rally] Joined rally: {monster[0].value} Lv.{monster[1]}, lead={monster[3]!r}")
                     self._notify(f'Joining rally: {monster[0].value}, Lv.{monster[1]}, lead: {monster[3]}')
@@ -932,12 +1120,7 @@ class JoinRallyTask(BaseTask):
                     return monster
                 else:
                     print(f"[Rally] Timed out waiting for send_out_btn.png after tapping {join_pos}")
-                    screen_tap_join = self.driver.screenshot()
-                    if screen_tap_join is not None and self.ocr_engine.check_text_exists(screen_tap_join, '名片', (200, 0, 350, 100)):
-                        # Rally filled before joining and tapped through to profile card; dismiss it
-                        self.driver.tap(850, 25)
-                        self._sleep(0.3)
-                        self.driver.tap(50, 1500)
+                    self._dismiss_profile_card_if_present()
                     return False
 
             print(f"[Rally] No matching joinable rally found (parsed {len(analyze_rally_res)} slot(s))")

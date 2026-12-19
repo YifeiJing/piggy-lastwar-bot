@@ -19,6 +19,7 @@ from core.cancel import TaskKilled, create_kill_event
 from core.logger import ActivityLogger, cleanup_old_files
 from tasks.daily_tasks import (
     AllianceHelpTask,
+    DEFAULT_RALLY_SQUADS,
     DigTask,
     ExitStuckStateTask,
     GameLaunchTask,
@@ -32,6 +33,7 @@ from tasks.daily_tasks import (
     JoinRallyTask,
     CongratulationsTask,
     build_squad_preview_image,
+    parse_rally_squads,
     read_sidebar_status_and_remaining,
 )
 from vision.matcher import TemplateMatcher
@@ -53,6 +55,8 @@ TASK_MAP = {
 # 'launch' and 'learn_squads' are not included — 'launch' runs automatically,
 # and 'learn_squads' is manual/on-demand only.
 CYCLE_TASKS = frozenset({'help', 'dig', 'lucky_gift', 'rally', 'congratulations', 'gather'})
+RALLY_SUBTASKS = ('de', 'dw', 'zb')
+_DEFAULT_RALLY_LEVELS = {'DE': [30, 30], 'DW': [210, 220], 'ZB': 70}
 
 # Priority-ordered trigger detection for the automatic cycle: task name →
 # notification template + match threshold (mirrors what each task uses).
@@ -85,13 +89,29 @@ class Stats:
         self.lucky_gift_count = 0
         self.congratulations_count = 0
         self.gather_count = 0
+        self.rally_de_count = 0
+        self.rally_dw_count = 0
+        self.rally_zb_count = 0
+
+    def record_rally(self, monster_type):
+        if monster_type is None:
+            return
+        key = (getattr(monster_type, 'name', None) or str(monster_type)).strip().upper()
+        if key == 'DE':
+            self.rally_de_count += 1
+        elif key == 'DW':
+            self.rally_dw_count += 1
+        elif key == 'ZB':
+            self.rally_zb_count += 1
 
     def format_stats(self) -> str:
+        total_rallies = self.rally_de_count + self.rally_dw_count + self.rally_zb_count
         return (
             f"Alliance Help Executed: {self.alliance_help_count}\n"
             f"Digging Executed: {self.dig_count}\n"
             f"Lucky Gift Collected: {self.lucky_gift_count}\n"
             f"Congratulations Gifts Collected: {self.congratulations_count}\n"
+            f"Rallies Joined: {total_rallies} (DE: {self.rally_de_count}, DW: {self.rally_dw_count}, ZB: {self.rally_zb_count})\n"
             f"Gold Mines Gathered: {self.gather_count}"
         )
 
@@ -107,6 +127,9 @@ class Stats:
         self.lucky_gift_count = 0
         self.congratulations_count = 0
         self.gather_count = 0
+        self.rally_de_count = 0
+        self.rally_dw_count = 0
+        self.rally_zb_count = 0
 
 class BotEngine:
     """Controllable game loop: pause/stop events + a queue for remotely
@@ -424,25 +447,191 @@ class BotEngine:
             if 'rally' in self._task_instances:
                 self._task_instances['rally']._rally_preference = self._rally_preference
 
-    def set_DE_preference(self, enabled: bool, level: int):
-        """Set the rally preference for Doom Elite (DE)."""
+    @staticmethod
+    def _parse_rally_level_arg(level, max_level=None):
+        """Parse a positive level or (min, max) range for rally preferences.
+
+        Accepts:
+          - (min_lv, max_lv) via level & max_level
+          - [min_lv, max_lv] or (min_lv, max_lv)
+          - 'min,max' or 'min，max' (full-width Chinese comma)
+          - single positive int (legacy)
+
+        Returns (stored_level, lv_desc) where stored_level is [min_lv, max_lv]
+        for ranges or int for legacy single level. Raises ValueError on invalid input.
+        """
+        is_range = False
+        try:
+            if max_level is not None:
+                if isinstance(level, bool) or isinstance(max_level, bool):
+                    raise ValueError('bool not allowed')
+                min_lv = int(level)
+                max_lv = int(max_level)
+                is_range = True
+            elif isinstance(level, (list, tuple)):
+                if len(level) != 2 or any(isinstance(v, bool) for v in level):
+                    raise ValueError('range requires 2 ints')
+                min_lv, max_lv = int(level[0]), int(level[1])
+                is_range = True
+            elif isinstance(level, str) and (',' in level or '，' in level):
+                parts = [p.strip() for p in level.replace('，', ',').split(',')]
+                if len(parts) != 2:
+                    raise ValueError('range requires 2 ints')
+                min_lv, max_lv = int(parts[0]), int(parts[1])
+                is_range = True
+            else:
+                if isinstance(level, bool):
+                    raise ValueError('bool not allowed')
+                single_lv = int(level)
+                min_lv = max_lv = single_lv
+        except (TypeError, ValueError):
+            raise ValueError('Expected positive integer or range min,max (e.g. 15,30).')
+
+        if min_lv <= 0 or max_lv <= 0 or min_lv > max_lv:
+            raise ValueError(f'Invalid level range {min_lv}-{max_lv}. Must satisfy 1 <= min <= max.')
+
+        stored_level = [min_lv, max_lv] if is_range else min_lv
+        lv_desc = f'{min_lv}-{max_lv}' if is_range else str(min_lv)
+        return stored_level, lv_desc
+
+    @staticmethod
+    def _format_rally_level(pref: dict) -> str:
+        lv_val = pref.get('level')
+        if isinstance(lv_val, (list, tuple)) and len(lv_val) == 2:
+            return f"Lv {lv_val[0]}-{lv_val[1]}"
+        if 'min_level' in pref and 'max_level' in pref:
+            return f"Lv {pref['min_level']}-{pref['max_level']}"
+        if isinstance(lv_val, str) and (',' in lv_val or '，' in lv_val):
+            parts = [p.strip() for p in lv_val.replace('，', ',').split(',')]
+            if len(parts) == 2:
+                return f"Lv {parts[0]}-{parts[1]}"
+        return f"Lv {lv_val}"
+
+    def _activate_rally_master(self) -> Tuple[bool, bool]:
+        """Enable master 'rally', disable 'gather', and queue recall for gathering squads."""
         with self._config_lock:
+            self.enabled_tasks.add('rally')
+            gather_was_enabled = 'gather' in self.enabled_tasks
+            self.enabled_tasks.discard('gather')
+        self.command_queue.put(('recall_gathering', None))
+        return gather_was_enabled, True
+
+    def _disable_all_rally_subtasks_locked(self):
+        """Discard 'rally' and set all rally sub-tasks to disabled (preserving level & whitelist).
+
+        Caller must hold self._config_lock.
+        """
+        self.enabled_tasks.discard('rally')
+        for pref in self._rally_preference:
+            pref['enabled'] = False
+        if 'rally' in self._task_instances:
+            self._task_instances['rally']._rally_preference = self._rally_preference
+
+    def set_DE_preference(self, enabled: bool, level, max_level=None) -> bool:
+        """Set the rally preference for Doom Elite (DE).
+
+        Accepts:
+          - (enabled, min_lv, max_lv)
+          - (enabled, [min_lv, max_lv]) or (enabled, (min_lv, max_lv))
+          - (enabled, '15,30') or (enabled, '15，30')
+          - (enabled, 30)  (legacy single int)
+        """
+        try:
+            stored_level, lv_desc = self._parse_rally_level_arg(level, max_level)
+        except ValueError as exc:
+            self._notify(f'❌ Invalid DE level: {exc}')
+            return False
+
+        with self._config_lock:
+            was_rally_active = (
+                'rally' in self.enabled_tasks
+                and any(p.get('enabled', False) for p in self._rally_preference)
+            )
+            target_pref = None
             for pref in self._rally_preference:
                 if pref.get('name') == 'DE':
-                    pref['enabled'] = enabled
-                    pref['level'] = level
-                    self._notify(f"Rally preference updated: DE - Enabled: {enabled}, Level: {level}")
+                    target_pref = pref
                     break
+            if target_pref is None:
+                target_pref = {
+                    'name': 'DE',
+                    'enabled': bool(enabled),
+                    'level': stored_level,
+                    'squads': list(DEFAULT_RALLY_SQUADS['DE']),
+                    'whitelist': [],
+                }
+                self._rally_preference.append(target_pref)
+            else:
+                target_pref['enabled'] = bool(enabled)
+                target_pref['level'] = stored_level
+                target_pref.pop('min_level', None)
+                target_pref.pop('max_level', None)
+            if not bool(enabled) and not any(p.get('enabled', False) for p in self._rally_preference):
+                self.enabled_tasks.discard('rally')
+            if 'rally' in self._task_instances:
+                self._task_instances['rally']._rally_preference = self._rally_preference
+        self._notify(f"Rally preference updated: DE - Enabled: {bool(enabled)}, Level: {lv_desc}")
+        if bool(enabled) and not was_rally_active:
+            gather_was_on, _ = self._activate_rally_master()
+            msg = "✅ Cycle task 'rally' enabled."
+            if gather_was_on:
+                msg += " Auto-disabled 'gather'."
+            msg += ' Queued recall for any gathering squads.'
+            self._notify(msg)
+        return True
 
-    def set_DW_preference(self, enabled: bool, level: int):
-        """Set the rally preference for Doom Walker (DW)."""
+    def set_DW_preference(self, enabled: bool, level, max_level=None) -> bool:
+        """Set the rally preference for Doom Walker (DW).
+
+        Accepts:
+          - (enabled, min_lv, max_lv)
+          - (enabled, [min_lv, max_lv]) or (enabled, (min_lv, max_lv))
+          - (enabled, '210,220') or (enabled, '210，220')
+          - (enabled, 210)  (legacy single int)
+        """
+        try:
+            stored_level, lv_desc = self._parse_rally_level_arg(level, max_level)
+        except ValueError as exc:
+            self._notify(f'❌ Invalid DW level: {exc}')
+            return False
+
         with self._config_lock:
+            was_rally_active = (
+                'rally' in self.enabled_tasks
+                and any(p.get('enabled', False) for p in self._rally_preference)
+            )
+            target_pref = None
             for pref in self._rally_preference:
                 if pref.get('name') == 'DW':
-                    pref['enabled'] = enabled
-                    pref['level'] = level
-                    self._notify(f"Rally preference updated: DW - Enabled: {enabled}, Level: {level}")
+                    target_pref = pref
                     break
+            if target_pref is None:
+                target_pref = {
+                    'name': 'DW',
+                    'enabled': bool(enabled),
+                    'level': stored_level,
+                    'squads': list(DEFAULT_RALLY_SQUADS['DW']),
+                    'whitelist': [],
+                }
+                self._rally_preference.append(target_pref)
+            else:
+                target_pref['enabled'] = bool(enabled)
+                target_pref['level'] = stored_level
+                target_pref.pop('min_level', None)
+                target_pref.pop('max_level', None)
+            if not bool(enabled) and not any(p.get('enabled', False) for p in self._rally_preference):
+                self.enabled_tasks.discard('rally')
+            if 'rally' in self._task_instances:
+                self._task_instances['rally']._rally_preference = self._rally_preference
+        self._notify(f"Rally preference updated: DW - Enabled: {bool(enabled)}, Level: {lv_desc}")
+        if bool(enabled) and not was_rally_active:
+            gather_was_on, _ = self._activate_rally_master()
+            msg = "✅ Cycle task 'rally' enabled."
+            if gather_was_on:
+                msg += " Auto-disabled 'gather'."
+            msg += ' Queued recall for any gathering squads.'
+            self._notify(msg)
+        return True
 
     def set_ZB_whitelist(self, enabled: bool, name: str):
         """Set the whitelist preference for ZB rally"""
@@ -466,12 +655,88 @@ class BotEngine:
     def set_ZB_preference(self, enabled: bool, level: int):
         """Set the rally preference for Zombie Boss (ZB)."""
         with self._config_lock:
+            was_rally_active = (
+                'rally' in self.enabled_tasks
+                and any(p.get('enabled', False) for p in self._rally_preference)
+            )
+            target_pref = None
             for pref in self._rally_preference:
                 if pref.get('name') == 'ZB':
-                    pref['enabled'] = enabled
-                    pref['level'] = level
-                    self._notify(f"Rally preference updated: ZB - Enabled: {enabled}, Level: {level}")
+                    target_pref = pref
                     break
+            if target_pref is None:
+                target_pref = {
+                    'name': 'ZB',
+                    'enabled': bool(enabled),
+                    'level': level,
+                    'squads': list(DEFAULT_RALLY_SQUADS['ZB']),
+                    'whitelist': [],
+                }
+                self._rally_preference.append(target_pref)
+            else:
+                target_pref['enabled'] = bool(enabled)
+                target_pref['level'] = level
+            if not bool(enabled) and not any(p.get('enabled', False) for p in self._rally_preference):
+                self.enabled_tasks.discard('rally')
+            if 'rally' in self._task_instances:
+                self._task_instances['rally']._rally_preference = self._rally_preference
+        self._notify(f"Rally preference updated: ZB - Enabled: {bool(enabled)}, Level: {level}")
+        if bool(enabled) and not was_rally_active:
+            gather_was_on, _ = self._activate_rally_master()
+            msg = "✅ Cycle task 'rally' enabled."
+            if gather_was_on:
+                msg += " Auto-disabled 'gather'."
+            msg += ' Queued recall for any gathering squads.'
+            self._notify(msg)
+
+    def set_rally_squads(self, rally_name: str, squads: list) -> bool:
+        """Set allowed squads for a rally type ('DE', 'DW', or 'ZB')."""
+        key = str(rally_name).strip().upper() if rally_name is not None else ''
+        if key not in ('DE', 'DW', 'ZB'):
+            self._notify(f"❌ Invalid rally type '{rally_name}'. Must be DE, DW, or ZB.")
+            return False
+        cleaned = []
+        try:
+            if isinstance(squads, (bool, int)):
+                raise ValueError('iterable required')
+            if isinstance(squads, str):
+                items = [p.strip() for p in squads.replace('，', ',').split(',') if p.strip()]
+            else:
+                items = list(squads) if squads is not None else []
+            for s in items:
+                if isinstance(s, bool):
+                    raise ValueError('bool not allowed')
+                val = int(s)
+                if val not in self.SQUAD_IDS:
+                    raise ValueError(f'invalid squad {val}')
+                if val not in cleaned:
+                    cleaned.append(val)
+        except (TypeError, ValueError):
+            cleaned = []
+        if not cleaned:
+            self._notify(f'❌ Invalid {key} squads. Must be non-empty subset of 1,2,3,4 (e.g. 2,3).')
+            return False
+        with self._config_lock:
+            target_pref = None
+            for pref in self._rally_preference:
+                if pref.get('name') == key:
+                    target_pref = pref
+                    break
+            if target_pref is None:
+                target_pref = {
+                    'name': key,
+                    'enabled': False,
+                    'level': copy.deepcopy(_DEFAULT_RALLY_LEVELS[key]),
+                    'squads': list(cleaned),
+                    'whitelist': [],
+                }
+                self._rally_preference.append(target_pref)
+            else:
+                target_pref['squads'] = list(cleaned)
+            if 'rally' in self._task_instances:
+                self._task_instances['rally']._rally_preference = self._rally_preference
+        self._notify(f"✅ Rally {key} squads updated to: {cleaned}")
+        return True
 
     @property
     def recover_mode(self) -> str:
@@ -535,16 +800,20 @@ class BotEngine:
             templates = dict(self._squad_templates)
             gather_squads = list(self._gather_squads)
             gather_levels = list(self._gather_levels)
+            rally_snapshot = copy.deepcopy(self._rally_preference)
+        rally_squads_map = {name: tuple(DEFAULT_RALLY_SQUADS[name]) for name in ('DW', 'ZB', 'DE')}
+        for pref in rally_snapshot:
+            pname = str(pref.get('name', '')).strip().upper()
+            if pname in rally_squads_map:
+                rally_squads_map[pname] = parse_rally_squads(pref, pname)
         lines = ['Squad status:']
         for sid in self.SQUAD_IDS:
             st = states.get(sid, TeamState.IDLE)
             icon = '🟢' if st is TeamState.IDLE else '🟠'
-            if sid == 1:
-                role = 'Rally/Dig'
-            elif sid in gather_squads:
-                role = 'Gather'
-            else:
-                role = 'Reserve'
+            roles = [rname for rname in ('DW', 'ZB', 'DE') if sid in rally_squads_map[rname]]
+            if sid in gather_squads:
+                roles.append('Gather')
+            role = '/'.join(roles) if roles else 'Reserve'
             avatar = 'tracked' if sid in templates else 'untracked'
             detail = details.get(sid, '')
             detail_str = f' ({detail})' if (st is not TeamState.IDLE and detail) else ''
@@ -776,35 +1045,48 @@ class BotEngine:
             icon = '✅' if name in enabled_snapshot else '❌'
             desc = ''
             if name == 'rally':
-                # print the rally preference level if enabled
-                if rally_snapshot:
+                any_rally_enabled = any(p.get('enabled', False) for p in rally_snapshot)
+                if name in enabled_snapshot and any_rally_enabled:
+                    icon = '✅'
                     levels = []
                     for pref in rally_snapshot:
                         if pref.get('enabled', False):
+                            lv_str = self._format_rally_level(pref)
+                            sq_tuple = parse_rally_squads(pref)
+                            sq_str = 'S' + '/'.join(str(s) for s in sq_tuple)
                             wl = pref.get('whitelist')
                             wl_desc = f"whitelist: {','.join(wl)}" if wl else ''
-                            levels.append(f"{pref.get('name')} (Lv {pref.get('level')}) {wl_desc}".strip())
+                            levels.append(f"{pref.get('name')} ({lv_str}, {sq_str}) {wl_desc}".strip())
                     if levels:
                         desc = f" - {', '.join(levels)} enabled"
+                else:
+                    icon = '❌'
+                    if name in enabled_snapshot:
+                        desc = ' - disabled (all sub-tasks off)'
             elif name == 'dig':
                 # print the dig strategy if enabled
                 desc = f" - Strategy: {dig_strategy}"
             elif name == 'gather':
-                lv_str = (
-                    f"Lv.{gather_levels[0]}→{gather_levels[-1]}"
-                    if len(gather_levels) > 1
-                    else (f"Lv.{gather_levels[0]}" if gather_levels else '')
-                )
-                sq_str = ','.join(str(s) for s in gather_squads)
-                parts = [f"Gold {lv_str}", f"Squads {sq_str}"]
-                if mg_enabled:
-                    phase, _ = self._get_monday_gather_phase(self._now_fn())
-                    parts.append(f"monday_gather ({phase})")
-                if pause_sat:
-                    parts.append('sat_pause')
-                desc = ' - ' + ', '.join(parts)
-                if pause_sat and self._is_saturday_gather_pause(self._now_fn()):
-                    desc += ' [paused Sat 11:00–Sun 11:00]'
+                any_gather_active = bool(gather_squads and gather_levels) or bool(mg_enabled)
+                if name in enabled_snapshot and not any_gather_active:
+                    icon = '❌'
+                    desc = ' - disabled (all sub-tasks off)'
+                else:
+                    lv_str = (
+                        f"Lv.{gather_levels[0]}→{gather_levels[-1]}"
+                        if len(gather_levels) > 1
+                        else (f"Lv.{gather_levels[0]}" if gather_levels else '')
+                    )
+                    sq_str = ','.join(str(s) for s in gather_squads)
+                    parts = [f"Gold {lv_str}", f"Squads {sq_str}"]
+                    if mg_enabled:
+                        phase, _ = self._get_monday_gather_phase(self._now_fn())
+                        parts.append(f"monday_gather ({phase})")
+                    if pause_sat:
+                        parts.append('sat_pause')
+                    desc = ' - ' + ', '.join(parts)
+                    if pause_sat and self._is_saturday_gather_pause(self._now_fn()):
+                        desc += ' [paused Sat 11:00–Sun 11:00]'
 
             lines.append(f'{icon} {name} {desc}')
 
@@ -880,20 +1162,113 @@ class BotEngine:
         return self.run_task(name)
 
     def enable_task(self, name: str):
-        if name not in CYCLE_TASKS:
-            self._notify(f"❓ '{name}' is not a cycle task. Toggleable: {', '.join(sorted(CYCLE_TASKS))}")
+        key = str(name).strip().lower()
+        if key == 'rally':
+            self._notify(
+                "ℹ️ Direct '/enable rally' is disabled. Use '/enable de', '/enable dw', "
+                "or '/enable zb' to enable specific rally types with their saved settings."
+            )
             return
+
+        if key in RALLY_SUBTASKS:
+            monster = key.upper()
+            with self._config_lock:
+                was_rally_active = (
+                    'rally' in self.enabled_tasks
+                    and any(p.get('enabled', False) for p in self._rally_preference)
+                )
+                target_pref = None
+                for pref in self._rally_preference:
+                    if pref.get('name') == monster:
+                        target_pref = pref
+                        break
+                if target_pref is None:
+                    target_pref = {
+                        'name': monster,
+                        'enabled': True,
+                        'level': copy.deepcopy(_DEFAULT_RALLY_LEVELS[monster]),
+                        'squads': list(DEFAULT_RALLY_SQUADS[monster]),
+                        'whitelist': [],
+                    }
+                    self._rally_preference.append(target_pref)
+                else:
+                    target_pref['enabled'] = True
+                if 'rally' in self._task_instances:
+                    self._task_instances['rally']._rally_preference = self._rally_preference
+                lv_str = self._format_rally_level(target_pref)
+
+            gather_was_on = False
+            recall_queued = False
+            if not was_rally_active:
+                gather_was_on, recall_queued = self._activate_rally_master()
+
+            msg = f"✅ Rally '{monster}' ({lv_str}) enabled."
+            if gather_was_on:
+                msg += " Auto-disabled 'gather'."
+            if recall_queued:
+                msg += ' Queued recall for any gathering squads.'
+            self._notify(msg)
+            return
+
+        if key not in CYCLE_TASKS:
+            enableable = sorted((CYCLE_TASKS - {'rally'}) | set(RALLY_SUBTASKS))
+            self._notify(f"❓ '{name}' is not a toggleable task. Toggleable: {', '.join(enableable)}")
+            return
+
+        if key == 'gather':
+            with self._config_lock:
+                rally_was_on = (
+                    'rally' in self.enabled_tasks
+                    or any(p.get('enabled', False) for p in self._rally_preference)
+                )
+                self.enabled_tasks.add('gather')
+                self._disable_all_rally_subtasks_locked()
+            msg = "✅ Cycle task 'gather' enabled."
+            if rally_was_on:
+                msg += " Auto-disabled 'rally' (all DE/DW/ZB sub-tasks off)."
+            self._notify(msg)
+            return
+
         with self._config_lock:
-            self.enabled_tasks.add(name)
-        self._notify(f"✅ Cycle task '{name}' enabled.")
+            self.enabled_tasks.add(key)
+        self._notify(f"✅ Cycle task '{key}' enabled.")
 
     def disable_task(self, name: str):
-        if name not in CYCLE_TASKS:
-            self._notify(f"❓ '{name}' is not a cycle task. Toggleable: {', '.join(sorted(CYCLE_TASKS))}")
+        key = str(name).strip().lower()
+        if key == 'rally':
+            with self._config_lock:
+                self._disable_all_rally_subtasks_locked()
+            self._notify(
+                "⏸️ Cycle task 'rally' disabled "
+                "(all rally sub-tasks DE/DW/ZB turned off; saved levels & whitelists kept)."
+            )
             return
+
+        if key in RALLY_SUBTASKS:
+            monster = key.upper()
+            with self._config_lock:
+                for pref in self._rally_preference:
+                    if pref.get('name') == monster:
+                        pref['enabled'] = False
+                rally_still_active = any(p.get('enabled', False) for p in self._rally_preference)
+                if not rally_still_active:
+                    self.enabled_tasks.discard('rally')
+                if 'rally' in self._task_instances:
+                    self._task_instances['rally']._rally_preference = self._rally_preference
+            msg = f"⏸️ Rally '{monster}' disabled (saved settings kept)."
+            if not rally_still_active:
+                msg += " All rally sub-tasks off — 'rally' disabled."
+            self._notify(msg)
+            return
+
+        if key not in CYCLE_TASKS:
+            disableable = sorted(CYCLE_TASKS | set(RALLY_SUBTASKS))
+            self._notify(f"❓ '{name}' is not a cycle task. Toggleable: {', '.join(disableable)}")
+            return
+
         with self._config_lock:
-            self.enabled_tasks.discard(name)
-        self._notify(f"⏸️ Cycle task '{name}' disabled.")
+            self.enabled_tasks.discard(key)
+        self._notify(f"⏸️ Cycle task '{key}' disabled.")
 
     def kill_task(self):
         """Abort the currently running task (dead-loop rescue).
@@ -959,6 +1334,77 @@ class BotEngine:
                 return
             if action == 'run':
                 self._run_task_once(name)
+            elif action == 'recall_gathering':
+                self._recall_all_gathering_squads()
+
+    def _is_gathering_status(self, sid: int) -> bool:
+        if self.squad_states.get(sid) is TeamState.GATHERING:
+            return True
+        detail = (self.squad_status_details.get(sid) or '').lower()
+        return any(kw.lower() in detail for kw in GATHERING_STATUS_KEYWORDS)
+
+    def _recall_all_gathering_squads(self):
+        """Inspect live World Map sidebar and recall every squad currently gathering."""
+        self.kill_event.clear()
+        screen = self.driver.screenshot()
+        if screen is None:
+            print('[-] _recall_all_gathering_squads: screenshot returned None')
+            return []
+        self._update_squad_state(screen, force_ocr=True)
+        recalled = []
+        for sid in self.SQUAD_IDS:
+            pos = self.squad_positions.get(sid)
+            if pos is None or not self._is_gathering_status(sid):
+                continue
+            with self._config_lock:
+                avatar_tmpl = self._squad_templates.get(sid)
+            try:
+                task = RecallGatheringSquadTask(
+                    self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl
+                )
+            except TypeError:
+                task = RecallGatheringSquadTask(self.driver, sid, pos, screen=screen)
+            self._wire_task_notifiers(task)
+            try:
+                ok = task.run()
+            except TaskKilled:
+                raise
+            except Exception as e:
+                print(f"[-] Recall Squad {sid} error: {e}")
+                ok = False
+            if ok:
+                recalled.append(sid)
+                self.squad_states[sid] = TeamState.MOVING
+                self.squad_status_details[sid] = ''
+                self._squad_ocr_checked_at[sid] = time.monotonic()
+                if sid == 1:
+                    self.team_state = TeamState.MOVING
+                fresh = self.driver.screenshot()
+                if fresh is not None:
+                    screen = fresh
+                    self._update_squad_state(screen, force_ocr=True)
+        if recalled:
+            names = ', '.join(f'Squad {s}' for s in recalled)
+            self._notify(f"↩️ Recalled gathering squad(s): {names}")
+        return recalled
+
+    def _eligible_rally_check(self) -> Tuple[bool, set]:
+        """Determine whether any enabled rally type has an eligible IDLE squad."""
+        with self._config_lock:
+            rally_prefs = copy.deepcopy(self._rally_preference)
+            states = dict(self.squad_states)
+        idle_squads = {sid for sid in self.SQUAD_IDS if states.get(sid, TeamState.IDLE) is TeamState.IDLE}
+        # Respect direct mutations to self.team_state (e.g. in unit tests)
+        if self.team_state is not TeamState.IDLE:
+            idle_squads.discard(1)
+
+        for pref in rally_prefs:
+            if not pref.get('enabled', False):
+                continue
+            allowed = parse_rally_squads(pref)
+            if any(s in idle_squads for s in allowed):
+                return (True, idle_squads)
+        return (False, idle_squads)
 
     def _run_task_once(self, name: str):
         self.kill_event.clear()
@@ -981,6 +1427,17 @@ class BotEngine:
             if result:
                 if name == 'gather':
                     self.stats.gather_count += 1
+                elif name == 'rally':
+                    dispatched = getattr(task, 'dispatched_squad', None) or 1
+                    if dispatched in self.squad_states:
+                        self.squad_states[dispatched] = TeamState.RALLYING
+                        self.squad_status_details[dispatched] = ''
+                        self._squad_ocr_checked_at[dispatched] = time.monotonic()
+                    self.team_state = self.squad_states[1]
+                    joined_type = getattr(task, 'last_joined_type', None)
+                    if joined_type is None and isinstance(result, (tuple, list)) and result:
+                        joined_type = result[0]
+                    self.stats.record_rally(joined_type)
                 self._record_task(name, task)
                 self._notify_capture(name, task)
                 if name == 'learn_squads':
@@ -1641,8 +2098,11 @@ class BotEngine:
             for name, asset, threshold, scan_area in CYCLE_DETECTORS:
                 if name not in enabled_snapshot:
                     continue
-                if name == 'rally' and self.team_state is not TeamState.IDLE:
-                    continue
+                idle_squads = None
+                if name == 'rally':
+                    can_rally, idle_squads = self._eligible_rally_check()
+                    if not can_rally:
+                        continue
                 pos = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, asset), threshold, scan_area=scan_area)
                 if not pos:
                     continue
@@ -1650,7 +2110,14 @@ class BotEngine:
                 task = self._task_instances[name]
                 print(f"[Engine] Trigger matched: {name} at {pos}")
                 self._reset_frozen_watchdog()
-                if task.run(trigger_pos=pos):
+                if name == 'rally':
+                    try:
+                        task_result = task.run(trigger_pos=pos, available_squads=idle_squads)
+                    except TypeError:
+                        task_result = task.run(trigger_pos=pos)
+                else:
+                    task_result = task.run(trigger_pos=pos)
+                if task_result:
                     self._consecutive_stuck = 0
                     if name == 'help':
                         self.stats.alliance_help_count += 1
@@ -1659,11 +2126,19 @@ class BotEngine:
                     elif name == 'lucky_gift':
                         self.stats.lucky_gift_count += 1
                     elif name == 'rally':
-                        prev = self.team_state
-                        self.squad_states[1] = TeamState.RALLYING
-                        self.team_state = TeamState.RALLYING
-                        if self.team_state is not prev:
-                            print(f"[*] Squad 1 state: {prev.name} -> {self.team_state.name} (joined rally)")
+                        dispatched = getattr(task, 'dispatched_squad', None) or 1
+                        prev = self.squad_states.get(dispatched, TeamState.IDLE)
+                        if dispatched in self.squad_states:
+                            self.squad_states[dispatched] = TeamState.RALLYING
+                            self.squad_status_details[dispatched] = ''
+                            self._squad_ocr_checked_at[dispatched] = time.monotonic()
+                        self.team_state = self.squad_states[1]
+                        if self.squad_states.get(dispatched) is not prev:
+                            print(f"[*] Squad {dispatched} state: {prev.name} -> RALLYING (joined rally)")
+                        joined_type = getattr(task, 'last_joined_type', None)
+                        if joined_type is None and isinstance(task_result, (tuple, list)) and task_result:
+                            joined_type = task_result[0]
+                        self.stats.record_rally(joined_type)
                     elif name == 'congratulations':
                         self.stats.congratulations_count += 1
                     self._record_task(name, task)

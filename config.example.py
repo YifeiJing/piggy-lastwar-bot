@@ -29,19 +29,22 @@ ACCOUNTS = [
         #     {
         #         'name': 'DE', # Doom Elite
         #         'enabled': False,
-        #         'level': 30,
+        #         'level': [30, 30],  # [min_level, max_level]
+        #         'squads': [2, 3],
         #         'whitelist': []
         #     },
         #     {
         #         'name': 'DW', # Doom Walker
         #         'enabled': False,
-        #         'level': 170,
+        #         'level': [210, 220],  # [min_level, max_level]
+        #         'squads': [1],
         #         'whitelist': []
         #     },
         #     {
         #         'name': 'ZB', # Zombie Boss
         #         'enabled': True,
         #         'level': 70,
+        #         'squads': [1],
         #         'whitelist': []
         #     }
         # ]

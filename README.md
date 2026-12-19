@@ -11,7 +11,7 @@ Modular, multi-account automation bot for **Last War: Survival** on Windows Andr
 - `tasks/`: `BaseTask` (`base_task.py`) and game workflows (`daily_tasks.py`).
 - `tools/`: Capture, detection, driver, perf, and annotation utilities (`capture_tool.py`, `detect_dig.py`, `driver_test.py`, `perf_test.py`, `photo_annotator.py`).
 - `assets/`: Template images for UI detection (900×1600 portrait).
-- `tests/`: 206 fully mocked unit tests across 10 test modules.
+- `tests/`: 226 fully mocked unit tests across 10 test modules.
 - `config.example.py` → `config.py`: Local configuration template (`config.py` is gitignored).
 - `ARCHITECTURE.md`: Deep-dive technical & contract reference.
 
@@ -39,9 +39,9 @@ ACCOUNTS = [
             'pause_sat': True,            # Auto-pause gather Sat 11:00–Sun 11:00
         },
         'rally_preference': [
-            {'name': 'DE', 'enabled': False, 'level': 30,  'whitelist': []},
-            {'name': 'DW', 'enabled': False, 'level': 170, 'whitelist': []},
-            {'name': 'ZB', 'enabled': True,  'level': 70,  'whitelist': []},
+            {'name': 'DE', 'enabled': False, 'level': [30, 30],   'squads': [2, 3], 'whitelist': []},  # [min_level, max_level]
+            {'name': 'DW', 'enabled': False, 'level': [210, 220], 'squads': [1],    'whitelist': []},  # [min_level, max_level]
+            {'name': 'ZB', 'enabled': True,  'level': 70,         'squads': [1],    'whitelist': []},
         ],
     },
 ]
@@ -78,7 +78,8 @@ TELEGRAM_CHAT_ACCESS = {
 ## Core Features
 - **Single-Screenshot Priority Cycle**: Captures one frame per cycle and dispatches the highest-priority match:
   1. **`dig`** (priority #1, no failure cooldown): YOLO Excavator/Drone detection, **squadless camping** (stays to collect treasure even when no squad is free), `check_and_tap` or `pre_tap` (**2.0s OCR-compensated lead + 4.0s human-like tap burst** with `jitter=8`), plus **`gift_available.png` rescue fallback** before giving up or closing result screens.
-  2. **`lucky_gift`**, 3. **`rally`** (gated on Squad 1 idle, supports DE/DW/ZB level caps & leader whitelist), 4. **`congratulations`**, 5. **`help`**, 6. **`gather`** (lowest priority).
+  2. **`lucky_gift`**, 3. **`rally`** (per-type stats breakdown for DE/DW/ZB; configurable per-rally `squads` — defaults `DE: [2, 3]`, `DW: [1]`, `ZB: [1]`, changeable at runtime via `/setde|setdw|setzb squads <...>` — aborting safely if all configured squads are busy; `[min, max]` level ranges for **DE** and **DW**; `/enable de|dw|zb` — or enabling via `/setde`/`/setdw`/`/setzb` while `rally` is off — enables that sub-task with saved settings, activates `rally`, disables `gather`, and recalls all gathering squads; direct `/enable rally` is disabled; `/disable rally` and `/enable gather` turn off `rally` and all `DE`/`DW`/`ZB` sub-tasks while keeping saved levels & whitelists), 4. **`congratulations`**, 5. **`help`**, 6. **`gather`** (lowest priority).
+  - **Squad 1–4 Live Status & Avatar Tracking**: Automatically learns leader portraits on first `/start` (and on demand via `/learnsquads`), dynamically computes each squad's role label (`DW`/`ZB`/`DE`/`Gather`/`Reserve`) from configured rally & gather squads, classifies live sidebar states (`GATHERING`/`DIGGING`/`RALLYING`/`MOVING`/`BUSY` + remaining timer) via `/squads`, and renders a 4-squad preview strip.
 - **Automatic Gold Gathering (`gather_preference`)**:
   - Uses Squads 2–4 (Squad 1 reserved) across configured Gold Mine levels (e.g. `10→9→8→7`) with black-zone confirmation and other-commander march-conflict cancel/retry handling.
   - **Squad 1–4 Avatar Tracking**: Automatically learns leader portraits on first `/start` (and on demand via `/learnsquads`), inspects live sidebar states via `/squads`, and sends a 4-squad preview strip.
@@ -98,7 +99,7 @@ TELEGRAM_CHAT_ACCESS = {
 | :--- | :--- |
 | **Lifecycle & Reboot** | `/start`, `/stop`, `/pause`, `/resume`, `/kill` (abort active task), `/reboot [start]` (restart `main.py` paused or with `-s`) |
 | **Status, Diagnostics & Logs** | `/status` (state + stats + settings + screenshot), `/report`, `/stats`, `/resetstats`, `/screenshot` (100px grid), `/capture [prefix]`, `/ocr [text]`, `/history [n]` (1–20), `/record <id>`, `/logs [n]` (1–100, default 30) |
-| **Tasks & Preferences** | `/tasks`, `/enable <task>`, `/disable <task>`, `/run <help\|dig\|lucky_gift\|launch\|flower\|rally\|congratulations\|gather\|learn_squads>`, `/setdig <check_and_tap\|pre_tap>`, `/setde <enabled> <level>`, `/setdw <enabled> <level>`, `/setzb <enabled> <level>`, `/setzbwhitelist <enabled> <name>`, `/recover [off\|safe\|full]`, `/setgather [monday\|satpause\|squads\|levels] ...`, `/monday_gather [on\|off]` |
+| **Tasks & Preferences** | `/tasks` (sub-task-aware `❌` when all sub-tasks are off), `/enable <dig\|help\|lucky_gift\|congratulations\|gather\|de\|dw\|zb>` (`de`/`dw`/`zb` uses saved settings, disables `gather` & recalls gathering squads; direct `/enable rally` is disabled; enabling `gather` disables `rally` & all sub-tasks), `/disable <task>` (`rally` disables all DE/DW/ZB sub-tasks; `de`/`dw`/`zb` disables individually), `/run <help\|dig\|lucky_gift\|launch\|flower\|rally\|congratulations\|gather\|learn_squads>`, `/setdig <check_and_tap\|pre_tap>`, `/setde <enabled> <min,max> \| squads <2,3>`, `/setdw <enabled> <min,max> \| squads <1>`, `/setzb <enabled> <level> \| squads <1>`, `/setzbwhitelist <enabled> <name>`, `/recover [off\|safe\|full]`, `/setgather [monday\|satpause\|squads\|levels] ...`, `/monday_gather [on\|off]` |
 | **Squad Avatars** | `/squads` (Squad 1–4 live states + avatar strip), `/learnsquads` (re-capture portraits without dispatching) |
 | **Raw Device Actions** | `/tap <x> <y>`, `/swipe <x1> <y1> <x2> <y2> [ms]`, `/back` |
 | **Multi-Account & Help** | `/users`, `/setuser <user_id>`, `/help` |
@@ -114,7 +115,7 @@ sqlite3 logs/activity.db "SELECT * FROM activity ORDER BY id DESC LIMIT 10;"
 ```
 
 ## Tests & Architecture
-Run the full unit test suite (206 mocked tests — no emulator or network required):
+Run the full unit test suite (226 mocked tests — no emulator or network required):
 ```powershell
 .\venv\Scripts\python.exe -m unittest discover -s tests -v
 ```

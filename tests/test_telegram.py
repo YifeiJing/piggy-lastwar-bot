@@ -278,7 +278,7 @@ class RecordingEngine:
         return f'{icon} Recover: {self.recover_mode}\nGame package: com.fun.lastwar.gp\nRestarts (last 1h): 0/3'
 
     def format_squads(self):
-        return 'Squad status:\n🟢 Squad 1 (Rally/Dig): IDLE [tracked]'
+        return 'Squad status:\n🟢 Squad 1 (DW/ZB): IDLE [tracked]'
 
     def build_squad_preview(self):
         return self.preview_img
@@ -498,7 +498,7 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         class LiveSquadsEngine(RecordingEngine):
             def format_squads(self, refresh=False):
                 refresh_args.append(refresh)
-                return 'Squad status:\n🟠 Squad 1 (Rally/Dig): GATHERING (採集中 02:45:10) [tracked]'
+                return 'Squad status:\n🟠 Squad 1 (DW/ZB): GATHERING (採集中 02:45:10) [tracked]'
 
         eng_live = LiveSquadsEngine(self.logger)
         eng_live.preview_img = None
@@ -514,7 +514,7 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         class ZeroArgSquadsEngine(RecordingEngine):
             def format_squads(self):
                 zero_arg_calls.append(True)
-                return 'Squad status:\n🟢 Squad 1 (Rally/Dig): IDLE [untracked]'
+                return 'Squad status:\n🟢 Squad 1 (DW/ZB): IDLE [untracked]'
 
         eng_legacy = ZeroArgSquadsEngine(self.logger)
         eng_legacy.preview_img = None
@@ -522,7 +522,7 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         msg_legacy = FakeMessage()
         self._run(ctrl_legacy._dispatch('/squads', [], msg_legacy, 100))
         self.assertEqual(zero_arg_calls, [True])
-        self.assertTrue(any('Squad 1 (Rally/Dig): IDLE' in r for r in msg_legacy.replies), msg_legacy.replies)
+        self.assertTrue(any('Squad 1 (DW/ZB): IDLE' in r for r in msg_legacy.replies), msg_legacy.replies)
 
     def test_monday_gather_command_branches_and_help_text(self):
         ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
@@ -624,6 +624,190 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
 
         # Help text documents /setgather
         self.assertIn('/setgather', ctrl.help_text())
+
+    def test_setde_level_ranges_validation_and_help_text(self):
+        de_calls = []
+
+        class DEEngine(RecordingEngine):
+            def set_DE_preference(self, enabled, level, max_level=None):
+                de_calls.append((enabled, level, max_level))
+                return True
+
+        eng = DEEngine(self.logger)
+        ctrl = TelegramController({'a': eng}, {'a': FakeDriver()})
+
+        # Valid formats: comma, Chinese comma, space-separated, single int
+        for args, expected_call, expected_reply_frag in (
+            (['yes', '15,30'], (True, 15, 30), 'level=15-30'),
+            (['yes', '15，30'], (True, 15, 30), 'level=15-30'),
+            (['yes', '15', '30'], (True, 15, 30), 'level=15-30'),
+            (['no', '30'], (False, 30, None), 'level=30'),
+        ):
+            msg = FakeMessage()
+            self._run(ctrl._dispatch('/setde', args, msg, 100))
+            self.assertEqual(de_calls[-1], expected_call, args)
+            self.assertTrue(any(expected_reply_frag in r for r in msg.replies), msg.replies)
+
+        # Invalid bounds & syntax rejected without calling engine
+        calls_before = len(de_calls)
+        for bad in (['yes', '30,15'], ['yes', '0,10'], ['yes', 'abc'], ['yes'], ['yes', '1', '2', '3']):
+            msg_bad = FakeMessage()
+            self._run(ctrl._dispatch('/setde', bad, msg_bad, 100))
+            self.assertTrue(any('Usage: /setde <enabled> <min,max>' in r for r in msg_bad.replies), (bad, msg_bad.replies))
+        self.assertEqual(len(de_calls), calls_before)
+
+        # Legacy 2-arg fallback on TypeError
+        legacy_calls = []
+
+        class LegacyDEEngine(RecordingEngine):
+            def set_DE_preference(self, enabled, level):
+                legacy_calls.append((enabled, level))
+                return True
+
+        ctrl_leg = TelegramController({'a': LegacyDEEngine(self.logger)}, {'a': FakeDriver()})
+        msg_leg = FakeMessage()
+        self._run(ctrl_leg._dispatch('/setde', ['yes', '15,30'], msg_leg, 100))
+        self.assertEqual(legacy_calls, [(True, 30)])
+
+        # help_text documents /setde range & /enable rally sub-task rule
+        help_txt = ctrl.help_text()
+        self.assertIn('/setde <enabled> <min,max>', help_txt)
+        self.assertIn('default Squads 2/3', help_txt)
+        self.assertIn('direct /enable rally is disabled', help_txt)
+
+    def test_setdw_level_ranges_validation_and_help_text(self):
+        dw_calls = []
+
+        class DWEngine(RecordingEngine):
+            def set_DW_preference(self, enabled, level, max_level=None):
+                dw_calls.append((enabled, level, max_level))
+                return True
+
+        eng = DWEngine(self.logger)
+        ctrl = TelegramController({'a': eng}, {'a': FakeDriver()})
+
+        for args, expected_call, expected_reply_frag in (
+            (['yes', '210,220'], (True, 210, 220), 'level=210-220'),
+            (['yes', '210，220'], (True, 210, 220), 'level=210-220'),
+            (['yes', '210', '220'], (True, 210, 220), 'level=210-220'),
+            (['no', '210'], (False, 210, None), 'level=210'),
+        ):
+            msg = FakeMessage()
+            self._run(ctrl._dispatch('/setdw', args, msg, 100))
+            self.assertEqual(dw_calls[-1], expected_call, args)
+            self.assertTrue(any(expected_reply_frag in r for r in msg.replies), msg.replies)
+
+        calls_before = len(dw_calls)
+        for bad in (['yes', '220,210'], ['yes', '0,10'], ['yes', 'abc'], ['yes'], ['yes', '1', '2', '3']):
+            msg_bad = FakeMessage()
+            self._run(ctrl._dispatch('/setdw', bad, msg_bad, 100))
+            self.assertTrue(any('Usage: /setdw <enabled> <min,max>' in r for r in msg_bad.replies), (bad, msg_bad.replies))
+        self.assertEqual(len(dw_calls), calls_before)
+
+        legacy_calls = []
+
+        class LegacyDWEngine(RecordingEngine):
+            def set_DW_preference(self, enabled, level):
+                legacy_calls.append((enabled, level))
+                return True
+
+        ctrl_leg = TelegramController({'a': LegacyDWEngine(self.logger)}, {'a': FakeDriver()})
+        msg_leg = FakeMessage()
+        self._run(ctrl_leg._dispatch('/setdw', ['yes', '210,220'], msg_leg, 100))
+        self.assertEqual(legacy_calls, [(True, 220)])
+
+        help_txt = ctrl.help_text()
+        self.assertIn('/setdw <enabled> <min,max>', help_txt)
+        self.assertIn('210,220', help_txt)
+
+    def test_enable_disable_rally_subtask_routing_usage_and_help_text(self):
+        enabled_calls = []
+        disabled_calls = []
+
+        class ToggleEngine(RecordingEngine):
+            def enable_task(self, name):
+                enabled_calls.append(name)
+
+            def disable_task(self, name):
+                disabled_calls.append(name)
+
+        ctrl = TelegramController({'a': ToggleEngine(self.logger)}, {'a': FakeDriver()})
+
+        # Empty-arg usage hints
+        msg_en_usage = FakeMessage()
+        self._run(ctrl._dispatch('/enable', [], msg_en_usage, 100))
+        self.assertEqual(
+            msg_en_usage.replies,
+            ['Usage: /enable <dig|help|lucky_gift|congratulations|gather|de|dw|zb>'],
+        )
+
+        msg_dis_usage = FakeMessage()
+        self._run(ctrl._dispatch('/disable', [], msg_dis_usage, 100))
+        self.assertEqual(
+            msg_dis_usage.replies,
+            ['Usage: /disable <dig|help|lucky_gift|congratulations|gather|rally|de|dw|zb>'],
+        )
+
+        # Forwarded lowercase arguments
+        for arg in ('DE', 'rally'):
+            self._run(ctrl._dispatch('/enable', [arg], FakeMessage(), 100))
+        for arg in ('rally', 'DW'):
+            self._run(ctrl._dispatch('/disable', [arg], FakeMessage(), 100))
+        self.assertEqual(enabled_calls, ['de', 'rally'])
+        self.assertEqual(disabled_calls, ['rally', 'dw'])
+
+        # help_text documents /enable de|dw|zb, disabled direct /enable rally, and /disable rally
+        help_txt = ctrl.help_text()
+        self.assertIn('de, dw, zb', help_txt)
+        self.assertIn('direct /enable rally is disabled', help_txt)
+        self.assertIn('rally disables all DE/DW/ZB sub-tasks', help_txt)
+
+    def test_setde_setdw_setzb_squads_subcommand_dedup_and_help_text(self):
+        squad_calls = []
+
+        class RallySquadsEngine(RecordingEngine):
+            def set_rally_squads(self, rally_name, squads):
+                squad_calls.append((rally_name, list(squads)))
+                return True
+
+        eng = RallySquadsEngine(self.logger)
+        ctrl = TelegramController({'a': eng}, {'a': FakeDriver()})
+
+        for cmd, args, expected_call, expected_frag in (
+            ('/setde', ['squads', '2,3'], ('DE', [2, 3]), 'Doom Elite squads set to [2, 3]'),
+            ('/setdw', ['squads', '1，2', '2'], ('DW', [1, 2]), 'Doom Walker squads set to [1, 2]'),
+            ('/setzb', ['squads', '1', '4'], ('ZB', [1, 4]), 'Zombie Boss squads set to [1, 4]'),
+        ):
+            msg = FakeMessage()
+            self._run(ctrl._dispatch(cmd, args, msg, 100))
+            self.assertEqual(squad_calls[-1], expected_call, (cmd, args))
+            self.assertTrue(any(expected_frag in r for r in msg.replies), msg.replies)
+
+        # Invalid squad inputs rejected without calling engine
+        before = len(squad_calls)
+        for cmd, bad in (
+            ('/setde', ['squads']),
+            ('/setdw', ['squads', '0']),
+            ('/setzb', ['squads', '5']),
+            ('/setde', ['squads', 'abc']),
+        ):
+            msg_bad = FakeMessage()
+            self._run(ctrl._dispatch(cmd, bad, msg_bad, 100))
+            self.assertTrue(any(f'Usage: {cmd} squads' in r for r in msg_bad.replies), (cmd, bad, msg_bad.replies))
+        self.assertEqual(len(squad_calls), before)
+
+        # Notifier de-dup: wired _notifier suppresses duplicate direct reply
+        eng._notifier = lambda _t: None
+        msg_dedup = FakeMessage()
+        self._run(ctrl._dispatch('/setde', ['squads', '2,4'], msg_dedup, 100))
+        self.assertEqual(squad_calls[-1], ('DE', [2, 4]))
+        self.assertEqual(msg_dedup.replies, [])
+
+        # help_text documents squads subcommand on /setde, /setdw, /setzb
+        help_txt = ctrl.help_text()
+        self.assertIn('| squads <2,3>', help_txt)
+        self.assertIn('/setdw <enabled> <min,max> | squads <1>', help_txt)
+        self.assertIn('/setzb <enabled> <level> | squads <1>', help_txt)
 
 
 class TestAutoStartCLIAndLifecycle(unittest.TestCase):

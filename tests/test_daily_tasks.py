@@ -878,6 +878,266 @@ class TestJoinRallyTaskRegressions(unittest.TestCase):
         self.assertEqual(analyze_called, [])
         self.assertEqual(task.ocr_engine.calls, 0)
 
+    def test_parse_rally_level_range_all_formats(self):
+        parse = dt_mod.parse_rally_level_range
+        self.assertEqual(parse({'level': [15, 30]}), (15, 30))
+        self.assertEqual(parse({'level': (20, 30)}), (20, 30))
+        self.assertEqual(parse({'level': '15,30'}), (15, 30))
+        self.assertEqual(parse({'level': '15，30'}), (15, 30))
+        self.assertEqual(parse({'min_level': 10, 'max_level': 25}), (10, 25))
+        self.assertEqual(parse({'level': 30}), (1, 30))
+        self.assertEqual(parse({'level': 0}), (0, 0))
+        self.assertEqual(parse({'level': 'bad,val'}), (0, 0))
+        self.assertEqual(parse(None), (0, 0))
+
+    def test_de_level_range_filtering_and_available_squads_gating(self):
+        prefs = [
+            {'name': 'DE', 'enabled': True, 'level': [20, 30], 'whitelist': []},
+            {'name': 'DW', 'enabled': True, 'level': 170, 'whitelist': []},
+            {'name': 'ZB', 'enabled': True, 'level': 70, 'whitelist': []},
+        ]
+        # 1. Below min (19) and above max (31) are both rejected
+        drv1 = FakeDriver()
+        t1 = JoinRallyTask(drv1, rally_preference=prefs)
+        t1.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
+        t1._sleep = lambda _s: None
+        t1.analyze_rally_info = lambda: [
+            (MonsterType.DE, 19, True, 'A'),
+            (MonsterType.DE, 31, True, 'B'),
+        ]
+        self.assertFalse(t1.run(trigger_pos=(800, 1000), available_squads={2, 3}))
+
+        # 2. Both 22 and 28 in [20, 30] -> prefers higher level (28)
+        drv2 = FakeDriver()
+        t2 = JoinRallyTask(drv2, rally_preference=prefs)
+        t2._sleep = lambda _s: None
+        t2._wait_for_war_page = lambda timeout=2.0: True
+        t2._wait_for_send_out_screen = lambda timeout=5.0: np.zeros((1600, 900, 3), dtype=np.uint8)
+        t2.wait_and_click = lambda path, timeout=3, **kw: os.path.basename(path) == 'send_out_btn.png'
+        t2.analyze_rally_info = lambda: [
+            (MonsterType.DE, 22, True, 'Low'),
+            (MonsterType.DE, 28, True, 'High'),
+        ]
+        t2._last_join_positions = [(460, 460), (460, 870)]
+
+        class Squad2IdleMatcher:
+            def find_template(self, scr, path, threshold=0.78, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'squad_idle_zz.png' and scan_area and scan_area[0] < dt_mod.DISPATCH_SQUAD_SLOTS[2][1] < scan_area[2]:
+                    return (dt_mod.DISPATCH_SQUAD_SLOTS[2][1], 1410)
+                return None
+
+        t2.matcher = Squad2IdleMatcher()
+        res = t2.run(trigger_pos=(800, 1000), available_squads={2, 3})
+        self.assertEqual(res[0], MonsterType.DE)
+        self.assertEqual(res[1], 28)
+        self.assertEqual(t2.dispatched_squad, 2)
+        self.assertEqual(t2.last_joined_type, MonsterType.DE)
+
+        # 3. available_squads={1} skips DE; available_squads={2} skips DW & ZB
+        drv3 = FakeDriver()
+        t3 = JoinRallyTask(drv3, rally_preference=prefs)
+        t3.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
+        t3._sleep = lambda _s: None
+        t3.analyze_rally_info = lambda: [(MonsterType.DE, 25, True, 'A')]
+        self.assertFalse(t3.run(trigger_pos=(800, 1000), available_squads={1}))
+
+        drv4 = FakeDriver()
+        t4 = JoinRallyTask(drv4, rally_preference=prefs)
+        t4.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
+        t4._sleep = lambda _s: None
+        t4.analyze_rally_info = lambda: [
+            (MonsterType.DW, 150, True, 'A'),
+            (MonsterType.ZB, 60, True, 'B'),
+        ]
+        self.assertFalse(t4.run(trigger_pos=(800, 1000), available_squads={2, 3}))
+
+    def test_de_dispatch_selects_squad_3_when_2_busy_and_aborts_when_both_busy(self):
+        prefs = [{'name': 'DE', 'enabled': True, 'level': [20, 30], 'whitelist': []}]
+        s2_cx = dt_mod.DISPATCH_SQUAD_SLOTS[2][1]
+        s3_cx = dt_mod.DISPATCH_SQUAD_SLOTS[3][1]
+        disp_frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+
+        # Case A: Squad 2 busy, Squad 3 idle -> taps Squad 3 card then send_out_btn
+        drv_a = FakeDriver()
+        task_a = JoinRallyTask(drv_a, rally_preference=prefs)
+        task_a._sleep = lambda _s: None
+        task_a._wait_for_war_page = lambda timeout=2.0: True
+        task_a._wait_for_send_out_screen = lambda timeout=5.0: disp_frame
+        task_a.analyze_rally_info = lambda: [(MonsterType.DE, 30, True, 'Lead')]
+        task_a._last_join_positions = [(460, 460)]
+        wac_calls_a = []
+        task_a.wait_and_click = lambda path, timeout=3, **kw: (wac_calls_a.append(os.path.basename(path)) or True)
+
+        class Squad2BusySquad3IdleMatcher:
+            def find_template(self, scr, path, threshold=0.78, scan_area=None):
+                name = os.path.basename(path)
+                if not scan_area:
+                    return None
+                if scan_area[0] < s2_cx < scan_area[2] and name == 'squad_busy_arrow.png':
+                    return (s2_cx, 1410)
+                if scan_area[0] < s3_cx < scan_area[2] and name == 'squad_idle_zz.png':
+                    return (s3_cx, 1410)
+                return None
+
+        task_a.matcher = Squad2BusySquad3IdleMatcher()
+        res_a = task_a.run(trigger_pos=(800, 1000), available_squads={2, 3})
+        self.assertTrue(res_a)
+        self.assertEqual(task_a.dispatched_squad, 3)
+        self.assertEqual(task_a.last_joined_type, MonsterType.DE)
+        self.assertIn((s3_cx, 1445), drv_a.taps)
+        self.assertEqual(wac_calls_a, ['send_out_btn.png'])
+
+        # Case B: Both Squad 2 & Squad 3 busy -> NEVER clicks send_out_btn, returns False & unwinds home
+        drv_b = FakeDriver()
+        task_b = JoinRallyTask(drv_b, rally_preference=prefs)
+        task_b._sleep = lambda _s: None
+        task_b._wait_for_war_page = lambda timeout=2.0: True
+        task_b._wait_for_send_out_screen = lambda timeout=5.0: disp_frame
+        task_b.analyze_rally_info = lambda: [(MonsterType.DE, 30, True, 'Lead')]
+        task_b._last_join_positions = [(460, 460)]
+        wac_calls_b = []
+        task_b.wait_and_click = lambda path, timeout=3, **kw: (wac_calls_b.append(os.path.basename(path)) or True)
+        home_calls = []
+        task_b.return_to_home = lambda: home_calls.append(True) or True
+
+        class BothBusyMatcher:
+            def find_template(self, scr, path, threshold=0.78, scan_area=None):
+                if os.path.basename(path) == 'squad_busy_arrow.png':
+                    return (300, 1410)
+                return None
+
+        task_b.matcher = BothBusyMatcher()
+        self.assertFalse(task_b.run(trigger_pos=(800, 1000), available_squads={2, 3}))
+        self.assertEqual(wac_calls_b, [])
+        self.assertIsNone(task_b.dispatched_squad)
+        self.assertIsNone(task_b.last_joined_type)
+        self.assertEqual(home_calls, [True])
+
+    def test_dw_level_range_filtering_priority_over_de_and_whitelist_override(self):
+        prefs = [
+            {'name': 'DE', 'enabled': True, 'level': [20, 30], 'whitelist': []},
+            {'name': 'DW', 'enabled': True, 'level': [210, 220], 'whitelist': ['VIP']},
+        ]
+
+        def _make_dw_task(slots):
+            drv = FakeDriver()
+            t = JoinRallyTask(drv, rally_preference=prefs)
+            t._sleep = lambda _s: None
+            t._wait_for_war_page = lambda timeout=2.0: True
+            t.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
+            t.wait_and_click = lambda path, timeout=5, **kw: os.path.basename(path) == 'send_out_btn.png'
+            t.analyze_rally_info = lambda: list(slots)
+            t._last_join_positions = [(460, 460), (460, 870)][:len(slots)]
+            return t
+
+        # 1. Rejects below min (200) and above max (230)
+        t_out = _make_dw_task([
+            (MonsterType.DW, 200, True, 'Low'),
+            (MonsterType.DW, 230, True, 'High'),
+        ])
+        self.assertFalse(t_out.run(trigger_pos=(800, 1000), available_squads={1, 2, 3}))
+
+        # 2. Accepts in-range and prefers higher DW (218 > 212) on Squad 1
+        t_hi = _make_dw_task([
+            (MonsterType.DW, 212, True, 'A'),
+            (MonsterType.DW, 218, True, 'B'),
+        ])
+        res_hi = t_hi.run(trigger_pos=(800, 1000), available_squads={1, 2, 3})
+        self.assertEqual(res_hi[0], MonsterType.DW)
+        self.assertEqual(res_hi[1], 218)
+        self.assertEqual(t_hi.dispatched_squad, 1)
+        self.assertEqual(t_hi.last_joined_type, MonsterType.DW)
+
+        # 3. Keeps DW > DE priority when both are eligible
+        t_prio = _make_dw_task([
+            (MonsterType.DE, 30, True, 'LeadDE'),
+            (MonsterType.DW, 215, True, 'LeadDW'),
+        ])
+        res_prio = t_prio.run(trigger_pos=(800, 1000), available_squads={1, 2, 3})
+        self.assertEqual(res_prio[0], MonsterType.DW)
+        self.assertEqual(res_prio[1], 215)
+        self.assertEqual(t_prio.dispatched_squad, 1)
+
+        # 4. Whitelist still overrides level range (DW 150 < min 210 still joined)
+        t_wl = _make_dw_task([(MonsterType.DW, 150, True, '[ALLY]VIP_Leader')])
+        res_wl = t_wl.run(trigger_pos=(800, 1000), available_squads={1})
+        self.assertEqual(res_wl[0], MonsterType.DW)
+        self.assertEqual(res_wl[1], 150)
+        self.assertEqual(t_wl.dispatched_squad, 1)
+
+    def test_parse_rally_squads_and_custom_dw_zb_squads_dispatch(self):
+        parse_sq = dt_mod.parse_rally_squads
+        self.assertEqual(parse_sq({'name': 'DE', 'squads': [2, 3]}), (2, 3))
+        self.assertEqual(parse_sq({'name': 'DW', 'squads': (4, 2, 2)}), (4, 2))
+        self.assertEqual(parse_sq({'name': 'ZB', 'squads': '1, 4'}), (1, 4))
+        self.assertEqual(parse_sq({'name': 'DW', 'squads': '3，1'}), (3, 1))
+        # Invalid / bool / missing fall back to DEFAULT_RALLY_SQUADS
+        self.assertEqual(parse_sq({'name': 'DE'}), (2, 3))
+        self.assertEqual(parse_sq({'name': 'DW', 'squads': [True, 0, 5]}), (1,))
+        self.assertEqual(parse_sq({'name': 'ZB', 'squads': []}), (1,))
+        self.assertEqual(parse_sq(None, 'DE'), (2, 3))
+
+        # Custom DW squads=[2, 4]: available_squads={1, 3} skips DW
+        prefs = [{'name': 'DW', 'enabled': True, 'level': [210, 220], 'squads': [2, 4], 'whitelist': []}]
+        drv_skip = FakeDriver()
+        t_skip = JoinRallyTask(drv_skip, rally_preference=prefs)
+        t_skip._sleep = lambda _s: None
+        t_skip._wait_for_war_page = lambda timeout=2.0: True
+        t_skip.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
+        t_skip.analyze_rally_info = lambda: [(MonsterType.DW, 215, True, 'Lead')]
+        self.assertFalse(t_skip.run(trigger_pos=(800, 1000), available_squads={1, 3}))
+
+        # Custom DW squads=[2, 4]: Squad 2 busy, Squad 4 idle -> taps Squad 4 card + send_out_btn
+        s2_cx = dt_mod.DISPATCH_SQUAD_SLOTS[2][1]
+        s4_cx = dt_mod.DISPATCH_SQUAD_SLOTS[4][1]
+        disp_frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+        drv_ok = FakeDriver()
+        t_ok = JoinRallyTask(drv_ok, rally_preference=prefs)
+        t_ok._sleep = lambda _s: None
+        t_ok._wait_for_war_page = lambda timeout=2.0: True
+        t_ok._wait_for_send_out_screen = lambda timeout=5.0: disp_frame
+        t_ok.analyze_rally_info = lambda: [(MonsterType.DW, 215, True, 'Lead')]
+        t_ok._last_join_positions = [(460, 460)]
+        wac_ok = []
+        t_ok.wait_and_click = lambda path, timeout=3, **kw: (wac_ok.append(os.path.basename(path)) or True)
+
+        class S2BusyS4IdleMatcher:
+            def find_template(self, scr, path, threshold=0.78, scan_area=None):
+                name = os.path.basename(path)
+                if not scan_area:
+                    return None
+                if scan_area[0] < s2_cx < scan_area[2] and name == 'squad_busy_arrow.png':
+                    return (s2_cx, 1410)
+                if scan_area[0] < s4_cx < scan_area[2] and name == 'squad_idle_zz.png':
+                    return (s4_cx, 1410)
+                return None
+
+        t_ok.matcher = S2BusyS4IdleMatcher()
+        res = t_ok.run(trigger_pos=(800, 1000), available_squads={2, 4})
+        self.assertTrue(res)
+        self.assertEqual(t_ok.dispatched_squad, 4)
+        self.assertEqual(t_ok.last_joined_type, MonsterType.DW)
+        self.assertIn((s4_cx, 1445), drv_ok.taps)
+        self.assertEqual(wac_ok, ['send_out_btn.png'])
+
+        # Custom DW squads=[2, 4]: both busy -> aborts without clicking send_out_btn & returns home
+        drv_busy = FakeDriver()
+        t_busy = JoinRallyTask(drv_busy, rally_preference=prefs)
+        t_busy._sleep = lambda _s: None
+        t_busy._wait_for_war_page = lambda timeout=2.0: True
+        t_busy._wait_for_send_out_screen = lambda timeout=5.0: disp_frame
+        t_busy.analyze_rally_info = lambda: [(MonsterType.DW, 215, True, 'Lead')]
+        t_busy._last_join_positions = [(460, 460)]
+        wac_busy = []
+        t_busy.wait_and_click = lambda path, timeout=3, **kw: (wac_busy.append(os.path.basename(path)) or True)
+        home_calls = []
+        t_busy.return_to_home = lambda: home_calls.append(True) or True
+        t_busy.matcher = FakeMatcherByTemplate({'squad_busy_arrow.png': (300, 1410)})
+        self.assertFalse(t_busy.run(trigger_pos=(800, 1000), available_squads={2, 4}))
+        self.assertEqual(wac_busy, [])
+        self.assertEqual(home_calls, [True])
+
 
 class TestPhase2TaskFeatures(unittest.TestCase):
     def setUp(self):
