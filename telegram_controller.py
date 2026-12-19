@@ -425,7 +425,7 @@ class TelegramController:
             '/disable <task> — disable a cycle task (rally disables all DE/DW/ZB sub-tasks) or rally sub-task (de, dw, zb)\n'
             '/stop — stop the auto loop\n'
             '/start — start/resume the auto loop\n'
-            '/stats — today\'s counters\n'
+            '/stats — today (11:00–10:59) & total counters\n'
             '/report — stats + screenshot\n'
             '/history [n] — last N records (text only)\n'
             '/record <id> — one record + its capture image\n'
@@ -433,7 +433,7 @@ class TelegramController:
             '/tap <x> <y> — tap the screen\n'
             '/swipe <x1> <y1> <x2> <y2> [ms] — swipe\n'
             '/back — Android back button\n'
-            '/resetstats — reset counters\n'
+            '/resetstats [today] (or /clearstats) — reset stats counters (all, or today only)\n'
             '/setde <enabled> <min,max> | squads <2,3> — set Doom Elite preference (default Squads 2/3, e.g. /setde yes 15,30)\n'
             '/setdw <enabled> <min,max> | squads <1> — set Doom Walker preference (e.g. /setdw yes 210,220)\n'
             '/setzb <enabled> <level> | squads <1> — set Zombie Boss preference\n'
@@ -478,7 +478,7 @@ class TelegramController:
             '/start', '/stop', '/pause', '/resume', '/run', '/kill',
             '/status', '/stats', '/report', '/history', '/record',
             '/tasks', '/enable', '/disable', '/ocr',
-            '/resetstats', '/setde', '/setdw', '/setzb', '/setzbwhitelist',
+            '/resetstats', '/clearstats', '/setde', '/setdw', '/setzb', '/setzbwhitelist',
             '/setdig', '/recover', '/squads', '/learnsquads', '/setgather', '/monday_gather',
         }
         _driver_cmds = {'/status', '/screenshot', '/capture', '/ocr', '/tap', '/swipe', '/back'}
@@ -645,9 +645,16 @@ class TelegramController:
         elif cmd == '/back':
             await asyncio.to_thread(driver.press_back)
             await msg.reply_text('✅ Back pressed')
-        elif cmd == '/resetstats':
-            engine.reset_stats()
-            await msg.reply_text('✅ Stats reset')
+        elif cmd in ('/resetstats', '/clearstats'):
+            if args and args[0].lower() == 'today':
+                try:
+                    engine.reset_stats(today_only=True)
+                except TypeError:
+                    engine.reset_stats()
+                await msg.reply_text('✅ Today stats reset (11:00–10:59).')
+            else:
+                engine.reset_stats()
+                await msg.reply_text('✅ Stats reset (today & total).')
         elif cmd in ('/setde', '/setdw', '/setzb') and args and args[0].lower() == 'squads':
             rally_meta = {
                 '/setde': ('DE', 'Doom Elite', '2,3'),

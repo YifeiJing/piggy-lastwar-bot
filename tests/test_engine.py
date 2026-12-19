@@ -2370,9 +2370,13 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         # String recording + format_stats + reset
         e.stats.record_rally('dw')
         formatted = e.stats.format_stats()
-        self.assertIn('Rallies Joined: 3 (DE: 1, DW: 1, ZB: 1)', formatted)
+        self.assertIn('📊 Stats (Today 11:00–10:59 | Total)', formatted)
+        self.assertIn('Rallies Joined (Today): 3 (DE: 1, DW: 1, ZB: 1)', formatted)
+        self.assertIn('Rallies Joined (Total): 3 (DE: 1, DW: 1, ZB: 1)', formatted)
         e.reset_stats()
-        self.assertIn('Rallies Joined: 0 (DE: 0, DW: 0, ZB: 0)', e.stats.format_stats())
+        cleared = e.stats.format_stats()
+        self.assertIn('Rallies Joined (Today): 0 (DE: 0, DW: 0, ZB: 0)', cleared)
+        self.assertIn('Rallies Joined (Total): 0 (DE: 0, DW: 0, ZB: 0)', cleared)
 
     def test_set_de_preference_ranges_validation_and_format_tasks_subtask_awareness(self):
         e = BotEngine(
@@ -2762,6 +2766,83 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
 
             # Next identical frame immediately after resume must NOT trip the frozen watchdog
             self.assertFalse(e._update_frozen_watchdog(frame))
+
+    def test_stats_daily_rollover_at_11am_and_today_only_reset(self):
+        from datetime import date, datetime
+
+        now = [datetime(2026, 4, 20, 11, 0, 0)]
+        e = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='daily_stats_u', enabled_tasks=set(), recover_mode='safe',
+        )
+        e._now_fn = lambda: now[0]
+        e.reset_stats()  # sync _day_key to 2026-04-20
+
+        # Boundary checks: 10:59 belongs to previous calendar day; 11:00 starts new game day
+        self.assertEqual(e.stats.game_day_key(datetime(2026, 4, 21, 10, 59, 59)), date(2026, 4, 20))
+        self.assertEqual(e.stats.game_day_key(datetime(2026, 4, 21, 11, 0, 0)), date(2026, 4, 21))
+
+        # Record all counter categories during game day 2026-04-20
+        e.stats.record_help()
+        e.stats.record_dig()
+        e.stats.record_lucky_gift()
+        e.stats.record_congratulations()
+        e.stats.record_gather()
+        e.stats.record_rally('DE')
+        e.stats.record_rally('DW')
+        e.stats.record_rally('ZB')
+
+        # At 10:59:59 next morning -> still same game day, no rollover
+        now[0] = datetime(2026, 4, 21, 10, 59, 59)
+        before_rollover = e.stats.format_stats()
+        self.assertIn('Alliance Help Executed: 1 | Total: 1', before_rollover)
+        self.assertIn('Digging Executed: 1 | Total: 1', before_rollover)
+        self.assertIn('Lucky Gift Collected: 1 | Total: 1', before_rollover)
+        self.assertIn('Congratulations Gifts Collected: 1 | Total: 1', before_rollover)
+        self.assertIn('Gold Mines Gathered: 1 | Total: 1', before_rollover)
+        self.assertIn('Rallies Joined (Today): 3 (DE: 1, DW: 1, ZB: 1)', before_rollover)
+        self.assertIn('Rallies Joined (Total): 3 (DE: 1, DW: 1, ZB: 1)', before_rollover)
+
+        # Crossing 11:00 -> format_stats() rolls over all today_* to 0 while preserving totals
+        now[0] = datetime(2026, 4, 21, 11, 0, 0)
+        after_rollover = e.stats.format_stats()
+        self.assertIn('Alliance Help Executed: 0 | Total: 1', after_rollover)
+        self.assertIn('Digging Executed: 0 | Total: 1', after_rollover)
+        self.assertIn('Lucky Gift Collected: 0 | Total: 1', after_rollover)
+        self.assertIn('Congratulations Gifts Collected: 0 | Total: 1', after_rollover)
+        self.assertIn('Gold Mines Gathered: 0 | Total: 1', after_rollover)
+        self.assertIn('Rallies Joined (Today): 0 (DE: 0, DW: 0, ZB: 0)', after_rollover)
+        self.assertIn('Rallies Joined (Total): 3 (DE: 1, DW: 1, ZB: 1)', after_rollover)
+
+        # Record a dig on day 2, then advance to day 3 and call record_help() directly (no format_stats first)
+        now[0] = datetime(2026, 4, 21, 12, 0, 0)
+        e.stats.record_dig()
+        self.assertEqual(e.stats.today_dig_count, 1)
+        self.assertEqual(e.stats.dig_count, 2)
+
+        now[0] = datetime(2026, 4, 22, 11, 0, 0)
+        e.stats.record_help()
+        self.assertEqual(e.stats.today_dig_count, 0)
+        self.assertEqual(e.stats.dig_count, 2)
+        self.assertEqual(e.stats.today_alliance_help_count, 1)
+        self.assertEqual(e.stats.alliance_help_count, 2)
+
+        # reset_stats(today_only=True) clears only today_* while preserving totals
+        e.reset_stats(today_only=True)
+        self.assertEqual(e.stats.today_alliance_help_count, 0)
+        self.assertEqual(e.stats.alliance_help_count, 2)
+        self.assertEqual(e.stats.dig_count, 2)
+        self.assertEqual(e.stats.rally_de_count, 1)
+        self.assertEqual(e.stats.rally_dw_count, 1)
+        self.assertEqual(e.stats.rally_zb_count, 1)
+
+        # reset_stats() clears both today & total
+        e.reset_stats()
+        self.assertEqual(e.stats.alliance_help_count, 0)
+        self.assertEqual(e.stats.dig_count, 0)
+        self.assertEqual(e.stats.rally_de_count, 0)
+        self.assertEqual(e.stats.rally_dw_count, 0)
+        self.assertEqual(e.stats.rally_zb_count, 0)
 
 
 if __name__ == '__main__':

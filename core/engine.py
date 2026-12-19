@@ -84,7 +84,10 @@ class TeamState(Enum):
 team_states = [TeamState.UNKNOWN for i in range(4)]
 
 class Stats:
-    def __init__(self):
+    DAILY_RESET_HOUR = 11
+
+    def __init__(self, now_fn=None):
+        self._now_fn = now_fn or datetime.now
         self.alliance_help_count = 0
         self.dig_count = 0
         self.lucky_gift_count = 0
@@ -93,27 +96,89 @@ class Stats:
         self.rally_de_count = 0
         self.rally_dw_count = 0
         self.rally_zb_count = 0
+        self.today_alliance_help_count = 0
+        self.today_dig_count = 0
+        self.today_lucky_gift_count = 0
+        self.today_congratulations_count = 0
+        self.today_gather_count = 0
+        self.today_rally_de_count = 0
+        self.today_rally_dw_count = 0
+        self.today_rally_zb_count = 0
+        self._day_key = self.game_day_key(self._now_fn())
+
+    def game_day_key(self, now: datetime):
+        """Return the game-day date key (11:00 AM -> next day 10:59 AM)."""
+        return now.date() if now.hour >= self.DAILY_RESET_HOUR else (now - timedelta(days=1)).date()
+
+    def _reset_today_counters(self):
+        self.today_alliance_help_count = 0
+        self.today_dig_count = 0
+        self.today_lucky_gift_count = 0
+        self.today_congratulations_count = 0
+        self.today_gather_count = 0
+        self.today_rally_de_count = 0
+        self.today_rally_dw_count = 0
+        self.today_rally_zb_count = 0
+
+    def _rollover_if_new_day(self):
+        cur_key = self.game_day_key(self._now_fn())
+        if cur_key != self._day_key:
+            self._reset_today_counters()
+            self._day_key = cur_key
+
+    def record_help(self):
+        self._rollover_if_new_day()
+        self.alliance_help_count += 1
+        self.today_alliance_help_count += 1
+
+    def record_dig(self):
+        self._rollover_if_new_day()
+        self.dig_count += 1
+        self.today_dig_count += 1
+
+    def record_lucky_gift(self):
+        self._rollover_if_new_day()
+        self.lucky_gift_count += 1
+        self.today_lucky_gift_count += 1
+
+    def record_congratulations(self):
+        self._rollover_if_new_day()
+        self.congratulations_count += 1
+        self.today_congratulations_count += 1
+
+    def record_gather(self):
+        self._rollover_if_new_day()
+        self.gather_count += 1
+        self.today_gather_count += 1
 
     def record_rally(self, monster_type):
+        self._rollover_if_new_day()
         if monster_type is None:
             return
         key = (getattr(monster_type, 'name', None) or str(monster_type)).strip().upper()
         if key == 'DE':
             self.rally_de_count += 1
+            self.today_rally_de_count += 1
         elif key == 'DW':
             self.rally_dw_count += 1
+            self.today_rally_dw_count += 1
         elif key == 'ZB':
             self.rally_zb_count += 1
+            self.today_rally_zb_count += 1
 
     def format_stats(self) -> str:
+        self._rollover_if_new_day()
+        today_rallies = self.today_rally_de_count + self.today_rally_dw_count + self.today_rally_zb_count
         total_rallies = self.rally_de_count + self.rally_dw_count + self.rally_zb_count
         return (
-            f"Alliance Help Executed: {self.alliance_help_count}\n"
-            f"Digging Executed: {self.dig_count}\n"
-            f"Lucky Gift Collected: {self.lucky_gift_count}\n"
-            f"Congratulations Gifts Collected: {self.congratulations_count}\n"
-            f"Rallies Joined: {total_rallies} (DE: {self.rally_de_count}, DW: {self.rally_dw_count}, ZB: {self.rally_zb_count})\n"
-            f"Gold Mines Gathered: {self.gather_count}"
+            "📊 Stats (Today 11:00–10:59 | Total)\n"
+            f"Alliance Help Executed: {self.today_alliance_help_count} | Total: {self.alliance_help_count}\n"
+            f"Digging Executed: {self.today_dig_count} | Total: {self.dig_count}\n"
+            f"Lucky Gift Collected: {self.today_lucky_gift_count} | Total: {self.lucky_gift_count}\n"
+            f"Congratulations Gifts Collected: {self.today_congratulations_count} | Total: {self.congratulations_count}\n"
+            f"Gold Mines Gathered: {self.today_gather_count} | Total: {self.gather_count}\n"
+            f"Rallies Joined (Today): {today_rallies} (DE: {self.today_rally_de_count}, DW: {self.today_rally_dw_count}, ZB: {self.today_rally_zb_count})\n"
+            f"Rallies Joined (Total): {total_rallies} (DE: {self.rally_de_count}, DW: {self.rally_dw_count}, ZB: {self.rally_zb_count})"
         )
 
     def print_stats(self):
@@ -121,16 +186,19 @@ class Stats:
         print("                Stats Report               ")
         print("==========================================")
         print(self.format_stats())
-    
-    def reset(self):
-        self.alliance_help_count = 0
-        self.dig_count = 0
-        self.lucky_gift_count = 0
-        self.congratulations_count = 0
-        self.gather_count = 0
-        self.rally_de_count = 0
-        self.rally_dw_count = 0
-        self.rally_zb_count = 0
+
+    def reset(self, today_only: bool = False):
+        self._reset_today_counters()
+        self._day_key = self.game_day_key(self._now_fn())
+        if not today_only:
+            self.alliance_help_count = 0
+            self.dig_count = 0
+            self.lucky_gift_count = 0
+            self.congratulations_count = 0
+            self.gather_count = 0
+            self.rally_de_count = 0
+            self.rally_dw_count = 0
+            self.rally_zb_count = 0
 
 class BotEngine:
     """Controllable game loop: pause/stop events + a queue for remotely
@@ -184,7 +252,8 @@ class BotEngine:
                  pause_gather_sat: Optional[bool] = None):
         self.user_id = user_id
         self.driver = driver
-        self.stats = Stats()
+        self._now_fn = datetime.now
+        self.stats = Stats(now_fn=lambda: self._now_fn())
         self._config_lock = threading.RLock()
         self.enabled_tasks: set = set(enabled_tasks) if enabled_tasks is not None else set(CYCLE_TASKS)
         self.cycle_interval = cycle_interval
@@ -221,7 +290,6 @@ class BotEngine:
         self._monday_gather_all_done_notified = False
         self._tuesday_recall_done_date: Optional[str] = None
         self._tuesday_recall_cooldown_until = 0.0
-        self._now_fn = datetime.now
         self._consecutive_screenshot_failures = 0
         self._consecutive_errors = 0
         self._consecutive_stuck = 0
@@ -1286,8 +1354,8 @@ class BotEngine:
         self.kill_event.set()
         self._notify('🗡️ Kill signal sent — the task will abort at its next screen check.')
 
-    def reset_stats(self):
-        self.stats.reset()
+    def reset_stats(self, today_only: bool = False):
+        self.stats.reset(today_only=today_only)
         # self._notify('ℹ️ Stats reset.')
     # ---- internals ----
 
@@ -1437,7 +1505,7 @@ class BotEngine:
             result = task.run()
             if result:
                 if name == 'gather':
-                    self.stats.gather_count += 1
+                    self.stats.record_gather()
                 elif name == 'rally':
                     dispatched = getattr(task, 'dispatched_squad', None) or 1
                     if dispatched in self.squad_states:
@@ -1906,7 +1974,7 @@ class BotEngine:
             self._wire_task_notifiers(task)
             if task.run():
                 self._consecutive_stuck = 0
-                self.stats.gather_count += 1
+                self.stats.record_gather()
                 if target_sid in self.squad_states:
                     self.squad_states[target_sid] = TeamState.MOVING
                 self._record_task('gather', task)
@@ -2131,11 +2199,11 @@ class BotEngine:
                 if task_result:
                     self._consecutive_stuck = 0
                     if name == 'help':
-                        self.stats.alliance_help_count += 1
+                        self.stats.record_help()
                     elif name == 'dig':
-                        self.stats.dig_count += 1
+                        self.stats.record_dig()
                     elif name == 'lucky_gift':
-                        self.stats.lucky_gift_count += 1
+                        self.stats.record_lucky_gift()
                     elif name == 'rally':
                         dispatched = getattr(task, 'dispatched_squad', None) or 1
                         prev = self.squad_states.get(dispatched, TeamState.IDLE)
@@ -2151,7 +2219,7 @@ class BotEngine:
                             joined_type = task_result[0]
                         self.stats.record_rally(joined_type)
                     elif name == 'congratulations':
-                        self.stats.congratulations_count += 1
+                        self.stats.record_congratulations()
                     self._record_task(name, task)
                     self._notify_capture(name, task)
                 self._reset_frozen_watchdog()
@@ -2206,7 +2274,7 @@ class BotEngine:
                             task = self._task_instances['gather']
                             if task.run():
                                 self._consecutive_stuck = 0
-                                self.stats.gather_count += 1
+                                self.stats.record_gather()
                                 dispatched = getattr(task, 'dispatched_squad', None)
                                 if dispatched in self.squad_states:
                                     self.squad_states[dispatched] = TeamState.MOVING

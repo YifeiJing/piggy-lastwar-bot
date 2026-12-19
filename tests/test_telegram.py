@@ -347,6 +347,7 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         ctrl = TelegramController({'a': self.eng_a, 'b': self.eng_b}, {'a': FakeDriver(), 'b': FakeDriver()})
         for cmd, args in [
             ('/resetstats', []),
+            ('/clearstats', []),
             ('/setde', ['on', '25']),
             ('/setdw', ['on', '150']),
             ('/setzb', ['on', '60']),
@@ -401,6 +402,52 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self._run(ctrl._dispatch('/history', ['999'], msg, 100))
         self._run(ctrl._dispatch('/history', ['-5'], msg, 100))
         self.assertEqual(seen_limits, [20, 1])
+
+    def test_resetstats_and_clearstats_today_all_fallback_iam_and_help(self):
+        # 1. Engine supporting reset_stats(today_only=False)
+        class DailyResetEngine(RecordingEngine):
+            def __init__(self, logger):
+                super().__init__(logger)
+                self.reset_today_args = []
+
+            def reset_stats(self, today_only: bool = False):
+                self.reset_calls += 1
+                self.reset_today_args.append(bool(today_only))
+
+        daily_eng = DailyResetEngine(self.logger)
+        ctrl = TelegramController({'a': daily_eng}, {'a': FakeDriver()})
+
+        for cmd in ('/resetstats', '/clearstats'):
+            msg = FakeMessage()
+            self._run(ctrl._dispatch(cmd, [], msg, 100))
+            self.assertTrue(any('Stats reset (today & total)' in r for r in msg.replies), (cmd, msg.replies))
+
+        for cmd, arg in (('/resetstats', 'today'), ('/clearstats', 'TODAY')):
+            msg = FakeMessage()
+            self._run(ctrl._dispatch(cmd, [arg], msg, 100))
+            self.assertTrue(any('Today stats reset (11:00–10:59)' in r for r in msg.replies), (cmd, msg.replies))
+
+        self.assertEqual(daily_eng.reset_today_args, [False, False, True, True])
+
+        # 2. Legacy 0-arg reset_stats() TypeError fallback on `today`
+        legacy_ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
+        for cmd in ('/resetstats', '/clearstats'):
+            msg = FakeMessage()
+            self._run(legacy_ctrl._dispatch(cmd, ['today'], msg, 100))
+            self.assertTrue(any('Today stats reset (11:00–10:59)' in r for r in msg.replies), (cmd, msg.replies))
+        self.assertEqual(self.eng_a.reset_calls, 2)
+
+        # 3. IAM guard on /clearstats (chat with no accessible accounts)
+        tg_mod.TELEGRAM_CHAT_ACCESS = {100: 'admin', 200: ['other_user']}
+        msg_unauth = FakeMessage()
+        self._run(ctrl._dispatch('/clearstats', [], msg_unauth, 200))
+        self.assertTrue(any('no access to any account' in r for r in msg_unauth.replies), msg_unauth.replies)
+        self.assertEqual(len(daily_eng.reset_today_args), 4)
+
+        # 4. Updated help_text() entries
+        help_txt = ctrl.help_text(100)
+        self.assertIn('/stats — today (11:00–10:59) & total counters', help_txt)
+        self.assertIn('/resetstats [today] (or /clearstats)', help_txt)
 
     def test_recover_status_valid_and_invalid_modes(self):
         ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})

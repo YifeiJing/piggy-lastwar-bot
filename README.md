@@ -11,7 +11,7 @@ Modular, multi-account automation bot for **Last War: Survival** on Windows Andr
 - `tasks/`: `BaseTask` (`base_task.py`) and game workflows (`daily_tasks.py`).
 - `tools/`: Capture, detection, driver, perf, and annotation utilities (`capture_tool.py`, `detect_dig.py`, `driver_test.py`, `perf_test.py`, `photo_annotator.py`).
 - `assets/`: Template images for UI detection (900×1600 portrait).
-- `tests/`: 237 fully mocked unit tests across 10 test modules.
+- `tests/`: 239 fully mocked unit tests across 10 test modules.
 - `config.example.py` → `config.py`: Local configuration template (`config.py` is gitignored).
 - `ARCHITECTURE.md`: Deep-dive technical & contract reference.
 
@@ -98,7 +98,7 @@ TELEGRAM_CHAT_ACCESS = {
 | Category | Commands |
 | :--- | :--- |
 | **Lifecycle & Reboot** | `/start`, `/stop`, `/pause`, `/resume`, `/kill` (abort active task), `/reboot [start]` (restart `main.py` paused or with `-s`) |
-| **Status, Diagnostics & Logs** | `/status` (state + stats + settings + screenshot), `/report`, `/stats`, `/resetstats`, `/screenshot` (100px grid), `/capture [prefix]`, `/ocr [text]`, `/history [n]` (1–20), `/record <id>`, `/logs [n]` (1–100, default 30) |
+| **Status, Diagnostics & Logs** | `/status` (state + stats + settings + screenshot), `/report`, `/stats` (today 11:00–10:59 & total counters, auto-rollover at 11:00 AM), `/resetstats [today]` / `/clearstats [today]` (reset all or today only), `/screenshot` (100px grid), `/capture [prefix]`, `/ocr [text]`, `/history [n]` (1–20), `/record <id>`, `/logs [n]` (1–100, default 30) |
 | **Tasks & Preferences** | `/tasks` (sub-task-aware `❌` when all sub-tasks are off), `/enable <dig\|help\|lucky_gift\|congratulations\|gather\|de\|dw\|zb>` (`de`/`dw`/`zb` uses saved settings, disables `gather` & recalls gathering squads; direct `/enable rally` is disabled; enabling `gather` disables `rally` & all sub-tasks), `/disable <task>` (`rally` disables all DE/DW/ZB sub-tasks; `de`/`dw`/`zb` disables individually), `/run <help\|dig\|lucky_gift\|launch\|flower\|rally\|congratulations\|gather\|learn_squads>`, `/setdig <check_and_tap\|pre_tap>`, `/setde <enabled> <min,max> \| squads <2,3>`, `/setdw <enabled> <min,max> \| squads <1>`, `/setzb <enabled> <level> \| squads <1>`, `/setzbwhitelist <enabled> <name>`, `/recover [off\|safe\|full]`, `/setgather [monday\|satpause\|squads\|levels] ...`, `/monday_gather [on\|off]` |
 | **Squad Avatars** | `/squads` (Squad 1–4 live states + avatar strip), `/learnsquads` (re-capture portraits without dispatching) |
 | **Raw Device Actions** | `/tap <x> <y>`, `/swipe <x1> <y1> <x2> <y2> [ms]`, `/back` |
@@ -115,7 +115,7 @@ sqlite3 logs/activity.db "SELECT * FROM activity ORDER BY id DESC LIMIT 10;"
 ```
 
 ## Tests & Architecture
-Run the full unit test suite (237 mocked tests — no emulator or network required):
+Run the full unit test suite (239 mocked tests — no emulator or network required):
 ```powershell
 .\venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
