@@ -2181,7 +2181,7 @@ class TestSquadSidebarClassification(EngineTestCase):
             (2, ('挖掘中', 120), TeamState.DIGGING, '挖掘中 00:02:00'),
             (1, ('集結中', 60), TeamState.RALLYING, '集結中 00:01:00'),
             (2, ('行軍中', 35), TeamState.MOVING, '行軍中 00:00:35'),
-            (3, ('返回', 20), TeamState.MOVING, '返回 00:00:20'),
+            (3, ('返回', 20), TeamState.RETURNING, '返回 00:00:20'),
             (4, ('駐守中', None), TeamState.BUSY, '駐守中'),
             (1, ('', None), TeamState.RALLYING, ''),
             (2, ('', None), TeamState.MOVING, ''),
@@ -2453,7 +2453,7 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
                     4: TeamState.IDLE,
                 }
             elif len(recalled_sids) == 1:
-                e.squad_states[2] = TeamState.MOVING
+                e.squad_states[2] = TeamState.RETURNING
 
         class FakeRecallTask:
             def __init__(self, driver, squad_id, pos, screen=None, avatar_template=None):
@@ -2468,8 +2468,8 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
             e._drain_commands()
 
         self.assertEqual(recalled_sids, [2, 3])
-        self.assertEqual(e.squad_states[2], TeamState.MOVING)
-        self.assertEqual(e.squad_states[3], TeamState.MOVING)
+        self.assertEqual(e.squad_states[2], TeamState.RETURNING)
+        self.assertEqual(e.squad_states[3], TeamState.RETURNING)
         self.assertTrue(any('Recalled gathering squad(s): Squad 2, Squad 3' in m for m in msgs), msgs)
 
         # 3. enable_task('gather') auto-disables rally AND all DE/DW/ZB sub-tasks (keeping saved level/whitelist)
@@ -2843,6 +2843,148 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         self.assertEqual(e.stats.rally_de_count, 0)
         self.assertEqual(e.stats.rally_dw_count, 0)
         self.assertEqual(e.stats.rally_zb_count, 0)
+
+    def test_returning_squad_15s_reocr_eligibility_and_cycle_dispatch(self):
+        from unittest import mock
+        from tasks.daily_tasks import MonsterType
+
+        TeamState = engine_mod.TeamState
+        frame = np.full((1600, 900, 3), 70, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='ret_rally_u', enabled_tasks={'rally'}, recover_mode='safe',
+        )
+        self.assertEqual(e.SQUAD_MOVING_RECHECK_SECONDS, 15.0)
+
+        # 1. RALLYING squad skips OCR before 15s and re-OCRs at 15s -> transitions to RETURNING
+        rng = np.random.RandomState(7)
+        t2 = rng.randint(0, 256, (40, 58, 3), dtype=np.uint8)
+        e.set_squad_template(2, t2)
+
+        class S2Matcher:
+            def find_template_img(self, scr, tmpl, threshold=0.80, scan_area=None):
+                return (58, 450) if np.array_equal(tmpl, t2) else None
+
+            def find_template(self, scr, path, threshold=0.8, scan_area=None):
+                return (820, 1010) if os.path.basename(path) == 'party_notification_btn.png' else None
+
+        e.matcher = S2Matcher()
+        now = [500.0]
+        ocr_text = [('集結中', 90)]
+        ocr_calls = []
+
+        def fake_ocr(scr, pos, ocr_engine):
+            ocr_calls.append(now[0])
+            return ocr_text[0]
+
+        with (
+            mock.patch.object(engine_mod.time, 'monotonic', side_effect=lambda: now[0]),
+            mock.patch.object(engine_mod, 'read_sidebar_status_and_remaining', side_effect=fake_ocr),
+        ):
+            e._update_squad_state(frame)
+            self.assertEqual(e.squad_states[2], TeamState.RALLYING)
+            self.assertEqual(len(ocr_calls), 1)
+
+            # At +10s (< 15s) -> no re-OCR
+            now[0] = 510.0
+            ocr_text[0] = ('返回', 25)
+            e._update_squad_state(frame)
+            self.assertEqual(e.squad_states[2], TeamState.RALLYING)
+            self.assertEqual(len(ocr_calls), 1)
+
+            # At +15s -> re-OCRs and transitions to TeamState.RETURNING
+            now[0] = 515.0
+            e._update_squad_state(frame)
+            self.assertEqual(e.squad_states[2], TeamState.RETURNING)
+            self.assertEqual(len(ocr_calls), 2)
+
+        # 2. _eligible_rally_check(): DE allows RETURNING on configured Squad 2/3, rejects RETURNING-only Squad 1
+        e.set_rally_preference([{'name': 'DE', 'enabled': True, 'level': [20, 30], 'squads': [2, 3], 'whitelist': []}])
+        e.squad_states = {1: TeamState.RETURNING, 2: TeamState.GATHERING, 3: TeamState.RALLYING, 4: TeamState.BUSY}
+        e.team_state = TeamState.RETURNING
+        self.assertEqual(e._eligible_rally_check(), (False, set()))
+
+        e.squad_states[2] = TeamState.RETURNING
+        self.assertEqual(e._eligible_rally_check(), (True, set()))
+
+        # ZB allows any squad 1-4 RETURNING (for ZB <= 60 rule)
+        e.set_rally_preference([{'name': 'ZB', 'enabled': True, 'level': 60, 'squads': [1], 'whitelist': []}])
+        e.squad_states = {1: TeamState.RALLYING, 2: TeamState.GATHERING, 3: TeamState.RETURNING, 4: TeamState.BUSY}
+        e.team_state = TeamState.RALLYING
+        self.assertEqual(e._eligible_rally_check(), (True, set()))
+
+        # DW strictly requires IDLE (RETURNING is NOT eligible)
+        e.set_rally_preference([{'name': 'DW', 'enabled': True, 'level': [210, 220], 'squads': [1], 'whitelist': []}])
+        e.squad_states = {1: TeamState.RETURNING, 2: TeamState.RETURNING, 3: TeamState.IDLE, 4: TeamState.IDLE}
+        e.team_state = TeamState.RETURNING
+        self.assertEqual(e._eligible_rally_check(), (False, {3, 4}))
+
+        # 3. _cycle_tasks() passes returning_squads alongside available_squads to JoinRallyTask.run()
+        e.set_rally_preference([{'name': 'DE', 'enabled': True, 'level': [20, 30], 'squads': [2, 3], 'whitelist': []}])
+        e.squad_states = {1: TeamState.RALLYING, 2: TeamState.RETURNING, 3: TeamState.GATHERING, 4: TeamState.IDLE}
+        e.team_state = TeamState.RALLYING
+        seen_calls = []
+
+        class RecordingRallyTask:
+            def __init__(self):
+                self.dispatched_squad = 2
+                self.last_joined_type = MonsterType.DE
+                self.last_join_info = 'Doom Elite Lv.30'
+
+            def run(self, trigger_pos=None, available_squads=None, returning_squads=None):
+                seen_calls.append((trigger_pos, set(available_squads), set(returning_squads)))
+                return (MonsterType.DE, 30, True, 'LeadDE')
+
+        e._task_instances['rally'] = RecordingRallyTask()
+        e._update_squad_state = lambda _scr: None
+        e.stop_event.clear()
+        e._pending_squad_confirm = False
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+        e._cycle_tasks()
+        self.assertEqual(seen_calls, [((820, 1010), {4}, {2})])
+        self.assertEqual(e.squad_states[2], TeamState.RALLYING)
+
+    def test_set_zb_any_squad_level_format_tasks_and_eligibility(self):
+        TeamState = engine_mod.TeamState
+        e = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='zb_any_u', enabled_tasks={'rally'}, recover_mode='safe',
+        )
+        e.set_rally_preference([
+            {'name': 'ZB', 'enabled': True, 'level': 80, 'squads': [1], 'whitelist': []},
+        ])
+
+        # Default renders ≤60:any
+        self.assertIn('ZB (Lv 80, S1 / ≤60:any)', e.format_tasks())
+
+        # Valid update to 40 -> renders ≤40:any and syncs rally task instance
+        self.assertTrue(e.set_ZB_any_squad_level(40))
+        self.assertEqual(e._rally_preference[0]['any_squad_max_level'], 40)
+        self.assertEqual(e._task_instances['rally']._rally_preference[0]['any_squad_max_level'], 40)
+        self.assertIn('ZB (Lv 80, S1 / ≤40:any)', e.format_tasks())
+
+        # Invalid inputs rejected without mutating saved value
+        for bad in (-1, True, False, 'bad', None):
+            self.assertFalse(e.set_ZB_any_squad_level(bad), bad)
+        self.assertEqual(e._rally_preference[0]['any_squad_max_level'], 40)
+
+        # Setting to 0 disables any-squad: omits ≤...:any and gates strictly on configured IDLE squads
+        self.assertTrue(e.set_ZB_any_squad_level(0))
+        tasks_txt = e.format_tasks()
+        self.assertIn('ZB (Lv 80, S1)', tasks_txt)
+        self.assertNotIn(':any', tasks_txt)
+
+        # Squad 1 RETURNING or Squad 2 IDLE -> NOT eligible when any_squad_max_level == 0
+        e.squad_states = {1: TeamState.RETURNING, 2: TeamState.IDLE, 3: TeamState.IDLE, 4: TeamState.IDLE}
+        e.team_state = TeamState.RETURNING
+        self.assertEqual(e._eligible_rally_check(), (False, {2, 3, 4}))
+
+        # Squad 1 IDLE -> eligible
+        e.squad_states[1] = TeamState.IDLE
+        e.team_state = TeamState.IDLE
+        self.assertEqual(e._eligible_rally_check(), (True, {1, 2, 3, 4}))
 
 
 if __name__ == '__main__':

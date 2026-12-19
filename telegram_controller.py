@@ -436,7 +436,7 @@ class TelegramController:
             '/resetstats [today] (or /clearstats) — reset stats counters (all, or today only)\n'
             '/setde <enabled> <min,max> | squads <2,3> — set Doom Elite preference (default Squads 2/3, e.g. /setde yes 15,30)\n'
             '/setdw <enabled> <min,max> | squads <1> — set Doom Walker preference (e.g. /setdw yes 210,220)\n'
-            '/setzb <enabled> <level> | squads <1> — set Zombie Boss preference\n'
+            '/setzb <enabled> <level> | squads <1> | any <60> — set Zombie Boss preference\n'
             '/setzbwhitelist <enabled> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
             '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
             '/recover [off|safe|full] — recovery mode (safe = press_back/reconnect only, never kicks phone; full = also restarts app up to 3/hr, still hard-stops on logout)\n'
@@ -701,6 +701,29 @@ class TelegramController:
                 if res is not False:
                     await msg.reply_text(f'✅ {label} set to enabled={enabled}, level={max_lv}')
         elif cmd == '/setzb':
+            if args and args[0].lower() == 'any':
+                any_usage = 'Usage: /setzb any <level> (0 = off, e.g. /setzb any 60)'
+                if len(args) != 2:
+                    await msg.reply_text(any_usage)
+                    return
+                try:
+                    lv = int(args[1])
+                except ValueError:
+                    await msg.reply_text(any_usage)
+                    return
+                if lv < 0:
+                    await msg.reply_text(any_usage)
+                    return
+                ok = engine.set_ZB_any_squad_level(lv)
+                if ok is False:
+                    if not getattr(engine, '_notifier', None):
+                        await msg.reply_text(f'❌ Invalid level. {any_usage}')
+                elif not getattr(engine, '_notifier', None):
+                    if lv == 0:
+                        await msg.reply_text('✅ Zombie Boss any-squad mode disabled.')
+                    else:
+                        await msg.reply_text(f'✅ Zombie Boss <= {lv} set to allow any idle/returning squad.')
+                return
             if len(args) < 2:
                 await msg.reply_text('Usage: /setzb <enabled> <level>')
                 return

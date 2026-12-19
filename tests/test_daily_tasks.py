@@ -1623,6 +1623,180 @@ class TestJoinRallyTaskRegressions(unittest.TestCase):
         self.assertIn((dt_mod.DISPATCH_SQUAD_SLOTS[2][1], 1445), drv_hi_s2.taps)
         self.assertEqual(wac_hi_s2, [('send_out_btn.png', 3)])
 
+    def test_returning_squad_dispatch_for_de_and_zb_low_and_rejection_for_zb_high_and_dw(self):
+        disp_frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+
+        def _make_dispatch_matcher(idle_sids):
+            class DispatchMatcher:
+                def find_template(self, scr, path, threshold=0.78, scan_area=None):
+                    name = os.path.basename(path)
+                    if not scan_area:
+                        return None
+                    for sid, (_, cx) in dt_mod.DISPATCH_SQUAD_SLOTS.items():
+                        if scan_area[0] < cx < scan_area[2]:
+                            if sid in idle_sids and name == 'squad_idle_zz.png':
+                                return (cx, 1410)
+                            if sid not in idle_sids and name == 'squad_busy_arrow.png':
+                                return (cx, 1410)
+                    return None
+            return DispatchMatcher()
+
+        def _make_task(prefs, slots, idle_sids_on_screen):
+            drv = FakeDriver()
+            t = JoinRallyTask(drv, rally_preference=prefs)
+            t._sleep = lambda _s: None
+            t._wait_for_war_page = lambda timeout=2.0: True
+            scan_calls = []
+            t._wait_for_send_out_screen = lambda timeout=5.0: (scan_calls.append(True) or disp_frame)
+            wac_calls = []
+
+            def fake_wac(path, timeout=5, **kw):
+                wac_calls.append((os.path.basename(path), timeout))
+                return os.path.basename(path) == 'send_out_btn.png'
+
+            t.wait_and_click = fake_wac
+            t.analyze_rally_info = lambda: list(slots)
+            t._last_join_positions = [(460, 460), (460, 870)][:len(slots)]
+            t.matcher = _make_dispatch_matcher(idle_sids_on_screen)
+            return t, drv, scan_calls, wac_calls
+
+        de_prefs = [{'name': 'DE', 'enabled': True, 'level': [15, 30], 'squads': [2, 3], 'whitelist': []}]
+
+        s2_cx = dt_mod.DISPATCH_SQUAD_SLOTS[2][1]
+        s3_cx = dt_mod.DISPATCH_SQUAD_SLOTS[3][1]
+
+        # 1. DE prefers IDLE Squad 3 over RETURNING Squad 2
+        t_pref, drv_pref, scans_pref, wac_pref = _make_task(
+            de_prefs, [(MonsterType.DE, 25, True, 'LeadA')], idle_sids_on_screen={3},
+        )
+        res_pref = t_pref.run(trigger_pos=(800, 1000), available_squads={3}, returning_squads={2})
+        self.assertTrue(res_pref)
+        self.assertEqual(t_pref.dispatched_squad, 3)
+        self.assertEqual(t_pref.last_joined_type, MonsterType.DE)
+        self.assertEqual(scans_pref, [True])
+        self.assertIn((s3_cx, 1445), drv_pref.taps)
+        self.assertNotIn((s2_cx, 1445), drv_pref.taps)
+        self.assertEqual(wac_pref, [('send_out_btn.png', 3)])
+
+        # 2. DE falls back to RETURNING Squad 2 when neither 2 nor 3 is IDLE
+        t_fb, drv_fb, scans_fb, wac_fb = _make_task(
+            de_prefs, [(MonsterType.DE, 25, True, 'LeadB')], idle_sids_on_screen=set(),
+        )
+        res_fb = t_fb.run(trigger_pos=(800, 1000), available_squads=set(), returning_squads={2})
+        self.assertTrue(res_fb)
+        self.assertEqual(t_fb.dispatched_squad, 2)
+        self.assertEqual(t_fb.last_joined_type, MonsterType.DE)
+        self.assertEqual(scans_fb, [True])
+        self.assertIn((s2_cx, 1445), drv_fb.taps)
+        self.assertEqual(wac_fb, [('send_out_btn.png', 3)])
+
+        # 3. ZB <= 60 with NO IDLE squad and RETURNING Squad 3 taps Squad 3 card + send_out_btn
+        zb_prefs = [{'name': 'ZB', 'enabled': True, 'level': 80, 'squads': [1], 'whitelist': []}]
+        t_zb_ret, drv_zb_ret, scans_zb_ret, wac_zb_ret = _make_task(
+            zb_prefs, [(MonsterType.ZB, 60, True, 'LeadC')], idle_sids_on_screen=set(),
+        )
+        res_zb_ret = t_zb_ret.run(trigger_pos=(800, 1000), available_squads=set(), returning_squads={3})
+        self.assertTrue(res_zb_ret)
+        self.assertEqual(t_zb_ret.dispatched_squad, 3)
+        self.assertEqual(t_zb_ret.last_joined_type, MonsterType.ZB)
+        self.assertEqual(scans_zb_ret, [True])
+        self.assertIn((s3_cx, 1445), drv_zb_ret.taps)
+        self.assertEqual(wac_zb_ret, [('send_out_btn.png', 3)])
+
+        # 4. ZB <= 60 with an IDLE squad still uses direct send_out_btn (no squad-card tap)
+        t_zb_idle, drv_zb_idle, scans_zb_idle, wac_zb_idle = _make_task(
+            zb_prefs, [(MonsterType.ZB, 50, True, 'LeadD')], idle_sids_on_screen={2},
+        )
+        res_zb_idle = t_zb_idle.run(trigger_pos=(800, 1000), available_squads={2}, returning_squads={1})
+        self.assertTrue(res_zb_idle)
+        self.assertEqual(t_zb_idle.dispatched_squad, 2)
+        self.assertEqual(scans_zb_idle, [])
+        self.assertFalse(any(y == 1445 for _, y in drv_zb_idle.taps), drv_zb_idle.taps)
+        self.assertEqual(wac_zb_idle, [('send_out_btn.png', 5)])
+
+        # 5. ZB > 60 rejects RETURNING-only squads cleanly (no send_out_btn click)
+        t_zb_hi, drv_zb_hi, scans_zb_hi, wac_zb_hi = _make_task(
+            zb_prefs, [(MonsterType.ZB, 65, True, 'LeadE')], idle_sids_on_screen=set(),
+        )
+        self.assertFalse(t_zb_hi.run(trigger_pos=(800, 1000), available_squads=set(), returning_squads={1, 2, 3, 4}))
+        self.assertEqual(scans_zb_hi, [])
+        self.assertEqual(wac_zb_hi, [])
+
+        # 6. DW rejects RETURNING-only squads cleanly (no send_out_btn click)
+        dw_prefs = [{'name': 'DW', 'enabled': True, 'level': [210, 220], 'squads': [1], 'whitelist': []}]
+        t_dw_ret, drv_dw_ret, scans_dw_ret, wac_dw_ret = _make_task(
+            dw_prefs, [(MonsterType.DW, 215, True, 'LeadF')], idle_sids_on_screen=set(),
+        )
+        self.assertFalse(t_dw_ret.run(trigger_pos=(800, 1000), available_squads=set(), returning_squads={1, 2, 3, 4}))
+        self.assertEqual(scans_dw_ret, [])
+        self.assertEqual(wac_dw_ret, [])
+
+    def test_configurable_zb_any_squad_max_level(self):
+        parse_any = dt_mod.parse_zb_any_squad_max_level
+        get_zb = dt_mod.get_zb_allowed_squads
+
+        # 1. Parser edge cases: default 60, custom ints, 0 disables, negative clamped to 0, bool/invalid fallback
+        self.assertEqual(parse_any({}), 60)
+        self.assertEqual(parse_any({'any_squad_max_level': None}), 60)
+        self.assertEqual(parse_any(None), 60)
+        self.assertEqual(parse_any({'any_squad_max_level': 40}), 40)
+        self.assertEqual(parse_any({'any_squad_max_level': '75'}), 75)
+        self.assertEqual(parse_any({'any_squad_max_level': 0}), 0)
+        self.assertEqual(parse_any({'any_squad_max_level': -5}), 0)
+        self.assertEqual(parse_any({'any_squad_max_level': True}), 60)
+        self.assertEqual(parse_any({'any_squad_max_level': False}), 60)
+        self.assertEqual(parse_any({'any_squad_max_level': 'bad'}), 60)
+
+        # 2. get_zb_allowed_squads respects custom any_squad_max_level
+        self.assertEqual(get_zb({'name': 'ZB', 'squads': [1], 'any_squad_max_level': 40}, 40), (1, 2, 3, 4))
+        self.assertEqual(get_zb({'name': 'ZB', 'squads': [1], 'any_squad_max_level': 40}, 50), (1,))
+        self.assertEqual(get_zb({'name': 'ZB', 'squads': [1], 'any_squad_max_level': 0}, 30), (1,))
+
+        disp_frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+
+        def _make_zb_task(any_max, slots):
+            drv = FakeDriver()
+            prefs = [{'name': 'ZB', 'enabled': True, 'level': 80, 'squads': [1], 'any_squad_max_level': any_max, 'whitelist': []}]
+            t = JoinRallyTask(drv, rally_preference=prefs)
+            t._sleep = lambda _s: None
+            t._wait_for_war_page = lambda timeout=2.0: True
+            scan_calls = []
+            t._wait_for_send_out_screen = lambda timeout=5.0: (scan_calls.append(True) or disp_frame)
+            wac_calls = []
+
+            def fake_wac(path, timeout=5, **kw):
+                wac_calls.append((os.path.basename(path), timeout))
+                return os.path.basename(path) == 'send_out_btn.png'
+
+            t.wait_and_click = fake_wac
+            t.analyze_rally_info = lambda: list(slots)
+            t._last_join_positions = [(460, 460)][:len(slots)]
+            return t, drv, scan_calls, wac_calls
+
+        # 3. any_squad_max_level=40 rejects ZB Lv.50 when Squad 1 is busy (only Squad 2 IDLE)
+        t40, _, scans40, wac40 = _make_zb_task(40, [(MonsterType.ZB, 50, True, 'Lead40')])
+        self.assertFalse(t40.run(trigger_pos=(800, 1000), available_squads={2}, returning_squads={3}))
+        self.assertEqual(scans40, [])
+        self.assertEqual(wac40, [])
+
+        # 4. any_squad_max_level=75 allows ZB Lv.70 with RETURNING Squad 3
+        t75, drv75, scans75, wac75 = _make_zb_task(75, [(MonsterType.ZB, 70, True, 'Lead75')])
+        res75 = t75.run(trigger_pos=(800, 1000), available_squads=set(), returning_squads={3})
+        self.assertTrue(res75)
+        self.assertEqual(t75.dispatched_squad, 3)
+        self.assertEqual(scans75, [True])
+        self.assertIn((dt_mod.DISPATCH_SQUAD_SLOTS[3][1], 1445), drv75.taps)
+        self.assertEqual(wac75, [('send_out_btn.png', 3)])
+
+        # 5. any_squad_max_level=0 disables any-squad AND returning dispatch even for ZB Lv.30
+        t0_idle2, _, _, wac0_a = _make_zb_task(0, [(MonsterType.ZB, 30, True, 'Lead0A')])
+        self.assertFalse(t0_idle2.run(trigger_pos=(800, 1000), available_squads={2}, returning_squads={1}))
+        self.assertEqual(wac0_a, [])
+
+        t0_ret1, _, _, wac0_b = _make_zb_task(0, [(MonsterType.ZB, 30, True, 'Lead0B')])
+        self.assertFalse(t0_ret1.run(trigger_pos=(800, 1000), available_squads=set(), returning_squads={1}))
+        self.assertEqual(wac0_b, [])
+
 
 class TestPhase2TaskFeatures(unittest.TestCase):
     def setUp(self):

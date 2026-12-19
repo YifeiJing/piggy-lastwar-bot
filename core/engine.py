@@ -35,6 +35,7 @@ from tasks.daily_tasks import (
     CongratulationsTask,
     build_squad_preview_image,
     parse_rally_squads,
+    parse_zb_any_squad_max_level,
     read_sidebar_status_and_remaining,
 )
 from vision.matcher import TemplateMatcher
@@ -79,6 +80,7 @@ class TeamState(Enum):
     MOVING = 4
     GATHERING = 5
     BUSY = 6
+    RETURNING = 7
 
 
 team_states = [TeamState.UNKNOWN for i in range(4)]
@@ -236,7 +238,7 @@ class BotEngine:
     SQUAD_IDS = (1, 2, 3, 4)
     SQUAD_SCAN_AREA = (10, 340, 115, 760)
     SQUAD_TEMPLATE_MIN_STD = 25.0
-    SQUAD_MOVING_RECHECK_SECONDS = 20.0
+    SQUAD_MOVING_RECHECK_SECONDS = 15.0
     LOGOUT_OCR_KEYWORDS = (
         '其他裝置', '其他設備', '其他设备', '在其他', '異地', '异地',
         '重新登錄', '重新登录', '頂號', '顶号', 'another device', 'logged in',
@@ -739,6 +741,7 @@ class BotEngine:
                     'enabled': bool(enabled),
                     'level': level,
                     'squads': list(DEFAULT_RALLY_SQUADS['ZB']),
+                    'any_squad_max_level': ZB_ANY_SQUAD_MAX_LEVEL,
                     'whitelist': [],
                 }
                 self._rally_preference.append(target_pref)
@@ -799,12 +802,54 @@ class BotEngine:
                     'squads': list(cleaned),
                     'whitelist': [],
                 }
+                if key == 'ZB':
+                    target_pref['any_squad_max_level'] = ZB_ANY_SQUAD_MAX_LEVEL
                 self._rally_preference.append(target_pref)
             else:
                 target_pref['squads'] = list(cleaned)
             if 'rally' in self._task_instances:
                 self._task_instances['rally']._rally_preference = self._rally_preference
         self._notify(f"✅ Rally {key} squads updated to: {cleaned}")
+        return True
+
+    def set_ZB_any_squad_level(self, max_level: int) -> bool:
+        """Set ZB max level allowing any idle/returning squad (0 disables any-squad ZB)."""
+        try:
+            if isinstance(max_level, bool):
+                raise ValueError('bool not allowed')
+            lv = int(max_level)
+        except (TypeError, ValueError):
+            self._notify('❌ Invalid ZB any-squad level. Expected a non-negative integer (e.g. 60, or 0 to disable).')
+            return False
+        if lv < 0:
+            self._notify('❌ Invalid ZB any-squad level. Must be >= 0 (0 = disabled).')
+            return False
+
+        with self._config_lock:
+            target_pref = None
+            for pref in self._rally_preference:
+                if pref.get('name') == 'ZB':
+                    target_pref = pref
+                    break
+            if target_pref is None:
+                target_pref = {
+                    'name': 'ZB',
+                    'enabled': False,
+                    'level': copy.deepcopy(_DEFAULT_RALLY_LEVELS['ZB']),
+                    'squads': list(DEFAULT_RALLY_SQUADS['ZB']),
+                    'any_squad_max_level': lv,
+                    'whitelist': [],
+                }
+                self._rally_preference.append(target_pref)
+            else:
+                target_pref['any_squad_max_level'] = lv
+            if 'rally' in self._task_instances:
+                self._task_instances['rally']._rally_preference = self._rally_preference
+
+        if lv > 0:
+            self._notify(f"✅ Rally ZB any-squad threshold updated: <= {lv} allows any idle/returning squad.")
+        else:
+            self._notify("✅ Rally ZB any-squad threshold disabled (0 = configured squads only).")
         return True
 
     @property
@@ -1124,8 +1169,10 @@ class BotEngine:
                             lv_str = self._format_rally_level(pref)
                             sq_tuple = parse_rally_squads(pref)
                             sq_str = 'S' + '/'.join(str(s) for s in sq_tuple)
-                            if pname == 'ZB' and len(set(sq_tuple)) < len(self.SQUAD_IDS):
-                                sq_str += f' / ≤{ZB_ANY_SQUAD_MAX_LEVEL}:any'
+                            if pname == 'ZB':
+                                any_max = parse_zb_any_squad_max_level(pref)
+                                if any_max > 0 and len(set(sq_tuple)) < len(self.SQUAD_IDS):
+                                    sq_str += f' / ≤{any_max}:any'
                             wl = pref.get('whitelist')
                             wl_desc = f"whitelist: {','.join(wl)}" if wl else ''
                             levels.append(f"{pref.get('name')} ({lv_str}, {sq_str}) {wl_desc}".strip())
@@ -1263,6 +1310,8 @@ class BotEngine:
                         'squads': list(DEFAULT_RALLY_SQUADS[monster]),
                         'whitelist': [],
                     }
+                    if monster == 'ZB':
+                        target_pref['any_squad_max_level'] = ZB_ANY_SQUAD_MAX_LEVEL
                     self._rally_preference.append(target_pref)
                 else:
                     target_pref['enabled'] = True
@@ -1447,11 +1496,11 @@ class BotEngine:
                 ok = False
             if ok:
                 recalled.append(sid)
-                self.squad_states[sid] = TeamState.MOVING
+                self.squad_states[sid] = TeamState.RETURNING
                 self.squad_status_details[sid] = ''
                 self._squad_ocr_checked_at[sid] = time.monotonic()
                 if sid == 1:
-                    self.team_state = TeamState.MOVING
+                    self.team_state = TeamState.RETURNING
                 fresh = self.driver.screenshot()
                 if fresh is not None:
                     screen = fresh
@@ -1461,12 +1510,21 @@ class BotEngine:
             self._notify(f"↩️ Recalled gathering squad(s): {names}")
         return recalled
 
+    def _get_returning_squads(self) -> set:
+        """Return the set of squad IDs currently in TeamState.RETURNING."""
+        with self._config_lock:
+            return {
+                sid for sid in self.SQUAD_IDS
+                if self.squad_states.get(sid) is TeamState.RETURNING
+            }
+
     def _eligible_rally_check(self) -> Tuple[bool, set]:
-        """Determine whether any enabled rally type has an eligible IDLE squad."""
+        """Determine whether any enabled rally type has an eligible squad."""
         with self._config_lock:
             rally_prefs = copy.deepcopy(self._rally_preference)
             states = dict(self.squad_states)
         idle_squads = {sid for sid in self.SQUAD_IDS if states.get(sid, TeamState.IDLE) is TeamState.IDLE}
+        returning_squads = {sid for sid in self.SQUAD_IDS if states.get(sid) is TeamState.RETURNING}
         # Respect direct mutations to self.team_state (e.g. in unit tests)
         if self.team_state is not TeamState.IDLE:
             idle_squads.discard(1)
@@ -1476,13 +1534,22 @@ class BotEngine:
                 continue
             pname = str(pref.get('name', '')).strip().upper()
             if pname == 'ZB':
-                # ZB Lv. <= 60 allows any idle squad (1-4), and level is only known on the War page.
-                if idle_squads:
-                    return (True, idle_squads)
+                any_max = parse_zb_any_squad_max_level(pref)
+                if any_max > 0:
+                    # ZB Lv. <= any_max allows any IDLE or RETURNING squad (1-4); level is only known on War page.
+                    if idle_squads or returning_squads:
+                        return (True, idle_squads)
+                else:
+                    if any(s in idle_squads for s in parse_rally_squads(pref)):
+                        return (True, idle_squads)
                 continue
             allowed = parse_rally_squads(pref)
-            if any(s in idle_squads for s in allowed):
-                return (True, idle_squads)
+            if pname == 'DE':
+                if any(s in idle_squads or s in returning_squads for s in allowed):
+                    return (True, idle_squads)
+            else:
+                if any(s in idle_squads for s in allowed):
+                    return (True, idle_squads)
         return (False, idle_squads)
 
     def _run_task_once(self, name: str):
@@ -1616,7 +1683,9 @@ class BotEngine:
             return TeamState.DIGGING, detail
         if any(kw in lower for kw in ('集結', '集结', '準備', '准备', 'rally')):
             return TeamState.RALLYING, detail
-        if any(kw in lower for kw in ('行軍', '行军', '返回', '回城', 'march', 'return')):
+        if any(kw in lower for kw in ('返回', '回城', 'return')):
+            return TeamState.RETURNING, detail
+        if any(kw in lower for kw in ('行軍', '行军', 'march')):
             return TeamState.MOVING, detail
         if clean_text:
             return TeamState.BUSY, detail
@@ -1650,7 +1719,7 @@ class BotEngine:
                     force_ocr
                     or prev is TeamState.IDLE
                     or (
-                        prev is TeamState.MOVING
+                        prev in (TeamState.MOVING, TeamState.RALLYING)
                         and (now_mono - self._squad_ocr_checked_at.get(sid, 0.0)) >= self.SQUAD_MOVING_RECHECK_SECONDS
                     )
                 )
@@ -2190,10 +2259,18 @@ class BotEngine:
                 print(f"[Engine] Trigger matched: {name} at {pos}")
                 self._reset_frozen_watchdog()
                 if name == 'rally':
+                    returning_squads = self._get_returning_squads()
                     try:
-                        task_result = task.run(trigger_pos=pos, available_squads=idle_squads)
+                        task_result = task.run(
+                            trigger_pos=pos,
+                            available_squads=idle_squads,
+                            returning_squads=returning_squads,
+                        )
                     except TypeError:
-                        task_result = task.run(trigger_pos=pos)
+                        try:
+                            task_result = task.run(trigger_pos=pos, available_squads=idle_squads)
+                        except TypeError:
+                            task_result = task.run(trigger_pos=pos)
                 else:
                     task_result = task.run(trigger_pos=pos)
                 if task_result:

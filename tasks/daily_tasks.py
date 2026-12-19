@@ -1025,18 +1025,36 @@ def parse_rally_squads(pref, rally_name=None):
     return tuple(cleaned) if cleaned else default
 
 
+def parse_zb_any_squad_max_level(pref) -> int:
+    """Parse ZB any_squad_max_level (default ZB_ANY_SQUAD_MAX_LEVEL=60; 0 disables)."""
+    if (
+        not isinstance(pref, dict)
+        or 'any_squad_max_level' not in pref
+        or pref['any_squad_max_level'] is None
+    ):
+        return ZB_ANY_SQUAD_MAX_LEVEL
+    raw = pref['any_squad_max_level']
+    if isinstance(raw, bool):
+        return ZB_ANY_SQUAD_MAX_LEVEL
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return ZB_ANY_SQUAD_MAX_LEVEL
+
+
 def get_zb_allowed_squads(pref, monster_level: int):
     """Return allowed squads for a Zombie Boss rally of monster_level.
 
-    For 0 < level <= ZB_ANY_SQUAD_MAX_LEVEL (60), any idle squad (1..4) may
-    join, prioritizing configured squads first. For level > 60, strictly enforce
-    configured ZB squads (default (1,))."""
+    When any_max = parse_zb_any_squad_max_level(pref) > 0 and 0 < level <= any_max,
+    any squad (1..4) may join, prioritizing configured squads first. Otherwise,
+    strictly enforce configured ZB squads (default (1,))."""
     base = parse_rally_squads(pref, 'ZB')
+    any_max = parse_zb_any_squad_max_level(pref)
     try:
         lv = int(monster_level)
     except (TypeError, ValueError):
         return base
-    if 0 < lv <= ZB_ANY_SQUAD_MAX_LEVEL:
+    if any_max > 0 and 0 < lv <= any_max:
         return tuple(dict.fromkeys(base + ALL_SQUAD_IDS))
     return base
 
@@ -1182,10 +1200,11 @@ class JoinRallyTask(BaseTask):
                 return False
             self._sleep(min(0.25, remaining))
 
-    def run(self, trigger_pos=None, available_squads=None):
+    def run(self, trigger_pos=None, available_squads=None, returning_squads=None):
         self._raise_if_killed()
         self.last_joined_type = None
         self.dispatched_squad = None
+        ret_squads = set(returning_squads) if returning_squads else set()
         if not self._has_enabled_preference():
             print("[Rally] Skipping: no rally preference enabled")
             return False
@@ -1217,6 +1236,7 @@ class JoinRallyTask(BaseTask):
             prefs = self._rally_preference or []
             current_target = -1
             target_squads = (1,)
+            target_zb_any_max = ZB_ANY_SQUAD_MAX_LEVEL
             join_whitelist = False
             for i in range(len(analyze_rally_res)):
                 if join_whitelist:
@@ -1229,7 +1249,9 @@ class JoinRallyTask(BaseTask):
                     for pref in prefs:
                         if pref.get('name') == 'DE' and pref.get('enabled'):
                             allowed_squads = parse_rally_squads(pref, 'DE')
-                            if available_squads is not None and not any(s in available_squads for s in allowed_squads):
+                            if available_squads is not None and not any(
+                                s in available_squads or s in ret_squads for s in allowed_squads
+                            ):
                                 continue
                             for name in (pref.get('whitelist') or []):
                                 if name in m_lead:
@@ -1279,14 +1301,23 @@ class JoinRallyTask(BaseTask):
                 elif m_type is MonsterType.ZB:
                     for pref in prefs:
                         if pref.get('name') == 'ZB' and pref.get('enabled'):
+                            any_max = parse_zb_any_squad_max_level(pref)
                             allowed_squads = get_zb_allowed_squads(pref, m_level)
-                            if available_squads is not None and not any(s in available_squads for s in allowed_squads):
-                                continue
+                            if available_squads is not None:
+                                if any_max > 0 and m_level <= any_max:
+                                    if not any(
+                                        s in available_squads or s in ret_squads for s in allowed_squads
+                                    ):
+                                        continue
+                                else:
+                                    if not any(s in available_squads for s in allowed_squads):
+                                        continue
                             for name in (pref.get('whitelist') or []):
                                 if name in m_lead:
                                     join_whitelist = True
                                     current_target = i
                                     target_squads = allowed_squads
+                                    target_zb_any_max = any_max
                                     break
                             if join_whitelist:
                                 break
@@ -1296,14 +1327,17 @@ class JoinRallyTask(BaseTask):
                                     if m_level <= max_level and m_level > analyze_rally_res[current_target][1]:
                                         current_target = i
                                         target_squads = allowed_squads
+                                        target_zb_any_max = any_max
                                 else:
                                     if m_level <= max_level:
                                         current_target = i
                                         target_squads = allowed_squads
+                                        target_zb_any_max = any_max
                             else:
                                 if m_level <= max_level:
                                     current_target = i
                                     target_squads = allowed_squads
+                                    target_zb_any_max = any_max
 
             if current_target != -1:
                 monster = analyze_rally_res[current_target]
@@ -1318,9 +1352,18 @@ class JoinRallyTask(BaseTask):
                 )
                 self.driver.tap(join_pos[0], join_pos[1])
 
+                is_zb_low = (
+                    monster[0] is MonsterType.ZB
+                    and target_zb_any_max > 0
+                    and monster[1] <= target_zb_any_max
+                )
                 direct_send = (
-                    (monster[0] is MonsterType.ZB and monster[1] <= ZB_ANY_SQUAD_MAX_LEVEL)
-                    or target_squads == (1,)
+                    (is_zb_low and (available_squads is None or bool(available_squads)))
+                    or (
+                        not is_zb_low
+                        and target_squads == (1,)
+                        and (available_squads is None or 1 in available_squads)
+                    )
                 )
                 if not direct_send:
                     disp = self._wait_for_send_out_screen(timeout=5.0)
@@ -1329,24 +1372,42 @@ class JoinRallyTask(BaseTask):
                         self._dismiss_profile_card_if_present()
                         return False
 
-                    idle_path = os.path.join(ASSETS_DIR, 'squad_idle_zz.png')
-                    busy_path = os.path.join(ASSETS_DIR, 'squad_busy_arrow.png')
                     chosen = None
-                    for sid in target_squads:
-                        slot = DISPATCH_SQUAD_SLOTS.get(sid)
-                        if slot is None:
-                            continue
-                        _, cx = slot
-                        badge_area = (cx - 75, 1390, cx + 75, 1450)
-                        is_idle = self.matcher.find_template(
-                            disp, idle_path, threshold=0.78, scan_area=badge_area
-                        ) is not None
-                        is_busy = self.matcher.find_template(
-                            disp, busy_path, threshold=0.78, scan_area=badge_area
-                        ) is not None
-                        if is_idle and not is_busy:
-                            chosen = (sid, cx)
-                            break
+                    if is_zb_low:
+                        ret_candidates = [s for s in ALL_SQUAD_IDS if s in ret_squads]
+                        if ret_candidates:
+                            sid = min(ret_candidates)
+                            slot = DISPATCH_SQUAD_SLOTS.get(sid)
+                            if slot is not None:
+                                chosen = (sid, slot[1])
+                    else:
+                        idle_path = os.path.join(ASSETS_DIR, 'squad_idle_zz.png')
+                        busy_path = os.path.join(ASSETS_DIR, 'squad_busy_arrow.png')
+                        # Pass 1 (prefer IDLE)
+                        for sid in target_squads:
+                            slot = DISPATCH_SQUAD_SLOTS.get(sid)
+                            if slot is None:
+                                continue
+                            _, cx = slot
+                            badge_area = (cx - 75, 1390, cx + 75, 1450)
+                            is_idle = self.matcher.find_template(
+                                disp, idle_path, threshold=0.78, scan_area=badge_area
+                            ) is not None
+                            is_busy = self.matcher.find_template(
+                                disp, busy_path, threshold=0.78, scan_area=badge_area
+                            ) is not None
+                            if is_idle and not is_busy:
+                                chosen = (sid, cx)
+                                break
+
+                        # Pass 2 (fallback to RETURNING for DE)
+                        if chosen is None and monster[0] is MonsterType.DE:
+                            for sid in target_squads:
+                                if sid in ret_squads:
+                                    slot = DISPATCH_SQUAD_SLOTS.get(sid)
+                                    if slot is not None:
+                                        chosen = (sid, slot[1])
+                                        break
 
                     if chosen is None:
                         print(
@@ -1379,7 +1440,7 @@ class JoinRallyTask(BaseTask):
                     return False
 
                 if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=5):
-                    if monster[0] is MonsterType.ZB and monster[1] <= ZB_ANY_SQUAD_MAX_LEVEL:
+                    if is_zb_low:
                         idle_candidates = [s for s in ALL_SQUAD_IDS if available_squads and s in available_squads]
                         self.dispatched_squad = min(idle_candidates) if idle_candidates else 1
                     else:

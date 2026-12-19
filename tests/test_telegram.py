@@ -449,6 +449,49 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self.assertIn('/stats — today (11:00–10:59) & total counters', help_txt)
         self.assertIn('/resetstats [today] (or /clearstats)', help_txt)
 
+    def test_setzb_any_squad_level_args_dedup_and_help(self):
+        class ZBAnyEngine(RecordingEngine):
+            def __init__(self, logger):
+                super().__init__(logger)
+                self.zb_any_calls = []
+
+            def set_ZB_any_squad_level(self, lv):
+                self.zb_any_calls.append(lv)
+                return True
+
+        eng = ZBAnyEngine(self.logger)
+        ctrl = TelegramController({'a': eng}, {'a': FakeDriver()})
+
+        # 1. Valid /setzb any 60 and /setzb any 0 (no notifier -> controller replies)
+        msg60 = FakeMessage()
+        self._run(ctrl._dispatch('/setzb', ['any', '60'], msg60, 100))
+        self.assertTrue(any('<= 60' in r for r in msg60.replies), msg60.replies)
+
+        msg0 = FakeMessage()
+        self._run(ctrl._dispatch('/setzb', ['ANY', '0'], msg0, 100))
+        self.assertTrue(any('disabled' in r.lower() for r in msg0.replies), msg0.replies)
+        self.assertEqual(eng.zb_any_calls, [60, 0])
+
+        # 2. Invalid args -> usage reply, setter NOT called
+        for bad_args in (['any'], ['any', '-1'], ['any', 'abc'], ['any', '60', 'extra']):
+            msg_bad = FakeMessage()
+            self._run(ctrl._dispatch('/setzb', bad_args, msg_bad, 100))
+            self.assertTrue(
+                any('Usage: /setzb any <level>' in r for r in msg_bad.replies),
+                (bad_args, msg_bad.replies),
+            )
+        self.assertEqual(eng.zb_any_calls, [60, 0])
+
+        # 3. Notifier de-dup: when _notifier is set, controller stays silent
+        eng._notifier = lambda _t: None
+        msg_dedup = FakeMessage()
+        self._run(ctrl._dispatch('/setzb', ['any', '45'], msg_dedup, 100))
+        self.assertEqual(eng.zb_any_calls, [60, 0, 45])
+        self.assertEqual(msg_dedup.replies, [])
+
+        # 4. Updated help_text() mentions | any <60>
+        self.assertIn('| any <60>', ctrl.help_text(100))
+
     def test_recover_status_valid_and_invalid_modes(self):
         ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
 

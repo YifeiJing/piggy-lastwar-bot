@@ -45,6 +45,7 @@ ACCOUNTS = [
         #         'enabled': True,
         #         'level': 70,
         #         'squads': [1],
+        #         'any_squad_max_level': 60,
         #         'whitelist': []
         #     }
         # ]
