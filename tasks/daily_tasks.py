@@ -246,6 +246,9 @@ class GameLaunchTask(BaseTask):
             return False
         return True
 
+DIG_RESULT_SCAN_AREA = (140, 380, 760, 600)
+
+
 class DigTask(BaseTask):
     """Digging task"""
     def __init__(self, driver, dig_strategy='check_and_tap', kill_event=None):
@@ -489,11 +492,28 @@ class DigTask(BaseTask):
             return True
         return False
 
-    def _has_dig_result(self, img) -> bool:
-        return img is not None and (
-            self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'dig_result_double.png')) is not None
-            or self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'dig_result_normal.png')) is not None
+    def _has_dig_result(self, img, scan_area=None) -> bool:
+        if img is None:
+            return False
+        double_path = os.path.join(ASSETS_DIR, 'dig_result_double.png')
+        normal_path = os.path.join(ASSETS_DIR, 'dig_result_normal.png')
+        if scan_area is None:
+            return (
+                self.matcher.find_template(img, double_path) is not None
+                or self.matcher.find_template(img, normal_path) is not None
+            )
+        return (
+            self.matcher.find_template(img, double_path, scan_area=scan_area) is not None
+            or self.matcher.find_template(img, normal_path, scan_area=scan_area) is not None
         )
+
+    def _fast_tap(self, x: int, y: int, jitter: int = 8):
+        try:
+            return self.driver.tap(
+                x, y, jitter=jitter, sleep_time=0, hold_time=random.uniform(0.02, 0.03)
+            )
+        except TypeError:
+            return self.driver.tap(x, y, jitter=jitter, sleep_time=0)
 
     def wait_and_collect_gift(
         self,
@@ -534,14 +554,27 @@ class DigTask(BaseTask):
                     )
                     if wait_before_tap > 0:
                         self._sleep(wait_before_tap)
-                    tap_end = time.monotonic() + pre_tap_duration
+                    time_to_zero = max(0.0, seconds - elapsed - wait_before_tap)
+                    tap_start = time.monotonic()
+                    tap_end = tap_start + pre_tap_duration
+                    check_result_after = tap_start + max(0.0, time_to_zero - 0.5)
                     while True:
                         self._raise_if_killed()
-                        self.driver.tap(445, 730, jitter=8, sleep_time=0)
-                        left = tap_end - time.monotonic()
+                        self._fast_tap(445, 730, jitter=8)
+                        now_tap = time.monotonic()
+                        left = tap_end - now_tap
                         if left <= 0:
                             break
-                        self._sleep(min(random.uniform(0.03, 0.09), left))
+                        gap = min(random.uniform(0.025, 0.055), left)
+                        if now_tap >= check_result_after:
+                            t_chk = time.monotonic()
+                            chk_img = self.driver.screenshot()
+                            if self._has_dig_result(chk_img, scan_area=DIG_RESULT_SCAN_AREA):
+                                print("[Dig Task] Reward popup detected during pre-tap — stopping burst early")
+                                break
+                            gap = max(0.0, gap - (time.monotonic() - t_chk))
+                        if gap > 0:
+                            self._sleep(gap)
                     return True
 
                 snap_ts = getattr(self, '_last_counter_snap_ts', None)
