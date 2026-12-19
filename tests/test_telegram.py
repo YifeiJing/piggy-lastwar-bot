@@ -1176,7 +1176,7 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
                     return None
 
             class DummyEngine:
-                def __init__(self, drv, cycle_interval=3.0, user_id='', enabled_tasks=None):
+                def __init__(self, drv, cycle_interval=3.0, user_id='', enabled_tasks=None, settings_path=None):
                     self.ocr_engine = DummyOCR()
                     self.user_id = user_id
 

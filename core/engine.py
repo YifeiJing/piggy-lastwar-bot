@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 import copy
+import functools
+import json
 import os
 import queue
 import re
@@ -71,6 +73,17 @@ CYCLE_DETECTORS = (
     ('congratulations', 'congrats_notification.png', 0.8, (600,1300,750,1480)),
     ('help',       'help_btn.png',                  0.82, (645,1060,960,1190)),  # scan area for help notification
 )
+
+def _persist_settings_after(method):
+    """Decorator: save the engine's user-tunable settings after a setter runs."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._save_settings()
+    return wrapper
+
 
 class TeamState(Enum):
     UNKNOWN = 0
@@ -239,6 +252,7 @@ class BotEngine:
     SQUAD_SCAN_AREA = (10, 340, 115, 760)
     SQUAD_TEMPLATE_MIN_STD = 25.0
     SQUAD_MOVING_RECHECK_SECONDS = 15.0
+    MAX_SQUAD_CONFIRM_BASE_ATTEMPTS = 3
     LOGOUT_OCR_KEYWORDS = (
         '其他裝置', '其他設備', '其他设备', '在其他', '異地', '异地',
         '重新登錄', '重新登录', '頂號', '顶号', 'another device', 'logged in',
@@ -251,8 +265,13 @@ class BotEngine:
                  game_package: str = None,
                  frozen_screen_timeout: float = DEFAULT_FROZEN_SCREEN_TIMEOUT,
                  gather_squads=None, gather_levels=None,
-                 pause_gather_sat: Optional[bool] = None):
+                 pause_gather_sat: Optional[bool] = None,
+                 settings_path: Optional[str] = None):
         self.user_id = user_id
+        # JSON file where settings changed at runtime (Telegram) are saved so a
+        # /reboot or crash restart keeps them. None = no persistence.
+        self._settings_path = settings_path
+        self._settings_save_lock = threading.Lock()
         self.driver = driver
         self._now_fn = datetime.now
         self.stats = Stats(now_fn=lambda: self._now_fn())
@@ -281,6 +300,7 @@ class BotEngine:
         self.team_state = self.squad_states[1]
         self._squad_templates = {}
         self._pending_squad_confirm = False
+        self._squad_confirm_base_attempts = 0
         self._gather_cooldown_until = 0.0
         self._pause_gather_sat = True
         self._sat_pause_notified_key: Optional[str] = None
@@ -369,6 +389,8 @@ class BotEngine:
             else (matched_acc.get('game_package', 'com.fun.lastwar.gp') if matched_acc else 'com.fun.lastwar.gp')
         )
 
+        self._load_saved_settings()
+
         self._load_initial_squad_templates()
 
         # create all task instances here
@@ -381,6 +403,101 @@ class BotEngine:
             self._task_instances['dig'].dig_strategy = self._dig_strategy
         for task in self._task_instances.values():
             self._wire_task_notifiers(task)
+
+    # ---- persisted runtime settings ----
+
+    def _settings_snapshot(self) -> dict:
+        with self._config_lock:
+            return {
+                'version': 1,
+                'enabled_tasks': sorted(t for t in self.enabled_tasks if t in CYCLE_TASKS),
+                'rally_preference': copy.deepcopy(self._rally_preference),
+                'dig_strategy': self._dig_strategy,
+                'recover_mode': self._recover_mode,
+                'gather_squads': list(self._gather_squads),
+                'gather_levels': list(self._gather_levels),
+                'monday_gather': bool(self._monday_gather_enabled),
+                'pause_gather_sat': bool(self._pause_gather_sat),
+            }
+
+    def _save_settings(self):
+        """Atomically write user-tunable settings to self._settings_path (if set)."""
+        path = self._settings_path
+        if not path:
+            return
+        data = self._settings_snapshot()
+        tmp_path = path + '.tmp'
+        with self._settings_save_lock:
+            try:
+                parent = os.path.dirname(path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(tmp_path, 'w', encoding='utf-8') as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp_path, path)
+            except Exception as e:
+                print(f"[-] Failed to save settings to {path}: {e}")
+
+    @staticmethod
+    def _clean_int_list(values, allowed) -> list:
+        if not isinstance(values, list):
+            return []
+        cleaned = []
+        for v in values:
+            if isinstance(v, bool) or not isinstance(v, int) or v not in allowed:
+                return []
+            if v not in cleaned:
+                cleaned.append(v)
+        return cleaned
+
+    def _load_saved_settings(self):
+        """Override config.py defaults with settings saved by a previous run."""
+        path = self._settings_path
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception as e:
+            print(f"[-] Ignoring unreadable saved settings {path}: {e}")
+            return
+        if not isinstance(data, dict):
+            print(f"[-] Ignoring malformed saved settings {path}")
+            return
+
+        applied = []
+        tasks = data.get('enabled_tasks')
+        if isinstance(tasks, list):
+            self.enabled_tasks = {t for t in tasks if isinstance(t, str) and t in CYCLE_TASKS}
+            applied.append('enabled_tasks')
+        rally = data.get('rally_preference')
+        if isinstance(rally, list) and all(isinstance(p, dict) and p.get('name') for p in rally):
+            self._rally_preference = copy.deepcopy(rally)
+            applied.append('rally_preference')
+        dig = data.get('dig_strategy')
+        if dig in ('check_and_tap', 'pre_tap'):
+            self._dig_strategy = dig
+            applied.append('dig_strategy')
+        mode = data.get('recover_mode')
+        if mode in self.VALID_RECOVER_MODES:
+            self._recover_mode = mode
+            applied.append('recover_mode')
+        squads = self._clean_int_list(data.get('gather_squads'), (2, 3, 4))
+        if squads:
+            self._gather_squads = squads
+            applied.append('gather_squads')
+        levels = self._clean_int_list(data.get('gather_levels'), range(1, 11))
+        if levels:
+            self._gather_levels = levels
+            applied.append('gather_levels')
+        if isinstance(data.get('monday_gather'), bool):
+            self._monday_gather_enabled = data['monday_gather']
+            applied.append('monday_gather')
+        if isinstance(data.get('pause_gather_sat'), bool):
+            self._pause_gather_sat = data['pause_gather_sat']
+            applied.append('pause_gather_sat')
+        if applied:
+            print(f"[*] Loaded saved settings from {path}: {', '.join(applied)}")
 
     def _squad_template_path(self, squad_id: int) -> str:
         uid_slug = (self.user_id or 'default').replace('/', '_').replace('\\', '_')
@@ -511,6 +628,7 @@ class BotEngine:
             if self._thread:
                 self._thread.join(timeout=5)
 
+    @_persist_settings_after
     def set_rally_preference(self, preference: list):
         """Set the rally preference for the JoinRallyTask."""
         with self._config_lock:
@@ -598,6 +716,7 @@ class BotEngine:
         if 'rally' in self._task_instances:
             self._task_instances['rally']._rally_preference = self._rally_preference
 
+    @_persist_settings_after
     def set_DE_preference(self, enabled: bool, level, max_level=None) -> bool:
         """Set the rally preference for Doom Elite (DE).
 
@@ -651,6 +770,7 @@ class BotEngine:
             self._notify(msg)
         return True
 
+    @_persist_settings_after
     def set_DW_preference(self, enabled: bool, level, max_level=None) -> bool:
         """Set the rally preference for Doom Walker (DW).
 
@@ -704,6 +824,7 @@ class BotEngine:
             self._notify(msg)
         return True
 
+    @_persist_settings_after
     def set_ZB_whitelist(self, enabled: bool, name: str):
         """Set the whitelist preference for ZB rally"""
         with self._config_lock:
@@ -723,6 +844,7 @@ class BotEngine:
                     self._notify(f"Rally preference updated: ZB - whitelist: {','.join(whitelist)}")
                     break
 
+    @_persist_settings_after
     def set_ZB_preference(self, enabled: bool, level: int):
         """Set the rally preference for Zombie Boss (ZB)."""
         with self._config_lock:
@@ -761,6 +883,7 @@ class BotEngine:
             msg += ' Queued recall for any gathering squads.'
             self._notify(msg)
 
+    @_persist_settings_after
     def set_rally_squads(self, rally_name: str, squads: list) -> bool:
         """Set allowed squads for a rally type ('DE', 'DW', or 'ZB')."""
         key = str(rally_name).strip().upper() if rally_name is not None else ''
@@ -812,6 +935,7 @@ class BotEngine:
         self._notify(f"✅ Rally {key} squads updated to: {cleaned}")
         return True
 
+    @_persist_settings_after
     def set_ZB_any_squad_level(self, max_level: int) -> bool:
         """Set ZB max level allowing any idle/returning squad (0 disables any-squad ZB)."""
         try:
@@ -863,6 +987,7 @@ class BotEngine:
             self._restart_timestamps = [ts for ts in self._restart_timestamps if now - ts < 3600.0]
             return len(self._restart_timestamps)
 
+    @_persist_settings_after
     def set_recover_mode(self, mode: str) -> bool:
         """Set recovery mode ('off', 'safe', or 'full')."""
         normalized = str(mode).strip().lower() if mode is not None else ''
@@ -889,6 +1014,7 @@ class BotEngine:
             f"Restarts (last 1h): {recent}/{self.MAX_RESTARTS_PER_HOUR}"
         )
 
+    @_persist_settings_after
     def set_dig_strategy(self, strategy: str):
         """Set the dig strategy for the DigTask."""
         if strategy not in ['check_and_tap', 'pre_tap']:
@@ -951,6 +1077,7 @@ class BotEngine:
         except TypeError:
             return build_squad_preview_image(templates, states)
 
+    @_persist_settings_after
     def set_gather_squads(self, squads: list) -> bool:
         """Set gather squads (non-empty unique subset of {2, 3, 4}; Squad 1 is reserved)."""
         cleaned = []
@@ -975,6 +1102,7 @@ class BotEngine:
         self._notify(f"✅ Gather squads updated to: {','.join(str(s) for s in cleaned)}")
         return True
 
+    @_persist_settings_after
     def set_gather_levels(self, levels: list) -> bool:
         """Set gold mine search levels in priority order (non-empty unique ints in 1..10)."""
         cleaned = []
@@ -1028,6 +1156,7 @@ class BotEngine:
         with self._config_lock:
             return self._pause_gather_sat
 
+    @_persist_settings_after
     def set_pause_gather_sat(self, enabled: bool) -> bool:
         with self._config_lock:
             self._pause_gather_sat = bool(enabled)
@@ -1090,6 +1219,7 @@ class BotEngine:
         )
         return ('waiting', next_sun)
 
+    @_persist_settings_after
     def set_monday_gather(self, enabled: bool) -> bool:
         """Enable/disable weekly repeating Monday Gather schedule."""
         with self._config_lock:
@@ -1238,6 +1368,7 @@ class BotEngine:
         self._logout_locked = False
         self._driver_disconnected_notified = False
         self._pending_squad_confirm = True
+        self._squad_confirm_base_attempts = 0
         self._gather_cooldown_until = 0.0
         self._monday_gather_cooldown_until = 0.0
         self._tuesday_recall_cooldown_until = 0.0
@@ -1281,6 +1412,7 @@ class BotEngine:
         """Alias for run_task()."""
         return self.run_task(name)
 
+    @_persist_settings_after
     def enable_task(self, name: str):
         key = str(name).strip().lower()
         if key == 'rally':
@@ -1355,6 +1487,7 @@ class BotEngine:
             self.enabled_tasks.add(key)
         self._notify(f"✅ Cycle task '{key}' enabled.")
 
+    @_persist_settings_after
     def disable_task(self, name: str):
         key = str(name).strip().lower()
         if key == 'rally':
@@ -2224,9 +2357,21 @@ class BotEngine:
                     )
                     is not None
                 )
-                if on_world:
+                # In Base (city) view the World button is shown instead of the Base
+                # button. LearnSquadsTask switches to the World Map by itself, so do
+                # not wait for some other task to leave the city (e.g. after a game
+                # restart while gather is paused and rally is off).
+                on_base = (
+                    not on_world
+                    and 'learn_squads' in self._task_instances
+                    and self.matcher.find_template(
+                        screen, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82
+                    )
+                    is not None
+                )
+                if on_world or on_base:
                     self._pending_squad_confirm = False
-                    has_search_btn = (
+                    has_search_btn = on_world and (
                         self.matcher.find_template(
                             screen,
                             os.path.join(ASSETS_DIR, 'search_btn.png'),
@@ -2235,15 +2380,35 @@ class BotEngine:
                         )
                         is not None
                     )
-                    if has_search_btn and 'learn_squads' in self._task_instances:
-                        print('[*] Auto-learning Squad 1-4 leader avatars on /start...')
+                    if (has_search_btn or on_base) and 'learn_squads' in self._task_instances:
+                        if on_base:
+                            self._squad_confirm_base_attempts += 1
+                            print(
+                                '[*] Auto-learning Squad 1-4 leader avatars on /start '
+                                f'(Base view -> switching to World Map, attempt '
+                                f'{self._squad_confirm_base_attempts}/'
+                                f'{self.MAX_SQUAD_CONFIRM_BASE_ATTEMPTS})...'
+                            )
+                        else:
+                            print('[*] Auto-learning Squad 1-4 leader avatars on /start...')
                         self._reset_frozen_watchdog()
+                        learned = None
                         try:
-                            self._task_instances['learn_squads'].run()
+                            learned = self._task_instances['learn_squads'].run()
                         except TaskKilled:
                             raise
                         except Exception as e:
                             print(f"[-] Auto-learn squads on /start failed: {e}")
+                        if (
+                            on_base
+                            and not learned
+                            and self._squad_confirm_base_attempts < self.MAX_SQUAD_CONFIRM_BASE_ATTEMPTS
+                        ):
+                            # Could not reach the World Map / Dispatch screen from the
+                            # city this time: retry on a later cycle.
+                            self._pending_squad_confirm = True
+                            self._reset_frozen_watchdog()
+                            return
                         fresh_screen = self.driver.screenshot()
                         if fresh_screen is not None:
                             screen = fresh_screen

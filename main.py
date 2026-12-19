@@ -6,7 +6,7 @@ import sys
 import time
 import traceback
 
-from config import TELEGRAM_BOT_TOKEN
+from config import LOG_DIR, TELEGRAM_BOT_TOKEN
 from core.adb_driver import AdbDriver
 from core.engine import BotEngine
 from core.logger import cleanup_old_files, prune_activity_db, setup_file_logging
@@ -35,6 +35,12 @@ def build_driver(acc):
     raise ValueError(
         f"Unknown driver {kind!r} for account {acc.get('user_id')!r} — expected 'adb' or 'mumu'."
     )
+
+
+def settings_path_for(uid: str) -> str:
+    """Per-account JSON file holding settings changed at runtime via Telegram."""
+    slug = str(uid or 'default').replace('/', '_').replace('\\', '_')
+    return os.path.join(LOG_DIR, f'settings_{slug}.json')
 
 
 def _shutdown(engines, drivers):
@@ -108,7 +114,8 @@ def main(argv=None) -> int:
             drv = build_driver(acc)
             print(f"[*] {uid}: using {type(drv).__name__} driver")
             eng = BotEngine(drv, cycle_interval=3.0, user_id=uid,
-                            enabled_tasks=acc.get('enabled_tasks'))
+                            enabled_tasks=acc.get('enabled_tasks'),
+                            settings_path=settings_path_for(uid))
             if not ocr_warmed:
                 eng.ocr_engine._engine()
                 ocr_warmed = True

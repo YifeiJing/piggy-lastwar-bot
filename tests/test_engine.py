@@ -1320,6 +1320,154 @@ class TestSquadTrackingAndGatherScheduling(EngineTestCase):
         self.assertEqual(len(learn_calls), 1)
         self.assertEqual(len(imgs), 1)
 
+    def _make_base_view_engine(self, user_id, learn_results):
+        """Engine whose screen always shows the Base (city) view: world_btn only."""
+        drv = RecoverDriver()
+        e = BotEngine(drv, cycle_interval=0.1, logger=self.logger, user_id=user_id, enabled_tasks=set())
+        e._sleep = lambda _s: None
+        msgs = []
+        e.set_notifier(msgs.append)
+        e.set_image_notifier(lambda name, img: None)
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+        learn_calls = []
+        results = list(learn_results)
+
+        class SpyLearnSquads:
+            def run(self):
+                learn_calls.append(True)
+                return results.pop(0) if results else {}
+
+        e._task_instances['learn_squads'] = SpyLearnSquads()
+
+        class BaseViewMatcher:
+            def find_template(self, screen, path, threshold=0.82, scan_area=None):
+                if os.path.basename(path) == 'world_btn.png':
+                    return (840, 1500)
+                return None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        e.matcher = BaseViewMatcher()
+        return e, msgs, learn_calls
+
+    def test_post_start_auto_learns_from_base_view_without_waiting_for_world_map(self):
+        # After a game restart the bot lands in the city; it must not wait for another
+        # task to open the World Map (LearnSquadsTask taps world_btn itself).
+        rng = np.random.RandomState(5)
+        learned = {sid: rng.randint(0, 256, (47, 58, 3), dtype=np.uint8) for sid in (1, 2, 3, 4)}
+        e, msgs, learn_calls = self._make_base_view_engine('base_learn_user', [learned])
+        e.start_loop()
+
+        e._cycle_tasks()
+        self.assertEqual(len(learn_calls), 1)
+        self.assertFalse(e._pending_squad_confirm)
+        self.assertEqual(len([m for m in msgs if 'Squad status:' in m]), 1)
+
+        e._cycle_tasks()
+        self.assertEqual(len(learn_calls), 1)
+
+    def test_post_start_base_view_learn_failure_retries_then_gives_up(self):
+        e, msgs, learn_calls = self._make_base_view_engine('base_retry_user', [{}, {}, {}, {}])
+        e.start_loop()
+        limit = BotEngine.MAX_SQUAD_CONFIRM_BASE_ATTEMPTS
+
+        for attempt in range(1, limit):
+            e._cycle_tasks()
+            self.assertEqual(len(learn_calls), attempt)
+            self.assertTrue(e._pending_squad_confirm)
+            self.assertFalse(any('Squad status:' in m for m in msgs))
+
+        # Last attempt fails too -> give up and still report squad status once
+        e._cycle_tasks()
+        self.assertEqual(len(learn_calls), limit)
+        self.assertFalse(e._pending_squad_confirm)
+        self.assertEqual(len([m for m in msgs if 'Squad status:' in m]), 1)
+
+        e._cycle_tasks()
+        self.assertEqual(len(learn_calls), limit)
+
+        # A new /start resets the attempt budget
+        e.stop_loop()
+        e.start_loop()
+        e._cycle_tasks()
+        self.assertEqual(len(learn_calls), limit + 1)
+
+    def test_runtime_settings_persist_across_engine_restart(self):
+        import json
+
+        path = os.path.join(self._tmp.name, 'settings_persist_user.json')
+        e1 = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='persist_user', settings_path=path,
+        )
+        e1.set_notifier(lambda _m: None)
+        self.assertIn('gather', e1.enabled_tasks)
+        e1.enable_task('de')               # rally on, gather auto-disabled
+        e1.set_gather_levels([9, 8])
+        e1.set_gather_squads([3, 4])
+        e1.set_recover_mode('off')
+        e1.set_dig_strategy('pre_tap')
+        e1.set_pause_gather_sat(False)
+        e1.set_monday_gather(True)
+        e1.disable_task('help')
+        self.assertTrue(os.path.exists(path))
+        with open(path, encoding='utf-8') as f:
+            saved = json.load(f)
+        self.assertIn('rally', saved['enabled_tasks'])
+        self.assertNotIn('gather', saved['enabled_tasks'])
+
+        # Simulated /reboot: brand-new engine built from config + saved file
+        e2 = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='persist_user', settings_path=path,
+        )
+        self.assertIn('rally', e2.enabled_tasks)
+        self.assertNotIn('gather', e2.enabled_tasks)
+        self.assertNotIn('help', e2.enabled_tasks)
+        de = [p for p in e2._rally_preference if p.get('name') == 'DE']
+        self.assertTrue(de and de[0]['enabled'])
+        self.assertIs(e2._task_instances['rally']._rally_preference, e2._rally_preference)
+        self.assertEqual(e2._gather_levels, [9, 8])
+        self.assertEqual(e2._task_instances['gather'].gather_levels, [9, 8])
+        self.assertEqual(e2._gather_squads, [3, 4])
+        self.assertEqual(e2.recover_mode, 'off')
+        self.assertEqual(e2._task_instances['dig'].dig_strategy, 'pre_tap')
+        self.assertFalse(e2.pause_gather_sat)
+        self.assertTrue(e2.monday_gather_enabled)
+        self.assertIn('✅ rally', e2.format_tasks())
+
+    def test_runtime_settings_ignore_corrupt_file_and_no_path_means_no_file(self):
+        path = os.path.join(self._tmp.name, 'settings_corrupt.json')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('{not json')
+        e = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='corrupt_user', settings_path=path, enabled_tasks={'help'},
+        )
+        self.assertEqual(e.enabled_tasks, {'help'})
+
+        # Invalid values are dropped field by field
+        import json
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump({'enabled_tasks': ['help', 'bogus'], 'gather_levels': [99],
+                       'recover_mode': 'nope', 'monday_gather': 'yes'}, f)
+        e = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='corrupt_user', settings_path=path, recover_mode='safe',
+            gather_levels=[10, 9],
+        )
+        self.assertEqual(e.enabled_tasks, {'help'})
+        self.assertEqual(e._gather_levels, [10, 9])
+        self.assertEqual(e.recover_mode, 'safe')
+
+        before = set(os.listdir(self._tmp.name))
+        e_nopath = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='nopath_user')
+        e_nopath.set_notifier(lambda _m: None)
+        e_nopath.disable_task('help')
+        self.assertEqual(set(os.listdir(self._tmp.name)), before)
+
     def test_squad_template_rejects_flat_gray_and_ignores_corrupted_cache_on_load(self):
         import cv2
 
