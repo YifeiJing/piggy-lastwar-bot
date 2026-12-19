@@ -19,8 +19,12 @@ ACCOUNTS = [
         # Recovery mode: 'off', 'safe' (press_back/reconnect only), or 'full' (also restarts app)
         'recover': 'safe',
         'game_package': 'com.fun.lastwar.gp',
-        'gather_squads': [2, 3],
-        'gather_levels': [10, 9, 8, 7],
+        'gather_preference': {
+            'squads': [2, 3],
+            'levels': [10, 9, 8, 7],
+            'monday_gather': False,  # Weekly: Sun 23:00-Mon 11:00 prep | Tue 10:50-10:59 recall
+            'pause_sat': True,       # Auto-pause gather Sat 11:00 -> Sun 11:00 (Kill Event)
+        },
         # 'rally_preference' : [
         #     {
         #         'name': 'DE', # Doom Elite

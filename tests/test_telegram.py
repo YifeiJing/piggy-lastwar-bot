@@ -251,6 +251,11 @@ class RecordingEngine:
         self.reset_calls = 0
         self.recover_mode = 'safe'
         self.recover_calls = []
+        self.monday_gather_calls = []
+        self.monday_gather_enabled = False
+        self.pause_sat_calls = []
+        self.gather_squads_calls = []
+        self.gather_levels_calls = []
         self.queued_tasks = []
         self.preview_img = np.full((130, 360, 3), 90, dtype=np.uint8)
         self._notifier = None
@@ -283,6 +288,38 @@ class RecordingEngine:
 
     def run_task(self, name):
         self.queued_tasks.append(name)
+
+    def set_monday_gather(self, enabled):
+        self.monday_gather_calls.append(bool(enabled))
+        self.monday_gather_enabled = bool(enabled)
+        return True
+
+    def format_monday_gather_status(self):
+        return (
+            '✅ Monday Gather: ON (waiting)'
+            if self.monday_gather_enabled
+            else '❌ Monday Gather: OFF (Sun 23:00–Mon 11:00 prep | Tue 10:50–10:59 recall; Squads 2,3,4)'
+        )
+
+    def set_pause_gather_sat(self, enabled):
+        self.pause_sat_calls.append(bool(enabled))
+        return True
+
+    def set_gather_squads(self, squads):
+        self.gather_squads_calls.append(list(squads))
+        return bool(squads) and all(s in (2, 3, 4) for s in squads)
+
+    def set_gather_levels(self, levels):
+        self.gather_levels_calls.append(list(levels))
+        return bool(levels) and all(1 <= lv <= 10 for lv in levels)
+
+    def format_gather_status(self):
+        return (
+            '✅ gather: enabled\n'
+            'Gold levels: 10→9→8→7 | Squads: 2,3,4\n'
+            'Monday gather: OFF (Sun 23:00–Mon 11:00 prep | Tue 10:50–10:59 recall)\n'
+            'Sat pause (Sat 11:00–Sun 11:00): ON'
+        )
 
 
 class TestDispatchGuardsAndBounds(unittest.TestCase):
@@ -318,6 +355,8 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
             ('/recover', ['safe']),
             ('/squads', []),
             ('/learnsquads', []),
+            ('/setgather', ['monday', 'on']),
+            ('/monday_gather', ['on']),
             ('/ocr', []),
             ('/status', []),
         ]:
@@ -451,6 +490,107 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self.assertIn('/squads', help_txt)
         self.assertIn('/learnsquads', help_txt)
         self.assertIn('gather', help_txt)
+
+    def test_monday_gather_command_branches_and_help_text(self):
+        ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
+
+        # No args -> prints status + <on|off> usage
+        msg0 = FakeMessage()
+        self._run(ctrl._dispatch('/monday_gather', [], msg0, 100))
+        self.assertTrue(any('Monday Gather: OFF' in r and 'Usage: /monday_gather <on|off>' in r for r in msg0.replies))
+
+        # on (direct reply when _notifier is None)
+        msg_on = FakeMessage()
+        self._run(ctrl._dispatch('/monday_gather', ['on'], msg_on, 100))
+        self.assertEqual(self.eng_a.monday_gather_calls[-1], True)
+        self.assertTrue(any('Monday Gather weekly schedule enabled' in r for r in msg_on.replies))
+
+        # Notifier de-dup: when _notifier is wired, handler does not send duplicate reply
+        self.eng_a._notifier = lambda _t: None
+        msg_dedup = FakeMessage()
+        self._run(ctrl._dispatch('/monday_gather', ['on'], msg_dedup, 100))
+        self.assertEqual(msg_dedup.replies, [])
+        self.eng_a._notifier = None
+
+        # off
+        msg_off = FakeMessage()
+        self._run(ctrl._dispatch('/monday_gather', ['off'], msg_off, 100))
+        self.assertEqual(self.eng_a.monday_gather_calls[-1], False)
+        self.assertTrue(any('Monday Gather disabled' in r for r in msg_off.replies))
+
+        # Invalid arg -> usage error
+        msg_bad = FakeMessage()
+        self._run(ctrl._dispatch('/monday_gather', ['11:00'], msg_bad, 100))
+        self.assertEqual(msg_bad.replies, ['Usage: /monday_gather <on|off>'])
+
+        # Help text documents /monday_gather weekly schedule
+        self.assertIn('/monday_gather [on|off]', ctrl.help_text())
+
+    def test_setgather_command_all_subcommands_dedup_and_help_text(self):
+        ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
+
+        # No args -> status + 4-subcommand usage
+        msg0 = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', [], msg0, 100))
+        self.assertTrue(any('✅ gather: enabled' in r and '/setgather squads' in r for r in msg0.replies))
+
+        # monday on/off
+        msg_m = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', ['monday', 'on'], msg_m, 100))
+        self.assertEqual(self.eng_a.monday_gather_calls[-1], True)
+        self.assertTrue(any('Gather monday set to on' in r for r in msg_m.replies))
+        self._run(ctrl._dispatch('/setgather', ['monday', 'off'], FakeMessage(), 100))
+        self.assertEqual(self.eng_a.monday_gather_calls[-1], False)
+
+        # satpause on/off
+        msg_s = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', ['satpause', 'off'], msg_s, 100))
+        self.assertEqual(self.eng_a.pause_sat_calls[-1], False)
+        self.assertTrue(any('Gather satpause set to off' in r for r in msg_s.replies))
+        self._run(ctrl._dispatch('/setgather', ['satpause', 'on'], FakeMessage(), 100))
+        self.assertEqual(self.eng_a.pause_sat_calls[-1], True)
+
+        # squads valid & invalid (Squad 1 rejected, non-int rejected)
+        msg_sq = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', ['squads', '2,3,4'], msg_sq, 100))
+        self.assertEqual(self.eng_a.gather_squads_calls[-1], [2, 3, 4])
+        self.assertTrue(any('Gather squads set to: 2,3,4' in r for r in msg_sq.replies))
+        msg_sq_bad1 = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', ['squads', '1,2'], msg_sq_bad1, 100))
+        self.assertTrue(any('Invalid squads' in r for r in msg_sq_bad1.replies))
+        msg_sq_bad2 = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', ['squads', 'abc'], msg_sq_bad2, 100))
+        self.assertEqual(msg_sq_bad2.replies, ['Usage: /setgather squads <2,3,4>'])
+
+        # levels valid & invalid
+        msg_lv = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', ['levels', '10,9,8,7'], msg_lv, 100))
+        self.assertEqual(self.eng_a.gather_levels_calls[-1], [10, 9, 8, 7])
+        self.assertTrue(any('Gather levels set to: 10,9,8,7' in r for r in msg_lv.replies))
+        msg_lv_bad1 = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', ['levels', '99'], msg_lv_bad1, 100))
+        self.assertTrue(any('Invalid levels' in r for r in msg_lv_bad1.replies))
+        msg_lv_bad2 = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', ['levels', 'foo'], msg_lv_bad2, 100))
+        self.assertEqual(msg_lv_bad2.replies, ['Usage: /setgather levels <10,9,8,7>'])
+
+        # Unknown subcommand -> usage
+        msg_unk = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', ['bogus'], msg_unk, 100))
+        self.assertTrue(any('/setgather monday' in r and '/setgather levels' in r for r in msg_unk.replies))
+
+        # Notifier de-dup: wired _notifier suppresses duplicate direct replies on valid mutations
+        self.eng_a._notifier = lambda _t: None
+        try:
+            for args in (['monday', 'on'], ['satpause', 'off'], ['squads', '2,3'], ['levels', '10,9']):
+                m = FakeMessage()
+                self._run(ctrl._dispatch('/setgather', args, m, 100))
+                self.assertEqual(m.replies, [], f'/setgather {args} emitted duplicate reply: {m.replies}')
+        finally:
+            self.eng_a._notifier = None
+
+        # Help text documents /setgather
+        self.assertIn('/setgather', ctrl.help_text())
 
 
 if __name__ == '__main__':

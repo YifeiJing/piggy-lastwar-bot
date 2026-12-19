@@ -377,6 +377,8 @@ class TelegramController:
             '/setzbwhitelist <enabled> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
             '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
             '/recover [off|safe|full] — recovery mode (safe = press_back/reconnect only, never kicks phone; full = also restarts app up to 3/hr, still hard-stops on logout)\n'
+            '/setgather [monday|satpause|squads|levels] ... — view or configure all gold gathering options\n'
+            '/monday_gather [on|off] — shortcut for /setgather monday (Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall)\n'
             + user_cmds +
             '/help — this text'
         )
@@ -413,7 +415,7 @@ class TelegramController:
             '/status', '/stats', '/report', '/history', '/record',
             '/tasks', '/enable', '/disable', '/ocr',
             '/resetstats', '/setde', '/setdw', '/setzb', '/setzbwhitelist',
-            '/setdig', '/recover', '/squads', '/learnsquads',
+            '/setdig', '/recover', '/squads', '/learnsquads', '/setgather', '/monday_gather',
         }
         _driver_cmds = {'/status', '/screenshot', '/capture', '/ocr', '/tap', '/swipe', '/back'}
 
@@ -663,6 +665,92 @@ class TelegramController:
             await msg.reply_text(
                 '🔍 Queued squad avatar learning (will capture Squad 1-4 portraits from Dispatch screen)...'
             )
+        elif cmd == '/setgather':
+            usage = (
+                'Usage:\n'
+                '/setgather monday <on|off>\n'
+                '/setgather satpause <on|off>\n'
+                '/setgather squads <2,3,4>\n'
+                '/setgather levels <10,9,8,7>'
+            )
+            if not args:
+                await msg.reply_text(f'{engine.format_gather_status()}\n{usage}')
+                return
+            sub = args[0].lower()
+            if sub == 'monday':
+                if len(args) < 2 or args[1].lower() not in ('on', 'off'):
+                    await msg.reply_text('Usage: /setgather monday <on|off>')
+                    return
+                val = args[1].lower() == 'on'
+                engine.set_monday_gather(val)
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f"✅ Gather monday set to {'on' if val else 'off'}.")
+            elif sub == 'satpause':
+                if len(args) < 2 or args[1].lower() not in ('on', 'off'):
+                    await msg.reply_text('Usage: /setgather satpause <on|off>')
+                    return
+                val = args[1].lower() == 'on'
+                engine.set_pause_gather_sat(val)
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f"✅ Gather satpause set to {'on' if val else 'off'}.")
+            elif sub == 'squads':
+                if len(args) < 2:
+                    await msg.reply_text('Usage: /setgather squads <2,3,4>')
+                    return
+                raw = ','.join(args[1:])
+                parts = [p.strip() for p in raw.split(',') if p.strip()]
+                try:
+                    squads = [int(p) for p in parts]
+                except ValueError:
+                    await msg.reply_text('Usage: /setgather squads <2,3,4>')
+                    return
+                if not squads or not engine.set_gather_squads(squads):
+                    await msg.reply_text(
+                        '❌ Invalid squads. Must be non-empty squad IDs in 2..4 (Squad 1 is reserved).'
+                    )
+                elif not getattr(engine, '_notifier', None):
+                    await msg.reply_text(
+                        f"✅ Gather squads set to: {','.join(str(s) for s in squads)}"
+                    )
+            elif sub == 'levels':
+                if len(args) < 2:
+                    await msg.reply_text('Usage: /setgather levels <10,9,8,7>')
+                    return
+                raw = ','.join(args[1:])
+                parts = [p.strip() for p in raw.split(',') if p.strip()]
+                try:
+                    levels = [int(p) for p in parts]
+                except ValueError:
+                    await msg.reply_text('Usage: /setgather levels <10,9,8,7>')
+                    return
+                if not levels or not engine.set_gather_levels(levels):
+                    await msg.reply_text(
+                        '❌ Invalid levels. Must be non-empty gold mine levels in 1..10.'
+                    )
+                elif not getattr(engine, '_notifier', None):
+                    await msg.reply_text(
+                        f"✅ Gather levels set to: {','.join(str(lv) for lv in levels)}"
+                    )
+            else:
+                await msg.reply_text(usage)
+        elif cmd == '/monday_gather':
+            if not args:
+                await msg.reply_text(
+                    f'{engine.format_monday_gather_status()}\n'
+                    'Usage: /monday_gather <on|off>'
+                )
+                return
+            arg0 = args[0].lower()
+            if arg0 == 'on':
+                engine.set_monday_gather(True)
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text('🌙 Monday Gather weekly schedule enabled.')
+            elif arg0 == 'off':
+                engine.set_monday_gather(False)
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text('⏹️ Monday Gather disabled.')
+            else:
+                await msg.reply_text('Usage: /monday_gather <on|off>')
         else:
             await msg.reply_text(f'❓ Unknown command.\n{self.help_text(chat_id)}')
 

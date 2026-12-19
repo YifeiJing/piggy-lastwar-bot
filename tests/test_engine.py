@@ -1389,6 +1389,8 @@ class TestSquadTrackingAndGatherScheduling(EngineTestCase):
         self.assertEqual(e.stats.gather_count, 0)
 
     def test_gather_triggers_on_world_map_when_idle_and_respects_cooldowns(self):
+        from datetime import datetime
+
         frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
         drv = RecoverDriver(frames=[frame])
         e = BotEngine(
@@ -1397,6 +1399,7 @@ class TestSquadTrackingAndGatherScheduling(EngineTestCase):
             gather_squads=[2, 3], gather_levels=[10, 9, 8, 7],
         )
         e._sleep = lambda _s: None
+        e._now_fn = lambda: datetime(2026, 12, 16, 14, 0, 0)  # Wednesday (outside Sat 11:00-Sun 11:00 pause)
         e.stop_event.clear()
         engine_mod.GameLaunchTask = make_task_class(True)
 
@@ -1474,6 +1477,594 @@ class TestSquadTrackingAndGatherScheduling(EngineTestCase):
         self.assertEqual(len(gather_calls), 2)
         self.assertGreater(e._gather_cooldown_until - before_fail, 550.0)
         self.assertLess(e._gather_cooldown_until - before_fail, 650.0)
+
+    def test_saturday_gather_pause_window_notices_priority_and_override(self):
+        from datetime import datetime
+
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='sat_pause_user', enabled_tasks={'help', 'gather'},
+            gather_squads=[2, 3], gather_levels=[10, 9, 8, 7],
+            pause_gather_sat=True,
+        )
+        e._sleep = lambda _s: None
+        msgs = []
+        e.set_notifier(msgs.append)
+        e.stop_event.clear()
+        e._update_squad_state = lambda _scr: None
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        gather_calls = []
+        help_calls = []
+
+        class SpyGather:
+            dispatched_squad = 2
+            last_gather_info = 'Squad 2 -> Gold Lv.10'
+
+            def run(self, trigger_pos=None):
+                gather_calls.append(True)
+                return True
+
+        e._task_instances['gather'] = SpyGather()
+        e._task_instances['help'] = type(
+            'SpyHelp', (), {'run': lambda self, trigger_pos=None: help_calls.append(True) or True}
+        )()
+
+        flags = {'help': False}
+
+        class SatMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'help_btn.png' and flags['help']:
+                    return (700, 1100)
+                if name == 'search_btn.png':
+                    return (65, 1245)
+                return None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        e.matcher = SatMatcher()
+        # 2026-12-19 = Saturday, 2026-12-20 = Sunday
+        clock = {'now': datetime(2026, 12, 19, 10, 59, 0)}
+        e._now_fn = lambda: clock['now']
+
+        # 1. Saturday 10:59 -> normal gather runs; not marked paused
+        self.assertNotIn('[paused Sat 11:00–Sun 11:00]', e.format_tasks())
+        e._cycle_tasks()
+        self.assertEqual(len(gather_calls), 1)
+
+        # 2. Saturday 11:00 -> paused, one-time notice, format_tasks() shows paused tag
+        clock['now'] = datetime(2026, 12, 19, 11, 0, 0)
+        e._gather_cooldown_until = 0.0
+        e.squad_states[2] = engine_mod.TeamState.IDLE
+        self.assertIn('[paused Sat 11:00–Sun 11:00]', e.format_tasks())
+        e._cycle_tasks()
+        self.assertEqual(len(gather_calls), 1)
+        self.assertEqual(len([m for m in msgs if 'auto gather paused' in m]), 1)
+
+        # 3. Sunday 10:59 -> still paused, no duplicate pause notice, CYCLE_DETECTORS still runs
+        clock['now'] = datetime(2026, 12, 20, 10, 59, 0)
+        e._cycle_tasks()
+        self.assertEqual(len(gather_calls), 1)
+        self.assertEqual(len([m for m in msgs if 'auto gather paused' in m]), 1)
+        flags['help'] = True
+        e._cycle_tasks()
+        self.assertEqual(len(help_calls), 1)
+        flags['help'] = False
+
+        # 4. Sunday 11:00 -> resumes, emits resume notice ONCE, format_tasks() clears paused tag
+        clock['now'] = datetime(2026, 12, 20, 11, 0, 0)
+        e._gather_cooldown_until = 0.0
+        e.squad_states[2] = engine_mod.TeamState.IDLE
+        self.assertNotIn('[paused Sat 11:00–Sun 11:00]', e.format_tasks())
+        e._cycle_tasks()
+        self.assertEqual(len(gather_calls), 2)
+        self.assertEqual(len([m for m in msgs if 'auto gather resumed' in m]), 1)
+        e._gather_cooldown_until = 0.0
+        e.squad_states[2] = engine_mod.TeamState.IDLE
+        e._cycle_tasks()
+        self.assertEqual(len([m for m in msgs if 'auto gather resumed' in m]), 1)
+
+        # 5. set_pause_gather_sat(False) allows gather even during Saturday 12:00
+        clock['now'] = datetime(2026, 12, 26, 12, 0, 0)
+        self.assertTrue(e.set_pause_gather_sat(False))
+        self.assertFalse(e.pause_gather_sat)
+        self.assertNotIn('[paused Sat 11:00–Sun 11:00]', e.format_tasks())
+        e._gather_cooldown_until = 0.0
+        e.squad_states[2] = engine_mod.TeamState.IDLE
+        e._cycle_tasks()
+        self.assertEqual(len(gather_calls), 4)
+
+
+class TestMondayGatherScheduling(EngineTestCase):
+    def setUp(self):
+        super().setUp()
+        self._orig_log_dir = engine_mod.LOG_DIR
+        self._orig_monday_cls = engine_mod.MondayGatherTask
+        self._orig_recall_cls = engine_mod.RecallGatheringSquadTask
+        self._orig_read_status = engine_mod.read_sidebar_status_and_remaining
+        engine_mod.LOG_DIR = self._tmp.name
+
+    def tearDown(self):
+        engine_mod.LOG_DIR = self._orig_log_dir
+        engine_mod.MondayGatherTask = self._orig_monday_cls
+        engine_mod.RecallGatheringSquadTask = self._orig_recall_cls
+        engine_mod.read_sidebar_status_and_remaining = self._orig_read_status
+        super().tearDown()
+
+    def make_engine(self):
+        return BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='monday_user', recover_mode='safe',
+            gather_squads=[2, 3, 4], gather_levels=[10, 9, 8, 7],
+        )
+
+    def test_weekly_phases_toggle_and_status_formatting(self):
+        from datetime import datetime
+
+        e = self.make_engine()
+        msgs = []
+        e.set_notifier(msgs.append)
+        self.assertFalse(e.monday_gather_enabled)
+        self.assertNotIn('monday_gather', e.format_tasks())
+        self.assertIn('❌ Monday Gather: OFF', e.format_monday_gather_status())
+
+        # Calendar: 2026-12-20 = Sunday, 2026-12-21 = Monday, 2026-12-22 = Tuesday
+        self.assertEqual(
+            e._get_monday_gather_phase(datetime(2026, 12, 20, 23, 30, 0)),
+            ('phase1_prep', datetime(2026, 12, 21, 11, 0, 0)),
+        )
+        self.assertEqual(
+            e._get_monday_gather_phase(datetime(2026, 12, 21, 3, 0, 0)),
+            ('phase1_prep', datetime(2026, 12, 21, 11, 0, 0)),
+        )
+        self.assertEqual(
+            e._get_monday_gather_phase(datetime(2026, 12, 21, 11, 5, 0)),
+            ('waiting', datetime(2026, 12, 27, 23, 0, 0)),
+        )
+        self.assertEqual(
+            e._get_monday_gather_phase(datetime(2026, 12, 22, 10, 52, 0)),
+            ('tuesday_recall', datetime(2026, 12, 22, 11, 0, 0)),
+        )
+        self.assertEqual(
+            e._get_monday_gather_phase(datetime(2026, 12, 22, 11, 5, 0)),
+            ('waiting', datetime(2026, 12, 27, 23, 0, 0)),
+        )
+
+        # Toggle ON on Sunday 23:30 -> inline on gather line, no standalone monday_gather footer
+        clock = {'now': datetime(2026, 12, 20, 23, 30, 0)}
+        e._now_fn = lambda: clock['now']
+        self.assertTrue(e.set_monday_gather(True))
+        self.assertTrue(e.monday_gather_enabled)
+        tasks_txt = e.format_tasks()
+        gather_line = [ln for ln in tasks_txt.splitlines() if ' gather ' in ln][0]
+        self.assertIn('monday_gather (phase1_prep)', gather_line)
+        self.assertTrue(tasks_txt.splitlines()[-1].startswith('✅ recover:'))
+        self.assertIn('✅ Monday Gather: ON (phase1_prep)', e.format_monday_gather_status())
+        self.assertIn('2026-12-21 11:00', e.format_monday_gather_status())
+
+        # start_loop() preserves enabled flag while resetting cooldown
+        e._monday_gather_cooldown_until = time.monotonic() + 500.0
+        e.start_loop()
+        self.assertTrue(e.monday_gather_enabled)
+        self.assertEqual(e._monday_gather_cooldown_until, 0.0)
+
+        # Disable clears enabled flag and removes inline monday_gather tag
+        self.assertTrue(e.set_monday_gather(False))
+        self.assertFalse(e.monday_gather_enabled)
+        self.assertNotIn('monday_gather', e.format_tasks())
+
+    def test_weekly_repeating_schedule_full_lifecycle(self):
+        from datetime import datetime
+
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='mg_weekly', enabled_tasks={'gather'},
+            gather_squads=[2, 3, 4], gather_levels=[10, 9, 8, 7],
+        )
+        e._sleep = lambda _s: None
+        msgs = []
+        e.set_notifier(msgs.append)
+        e.stop_event.clear()
+        e._update_squad_state = lambda _scr: None
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        # Start on Sunday 2026-12-20 23:30 (11.5h before Monday 11:00)
+        clock = {'now': datetime(2026, 12, 20, 23, 30, 0)}
+        e._now_fn = lambda: clock['now']
+        self.assertTrue(e.set_monday_gather(True))
+
+        class WorldSearchMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                if os.path.basename(path) == 'search_btn.png':
+                    return (65, 1245)
+                return None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        e.matcher = WorldSearchMatcher()
+        e.squad_positions = {1: None, 2: (58, 440), 3: (58, 520), 4: (58, 600)}
+
+        # Map avatar y -> (status_txt, rem_sec)
+        sidebar_by_y = {
+            440: ('採集中 12:00:00', 12 * 3600),  # finishes Mon 11:30 (>= 11:00)
+            520: ('採集中 06:00:00', 6 * 3600),   # finishes Mon 05:30 (< 11:00!)
+            600: ('採集中 12:00:00', 12 * 3600),  # finishes Mon 11:30 (>= 11:00)
+        }
+        engine_mod.read_sidebar_status_and_remaining = lambda scr, pos, ocr: sidebar_by_y.get(pos[1], ('', None))
+
+        dispatched = []
+        run_results = [True, False, True]
+
+        class SpyMondayTask:
+            def __init__(self, driver, target_squad, target_dt, **kwargs):
+                self.target_squad = target_squad
+                self.target_dt = target_dt
+                self.dispatched_squad = None
+                self.last_gather_info = None
+
+            def set_notifier(self, fn):
+                pass
+
+            def set_kill_event(self, ev):
+                pass
+
+            def run(self):
+                dispatched.append((self.target_squad, self.target_dt))
+                ok = run_results.pop(0)
+                if ok:
+                    self.dispatched_squad = self.target_squad
+                    self.last_gather_info = f'Monday Squad {self.target_squad} -> Gold Lv.9'
+                return ok
+
+        recalled = []
+
+        class SpyRecallTask:
+            def __init__(self, driver, squad_id, avatar_pos, screen=None, **kwargs):
+                self.squad_id = squad_id
+                self.avatar_pos = avatar_pos
+
+            def set_notifier(self, fn):
+                pass
+
+            def set_kill_event(self, ev):
+                pass
+
+            def run(self):
+                recalled.append(self.squad_id)
+                return True
+
+        regular_gather_calls = []
+
+        class SpyRegularGather:
+            dispatched_squad = 2
+            last_gather_info = 'Squad 2 -> Gold Lv.10'
+
+            def run(self):
+                regular_gather_calls.append(True)
+                return True
+
+        engine_mod.MondayGatherTask = SpyMondayTask
+        engine_mod.RecallGatheringSquadTask = SpyRecallTask
+        e._task_instances['gather'] = SpyRegularGather()
+
+        # 1. Sun 23:30 (phase1_prep -> Mon 11:00): dispatches Squad 3, 15s cooldown, suppresses regular gather
+        before_ok = time.monotonic()
+        e._cycle_tasks()
+        self.assertEqual(dispatched, [(3, datetime(2026, 12, 21, 11, 0, 0))])
+        self.assertEqual(e.stats.gather_count, 1)
+        self.assertGreater(e._monday_gather_cooldown_until - before_ok, 10.0)
+        self.assertLess(e._monday_gather_cooldown_until - before_ok, 30.0)
+        self.assertEqual(regular_gather_calls, [])
+
+        # 2. Mon 03:00 (phase1_prep): failure sets 900s retry cooldown AND falls through to normal gather for IDLE Squad 2
+        clock['now'] = datetime(2026, 12, 21, 3, 0, 0)
+        e._monday_gather_cooldown_until = 0.0
+        e._gather_cooldown_until = 0.0
+        e.squad_states[2] = engine_mod.TeamState.IDLE
+        before_fail = time.monotonic()
+        e._cycle_tasks()
+        self.assertEqual(len(dispatched), 2)
+        self.assertGreater(e._monday_gather_cooldown_until - before_fail, 850.0)
+        self.assertLess(e._monday_gather_cooldown_until - before_fail, 950.0)
+        self.assertEqual(len(regular_gather_calls), 1)
+
+        # 2b. While still in phase1_prep 900s cooldown, an IDLE squad still runs normal gather
+        e._gather_cooldown_until = 0.0
+        e.squad_states[2] = engine_mod.TeamState.IDLE
+        e._cycle_tasks()
+        self.assertEqual(len(dispatched), 2)  # MondayGatherTask still on 900s cooldown
+        self.assertEqual(len(regular_gather_calls), 2)
+
+        # 3. Mon 11:05 (waiting): emits one-time Phase 1 end notice, stays ON, allows regular gather!
+        clock['now'] = datetime(2026, 12, 21, 11, 5, 0)
+        e._gather_cooldown_until = 0.0
+        e.squad_states[2] = engine_mod.TeamState.IDLE
+        e._cycle_tasks()
+        self.assertTrue(e.monday_gather_enabled)
+        self.assertEqual(len([m for m in msgs if 'Phase 1 ended' in m]), 1)
+        self.assertEqual(len(regular_gather_calls), 3)
+        # Next waiting cycle does NOT duplicate Phase 1 end notice
+        e._gather_cooldown_until = 0.0
+        e._cycle_tasks()
+        self.assertEqual(len([m for m in msgs if 'Phase 1 ended' in m]), 1)
+
+        # 4. Tue 10:52 (tuesday_recall): recalls ONLY '採集中' Squad 3 (skips '返回'/'行軍中'), suppresses regular gather
+        clock['now'] = datetime(2026, 12, 22, 10, 52, 0)
+        e._gather_cooldown_until = 0.0
+        e.squad_states[2] = engine_mod.TeamState.IDLE
+        sidebar_by_y[440] = ('返回 00:02:00', 120)
+        sidebar_by_y[520] = ('採集中 04:00:00', 14400)
+        sidebar_by_y[600] = ('行軍中 00:03:00', 180)
+        reg_before_tue = len(regular_gather_calls)
+        e._cycle_tasks()
+        self.assertEqual(recalled, [3])
+        self.assertEqual(len(regular_gather_calls), reg_before_tue)
+
+        # Next cycle after Squad 3 is returning: all recalled notice ONCE, 60s cooldown, STILL suppresses regular gather
+        sidebar_by_y[520] = ('返回 00:01:30', 90)
+        e._cycle_tasks()
+        self.assertEqual(len([m for m in msgs if 'All gathering Squads 2/3/4 recalled' in m]), 1)
+        self.assertEqual(len(regular_gather_calls), reg_before_tue)
+        e._tuesday_recall_cooldown_until = 0.0
+        e._cycle_tasks()
+        self.assertEqual(len([m for m in msgs if 'All gathering Squads 2/3/4 recalled' in m]), 1)
+        self.assertEqual(len(regular_gather_calls), reg_before_tue)
+
+        # 5. Tue 11:05 (waiting): stays ON, allows regular gather again!
+        clock['now'] = datetime(2026, 12, 22, 11, 5, 0)
+        e._gather_cooldown_until = 0.0
+        e.squad_states[2] = engine_mod.TeamState.IDLE
+        e._cycle_tasks()
+        self.assertTrue(e.monday_gather_enabled)
+        self.assertEqual(len(regular_gather_calls), reg_before_tue + 1)
+
+        # 6. Next Sun 2026-12-27 23:05 (new week's phase1_prep -> Mon 2026-12-28 11:00): resets per-week state & activates!
+        clock['now'] = datetime(2026, 12, 27, 23, 5, 0)
+        sidebar_by_y[440] = ('採集中 12:00:00', 12 * 3600)
+        sidebar_by_y[520] = ('採集中 05:00:00', 5 * 3600)
+        sidebar_by_y[600] = ('採集中 12:00:00', 12 * 3600)
+        e._cycle_tasks()
+        self.assertEqual(dispatched[-1], (3, datetime(2026, 12, 28, 11, 0, 0)))
+        self.assertEqual(e._monday_gather_active_week_key, '2026-12-28')
+
+    def test_monday_gather_strictly_lower_priority_than_cycle_detectors(self):
+        from datetime import datetime
+
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='mg_prio', enabled_tasks={'help', 'gather'},
+        )
+        e._sleep = lambda _s: None
+        e.stop_event.clear()
+        e._update_squad_state = lambda _scr: None
+        e._now_fn = lambda: datetime(2026, 12, 21, 3, 0, 0)  # Monday 03:00 (phase1_prep)
+        e.set_monday_gather(True)
+        engine_mod.GameLaunchTask = make_task_class(True)
+
+        ran = []
+        e._task_instances['help'] = type('SpyHelp', (), {'run': lambda self, trigger_pos=None: ran.append('help') or True})()
+
+        class ExplodingMondayTask:
+            def __init__(self, *a, **kw):
+                raise AssertionError('MondayGatherTask must NOT run when CYCLE_DETECTORS matched')
+
+        engine_mod.MondayGatherTask = ExplodingMondayTask
+
+        class HelpAndSearchMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'help_btn.png':
+                    return (700, 1100)
+                if name == 'search_btn.png':
+                    return (65, 1245)
+                return None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        e.matcher = HelpAndSearchMatcher()
+        e._cycle_tasks()
+        self.assertEqual(ran, ['help'])
+        self.assertEqual(e.stats.alliance_help_count, 1)
+
+    def test_phase1_prep_never_interrupts_non_gathering_busy_squads_and_waits_30s(self):
+        from datetime import datetime
+
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='mg_busy_guard', enabled_tasks={'gather'},
+        )
+        e._sleep = lambda _s: None
+        msgs = []
+        e.set_notifier(msgs.append)
+        e.stop_event.clear()
+        e._update_squad_state = lambda _scr: None
+        e._now_fn = lambda: datetime(2026, 12, 21, 3, 0, 0)  # Monday 03:00 (phase1_prep)
+        e.set_monday_gather(True)
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        class WorldSearchMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                return (65, 1245) if os.path.basename(path) == 'search_btn.png' else None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        class ExplodingMondayTask:
+            def __init__(self, *a, **kw):
+                raise AssertionError('Must NOT interrupt non-gathering busy squads')
+
+        e.matcher = WorldSearchMatcher()
+        engine_mod.MondayGatherTask = ExplodingMondayTask
+        e.squad_positions = {1: None, 2: (58, 440), 3: (58, 520), 4: (58, 600)}
+
+        # S2 gathering >= 11:00, S3 returning ('返回'), S4 rallying ('集結中')
+        sidebar_by_y = {
+            440: ('採集中 09:00:00', 9 * 3600),
+            520: ('返回 00:02:00', 120),
+            600: ('集結中 00:04:00', 240),
+        }
+        engine_mod.read_sidebar_status_and_remaining = lambda scr, pos, ocr: sidebar_by_y[pos[1]]
+
+        before_wait = time.monotonic()
+        e._cycle_tasks()
+        # Did not interrupt S3/S4, did NOT emit premature all-done notice, set 30s re-check cooldown
+        self.assertEqual([m for m in msgs if 'all finish after' in m], [])
+        self.assertGreater(e._monday_gather_cooldown_until - before_wait, 15.0)
+        self.assertLess(e._monday_gather_cooldown_until - before_wait, 45.0)
+
+        # Once S3 & S4 are also confirmed '採集中' >= 11:00 -> emits all-done notice ONCE + 900s cooldown
+        sidebar_by_y[520] = ('採集中 09:00:00', 9 * 3600)
+        sidebar_by_y[600] = ('採集中 09:00:00', 9 * 3600)
+        e._monday_gather_cooldown_until = 0.0
+        before_done = time.monotonic()
+        e._cycle_tasks()
+        self.assertEqual(len([m for m in msgs if 'all finish after 11:00' in m]), 1)
+        self.assertGreater(e._monday_gather_cooldown_until - before_done, 850.0)
+
+    def test_gather_preference_and_legacy_config_loading(self):
+        orig_accounts = engine_mod.ACCOUNTS
+        engine_mod.ACCOUNTS = [
+            {
+                'user_id': 'unified_acc',
+                'gather_preference': {
+                    'squads': [2, 4],
+                    'levels': [9, 8],
+                    'monday_gather': True,
+                    'pause_sat': False,
+                },
+            },
+            {
+                'user_id': 'legacy_acc',
+                'gather_squads': [3, 4],
+                'gather_levels': [10, 8],
+                'monday_gather': True,
+                'pause_gather_sat': False,
+            },
+        ]
+        try:
+            e_uni = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='unified_acc')
+            self.assertEqual(e_uni._gather_squads, [2, 4])
+            self.assertEqual(e_uni._gather_levels, [9, 8])
+            self.assertTrue(e_uni.monday_gather_enabled)
+            self.assertFalse(e_uni.pause_gather_sat)
+
+            e_leg = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='legacy_acc')
+            self.assertEqual(e_leg._gather_squads, [3, 4])
+            self.assertEqual(e_leg._gather_levels, [10, 8])
+            self.assertTrue(e_leg.monday_gather_enabled)
+            self.assertFalse(e_leg.pause_gather_sat)
+        finally:
+            engine_mod.ACCOUNTS = orig_accounts
+
+    def test_master_gather_toggle_gates_normal_monday_and_sat_pause_preserving_prefs(self):
+        from datetime import datetime
+
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='master_gate', enabled_tasks={'gather'},
+            gather_squads=[2, 4], gather_levels=[9, 8], pause_gather_sat=True,
+        )
+        e._sleep = lambda _s: None
+        msgs = []
+        e.set_notifier(msgs.append)
+        e.stop_event.clear()
+        e._update_squad_state = lambda _scr: None
+        e.set_monday_gather(True)
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        class WorldSearchMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                return (65, 1245) if os.path.basename(path) == 'search_btn.png' else None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        e.matcher = WorldSearchMatcher()
+        reg_calls = []
+        e._task_instances['gather'] = type('SpyReg', (), {'run': lambda self: reg_calls.append(True) or True})()
+
+        class ExplodingMondayTask:
+            def __init__(self, *a, **kw):
+                raise AssertionError('MondayGatherTask must NOT run when gather is disabled')
+
+        engine_mod.MondayGatherTask = ExplodingMondayTask
+
+        # Disable master gather -> suppresses monday_gather, Sat pause notices, AND normal gather
+        e.disable_task('gather')
+        msgs.clear()
+        e._now_fn = lambda: datetime(2026, 12, 21, 3, 0, 0)  # Monday 03:00 (phase1_prep)
+        e._cycle_tasks()
+        e._now_fn = lambda: datetime(2026, 12, 19, 12, 0, 0)  # Saturday 12:00 (Sat pause)
+        e._cycle_tasks()
+        self.assertEqual(reg_calls, [])
+        self.assertEqual([m for m in msgs if 'auto gather paused' in m], [])
+
+        # Re-enabling gather preserves all saved sub-options and re-activates Sat pause notice
+        e.enable_task('gather')
+        self.assertTrue(e.monday_gather_enabled)
+        self.assertTrue(e.pause_gather_sat)
+        self.assertEqual(e._gather_squads, [2, 4])
+        self.assertEqual(e._gather_levels, [9, 8])
+        e._cycle_tasks()
+        self.assertEqual(len([m for m in msgs if 'auto gather paused' in m]), 1)
+
+    def test_set_gather_squads_levels_and_format_gather_status(self):
+        from datetime import datetime
+
+        e = self.make_engine()
+        msgs = []
+        e.set_notifier(msgs.append)
+
+        # set_gather_squads deduplicates valid {2,3,4} and syncs task instance
+        self.assertTrue(e.set_gather_squads([2, 3, 4, 3]))
+        self.assertEqual(e._gather_squads, [2, 3, 4])
+        self.assertEqual(e._task_instances['gather'].gather_squads, [2, 3, 4])
+        # Rejects Squad 1, empty, out-of-range, bool
+        for bad in ([1, 2], [], [5], [True], ['nope']):
+            self.assertFalse(e.set_gather_squads(bad))
+        self.assertEqual(e._gather_squads, [2, 3, 4])
+
+        # set_gather_levels validates 1..10, deduplicates, syncs gather & learn_squads
+        self.assertTrue(e.set_gather_levels([10, 9, 8, 9]))
+        self.assertEqual(e._gather_levels, [10, 9, 8])
+        self.assertEqual(e._task_instances['gather'].gather_levels, [10, 9, 8])
+        self.assertEqual(e._task_instances['learn_squads'].gather_levels, [10, 9, 8])
+        for bad in ([], [0], [11], [False], ['bad']):
+            self.assertFalse(e.set_gather_levels(bad))
+        self.assertEqual(e._gather_levels, [10, 9, 8])
+
+        # format_gather_status & consolidated inline format_tasks()
+        e._now_fn = lambda: datetime(2026, 12, 19, 12, 0, 0)  # Saturday 12:00 (Sat pause active)
+        e.set_monday_gather(True)
+        status = e.format_gather_status()
+        self.assertIn('✅ gather: enabled', status)
+        self.assertIn('Gold levels: 10→9→8 | Squads: 2,3,4', status)
+        self.assertIn('Monday gather: ON (waiting)', status)
+        self.assertIn('Sat pause (Sat 11:00–Sun 11:00): ON (active now)', status)
+
+        tasks_txt = e.format_tasks()
+        lines = tasks_txt.splitlines()
+        gather_line = [ln for ln in lines if ' gather ' in ln][0]
+        self.assertIn('Gold Lv.10→8, Squads 2,3,4, monday_gather (waiting), sat_pause [paused Sat 11:00–Sun 11:00]', gather_line)
+        self.assertFalse(any(ln.strip().startswith(('✅ monday_gather', '❌ monday_gather')) for ln in lines))
 
 
 if __name__ == '__main__':

@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from datetime import datetime, timedelta
 import os
 import re
 import time
@@ -930,6 +931,11 @@ GATHER_CONFLICT_CONFIRM_POS = (602, 1103)
 GATHER_MODAL_TEXT_AREA = (60, 560, 840, 860)
 GATHER_BLACK_ZONE_KEYWORDS = ('黑色區域', '黑色区域', '繼續前往採集', '继续前往采集')
 DISPATCH_BADGES_AREA = (80, 1390, 820, 1450)
+DISPATCH_TIME_OCR_AREA = (180, 1040, 760, 1290)
+SQUAD_RECALL_X_RANGE = (245, 325)
+SQUAD_RECALL_FALLBACK_X = 285
+SQUAD_RECALL_AVATAR_AREA = (10, 340, 115, 760)
+GATHERING_STATUS_KEYWORDS = ('採集中', '采集中')
 # squad_id -> (badge_x1, card_center_x) on Dispatch bottom bar (y center = 1445)
 DISPATCH_SQUAD_SLOTS = {
     1: (96, 171),
@@ -1532,3 +1538,250 @@ class LearnSquadsTask(GatherGoldTask):
         finally:
             if navigated:
                 self._cleanup_gather_ui()
+
+
+def parse_hms_seconds(text: str):
+    """Parse an HH:MM:SS duration string into total seconds, or return None."""
+    if not text:
+        return None
+    m = re.search(r'(\d{1,2})\s*:\s*(\d{2})\s*:\s*(\d{2})', str(text))
+    if not m:
+        return None
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+
+
+def extract_dispatch_durations(txts):
+    """Parse (gather_seconds, march_seconds) from Dispatch screen OCR texts.
+
+    Collects HH:MM:SS matches in order (ignoring YYYY-MM-DD HH:MM timestamps
+    which only contain one colon). Returns (None, 0) if no HH:MM:SS found."""
+    durations = []
+    for txt in (txts or []):
+        for m in re.finditer(r'(\d{1,2})\s*:\s*(\d{2})\s*:\s*(\d{2})', str(txt)):
+            durations.append(
+                int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+            )
+    if not durations:
+        return None, 0
+    march_sec = durations[1] if len(durations) >= 2 else 0
+    return durations[0], march_sec
+
+
+def read_sidebar_status_and_remaining(screen, avatar_pos, ocr_engine):
+    """Read both status text (e.g. '採集中') and remaining HH:MM:SS seconds from
+    the World Map sidebar right of squad avatar center (cx, cy).
+
+    Uses widened vertical ROI (95, cy-42, 255, cy+48) so both 69x69 and 58x40
+    learned avatars capture both status and countdown cleanly."""
+    if (screen is None or avatar_pos is None or ocr_engine is None
+            or not hasattr(screen, 'shape') or len(screen.shape) < 2):
+        return '', None
+    h, w = screen.shape[:2]
+    _, cy = int(avatar_pos[0]), int(avatar_pos[1])
+    x1 = min(95, w)
+    x2 = min(255, w)
+    y1 = max(0, cy - 42)
+    y2 = min(h, cy + 48)
+    if x2 <= x1 or y2 <= y1:
+        return '', None
+    txts = ocr_engine.extract_texts(screen, (x1, y1, x2, y2)) or []
+    joined = ' '.join(str(t) for t in txts)
+    rem = None
+    for txt in txts:
+        sec = parse_hms_seconds(txt)
+        if sec is not None:
+            rem = sec
+            break
+    return joined, rem
+
+
+def read_sidebar_remaining_seconds(screen, avatar_pos, ocr_engine):
+    """Read remaining HH:MM:SS seconds from the World Map sidebar timer to the
+    right of squad avatar center (cx, cy). Returns seconds or None."""
+    _, rem = read_sidebar_status_and_remaining(screen, avatar_pos, ocr_engine)
+    return rem
+
+
+class MondayGatherTask(GatherGoldTask):
+    """Overnight VS-prep gold gather: redirect target_squad (even if currently
+    busy) to a Gold Mine whose gather + march duration finishes after target_dt
+    (in PC local time)."""
+
+    def __init__(
+        self,
+        driver,
+        target_squad: int,
+        target_dt: datetime,
+        gather_levels=None,
+        on_avatar_learned=None,
+        kill_event=None,
+        now_fn=None,
+    ):
+        self.target_squad = int(target_squad)
+        self.target_dt = target_dt
+        self._now_fn = now_fn or datetime.now
+        super().__init__(
+            driver,
+            gather_squads=[self.target_squad],
+            gather_levels=gather_levels,
+            on_avatar_learned=on_avatar_learned,
+            kill_event=kill_event,
+        )
+
+    def run(self, trigger_pos=None) -> bool:
+        self._raise_if_killed()
+        self.last_gather_info = None
+        self.dispatched_squad = None
+        self._current_search_level = None
+
+        slot = DISPATCH_SQUAD_SLOTS.get(self.target_squad)
+        if slot is None:
+            print(f"[MondayGather] Invalid target_squad={self.target_squad}")
+            return False
+        _, cx = slot
+
+        search_pos = self._ensure_world_map()
+        if search_pos is None:
+            return False
+
+        navigated = False
+        succeeded = False
+        max_conflicts_per_level = 2
+        send_out_path = os.path.join(ASSETS_DIR, 'send_out_btn.png')
+        confirm_path = os.path.join(ASSETS_DIR, 'search_confirm_btn.png')
+
+        try:
+            self.driver.tap(search_pos[0], search_pos[1])
+            navigated = True
+            if self._poll_template(confirm_path, timeout=4.0, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is None:
+                print("[MondayGather] Search popup did not open")
+                return False
+
+            self._select_gather_gold_card()
+
+            for target_lv in self.gather_levels:
+                for attempt in range(max_conflicts_per_level):
+                    self._raise_if_killed()
+                    disp = self._open_mine_dispatch_for_level(target_lv)
+                    if disp is None:
+                        break
+
+                    # Select target squad directly regardless of idle/busy badge
+                    self.driver.tap(cx, 1445, jitter=2, sleep_time=0.2)
+                    self._sleep(0.4)
+                    disp_after = self.driver.screenshot()
+                    self._notify_avatar_learned(
+                        self.target_squad, extract_hero_leader_template(disp_after)
+                    )
+                    if disp_after is None:
+                        print(f"[MondayGather] Screenshot failed on Dispatch for Squad {self.target_squad}")
+                        self._close_dispatch_to_world()
+                        break
+
+                    txts = self.ocr_engine.extract_texts(disp_after, DISPATCH_TIME_OCR_AREA)
+                    gather_sec, march_sec = extract_dispatch_durations(txts)
+                    if gather_sec is None:
+                        print(
+                            f"[MondayGather] Warning: could not parse duration from OCR={txts} "
+                            f"on Lv.{target_lv}"
+                        )
+                        self._close_dispatch_to_world()
+                        break
+
+                    projected_finish = self._now_fn() + timedelta(seconds=gather_sec + march_sec)
+                    print(
+                        f"[MondayGather] Squad {self.target_squad} on Lv.{target_lv} Gold: "
+                        f"gather={gather_sec}s + march={march_sec}s -> est "
+                        f"{projected_finish:%Y-%m-%d %H:%M} (target {self.target_dt:%Y-%m-%d %H:%M})"
+                    )
+                    if projected_finish <= self.target_dt:
+                        print(f"[MondayGather] Lv.{target_lv} finishes too early — trying next level...")
+                        self._close_dispatch_to_world()
+                        break
+
+                    if not self.wait_and_click(send_out_path, timeout=3):
+                        print(f"[MondayGather] Failed to tap send_out_btn for Squad {self.target_squad}")
+                        return False
+
+                    if self._dismiss_march_conflict():
+                        print(
+                            f"[MondayGather] Conflict on Lv.{target_lv} gold mine "
+                            f"(attempt {attempt + 1}/{max_conflicts_per_level}) — re-searching..."
+                        )
+                        self._close_dispatch_to_world()
+                        continue
+
+                    self.dispatched_squad = self.target_squad
+                    self.last_gather_info = (
+                        f'Monday Squad {self.target_squad} -> Gold Lv.{target_lv} '
+                        f'(est {projected_finish:%H:%M})'
+                    )
+                    print(f"[MondayGather] Dispatched {self.last_gather_info}")
+                    self._notify(
+                        f'🌙 Monday Gather: Squad {self.target_squad} -> Lv.{target_lv} '
+                        f'Gold Mine (est. finish {projected_finish:%H:%M})'
+                    )
+                    succeeded = True
+                    return True
+
+            print(
+                f"[MondayGather] No qualifying gold mine found for Squad {self.target_squad} "
+                f"(levels={self.gather_levels})"
+            )
+            return False
+        finally:
+            if navigated and not succeeded:
+                self._cleanup_gather_ui()
+
+
+class RecallGatheringSquadTask(BaseTask):
+    """Tap a gathering squad's blue recall button on the World Map sidebar
+    (used during Tuesday 10:50–10:59 pre-11:00 VS recall window)."""
+
+    def __init__(self, driver, squad_id: int, avatar_pos, screen=None, avatar_template=None, kill_event=None):
+        super().__init__(driver, kill_event=kill_event)
+        self.squad_id = int(squad_id)
+        self.avatar_pos = avatar_pos
+        self._initial_screen = screen
+        self._avatar_template = avatar_template
+
+    def run(self, trigger_pos=None) -> bool:
+        self._raise_if_killed()
+        if self._avatar_template is not None:
+            img = self.driver.screenshot()
+            if img is None:
+                return False
+            live_pos = self.matcher.find_template_img(
+                img,
+                self._avatar_template,
+                threshold=0.80,
+                scan_area=SQUAD_RECALL_AVATAR_AREA,
+            )
+            if live_pos is None:
+                print(f"[Recall] Squad {self.squad_id} no longer on sidebar (already returned) — skipping tap")
+                return False
+            _, cy = int(live_pos[0]), int(live_pos[1])
+        else:
+            img = self._initial_screen if self._initial_screen is not None else self.driver.screenshot()
+            if img is None or self.avatar_pos is None:
+                return False
+            _, cy = int(self.avatar_pos[0]), int(self.avatar_pos[1])
+
+        h = img.shape[0]
+        recall_area = (
+            SQUAD_RECALL_X_RANGE[0],
+            max(0, cy - 30),
+            SQUAD_RECALL_X_RANGE[1],
+            min(h, cy + 45),
+        )
+        recall_pos = self.matcher.find_template(
+            img,
+            os.path.join(ASSETS_DIR, 'squad_recall_btn.png'),
+            threshold=0.80,
+            scan_area=recall_area,
+        )
+        tap_pos = recall_pos if recall_pos is not None else (SQUAD_RECALL_FALLBACK_X, cy)
+        print(f"[Recall] Tapping recall for Squad {self.squad_id} at {tap_pos} (matched={recall_pos is not None})")
+        self.driver.tap(tap_pos[0], tap_pos[1], jitter=2, sleep_time=0.3)
+        self._notify(f"↩️ Recalled gathering Squad {self.squad_id} (Tue pre-11:00)")
+        return True

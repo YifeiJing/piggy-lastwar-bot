@@ -2,10 +2,13 @@
 import copy
 import os
 import queue
+import re
 import threading
 import time
 import traceback
+from datetime import datetime, timedelta
 from enum import Enum
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -20,12 +23,16 @@ from tasks.daily_tasks import (
     ExitStuckStateTask,
     GameLaunchTask,
     GatherGoldTask,
+    GATHERING_STATUS_KEYWORDS,
     LearnSquadsTask,
     LuckyGiftTask,
+    MondayGatherTask,
+    RecallGatheringSquadTask,
     SendChatFlowerTask,
     JoinRallyTask,
     CongratulationsTask,
     build_squad_preview_image,
+    read_sidebar_status_and_remaining,
 )
 from vision.matcher import TemplateMatcher
 from vision.ocr import OCREngine
@@ -115,6 +122,22 @@ class BotEngine:
     DEFAULT_FROZEN_SCREEN_TIMEOUT = 1200.0
     GATHER_SUCCESS_COOLDOWN = 15.0
     GATHER_FAIL_COOLDOWN = 600.0
+    SAT_GATHER_PAUSE_START_WEEKDAY = 5  # Saturday
+    SAT_GATHER_PAUSE_START_HOUR = 11
+    SAT_GATHER_PAUSE_END_WEEKDAY = 6    # Sunday
+    SAT_GATHER_PAUSE_END_HOUR = 11
+    MONDAY_GATHER_SQUADS = (2, 3, 4)
+    MONDAY_GATHER_START_WEEKDAY = 6  # Sunday
+    MONDAY_GATHER_START_HOUR = 23
+    MONDAY_GATHER_END_WEEKDAY = 0    # Monday
+    MONDAY_GATHER_END_HOUR = 11
+    TUESDAY_RECALL_WEEKDAY = 1       # Tuesday
+    TUESDAY_RECALL_HOUR = 10
+    TUESDAY_RECALL_START_MINUTE = 50
+    TUESDAY_RECALL_END_MINUTE = 59
+    MONDAY_GATHER_RETRY_COOLDOWN = 900.0
+    MONDAY_GATHER_WAIT_BUSY_COOLDOWN = 30.0
+    TUESDAY_RECALL_DONE_COOLDOWN = 60.0
     SQUAD_IDS = (1, 2, 3, 4)
     SQUAD_SCAN_AREA = (10, 340, 115, 760)
     SQUAD_TEMPLATE_MIN_STD = 25.0
@@ -129,7 +152,8 @@ class BotEngine:
                  enabled_tasks=None, recover_mode: str = None,
                  game_package: str = None,
                  frozen_screen_timeout: float = DEFAULT_FROZEN_SCREEN_TIMEOUT,
-                 gather_squads=None, gather_levels=None):
+                 gather_squads=None, gather_levels=None,
+                 pause_gather_sat: Optional[bool] = None):
         self.user_id = user_id
         self.driver = driver
         self.stats = Stats()
@@ -152,10 +176,22 @@ class BotEngine:
         self._image_notifier = None
         self._thread = None
         self.squad_states = {sid: TeamState.IDLE for sid in self.SQUAD_IDS}
+        self.squad_positions = {sid: None for sid in self.SQUAD_IDS}
         self.team_state = self.squad_states[1]
         self._squad_templates = {}
         self._pending_squad_confirm = False
         self._gather_cooldown_until = 0.0
+        self._pause_gather_sat = True
+        self._sat_pause_notified_key: Optional[str] = None
+        self._sat_resume_notified_key: Optional[str] = None
+        self._monday_gather_enabled = False
+        self._monday_gather_active_week_key: Optional[str] = None
+        self._monday_gather_ended_week_key: Optional[str] = None
+        self._monday_gather_cooldown_until = 0.0
+        self._monday_gather_all_done_notified = False
+        self._tuesday_recall_done_date: Optional[str] = None
+        self._tuesday_recall_cooldown_until = 0.0
+        self._now_fn = datetime.now
         self._consecutive_screenshot_failures = 0
         self._consecutive_errors = 0
         self._consecutive_stuck = 0
@@ -175,13 +211,45 @@ class BotEngine:
         self._rally_preference = copy.deepcopy(matched_acc.get('rally_preference', [])) if matched_acc else []
         self._dig_strategy = matched_acc.get('dig_strategy', 'check_and_tap') if matched_acc else 'check_and_tap'
 
-        raw_gather_squads = gather_squads if gather_squads is not None else (
-            matched_acc.get('gather_squads', [2, 3]) if matched_acc else [2, 3]
+        gp = matched_acc.get('gather_preference') if matched_acc else None
+        if not isinstance(gp, dict):
+            gp = {}
+
+        if 'monday_gather' in gp:
+            self._monday_gather_enabled = bool(gp['monday_gather'])
+        elif matched_acc and 'monday_gather' in matched_acc:
+            self._monday_gather_enabled = bool(matched_acc['monday_gather'])
+        else:
+            self._monday_gather_enabled = False
+
+        if pause_gather_sat is not None:
+            self._pause_gather_sat = bool(pause_gather_sat)
+        elif 'pause_sat' in gp:
+            self._pause_gather_sat = bool(gp['pause_sat'])
+        elif matched_acc and 'pause_gather_sat' in matched_acc:
+            self._pause_gather_sat = bool(matched_acc['pause_gather_sat'])
+        else:
+            self._pause_gather_sat = True
+
+        raw_gather_squads = (
+            gather_squads
+            if gather_squads is not None
+            else (
+                gp.get('squads')
+                if gp.get('squads') is not None
+                else (matched_acc.get('gather_squads', [2, 3]) if matched_acc else [2, 3])
+            )
         )
         self._gather_squads = list(raw_gather_squads) if raw_gather_squads else [2, 3]
 
-        raw_gather_levels = gather_levels if gather_levels is not None else (
-            matched_acc.get('gather_levels', [10, 9, 8, 7]) if matched_acc else [10, 9, 8, 7]
+        raw_gather_levels = (
+            gather_levels
+            if gather_levels is not None
+            else (
+                gp.get('levels')
+                if gp.get('levels') is not None
+                else (matched_acc.get('gather_levels', [10, 9, 8, 7]) if matched_acc else [10, 9, 8, 7])
+            )
         )
         self._gather_levels = list(raw_gather_levels) if raw_gather_levels else [10, 9, 8, 7]
 
@@ -483,6 +551,197 @@ class BotEngine:
         except TypeError:
             return build_squad_preview_image(templates, states)
 
+    def set_gather_squads(self, squads: list) -> bool:
+        """Set gather squads (non-empty unique subset of {2, 3, 4}; Squad 1 is reserved)."""
+        cleaned = []
+        try:
+            for s in squads or ():
+                if isinstance(s, bool):
+                    raise ValueError('bool not allowed')
+                val = int(s)
+                if val not in (2, 3, 4):
+                    raise ValueError(f'invalid squad {val}')
+                if val not in cleaned:
+                    cleaned.append(val)
+        except (TypeError, ValueError):
+            cleaned = []
+        if not cleaned:
+            self._notify('❌ Invalid gather squads. Must be non-empty subset of 2,3,4 (Squad 1 is reserved).')
+            return False
+        with self._config_lock:
+            self._gather_squads = cleaned
+            if 'gather' in self._task_instances:
+                self._task_instances['gather'].gather_squads = list(cleaned)
+        self._notify(f"✅ Gather squads updated to: {','.join(str(s) for s in cleaned)}")
+        return True
+
+    def set_gather_levels(self, levels: list) -> bool:
+        """Set gold mine search levels in priority order (non-empty unique ints in 1..10)."""
+        cleaned = []
+        try:
+            for lv in levels or ():
+                if isinstance(lv, bool):
+                    raise ValueError('bool not allowed')
+                val = int(lv)
+                if not (1 <= val <= 10):
+                    raise ValueError(f'invalid level {val}')
+                if val not in cleaned:
+                    cleaned.append(val)
+        except (TypeError, ValueError):
+            cleaned = []
+        if not cleaned:
+            self._notify('❌ Invalid gather levels. Must be non-empty integers in 1..10 (e.g. 10,9,8,7).')
+            return False
+        with self._config_lock:
+            self._gather_levels = cleaned
+            if 'gather' in self._task_instances:
+                self._task_instances['gather'].gather_levels = list(cleaned)
+            if 'learn_squads' in self._task_instances:
+                self._task_instances['learn_squads'].gather_levels = list(cleaned)
+        self._notify(f"✅ Gather levels updated to: {'→'.join(str(lv) for lv in cleaned)}")
+        return True
+
+    def format_gather_status(self) -> str:
+        now = self._now_fn()
+        with self._config_lock:
+            master_on = 'gather' in self.enabled_tasks
+            squads = list(self._gather_squads)
+            levels = list(self._gather_levels)
+            mg_on = self._monday_gather_enabled
+            pause_sat = self._pause_gather_sat
+        master_icon = '✅' if master_on else '❌'
+        lv_str = '→'.join(str(lv) for lv in levels) if levels else 'none'
+        sq_str = ','.join(str(s) for s in squads) if squads else 'none'
+        phase, _ = self._get_monday_gather_phase(now)
+        mg_str = f"ON ({phase})" if mg_on else 'OFF'
+        sat_active = pause_sat and self._is_saturday_gather_pause(now)
+        sat_str = 'ON (active now)' if sat_active else ('ON' if pause_sat else 'OFF')
+        return (
+            f"{master_icon} gather: {'enabled' if master_on else 'disabled'}\n"
+            f"Gold levels: {lv_str} | Squads: {sq_str}\n"
+            f"Monday gather: {mg_str} (Sun 23:00–Mon 11:00 prep | Tue 10:50–10:59 recall)\n"
+            f"Sat pause (Sat 11:00–Sun 11:00): {sat_str}"
+        )
+
+    @property
+    def pause_gather_sat(self) -> bool:
+        with self._config_lock:
+            return self._pause_gather_sat
+
+    def set_pause_gather_sat(self, enabled: bool) -> bool:
+        with self._config_lock:
+            self._pause_gather_sat = bool(enabled)
+            if not enabled:
+                self._sat_pause_notified_key = None
+                self._sat_resume_notified_key = None
+        if enabled:
+            self._notify('🛡️ Saturday 11:00–Sunday 11:00 auto gather pause enabled.')
+        else:
+            self._notify('⛏️ Saturday 11:00–Sunday 11:00 auto gather pause disabled.')
+        return True
+
+    def _is_saturday_gather_pause(self, now: datetime) -> bool:
+        return (
+            (now.weekday() == self.SAT_GATHER_PAUSE_START_WEEKDAY and now.hour >= self.SAT_GATHER_PAUSE_START_HOUR)
+            or (now.weekday() == self.SAT_GATHER_PAUSE_END_WEEKDAY and now.hour < self.SAT_GATHER_PAUSE_END_HOUR)
+        )
+
+    def _sat_pause_week_key(self, now: datetime) -> str:
+        if now.weekday() == self.SAT_GATHER_PAUSE_START_WEEKDAY:
+            return now.date().isoformat()
+        return (now - timedelta(days=1)).date().isoformat()
+
+    @property
+    def monday_gather_enabled(self) -> bool:
+        with self._config_lock:
+            return self._monday_gather_enabled
+
+    def _get_monday_gather_phase(self, now: datetime) -> Tuple[str, Optional[datetime]]:
+        """Determine the weekly Monday Gather phase and reference timestamp (PC local time).
+
+        - 'phase1_prep'    (Sun 23:00 -> Mon 11:00): ref_dt = Monday 11:00 target
+        - 'tuesday_recall' (Tue 10:50 -> Tue 10:59): ref_dt = Tuesday 11:00 end
+        - 'waiting'        (all other times):        ref_dt = next Sunday 23:00
+        """
+        wd = now.weekday()
+        if (
+            (wd == self.MONDAY_GATHER_START_WEEKDAY and now.hour >= self.MONDAY_GATHER_START_HOUR)
+            or (wd == self.MONDAY_GATHER_END_WEEKDAY and now.hour < self.MONDAY_GATHER_END_HOUR)
+        ):
+            mon_date = (now + timedelta(days=1)).date() if wd == self.MONDAY_GATHER_START_WEEKDAY else now.date()
+            return (
+                'phase1_prep',
+                datetime(mon_date.year, mon_date.month, mon_date.day, self.MONDAY_GATHER_END_HOUR, 0, 0),
+            )
+        if (
+            wd == self.TUESDAY_RECALL_WEEKDAY
+            and now.hour == self.TUESDAY_RECALL_HOUR
+            and self.TUESDAY_RECALL_START_MINUTE <= now.minute <= self.TUESDAY_RECALL_END_MINUTE
+        ):
+            return (
+                'tuesday_recall',
+                now.replace(hour=self.MONDAY_GATHER_END_HOUR, minute=0, second=0, microsecond=0),
+            )
+        days_until_sun = (self.MONDAY_GATHER_START_WEEKDAY - wd) % 7
+        if days_until_sun == 0 and now.hour >= self.MONDAY_GATHER_START_HOUR:
+            days_until_sun = 7
+        next_sun = (now + timedelta(days=days_until_sun)).replace(
+            hour=self.MONDAY_GATHER_START_HOUR, minute=0, second=0, microsecond=0
+        )
+        return ('waiting', next_sun)
+
+    def set_monday_gather(self, enabled: bool) -> bool:
+        """Enable/disable weekly repeating Monday Gather schedule."""
+        with self._config_lock:
+            self._monday_gather_enabled = bool(enabled)
+            self._monday_gather_cooldown_until = 0.0
+            self._monday_gather_all_done_notified = False
+            self._tuesday_recall_cooldown_until = 0.0
+            self._tuesday_recall_done_date = None
+            if not enabled:
+                self._monday_gather_active_week_key = None
+                self._monday_gather_ended_week_key = None
+        if enabled:
+            phase, ref_dt = self._get_monday_gather_phase(self._now_fn())
+            sq_str = ','.join(str(s) for s in self.MONDAY_GATHER_SQUADS)
+            self._notify(
+                f"🌙 Monday Gather enabled (weekly: Sun 23:00–Mon 11:00 prep | Tue 10:50–10:59 recall; "
+                f"Squads {sq_str}; current phase: {phase}, ref: {ref_dt:%Y-%m-%d %H:%M})"
+            )
+        else:
+            self._notify('⏹️ Monday Gather disabled.')
+        return True
+
+    def format_monday_gather_status(self) -> str:
+        with self._config_lock:
+            enabled = self._monday_gather_enabled
+            mg_cd = self._monday_gather_cooldown_until
+            tue_cd = self._tuesday_recall_cooldown_until
+        icon = '✅' if enabled else '❌'
+        sq_str = ','.join(str(s) for s in self.MONDAY_GATHER_SQUADS)
+        phase, ref_dt = self._get_monday_gather_phase(self._now_fn())
+        schedule = 'Sun 23:00–Mon 11:00 prep | Tue 10:50–10:59 recall'
+        if enabled:
+            lines = [
+                f"{icon} Monday Gather: ON ({phase})",
+                f"Schedule: {schedule}",
+                f"Squads: {sq_str}",
+            ]
+            if phase == 'phase1_prep' and ref_dt is not None:
+                lines.append(f"Target finish after: {ref_dt:%Y-%m-%d %H:%M}")
+                rem = mg_cd - time.monotonic()
+                if rem > 1.0:
+                    lines.append(f"Next check in: {int(rem)}s")
+            elif phase == 'tuesday_recall' and ref_dt is not None:
+                lines.append(f"Recall window ends: {ref_dt:%Y-%m-%d %H:%M}")
+                rem = tue_cd - time.monotonic()
+                if rem > 1.0:
+                    lines.append(f"Next check in: {int(rem)}s")
+            elif ref_dt is not None:
+                lines.append(f"Next Sun prep: {ref_dt:%Y-%m-%d %H:%M}")
+            return '\n'.join(lines)
+        return f"{icon} Monday Gather: OFF ({schedule}; Squads {sq_str})"
+
     def format_tasks(self) -> str:
         recent = self._recent_restart_count()
         with self._config_lock:
@@ -492,6 +751,8 @@ class BotEngine:
             mode = self._recover_mode
             gather_squads = list(self._gather_squads)
             gather_levels = list(self._gather_levels)
+            mg_enabled = self._monday_gather_enabled
+            pause_sat = self._pause_gather_sat
 
         lines = []
         for name in sorted(CYCLE_TASKS):
@@ -518,7 +779,15 @@ class BotEngine:
                     else (f"Lv.{gather_levels[0]}" if gather_levels else '')
                 )
                 sq_str = ','.join(str(s) for s in gather_squads)
-                desc = f" - Gold {lv_str}, Squads {sq_str}"
+                parts = [f"Gold {lv_str}", f"Squads {sq_str}"]
+                if mg_enabled:
+                    phase, _ = self._get_monday_gather_phase(self._now_fn())
+                    parts.append(f"monday_gather ({phase})")
+                if pause_sat:
+                    parts.append('sat_pause')
+                desc = ' - ' + ', '.join(parts)
+                if pause_sat and self._is_saturday_gather_pause(self._now_fn()):
+                    desc += ' [paused Sat 11:00–Sun 11:00]'
 
             lines.append(f'{icon} {name} {desc}')
 
@@ -552,6 +821,8 @@ class BotEngine:
         self._driver_disconnected_notified = False
         self._pending_squad_confirm = True
         self._gather_cooldown_until = 0.0
+        self._monday_gather_cooldown_until = 0.0
+        self._tuesday_recall_cooldown_until = 0.0
         self.stop_event.clear()
         self.pause_event.clear()
         self.is_fresh_start = True
@@ -781,6 +1052,7 @@ class BotEngine:
             else:
                 pos = None
             new_state = (TeamState.RALLYING if sid == 1 else TeamState.MOVING) if pos else TeamState.IDLE
+            self.squad_positions[sid] = pos
             self.squad_states[sid] = new_state
             if new_state is not prev:
                 print(f"[*] Squad {sid} state: {prev.name} -> {new_state.name} (pos={pos})")
@@ -989,6 +1261,178 @@ class BotEngine:
         self._consecutive_stuck = 0
         print('[Engine] Restart boot wait timed out after 90s; next cycle will re-evaluate.')
 
+    def _run_monday_gather_check(self, screen) -> Tuple[bool, bool]:
+        """Weekly repeating Monday Gather scheduler.
+
+        Returns (acted, suppress_normal_gather):
+        - 'phase1_prep'    (Sun 23:00 -> Mon 11:00): reassigns Squads 2/3/4 finishing < Mon 11:00;
+                           returns (True, True) on dispatch, else (False, False) so normal gather
+                           can still dispatch IDLE squads instead of leaving them empty.
+        - 'tuesday_recall' (Tue 10:50 -> Tue 10:59): always suppresses normal gather;
+                           recalls any Squad 2/3/4 showing '採集中'/'采集中'.
+        - 'waiting'        (Mon 11:00 -> Tue 10:50, Tue 11:00 -> Sun 23:00):
+                           emits one-time Phase 1 end notice per week and allows normal gather.
+        """
+        with self._config_lock:
+            enabled = self._monday_gather_enabled
+            gather_levels = list(self._gather_levels)
+
+        if not enabled:
+            return (False, False)
+
+        now = self._now_fn()
+        phase, ref_dt = self._get_monday_gather_phase(now)
+
+        if phase == 'phase1_prep':
+            target_dt = ref_dt
+            week_key = target_dt.date().isoformat()
+            if week_key != self._monday_gather_active_week_key:
+                self._monday_gather_active_week_key = week_key
+                self._monday_gather_all_done_notified = False
+                self._monday_gather_cooldown_until = 0.0
+
+            if time.monotonic() < self._monday_gather_cooldown_until:
+                return (False, False)
+
+            on_world_map = (
+                self.matcher.find_template(
+                    screen,
+                    os.path.join(ASSETS_DIR, 'search_btn.png'),
+                    threshold=0.80,
+                    scan_area=(0, 1180, 130, 1310),
+                )
+                is not None
+            )
+            if not on_world_map:
+                return (False, False)
+
+            needs_reassign = []
+            has_non_gathering_busy = False
+            has_unreadable = False
+            for sid in self.MONDAY_GATHER_SQUADS:
+                pos = self.squad_positions.get(sid)
+                if pos is None:
+                    needs_reassign.append(sid)
+                    continue
+                status_txt, rem_sec = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
+                is_gathering = any(kw in status_txt for kw in GATHERING_STATUS_KEYWORDS)
+                if not is_gathering:
+                    print(
+                        f"[MondayGather] Squad {sid} is busy ({status_txt!r}, not gathering) "
+                        "— skipping without interrupting"
+                    )
+                    has_non_gathering_busy = True
+                    continue
+                if rem_sec is None:
+                    print(f"[MondayGather] Could not read remaining time for Squad {sid} — skipping")
+                    has_unreadable = True
+                    continue
+                est_finish = self._now_fn() + timedelta(seconds=rem_sec)
+                print(
+                    f"[MondayGather] Squad {sid} rem={rem_sec}s -> "
+                    f"est {est_finish:%H:%M} vs target {target_dt:%H:%M}"
+                )
+                if est_finish < target_dt:
+                    needs_reassign.append(sid)
+
+            if not needs_reassign:
+                if has_non_gathering_busy or has_unreadable:
+                    self._monday_gather_cooldown_until = (
+                        time.monotonic() + self.MONDAY_GATHER_WAIT_BUSY_COOLDOWN
+                    )
+                else:
+                    self._monday_gather_cooldown_until = (
+                        time.monotonic() + self.MONDAY_GATHER_RETRY_COOLDOWN
+                    )
+                    if not self._monday_gather_all_done_notified:
+                        self._monday_gather_all_done_notified = True
+                        self._notify(f"✅ Monday Gather: Squads 2/3/4 all finish after {target_dt:%H:%M}!")
+                return (False, False)
+
+            target_sid = needs_reassign[0]
+            self._monday_gather_all_done_notified = False
+            print(f"[Engine] Triggering MondayGatherTask for Squad {target_sid} (target > {target_dt:%Y-%m-%d %H:%M})")
+            self._reset_frozen_watchdog()
+            task = MondayGatherTask(
+                self.driver,
+                target_squad=target_sid,
+                target_dt=target_dt,
+                gather_levels=gather_levels,
+                on_avatar_learned=self.set_squad_template,
+                now_fn=self._now_fn,
+            )
+            self._wire_task_notifiers(task)
+            if task.run():
+                self._consecutive_stuck = 0
+                self.stats.gather_count += 1
+                if target_sid in self.squad_states:
+                    self.squad_states[target_sid] = TeamState.MOVING
+                self._record_task('gather', task)
+                self._monday_gather_cooldown_until = time.monotonic() + self.GATHER_SUCCESS_COOLDOWN
+                self._reset_frozen_watchdog()
+                return (True, True)
+            self._monday_gather_cooldown_until = time.monotonic() + self.MONDAY_GATHER_RETRY_COOLDOWN
+            print(
+                f"[MondayGather] No gold mine finishing after {target_dt:%H:%M} "
+                f"for Squad {target_sid} — retrying in 15 min"
+            )
+            self._reset_frozen_watchdog()
+            return (False, False)
+
+        if phase == 'tuesday_recall':
+            if time.monotonic() < self._tuesday_recall_cooldown_until:
+                return (False, True)
+
+            on_world_map = (
+                self.matcher.find_template(
+                    screen,
+                    os.path.join(ASSETS_DIR, 'search_btn.png'),
+                    threshold=0.80,
+                    scan_area=(0, 1180, 130, 1310),
+                )
+                is not None
+            )
+            if not on_world_map:
+                return (False, True)
+
+            for sid in self.MONDAY_GATHER_SQUADS:
+                pos = self.squad_positions.get(sid)
+                if pos is None:
+                    continue
+                status_txt, _ = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
+                if any(kw in status_txt for kw in GATHERING_STATUS_KEYWORDS):
+                    print(f"[Engine] Tuesday recall: recalling gathering Squad {sid} at {pos}")
+                    self._reset_frozen_watchdog()
+                    with self._config_lock:
+                        avatar_tmpl = self._squad_templates.get(sid)
+                    try:
+                        task = RecallGatheringSquadTask(
+                            self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl
+                        )
+                    except TypeError:
+                        task = RecallGatheringSquadTask(self.driver, sid, pos, screen=screen)
+                    self._wire_task_notifiers(task)
+                    if task.run():
+                        self._consecutive_stuck = 0
+                    self._reset_frozen_watchdog()
+                    return (True, True)
+
+            self._tuesday_recall_cooldown_until = time.monotonic() + self.TUESDAY_RECALL_DONE_COOLDOWN
+            today_key = now.date().isoformat()
+            if self._tuesday_recall_done_date != today_key:
+                self._tuesday_recall_done_date = today_key
+                self._notify('✅ Monday Gather (Tue recall): All gathering Squads 2/3/4 recalled before 11:00!')
+            return (False, True)
+
+        # phase == 'waiting'
+        if (
+            self._monday_gather_active_week_key is not None
+            and self._monday_gather_ended_week_key != self._monday_gather_active_week_key
+        ):
+            self._monday_gather_ended_week_key = self._monday_gather_active_week_key
+            self._notify('⏰ Monday Gather Phase 1 ended (Mon 11:00) — normal gathering resumed until Tue 10:50 recall.')
+        return (False, False)
+
     def _cycle_tasks(self):
         """One detection pass on a SINGLE screenshot (~0.7s each, so screenshots
         dominate idle time). The frame decides logout, game launch, which cycle
@@ -1137,41 +1581,65 @@ class BotEngine:
                 self._reset_frozen_watchdog()
                 return  # one action per cycle; next cycle rescans
 
-            # Lowest-priority cycle task: gather gold mines on World Map when any
-            # configured gather squad (default Squads 2 & 3) is IDLE.
-            if 'gather' in enabled_snapshot and time.monotonic() >= self._gather_cooldown_until:
-                on_world_map = (
-                    self.matcher.find_template(
-                        screen,
-                        os.path.join(ASSETS_DIR, 'search_btn.png'),
-                        threshold=0.80,
-                        scan_area=(0, 1180, 130, 1310),
+            # All automatic gathering (Monday Gather weekly schedule, Saturday pause,
+            # and normal idle-squad gathering) is gated by the master 'gather' toggle.
+            if 'gather' in enabled_snapshot:
+                # Weekly repeating Monday Gather schedule (still strictly lower priority
+                # than all CYCLE_DETECTORS; suppresses normal gather only during active windows).
+                mg_acted, suppress_gather = self._run_monday_gather_check(screen)
+                if mg_acted:
+                    return
+
+                # Kill Event / Enemy Buster protection: pause auto gather Sat 11:00 -> Sun 11:00.
+                now_local = self._now_fn()
+                if self.pause_gather_sat and self._is_saturday_gather_pause(now_local):
+                    wk = self._sat_pause_week_key(now_local)
+                    if self._sat_pause_notified_key != wk:
+                        self._sat_pause_notified_key = wk
+                        self._notify('🛡️ Saturday 11:00–Sunday 11:00 — auto gather paused.')
+                    suppress_gather = True
+                elif (
+                    self._sat_pause_notified_key is not None
+                    and self._sat_resume_notified_key != self._sat_pause_notified_key
+                ):
+                    self._sat_resume_notified_key = self._sat_pause_notified_key
+                    self._notify('⛏️ Sunday 11:00 — auto gather resumed.')
+
+                # Lowest-priority cycle task: gather gold mines on World Map when any
+                # configured gather squad (default Squads 2 & 3) is IDLE.
+                if not suppress_gather and time.monotonic() >= self._gather_cooldown_until:
+                    on_world_map = (
+                        self.matcher.find_template(
+                            screen,
+                            os.path.join(ASSETS_DIR, 'search_btn.png'),
+                            threshold=0.80,
+                            scan_area=(0, 1180, 130, 1310),
+                        )
+                        is not None
                     )
-                    is not None
-                )
-                if on_world_map:
-                    with self._config_lock:
-                        gather_squads = list(self._gather_squads)
-                    idle_squads = [
-                        sid for sid in gather_squads
-                        if self.squad_states.get(sid, TeamState.IDLE) is TeamState.IDLE
-                    ]
-                    if idle_squads:
-                        print(f"[Engine] Triggering gather (idle squads: {idle_squads})")
-                        self._reset_frozen_watchdog()
-                        task = self._task_instances['gather']
-                        if task.run():
-                            self._consecutive_stuck = 0
-                            self.stats.gather_count += 1
-                            dispatched = getattr(task, 'dispatched_squad', None)
-                            if dispatched in self.squad_states:
-                                self.squad_states[dispatched] = TeamState.MOVING
-                            self._record_task('gather', task)
-                            self._gather_cooldown_until = time.monotonic() + self.GATHER_SUCCESS_COOLDOWN
-                        else:
-                            self._gather_cooldown_until = time.monotonic() + self.GATHER_FAIL_COOLDOWN
-                        self._reset_frozen_watchdog()
-                        return
+                    if on_world_map:
+                        with self._config_lock:
+                            gather_squads = list(self._gather_squads)
+                        idle_squads = [
+                            sid for sid in gather_squads
+                            if self.squad_states.get(sid, TeamState.IDLE) is TeamState.IDLE
+                        ]
+                        if idle_squads:
+                            print(f"[Engine] Triggering gather (idle squads: {idle_squads})")
+                            self._reset_frozen_watchdog()
+                            task = self._task_instances['gather']
+                            if task.run():
+                                self._consecutive_stuck = 0
+                                self.stats.gather_count += 1
+                                dispatched = getattr(task, 'dispatched_squad', None)
+                                if dispatched in self.squad_states:
+                                    self.squad_states[dispatched] = TeamState.MOVING
+                                self._record_task('gather', task)
+                                self._gather_cooldown_until = time.monotonic() + self.GATHER_SUCCESS_COOLDOWN
+                            else:
+                                self._gather_cooldown_until = time.monotonic() + self.GATHER_FAIL_COOLDOWN
+                            self._reset_frozen_watchdog()
+                            return
         elif mode == 'safe' and not self.is_fresh_start and self._is_on_launcher(launch_task, screen):
             self.stats.print_stats()
             self.stop_event.set()

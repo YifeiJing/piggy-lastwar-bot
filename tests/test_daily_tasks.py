@@ -1347,5 +1347,210 @@ class TestGatherGoldAndLearnSquads(unittest.TestCase):
         self.assertEqual(drv_ok.taps, [])
 
 
+class TestMondayGatherTask(unittest.TestCase):
+    def setUp(self):
+        kill_event.clear()
+
+    def tearDown(self):
+        kill_event.clear()
+
+    def test_timer_ocr_helpers_parse_hms_dispatch_durations_and_sidebar(self):
+        self.assertEqual(dt_mod.parse_hms_seconds('07:47:32'), 7 * 3600 + 47 * 60 + 32)
+        self.assertEqual(dt_mod.parse_hms_seconds('00:02:16'), 136)
+        self.assertEqual(dt_mod.parse_hms_seconds('0:05:09'), 309)
+        self.assertIsNone(dt_mod.parse_hms_seconds('預計於2026-12-19 10:06結束'))
+        self.assertIsNone(dt_mod.parse_hms_seconds(''))
+        self.assertIsNone(dt_mod.parse_hms_seconds(None))
+
+        # Ignores single-colon YYYY-MM-DD HH:MM game timestamp and parses gather + march
+        gather_s, march_s = dt_mod.extract_dispatch_durations([
+            '採集時間', '07:47:32', '預計於2026-12-19 10:06結束', '出征', '00:02:16'
+        ])
+        self.assertEqual((gather_s, march_s), (7 * 3600 + 47 * 60 + 32, 136))
+        self.assertEqual(dt_mod.extract_dispatch_durations(['04:00:00']), (14400, 0))
+        self.assertEqual(dt_mod.extract_dispatch_durations(['預計於2026-12-19 10:06結束']), (None, 0))
+
+        # Sidebar timer ROI right of avatar center (cx=58, cy=450) -> widened (95, 408, 255, 498)
+        screen = np.zeros((1600, 900, 3), dtype=np.uint8)
+        seen_rois = []
+
+        class SidebarOCR:
+            def extract_texts(self, scr, roi=None):
+                seen_rois.append(roi)
+                return ['採集中', '03:24:48']
+
+        status_txt, rem_both = dt_mod.read_sidebar_status_and_remaining(screen, (58, 450), SidebarOCR())
+        self.assertEqual(status_txt, '採集中 03:24:48')
+        self.assertEqual(rem_both, 3 * 3600 + 24 * 60 + 48)
+        self.assertEqual(seen_rois, [(95, 408, 255, 498)])
+
+        rem = dt_mod.read_sidebar_remaining_seconds(screen, (58, 450), SidebarOCR())
+        self.assertEqual(rem, 3 * 3600 + 24 * 60 + 48)
+        self.assertEqual(dt_mod.read_sidebar_status_and_remaining(None, (58, 450), SidebarOCR()), ('', None))
+        self.assertIsNone(dt_mod.read_sidebar_remaining_seconds(None, (58, 450), SidebarOCR()))
+        self.assertIsNone(dt_mod.read_sidebar_remaining_seconds(screen, None, SidebarOCR()))
+
+    def test_monday_gather_skips_too_early_lv10_and_dispatches_busy_squad3_on_lv9(self):
+        from datetime import datetime
+
+        rng = np.random.RandomState(55)
+        frame = np.full((1600, 900, 3), 35, dtype=np.uint8)
+        frame[718:766, 195:265] = rng.randint(0, 256, (48, 70, 3), dtype=np.uint8)
+        driver = FakeDriver(screen=frame)
+
+        now = datetime(2026, 12, 19, 3, 20, 0)
+        target_dt = datetime(2026, 12, 19, 11, 0, 0)  # 7h40m ahead in PC local time
+        notified = []
+        learned = []
+        task = dt_mod.MondayGatherTask(
+            driver,
+            target_squad=3,
+            target_dt=target_dt,
+            gather_levels=[10, 9, 8, 7],
+            on_avatar_learned=lambda sid, t: learned.append((sid, t.shape)),
+            now_fn=lambda: now,
+        )
+        task.set_notifier(notified.append)
+        task._sleep = lambda _s: None
+        task._ensure_world_map = lambda: (65, 1245)
+        task._poll_template = lambda *a, **kw: dt_mod.SEARCH_CONFIRM_POS
+        task._select_gather_gold_card = lambda: None
+        close_calls = []
+        task._close_dispatch_to_world = lambda: close_calls.append(True)
+
+        searched = []
+        task._open_mine_dispatch_for_level = lambda lv, current_lv=None: searched.append(lv) or frame
+
+        # Lv.10 finishes at 10:22 (<= 11:00 -> skip!); Lv.9 finishes at 11:35 (> 11:00 -> dispatch!)
+        # Even though Lv.9 game text says UTC+8 '10:30', PC local clock 03:20 + 08:15 = 11:35 qualifies!
+        ocr_by_level = {
+            10: ['採集時間', '07:00:00', '預計於2026-12-19 09:20結束', '出征', '00:02:00'],
+            9: ['採集時間', '08:10:00', '預計於2026-12-19 10:30結束', '出征', '00:05:00'],
+        }
+        task.ocr_engine = type(
+            'MondayOCR', (),
+            {'extract_texts': lambda self, scr, area=None: ocr_by_level[searched[-1]] if area == dt_mod.DISPATCH_TIME_OCR_AREA else []},
+        )()
+
+        class BusySquadMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                name = os.path.basename(path)
+                # Squad 3 is BUSY (no squad_idle_zz.png) — MondayGatherTask must still select & send it!
+                if name == 'squad_busy_arrow.png':
+                    return (480, 1410)
+                if name == 'send_out_btn.png':
+                    return (450, 1520)
+                return None
+
+        task.matcher = BusySquadMatcher()
+
+        self.assertTrue(task.run())
+        self.assertEqual(searched, [10, 9])
+        self.assertEqual(len(close_calls), 1)  # closed Dispatch after Lv.10 too early
+        self.assertEqual(task.dispatched_squad, 3)
+        self.assertEqual(task.last_gather_info, 'Monday Squad 3 -> Gold Lv.9 (est 11:35)')
+        self.assertEqual(driver.taps.count((543, 1445)), 2)  # Squad 3 tapped on Lv.10 & Lv.9
+        self.assertEqual(driver.taps.count((450, 1520)), 1)  # send_out tapped ONLY on Lv.9
+        self.assertNotIn((171, 1445), driver.taps)           # Squad 1 never touched
+        self.assertEqual(learned[-1], (3, (40, 58, 3)))
+        self.assertTrue(any('Monday Gather: Squad 3 -> Lv.9 Gold Mine (est. finish 11:35)' in m for m in notified))
+
+    def test_monday_gather_returns_false_and_cleans_up_when_no_level_reaches_target(self):
+        from datetime import datetime
+
+        frame = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        driver = FakeDriver(screen=frame)
+        now = datetime(2026, 12, 19, 3, 20, 0)
+        target_dt = datetime(2026, 12, 19, 11, 0, 0)
+        task = dt_mod.MondayGatherTask(
+            driver, target_squad=4, target_dt=target_dt, gather_levels=[10, 9], now_fn=lambda: now
+        )
+        task._sleep = lambda _s: None
+        task._ensure_world_map = lambda: (65, 1245)
+        task._poll_template = lambda *a, **kw: dt_mod.SEARCH_CONFIRM_POS
+        task._select_gather_gold_card = lambda: None
+        task._open_mine_dispatch_for_level = lambda lv, current_lv=None: frame
+        task._close_dispatch_to_world = lambda: None
+        cleanup_calls = []
+        task._cleanup_gather_ui = lambda: cleanup_calls.append(True)
+        task.ocr_engine = type(
+            'ShortOCR', (),
+            {'extract_texts': lambda self, scr, area=None: ['採集時間', '05:00:00', '出征', '00:01:00']},
+        )()
+        task.matcher = type(
+            'SendOutMatcher', (),
+            {'find_template': lambda self, scr, path, **kw: (450, 1520) if os.path.basename(path) == 'send_out_btn.png' else None},
+        )()
+
+        self.assertFalse(task.run())
+        self.assertIsNone(task.dispatched_squad)
+        self.assertNotIn((450, 1520), driver.taps)
+        self.assertEqual(cleanup_calls, [True])
+
+    def test_recall_gathering_squad_task_live_relocate_disappeared_and_fallback(self):
+        rng = np.random.RandomState(61)
+        avatar_tmpl = rng.randint(0, 256, (40, 58, 3), dtype=np.uint8)
+
+        # 1. Live avatar_template row-shift: stale avatar_pos was y=502, but fresh frame shows squad shifted up to y=403!
+        fresh_shifted = np.full((1600, 900, 3), 30, dtype=np.uint8)
+        fresh_shifted[383:423, 25:83] = avatar_tmpl  # center = (54, 403) inside (10, 340, 115, 760)
+        drv1 = FakeDriver(screen=fresh_shifted)
+        notified1 = []
+        t1 = dt_mod.RecallGatheringSquadTask(
+            drv1, squad_id=3, avatar_pos=(58, 502), avatar_template=avatar_tmpl
+        )
+        t1.set_notifier(notified1.append)
+        t1._sleep = lambda _s: None
+        seen_areas = []
+
+        from vision.matcher import TemplateMatcher
+
+        class LiveShiftMatcher:
+            def find_template_img(self, scr, tmpl, threshold=0.80, scan_area=None):
+                return TemplateMatcher.find_template_img(scr, tmpl, threshold=threshold, scan_area=scan_area)
+
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                if os.path.basename(path) == 'squad_recall_btn.png':
+                    seen_areas.append(scan_area)
+                    return (285, 403)
+                return None
+
+        t1.matcher = LiveShiftMatcher()
+        t1.ocr_engine = type(
+            'NoOCR', (),
+            {'extract_texts': lambda self, *a, **kw: (_ for _ in ()).throw(AssertionError('Zero OCR expected'))},
+        )()
+        self.assertTrue(t1.run())
+        self.assertEqual(drv1.screenshots, 1)  # 1 fresh pre-tap shot, 0 post-tap shots
+        self.assertEqual(seen_areas, [(245, 373, 325, 448)])
+        self.assertEqual(drv1.taps, [(285, 403)])  # tapped live shifted row, NOT stale y=502
+        self.assertTrue(any('Recalled gathering Squad 3' in m for m in notified1))
+
+        # 2. Disappeared squad (already returned) -> returns False with 0 taps & 0 notifications
+        empty_frame = np.full((1600, 900, 3), 30, dtype=np.uint8)
+        drv2 = FakeDriver(screen=empty_frame)
+        notified2 = []
+        t2 = dt_mod.RecallGatheringSquadTask(
+            drv2, squad_id=3, avatar_pos=(58, 502), avatar_template=avatar_tmpl
+        )
+        t2.set_notifier(notified2.append)
+        t2.matcher = LiveShiftMatcher()
+        self.assertFalse(t2.run())
+        self.assertEqual(drv2.taps, [])
+        self.assertEqual(notified2, [])
+
+        # 3. Backward-compat avatar_template=None + fallback (285, cy) with zero extra screenshots/OCR
+        drv3 = FakeDriver(screen=empty_frame)
+        t3 = dt_mod.RecallGatheringSquadTask(drv3, squad_id=2, avatar_pos=(58, 403), screen=empty_frame)
+        t3.matcher = type('NoMatch', (), {'find_template': lambda self, *a, **kw: None})()
+        t3.ocr_engine = type(
+            'NoOCR', (),
+            {'extract_texts': lambda self, *a, **kw: (_ for _ in ()).throw(AssertionError('Zero OCR expected'))},
+        )()
+        self.assertTrue(t3.run())
+        self.assertEqual(drv3.screenshots, 0)
+        self.assertEqual(drv3.taps, [(285, 403)])
+
+
 if __name__ == '__main__':
     unittest.main()
