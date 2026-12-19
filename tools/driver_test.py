@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import argparse
 import os
 import sys
 import time
@@ -9,6 +10,17 @@ if _ROOT not in sys.path:
 
 from core.mumu_driver import MuMu12IPC
 
+try:
+    from config import ACCOUNTS
+except ImportError:
+    ACCOUNTS = []
+
+
+def _default_simulator_index() -> int:
+    if ACCOUNTS and isinstance(ACCOUNTS[0], dict):
+        return int(ACCOUNTS[0].get('simulator_index', 0))
+    return 0
+
 
 def test_swipe_up(driver):
     start = time.perf_counter()
@@ -18,7 +30,12 @@ def test_swipe_up(driver):
 
 
 if __name__ == '__main__':
-    driver = MuMu12IPC(simulator_index=0)
+    parser = argparse.ArgumentParser(description='MuMu12IPC swipe test utility')
+    parser.add_argument('--sim', type=int, default=None, help='MuMu simulator_index override (default from config.ACCOUNTS[0])')
+    args = parser.parse_args()
+
+    sim_idx = _default_simulator_index() if args.sim is None else args.sim
+    driver = MuMu12IPC(simulator_index=sim_idx)
     try:
         driver.connect()
         test_swipe_up(driver)

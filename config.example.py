@@ -10,7 +10,11 @@ ACCOUNTS = [
         'driver': 'mumu',  # 'adb' or 'mumu'
         # 'device_id': '172.29.160.1:5555',
         'simulator_index': 0,  # either use device_id or mumu ipc based simulator_index, not both
-        # Omit 'enabled_tasks' to run all cycle tasks (help, dig, lucky_gift, rally).
+        # Omit 'enabled_tasks' to run all cycle tasks:
+        #   help, dig, lucky_gift, rally, congratulations, gather.
+        # Note: 'rally' and 'gather' are mutually exclusive; at startup BotEngine
+        # reconciles them automatically (keeps 'rally' if any rally_preference
+        # sub-task is enabled, otherwise keeps 'gather').
         # 'launch' always runs and cannot be disabled.
         # List only the tasks you want active for this account:
         # 'enabled_tasks': ['help', 'dig'],
@@ -30,22 +34,22 @@ ACCOUNTS = [
         #         'name': 'DE', # Doom Elite
         #         'enabled': False,
         #         'level': [30, 30],  # [min_level, max_level]
-        #         'squads': [2, 3],
+        #         'squads': [2, 3],   # Squad IDs (1..4) allowed to join DE rallies
         #         'whitelist': []
         #     },
         #     {
         #         'name': 'DW', # Doom Walker
         #         'enabled': False,
         #         'level': [210, 220],  # [min_level, max_level]
-        #         'squads': [1],
+        #         'squads': [1],      # Squad IDs (1..4) allowed to join DW rallies (IDLE only)
         #         'whitelist': []
         #     },
         #     {
         #         'name': 'ZB', # Zombie Boss
         #         'enabled': True,
         #         'level': 70,
-        #         'squads': [1],
-        #         'any_squad_max_level': 60,
+        #         'squads': [1],               # Configured squads (strictly enforced for ZB > any_squad_max_level)
+        #         'any_squad_max_level': 60,   # ZB <= this level allows any IDLE/RETURNING squad (0 = off)
         #         'whitelist': []
         #     }
         # ]

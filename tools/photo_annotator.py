@@ -1,11 +1,23 @@
 # -*- coding: utf-8 -*-
+import argparse
 import os
 import sys
 
 import cv2 as cv
 
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
-def annotate_photo(image_path, pos, out_path='dumps/annotated_image.png'):
+try:
+    from config import DUMP_DIR
+except ImportError:
+    DUMP_DIR = os.path.join(_ROOT, 'dumps')
+
+DEFAULT_OUT_PATH = os.path.join(DUMP_DIR, 'annotated_image.png')
+
+
+def annotate_photo(image_path, pos, out_path=DEFAULT_OUT_PATH):
     img = cv.imread(image_path)
     if img is None:
         print(f"Error: Could not load image from {image_path}")
@@ -25,13 +37,12 @@ def annotate_photo(image_path, pos, out_path='dumps/annotated_image.png'):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        print("Usage: python photo_annotator.py <image_path> <x> <y>")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description='Draw a 50x50 marker rectangle on an image')
+    parser.add_argument('image_path', help='Input image path')
+    parser.add_argument('x', type=int, help='Top-left X coordinate')
+    parser.add_argument('y', type=int, help='Top-left Y coordinate')
+    parser.add_argument('--out', default=DEFAULT_OUT_PATH, help='Output image path (default in config.DUMP_DIR)')
+    args = parser.parse_args()
 
-    image_path = sys.argv[1]
-    x = int(sys.argv[2])
-    y = int(sys.argv[3])
-
-    if not annotate_photo(image_path, (x, y)):
+    if not annotate_photo(args.image_path, (args.x, args.y), out_path=args.out):
         sys.exit(1)

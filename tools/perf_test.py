@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import argparse
 import os
 import sys
 
@@ -9,9 +10,24 @@ if _ROOT not in sys.path:
 from config import DEVICE_ID
 from core.adb_driver import AdbDriver, get_driver_performance
 
+try:
+    from config import ACCOUNTS
+except ImportError:
+    ACCOUNTS = []
+
+
+def _default_device_id() -> str:
+    if ACCOUNTS and isinstance(ACCOUNTS[0], dict) and ACCOUNTS[0].get('device_id'):
+        return ACCOUNTS[0]['device_id']
+    return DEVICE_ID
+
 
 if __name__ == "__main__":
-    driver = AdbDriver(DEVICE_ID)
+    parser = argparse.ArgumentParser(description='ADB driver performance benchmark')
+    parser.add_argument('--device', default=None, help='ADB device_id override (default from config.ACCOUNTS[0]/DEVICE_ID)')
+    args = parser.parse_args()
+
+    driver = AdbDriver(args.device or _default_device_id())
     try:
         if hasattr(driver, "connect"):
             driver.connect()

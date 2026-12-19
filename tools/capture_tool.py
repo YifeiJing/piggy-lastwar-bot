@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import argparse
 import os
 import sys
 import time
@@ -15,10 +16,22 @@ from core.mumu_driver import MuMu12IPC
 from vision.matcher import TemplateMatcher, measure_template_matching_performance
 from vision.ocr import measure_ocr_performance
 
+try:
+    from config import ACCOUNTS
+except ImportError:
+    ACCOUNTS = []
 
-def main():
-    print(f"[*] Capturing screen from {DEVICE_ID}...")
-    driver = MuMu12IPC(simulator_index=1)
+
+def _default_simulator_index() -> int:
+    if ACCOUNTS and isinstance(ACCOUNTS[0], dict):
+        return int(ACCOUNTS[0].get('simulator_index', 0))
+    return 0
+
+
+def main(simulator_index: int = None):
+    sim_idx = _default_simulator_index() if simulator_index is None else int(simulator_index)
+    print(f"[*] Capturing screen from MuMu12IPC(simulator_index={sim_idx})...")
+    driver = MuMu12IPC(simulator_index=sim_idx)
     try:
         driver.connect()
         start_time = time.perf_counter()
@@ -53,8 +66,8 @@ def main():
     print(f"    - {dump_path}")
 
 
-def capture_perf_estimation():
-    driver = AdbDriver(device_id=DEVICE_ID)
+def capture_perf_estimation(device_id: str = None):
+    driver = AdbDriver(device_id=device_id or DEVICE_ID)
     iterations = 10
     total_time = 0.0
     succeeded = 0
@@ -111,11 +124,18 @@ def measure_ocr_performance_on_latest(iterations: int = 10):
     print(f"Average OCR time over {iterations} iterations: {average_time:.6f} seconds.")
 
 
-def measure_template_matching_tap_performance(template_path: str, threshold: float = 0.82, iterations: int = 5, scan_range=None):
+def measure_template_matching_tap_performance(
+    template_path: str,
+    threshold: float = 0.82,
+    iterations: int = 5,
+    scan_range=None,
+    simulator_index: int = None,
+):
     matcher = TemplateMatcher()
     total_time = 0.0
     completed = 0
-    driver = MuMu12IPC(simulator_index=1)
+    sim_idx = _default_simulator_index() if simulator_index is None else int(simulator_index)
+    driver = MuMu12IPC(simulator_index=sim_idx)
     try:
         driver.connect()
         for i in range(iterations):
@@ -139,16 +159,24 @@ def measure_template_matching_tap_performance(template_path: str, threshold: flo
 
 
 if __name__ == '__main__':
-    if len(sys.argv) > 1 and sys.argv[1] == '--perf':
+    parser = argparse.ArgumentParser(description='Screen capture and vision benchmark utility')
+    parser.add_argument('--sim', type=int, default=None, help='MuMu simulator_index override (default from config.ACCOUNTS[0])')
+    parser.add_argument('--perf', action='store_true', help='Benchmark ADB screenshot capture')
+    parser.add_argument('--match-perf', nargs='?', const=os.path.join(ASSETS_DIR, 'template.png'), help='Benchmark template matching on latest_screen.png')
+    parser.add_argument('--ocr-perf', action='store_true', help='Benchmark OCR on latest_screen.png')
+    parser.add_argument('--match-tap-perf', nargs='?', const=os.path.join(ASSETS_DIR, 'template.png'), help='Benchmark live match + tap')
+    args = parser.parse_args()
+
+    if args.perf:
         capture_perf_estimation()
-    elif len(sys.argv) > 1 and sys.argv[1] == '--match-perf':
-        template_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ASSETS_DIR, 'template.png')
-        measure_template_matching_performance_on_latest(template_path)
-    elif len(sys.argv) > 1 and sys.argv[1] == '--ocr-perf':
+    elif args.match_perf:
+        measure_template_matching_performance_on_latest(args.match_perf)
+    elif args.ocr_perf:
         measure_ocr_performance_on_latest()
-    elif len(sys.argv) > 1 and sys.argv[1] == '--match-tap-perf':
-        template_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ASSETS_DIR, 'template.png')
-        average_time = measure_template_matching_tap_performance(template_path, iterations=8, scan_range=(450, 800, 800, 1500))
+    elif args.match_tap_perf:
+        average_time = measure_template_matching_tap_performance(
+            args.match_tap_perf, iterations=8, scan_range=(450, 800, 800, 1500), simulator_index=args.sim
+        )
         print(f"Average template matching and tap time over iterations: {average_time:.6f} seconds.")
     else:
-        main()
+        main(simulator_index=args.sim)
