@@ -104,13 +104,89 @@ class TestLuckyGiftTask(unittest.TestCase):
         self.assertEqual(self.driver.backs, 0)
 
     def test_share_frame_missing_means_no_action(self):
+        from unittest import mock
+
+        class FailingChat:
+            def __init__(self, driver):
+                pass
+
+            def run(self):
+                return False
+
         task = ScriptedLuckyGiftTask(self.driver, [
             ('lucky_gift_notification.png', True),
             ('lucky_gift_share_frame.png', False),
         ])
-        self.assertFalse(task.run())
+        task._sleep = lambda _s: None
+        with mock.patch.object(dt_mod, 'GoToChatTask', FailingChat):
+            self.assertFalse(task.run())
         self.assertIsNone(task.last_capture_id)
         self.assertEqual(self.captured_prefixes, [])
+
+    def test_lucky_gift_zero_sleep_fast_match_and_alliance_chat_fallback(self):
+        from unittest import mock
+
+        # Part A: Fast 1s match after zero-sleep notification tap — GoToChatTask NEVER called
+        taps_a = []
+
+        class SpyDriverA(FakeDriver):
+            def tap(self, x, y, jitter=3, sleep_time=0.5):
+                taps_a.append((x, y, jitter, sleep_time))
+                return True
+
+        task_a = ScriptedLuckyGiftTask(SpyDriverA(), [
+            ('lucky_gift_share_frame.png', True),
+            ('gift_open_btn.png', True),
+            ('like_btn.png', True),
+            ('lucky_gift_list_exit.jpg', True),
+            ('go_back_btn.png', True),
+        ])
+        chat_inits_a = []
+
+        class ForbiddenChat:
+            def __init__(self, driver):
+                chat_inits_a.append(True)
+
+        with mock.patch.object(dt_mod, 'GoToChatTask', ForbiddenChat):
+            self.assertTrue(task_a.run(trigger_pos=(650, 1380)))
+        self.assertEqual(taps_a[0], (650, 1380, 3, 0.3))
+        self.assertEqual(chat_inits_a, [])
+        self.assertEqual(task_a.last_capture_id, 'fake_capture.jpg')
+
+        # Part B: Step 1 misses -> Step 2 opens Alliance Chat, dismisses banner (no scroll), scrolls up, matches & opens
+        scrolls_b = []
+        opened_b = []
+
+        class FallbackChat:
+            def __init__(self, driver):
+                pass
+
+            def run(self):
+                opened_b.append(True)
+                return True
+
+            def scrollUp(self):
+                scrolls_b.append(True)
+                return True
+
+        task_b = ScriptedLuckyGiftTask(FakeDriver(), [
+            ('lucky_gift_share_frame.png', False),   # Step 1 fast 1s miss
+            ('lucky_gift_share_frame.png', False),   # Step 2 iter 1: miss
+            ('notification_close_btn.jpg', True),    # Step 2 iter 1: dismiss broadcast banner (NO scroll)
+            ('lucky_gift_share_frame.png', False),   # Step 2 iter 2: miss
+            ('notification_close_btn.jpg', False),   # Step 2 iter 2: no banner -> scrollUp()
+            ('lucky_gift_share_frame.png', True),    # Step 2 iter 3: match after scroll!
+            ('gift_open_btn.png', True),
+            ('like_btn.png', True),
+            ('lucky_gift_list_exit.jpg', True),
+            ('go_back_btn.png', True),
+        ])
+        task_b._sleep = lambda _s: None
+        with mock.patch.object(dt_mod, 'GoToChatTask', FallbackChat):
+            self.assertTrue(task_b.run(trigger_pos=(650, 1380)))
+        self.assertEqual(opened_b, [True])
+        self.assertEqual(len(scrolls_b), 1)
+        self.assertEqual(task_b.last_capture_id, 'fake_capture.jpg')
 
 
 class FakeMatcher:
@@ -542,6 +618,226 @@ class TestDigTaskRegressions(unittest.TestCase):
             task.navigate_to_dig_location(max_nav_attempts=1, timeout=1.0)
         kill_event.clear()
         self.assertFalse(task.navigate_to_dig_location(max_nav_attempts=1, timeout=0.05))
+
+    def test_navigate_to_dig_location_polls_up_to_6s_and_returns_early_on_detect(self):
+        from unittest import mock
+
+        now = [100.0]
+        detect_times = []
+
+        class DelayedDigDetector:
+            def detect(self, img):
+                detect_times.append(now[0])
+                # Dig object renders at ~4.5s (past old 3.0s cutoff, within new 6.0s load_timeout)
+                if now[0] >= 104.5:
+                    return [{'class_id': 1, 'confidence': 0.92, 'box': [350, 650, 550, 850]}]
+                return []
+
+        task = self._make_dig(driver=FakeDriver())
+        task.dig_detector = DelayedDigDetector()
+        task.gather_captures = lambda: None
+        task.matcher = FakeMatcherByTemplate({'dig_excavator_share_frame.png': (450, 700)})
+        task._sleep = lambda sec: now.__setitem__(0, now[0] + sec)
+
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            ok = task.navigate_to_dig_location(max_nav_attempts=1, timeout=90.0)
+
+        self.assertTrue(ok)
+        # Kept polling past 3.0s and returned immediately at 4.5s (did NOT wait full 6.0s)
+        self.assertEqual(detect_times[-1], 104.5)
+        self.assertEqual(now[0], 104.5)
+        self.assertGreater(len(detect_times), 6)
+
+        # If dig object never renders in Step 1 (6.0s) and Step 2 chat cannot open, stops cleanly and returns False
+        now2 = [200.0]
+        detect_times2 = []
+
+        class EmptyDigDetector:
+            def detect(self, img):
+                detect_times2.append(now2[0])
+                return []
+
+        class FailingChat:
+            def __init__(self, driver):
+                pass
+
+            def run(self):
+                return False
+
+        task2 = self._make_dig(driver=FakeDriver())
+        task2.dig_detector = EmptyDigDetector()
+        task2.gather_captures = lambda: None
+        task2.matcher = FakeMatcherByTemplate({'dig_excavator_share_frame.png': (450, 700)})
+        task2._sleep = lambda sec: now2.__setitem__(0, now2[0] + sec)
+
+        with (
+            mock.patch.object(dt_mod, 'GoToChatTask', FailingChat),
+            mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now2[0]),
+        ):
+            ok2 = task2.navigate_to_dig_location(max_nav_attempts=1, timeout=90.0)
+
+        self.assertFalse(ok2)
+        self.assertAlmostEqual(detect_times2[-1] - 200.0, 6.0, places=5)
+
+    def test_dig_zero_sleep_notification_fast_match_and_alliance_chat_fallback(self):
+        from unittest import mock
+
+        # Part A: run_new taps notification with sleep_time=0; Step 1 fast 1s match hits dig_drone_share_frame.png
+        # inside CHAT_SHARE_SCAN_AREA WITHOUT ever instantiating GoToChatTask
+        taps_a = []
+        seen_areas_a = []
+        now_a = [100.0]
+
+        class SpyDriverA(FakeDriver):
+            def tap(self, x, y, jitter=3, sleep_time=0.5):
+                taps_a.append((x, y, jitter, sleep_time))
+                return True
+
+        class DroneFastMatcher:
+            def find_template(self, img, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if name in dt_mod.DIG_SHARE_FRAME_TEMPLATES:
+                    seen_areas_a.append(scan_area)
+                if name == 'dig_drone_share_frame.png':
+                    return (420, 680)
+                return None
+
+        task_a = self._make_dig(
+            driver=SpyDriverA(),
+            detections=[{'class_id': 0, 'confidence': 0.95, 'box': [350, 650, 550, 850]}],
+        )
+        task_a.matcher = DroneFastMatcher()
+        task_a._sleep = lambda sec: now_a.__setitem__(0, now_a[0] + sec)
+        task_a.go_to_dig = lambda: False  # stop right after navigate_to_dig_location succeeds
+        task_a.return_to_home = lambda: True
+
+        chat_inits_a = []
+
+        class ForbiddenChat:
+            def __init__(self, driver):
+                chat_inits_a.append(True)
+
+        with (
+            mock.patch.object(dt_mod, 'GoToChatTask', ForbiddenChat),
+            mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now_a[0]),
+        ):
+            task_a.run_new(trigger_pos=(660, 1390))
+
+        self.assertEqual(taps_a[0], (660, 1390, 3, 0.3))
+        self.assertIn((420, 680, 3, 0.2), taps_a)
+        self.assertEqual(chat_inits_a, [])
+        self.assertTrue(all(a == dt_mod.CHAT_SHARE_SCAN_AREA for a in seen_areas_a), seen_areas_a)
+
+        # Part B: Step 1 fast match misses -> Step 2 opens Alliance Chat, dismisses notification_close_btn.jpg
+        # without scrolling, scrolls up, matches dig_excavator_share_frame.png, and loads Excavator
+        now_b = [200.0]
+        scrolls_b = []
+        banners_dismissed = []
+
+        class FallbackChat:
+            def __init__(self, driver):
+                pass
+
+            def run(self):
+                return True
+
+            def scrollUp(self):
+                scrolls_b.append(True)
+                return True
+
+        class FallbackMatcher:
+            def find_template(self, img, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                # Only match excavator after 1 scrollUp
+                if name == 'dig_excavator_share_frame.png' and len(scrolls_b) >= 1:
+                    return (430, 710)
+                return None
+
+        task_b = self._make_dig(
+            driver=FakeDriver(),
+            detections=[{'class_id': 1, 'confidence': 0.93, 'box': [350, 650, 550, 850]}],
+        )
+        task_b.matcher = FallbackMatcher()
+        task_b.gather_captures = lambda: None
+        task_b._sleep = lambda sec: now_b.__setitem__(0, now_b[0] + sec)
+
+        def fake_wac(path, timeout=1.0, **kw):
+            if os.path.basename(path) == 'notification_close_btn.jpg' and not banners_dismissed:
+                banners_dismissed.append(True)
+                return True
+            return False
+
+        task_b.wait_and_click = fake_wac
+
+        with (
+            mock.patch.object(dt_mod, 'GoToChatTask', FallbackChat),
+            mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now_b[0]),
+        ):
+            ok_b = task_b.navigate_to_dig_location(max_nav_attempts=1, timeout=90.0)
+
+        self.assertTrue(ok_b)
+        self.assertEqual(banners_dismissed, [True])
+        self.assertEqual(len(scrolls_b), 1)
+        self.assertIn((430, 710), task_b.driver.taps)
+
+    def test_search_chat_for_share_frame_checks_current_page_then_20_scrolls_and_banner_cap(self):
+        from unittest import mock
+
+        # 1. Exhausts 1 initial check + 20 scrollUp() calls = 21 page checks, with 2 banner dismisses NOT consuming scrolls
+        poll_checks = []
+        scrolls = []
+        banners = [0]
+
+        class CountingChat:
+            def scrollUp(self):
+                scrolls.append(len(poll_checks))
+                return True
+
+        task = self._make_dig(driver=FakeDriver())
+
+        def fake_poll(t, paths, timeout=1.0, interval=0.1, scan_area=None):
+            poll_checks.append(len(scrolls))
+            return False
+
+        def fake_wac(path, timeout=0.5, **kw):
+            if os.path.basename(path) == 'notification_close_btn.jpg' and banners[0] < 2:
+                banners[0] += 1
+                return True
+            return False
+
+        task.wait_and_click = fake_wac
+        with mock.patch.object(dt_mod, '_poll_and_click_any', side_effect=fake_poll):
+            res = dt_mod._search_chat_for_share_frame(
+                task, CountingChat(), ['fake_a.png', 'fake_b.png'], max_scrolls=20
+            )
+
+        self.assertFalse(res)
+        self.assertEqual(len(scrolls), 20)
+        self.assertEqual(banners[0], 2)
+        # 1 initial check + 2 re-checks after banner dismisses + 20 post-scroll checks = 23 polls,
+        # spanning scrolls_done 0..20 (all 21 distinct pages checked!)
+        self.assertEqual(len(poll_checks), 23)
+        self.assertEqual(poll_checks[0], 0)
+        self.assertEqual(poll_checks[-1], 20)
+
+        # 2. Succeeds on the 21st page (right after the 20th scrollUp)
+        scrolls2 = []
+
+        class CountingChat2:
+            def scrollUp(self):
+                scrolls2.append(True)
+                return True
+
+        task2 = self._make_dig(driver=FakeDriver())
+        task2.wait_and_click = lambda *a, **kw: False
+        with mock.patch.object(
+            dt_mod, '_poll_and_click_any', side_effect=lambda *a, **kw: len(scrolls2) == 20
+        ):
+            ok2 = dt_mod._search_chat_for_share_frame(
+                task2, CountingChat2(), ['fake_a.png'], max_scrolls=20
+            )
+        self.assertTrue(ok2)
+        self.assertEqual(len(scrolls2), 20)
 
     def test_pre_tap_compensates_ocr_latency_and_starts_immediately_when_past_lead(self):
         from unittest import mock
@@ -2242,6 +2538,124 @@ class TestMondayGatherTask(unittest.TestCase):
         self.assertTrue(t3.run())
         self.assertEqual(drv3.screenshots, 0)
         self.assertEqual(drv3.taps, [(285, 403)])
+
+
+class TestGoToChatTask(unittest.TestCase):
+    def setUp(self):
+        kill_event.clear()
+
+    def tearDown(self):
+        kill_event.clear()
+
+    def test_already_on_alliance_chat_returns_true_with_zero_taps(self):
+        driver = FakeDriver()
+        task = dt_mod.GoToChatTask(driver)
+        task.matcher = FakeMatcherByTemplate({
+            'chat_alliance_selected.png': (337, 163),
+            'send_emoji_btn.png': (750, 1500),
+        })
+        self.assertTrue(task.run())
+        self.assertEqual(driver.taps, [])
+        self.assertEqual(driver.screenshots, 1)
+
+    def test_world_chat_with_unselected_alliance_tab_switches_and_waits_for_highlighted(self):
+        from unittest import mock
+
+        now = [100.0]
+        switched_at = [None]
+        seen_areas = []
+
+        class SwitchDriver(FakeDriver):
+            def tap(self, x, y, jitter=3, sleep_time=0.5):
+                self.taps.append((x, y))
+                if (x, y) == (337, 163):
+                    switched_at[0] = now[0]
+                return True
+
+        class SwitchMatcher:
+            def find_template(self, screen, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if name in ('chat_alliance_selected.png', 'chat_alliance_btn.png'):
+                    seen_areas.append(scan_area)
+                if switched_at[0] is None:
+                    # Initial frame: on World/Private chat (send_emoji + unselected alliance btn, NO selected btn)
+                    if name == 'send_emoji_btn.png':
+                        return (750, 1500)
+                    if name == 'chat_alliance_btn.png':
+                        return (337, 163)
+                    return None
+                # After tapping unselected tab, highlighted Alliance tab renders after 1.0s (< switch_timeout 3.0s)
+                if now[0] - switched_at[0] >= 1.0:
+                    if name == 'chat_alliance_selected.png':
+                        return (337, 163)
+                    if name == 'send_emoji_btn.png':
+                        return (750, 1500)
+                return None
+
+        drv = SwitchDriver()
+        task = dt_mod.GoToChatTask(drv)
+        task.matcher = SwitchMatcher()
+        task._sleep = lambda sec: now.__setitem__(0, now[0] + sec)
+
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            ok = task.run(open_timeout=6.0, switch_timeout=3.0)
+
+        self.assertTrue(ok)
+        # Tapped unselected Alliance tab directly — did NOT tap (400, 1500)
+        self.assertEqual(drv.taps, [(337, 163)])
+        self.assertAlmostEqual(now[0], 101.0, places=5)
+        self.assertTrue(all(a == dt_mod.CHAT_ALLIANCE_TAB_AREA for a in seen_areas), seen_areas)
+
+    def test_open_from_base_slow_render_returns_immediately_at_2_5s(self):
+        from unittest import mock
+
+        now = [200.0]
+
+        class OpenDriver(FakeDriver):
+            def tap(self, x, y, jitter=3, sleep_time=0.5):
+                self.taps.append((x, y))
+                return True
+
+        class SlowRenderMatcher:
+            def find_template(self, screen, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                # Renders at +2.5s (well within 6.0s open_timeout)
+                if now[0] >= 202.5:
+                    if name == 'chat_alliance_selected.png':
+                        return (337, 163)
+                    if name == 'send_emoji_btn.png':
+                        return (750, 1500)
+                return None
+
+        drv = OpenDriver()
+        task = dt_mod.GoToChatTask(drv)
+        task.matcher = SlowRenderMatcher()
+        task._sleep = lambda sec: now.__setitem__(0, now[0] + sec)
+
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            ok = task.run(open_timeout=6.0, switch_timeout=3.0)
+
+        self.assertTrue(ok)
+        self.assertEqual(drv.taps, [(400, 1500)])
+        # Returned right at 2.5s without waiting full 6.0s
+        self.assertAlmostEqual(now[0], 202.5, places=5)
+
+    def test_emoji_only_screen_without_alliance_tab_times_out_and_returns_false(self):
+        from unittest import mock
+
+        now = [300.0]
+        drv = FakeDriver()
+        task = dt_mod.GoToChatTask(drv)
+        # Only send_emoji_btn.png matches; neither chat_alliance_selected nor chat_alliance_btn appears
+        task.matcher = FakeMatcherByTemplate({'send_emoji_btn.png': (750, 1500)})
+        task._sleep = lambda sec: now.__setitem__(0, now[0] + sec)
+
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            ok = task.run(open_timeout=6.0, switch_timeout=3.0)
+
+        self.assertFalse(ok)
+        self.assertEqual(drv.taps, [(400, 1500)])
+        self.assertAlmostEqual(now[0], 306.0, places=5)
 
 
 if __name__ == '__main__':

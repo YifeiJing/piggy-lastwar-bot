@@ -40,9 +40,31 @@ class AllianceHelpTask(BaseTask):
             # print('No help found')
             return False
 
+CHAT_ALLIANCE_TAB_AREA = (200, 90, 480, 230)
+
+
 class GoToChatTask(BaseTask):
-    def isChatPage(self):
+    def isChatPage(self, screen=None):
+        if screen is not None:
+            return self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'send_emoji_btn.png'), threshold=0.8
+            )
         return self.check_exists(os.path.join(ASSETS_DIR, 'send_emoji_btn.png'))
+
+    def _is_alliance_chat_ready(self, screen) -> bool:
+        if screen is None:
+            return False
+        return (
+            self.matcher.find_template(
+                screen,
+                os.path.join(ASSETS_DIR, 'chat_alliance_selected.png'),
+                threshold=0.82,
+                scan_area=CHAT_ALLIANCE_TAB_AREA,
+            ) is not None
+            and self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'send_emoji_btn.png'), threshold=0.8
+            ) is not None
+        )
 
     def scrollUp(self):
         self._raise_if_killed()
@@ -52,23 +74,63 @@ class GoToChatTask(BaseTask):
         self.driver.swipe(450, 400, 450, 1200, 900)
         return True
 
-    def run(self):
+    def run(self, open_timeout: float = 6.0, switch_timeout: float = 3.0) -> bool:
         self._raise_if_killed()
-        if self.isChatPage():
-            return True
-        chat_btn_pos = (400, 1500)
-        print("[*] Starting: Go to chat...")
+        unselected_path = os.path.join(ASSETS_DIR, 'chat_alliance_btn.png')
 
-        self.driver.tap(chat_btn_pos[0], chat_btn_pos[1], jitter=3, sleep_time=0.3)
-        self._sleep(0.5)
-        if not self.isChatPage():
-            self.wait_and_click(os.path.join(ASSETS_DIR, 'chat_alliance_btn.png'), timeout=6)
-        else:
-            self.wait_and_click(os.path.join(ASSETS_DIR, 'chat_alliance_btn.png'), timeout=0.5)
-        if self.isChatPage():
-            print("[+] Chat page opened.")
+        # 1. Check initial screen: already on Alliance chat, or already on another chat tab
+        screen = self.driver.screenshot()
+        if self._is_alliance_chat_ready(screen):
             return True
-        return False
+
+        switched_tab = False
+        if screen is not None:
+            tab_pos = self.matcher.find_template(
+                screen, unselected_path, threshold=0.8, scan_area=CHAT_ALLIANCE_TAB_AREA
+            )
+            if tab_pos is not None:
+                print("[*] Starting: Switch to alliance chat...")
+                self.driver.tap(tab_pos[0], tab_pos[1])
+                switched_tab = True
+
+        # 2. Not in chat yet: tap chat bar and poll until Alliance tab ready or unselected tab appears
+        if not switched_tab:
+            chat_btn_pos = (400, 1500)
+            print("[*] Starting: Go to chat...")
+            self.driver.tap(chat_btn_pos[0], chat_btn_pos[1], jitter=3, sleep_time=0.3)
+
+            open_deadline = time.monotonic() + max(0.0, float(open_timeout))
+            while True:
+                self._raise_if_killed()
+                img = self.driver.screenshot()
+                if self._is_alliance_chat_ready(img):
+                    print("[+] Chat page opened.")
+                    return True
+                if img is not None:
+                    tab_pos = self.matcher.find_template(
+                        img, unselected_path, threshold=0.8, scan_area=CHAT_ALLIANCE_TAB_AREA
+                    )
+                    if tab_pos is not None:
+                        self.driver.tap(tab_pos[0], tab_pos[1])
+                        switched_tab = True
+                        break
+                remaining = open_deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._sleep(min(0.25, remaining))
+
+        # 3. After tapping unselected Alliance tab, wait for highlighted tab + emoji bar
+        switch_deadline = time.monotonic() + max(0.0, float(switch_timeout))
+        while True:
+            self._raise_if_killed()
+            img = self.driver.screenshot()
+            if self._is_alliance_chat_ready(img):
+                print("[+] Chat page opened.")
+                return True
+            remaining = switch_deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._sleep(min(0.25, remaining))
 
 class SendChatFlowerTask(BaseTask):
     def run(self):
@@ -247,6 +309,123 @@ class GameLaunchTask(BaseTask):
         return True
 
 DIG_RESULT_SCAN_AREA = (140, 380, 760, 600)
+DIG_SHARE_FRAME_TEMPLATES = ('dig_excavator_share_frame.png', 'dig_drone_share_frame.png')
+CHAT_SHARE_SCAN_AREA = (120, 210, 880, 1440)
+
+
+def _poll_and_click_any(
+    task,
+    template_paths,
+    timeout: float = 1.0,
+    interval: float = 0.1,
+    threshold: float = 0.8,
+    scan_area=CHAT_SHARE_SCAN_AREA,
+) -> bool:
+    """Poll fresh screenshots up to timeout and tap the first matching template."""
+    task._raise_if_killed()
+    if not template_paths:
+        return False
+    if len(template_paths) == 1:
+        try:
+            return task.wait_and_click(
+                template_paths[0],
+                timeout=timeout,
+                interval=interval,
+                scan_area=scan_area,
+            )
+        except TypeError:
+            return task.wait_and_click(
+                template_paths[0],
+                timeout=timeout,
+                interval=interval,
+            )
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        task._raise_if_killed()
+        img = task.driver.screenshot()
+        if img is not None:
+            for path in template_paths:
+                pos = task.matcher.find_template(
+                    img, path, threshold=threshold, scan_area=scan_area
+                )
+                if pos is not None:
+                    task.driver.tap(pos[0], pos[1], jitter=3, sleep_time=0.2)
+                    return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        task._sleep(min(interval, remaining))
+
+
+def _open_alliance_chat_with_recovery(task, open_chat_task, deadline) -> bool:
+    """Ensure Alliance Chat is open, backing out of blocking screens up to 4 attempts."""
+    for _ in range(4):
+        task._raise_if_killed()
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        if open_chat_task.run():
+            return True
+        screen = task.driver.screenshot()
+        if screen is not None:
+            pos = task.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'go_back_btn.png'), threshold=0.8
+            )
+            if pos is not None:
+                task.driver.tap(pos[0], pos[1])
+        remaining = (deadline - time.monotonic()) if deadline is not None else 0.3
+        if remaining <= 0:
+            return False
+        task._sleep(min(0.3, remaining))
+    return False
+
+
+def _search_chat_for_share_frame(
+    task,
+    open_chat_task,
+    template_paths,
+    max_scrolls: int = 20,
+    deadline=None,
+    scan_area=CHAT_SHARE_SCAN_AREA,
+    max_banner_dismisses: int = 10,
+) -> bool:
+    """Check current chat page and scroll up to max_scrolls times to find and tap a share card."""
+    notif_close_path = os.path.join(ASSETS_DIR, 'notification_close_btn.jpg')
+    scrolls_done = 0
+    banner_dismisses = 0
+    while True:
+        task._raise_if_killed()
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            poll_timeout = min(1.0, remaining)
+        else:
+            poll_timeout = 1.0
+
+        if _poll_and_click_any(
+            task, template_paths, timeout=poll_timeout, interval=0.1, scan_area=scan_area
+        ):
+            return True
+
+        if banner_dismisses < max_banner_dismisses:
+            if deadline is not None:
+                close_timeout = min(0.5, deadline - time.monotonic())
+                if close_timeout <= 0:
+                    return False
+            else:
+                close_timeout = 0.5
+
+            if task.wait_and_click(notif_close_path, timeout=close_timeout):
+                banner_dismisses += 1
+                continue
+
+        if scrolls_done >= max_scrolls:
+            return False
+
+        if not open_chat_task.scrollUp():
+            return False
+        scrolls_done += 1
 
 
 class DigTask(BaseTask):
@@ -282,11 +461,45 @@ class DigTask(BaseTask):
         dig_type, _ = self._detect_dig_object(img)
         return dig_type
 
-    def navigate_to_dig_location(self, max_nav_attempts: int = 3, timeout: float = 90.0) -> bool:
+    def navigate_to_dig_location(
+        self,
+        max_nav_attempts: int = 3,
+        timeout: float = 90.0,
+        load_timeout: float = 6.0,
+    ) -> bool:
         """
-        Open the chat and go to the dig location by tapping the shared location frame
+        Navigate to the dig location by fast-matching the share card right after
+        tapping the notification, falling back to Alliance Chat scroll search.
         """
+        self._raise_if_killed()
         deadline = time.monotonic() + timeout
+        dig_share_paths = [os.path.join(ASSETS_DIR, f) for f in DIG_SHARE_FRAME_TEMPLATES]
+
+        def _wait_for_dig_object_loaded() -> bool:
+            load_deadline = min(deadline, time.monotonic() + load_timeout)
+            while True:
+                self._raise_if_killed()
+                self._sleep(0.5)
+                img = self.driver.screenshot()
+                if img is not None and self.determine_dig_type(img) != DigType.UN:
+                    return True
+                if time.monotonic() >= load_deadline:
+                    return False
+
+        # Step 1 (Fast 1s match right after tapping notification)
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and _poll_and_click_any(
+            self,
+            dig_share_paths,
+            timeout=min(1.0, remaining),
+            interval=0.1,
+            scan_area=CHAT_SHARE_SCAN_AREA,
+        ):
+            if _wait_for_dig_object_loaded():
+                self._notify('[Dig task] Navigated to the dig location')
+                return True
+
+        # Step 2 (Fallback: open Alliance Chat and search history)
         open_chat_task = GoToChatTask(self.driver)
         if hasattr(open_chat_task, 'set_kill_event'):
             open_chat_task.set_kill_event(getattr(self, '_kill_event', None))
@@ -296,53 +509,22 @@ class DigTask(BaseTask):
             if time.monotonic() >= deadline:
                 break
 
-            chat_opened = False
-            for _ in range(4):
-                self._raise_if_killed()
-                if time.monotonic() >= deadline:
-                    break
-                if open_chat_task.run():
-                    chat_opened = True
-                    break
-                screen = self.driver.screenshot()
-                if screen is not None:
-                    pos = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'go_back_btn.png'), threshold=0.8)
-                    if pos:
-                        self.driver.tap(pos[0], pos[1])
-                self._sleep(0.3)
-
-            if not chat_opened:
+            if not _open_alliance_chat_with_recovery(self, open_chat_task, deadline):
                 self._notify('[Dig Task] Could not open chat page')
                 self.gather_captures()
                 return False
 
-            # Find the shared location frame in chat history
-            for _ in range(20):
-                self._raise_if_killed()
-                if time.monotonic() >= deadline:
-                    break
-                pos_shared_click_res = self.wait_and_click(
-                    os.path.join(ASSETS_DIR, 'location_share_frame.png'), timeout=1
-                )
-                if pos_shared_click_res:
-                    # Wait briefly for the world map camera to pan and load the dig object
-                    load_deadline = min(deadline, time.monotonic() + 3.0)
-                    while True:
-                        self._sleep(0.5)
-                        img = self.driver.screenshot()
-                        if img is not None and self.determine_dig_type(img) != DigType.UN:
-                            self._notify('[Dig task] Navigated to the dig location')
-                            return True
-                        if time.monotonic() >= load_deadline:
-                            break
-                    # Dig object did not appear; retry navigation within max_nav_attempts
-                    break
-                else:
-                    # Dismiss any broadcast banner taking up chat space before scrolling
-                    if self.wait_and_click(os.path.join(ASSETS_DIR, 'notification_close_btn.jpg'), timeout=0.5):
-                        continue
-                    if not open_chat_task.scrollUp():
-                        break
+            if _search_chat_for_share_frame(
+                self,
+                open_chat_task,
+                dig_share_paths,
+                max_scrolls=20,
+                deadline=deadline,
+                scan_area=CHAT_SHARE_SCAN_AREA,
+            ):
+                if _wait_for_dig_object_loaded():
+                    self._notify('[Dig task] Navigated to the dig location')
+                    return True
 
         # Clean up chat screen if still open before returning failure
         self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=1)
@@ -730,22 +912,53 @@ class LuckyGiftTask(BaseTask):
         super().__init__(driver, kill_event=kill_event)
         self.last_capture_id = None
 
-    def run(self, trigger_pos=None):
+    def run(self, trigger_pos=None, timeout: float = 60.0):
         self._raise_if_killed()
-        # print("[*] Starting: Help alliance...")
         if trigger_pos is not None:
-            self.driver.tap(trigger_pos[0], trigger_pos[1])
+            self.driver.tap(trigger_pos[0], trigger_pos[1], jitter=3, sleep_time=0.3)
             lucky_gift_notification_res = True
         else:
-            lucky_gift_notification_res = self.wait_and_click(os.path.join(ASSETS_DIR, 'lucky_gift_notification.png'), 0.1)
+            lucky_gift_notification_res = self.wait_and_click(
+                os.path.join(ASSETS_DIR, 'lucky_gift_notification.png'), 0.1
+            )
         if not lucky_gift_notification_res:
             return False
 
         navigated = True
         succeeded = False
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        share_paths = [os.path.join(ASSETS_DIR, 'lucky_gift_share_frame.png')]
         try:
             self._notify('[*] Started collecting Lucky gift')
-            shared_click_res = self.wait_and_click(os.path.join(ASSETS_DIR, 'lucky_gift_share_frame.png'), timeout=5)
+
+            # Step 1: Fast 1s match right after tapping notification
+            remaining = deadline - time.monotonic()
+            shared_click_res = False
+            if remaining > 0:
+                shared_click_res = _poll_and_click_any(
+                    self,
+                    share_paths,
+                    timeout=min(1.0, remaining),
+                    interval=0.1,
+                    scan_area=CHAT_SHARE_SCAN_AREA,
+                )
+
+            # Step 2: Fallback — open Alliance Chat and scroll up to 20 times
+            if not shared_click_res and time.monotonic() < deadline:
+                open_chat_task = GoToChatTask(self.driver)
+                if hasattr(open_chat_task, 'set_kill_event'):
+                    open_chat_task.set_kill_event(getattr(self, '_kill_event', None))
+                if _open_alliance_chat_with_recovery(self, open_chat_task, deadline):
+                    shared_click_res = _search_chat_for_share_frame(
+                        self,
+                        open_chat_task,
+                        share_paths,
+                        max_scrolls=20,
+                        deadline=deadline,
+                        scan_area=CHAT_SHARE_SCAN_AREA,
+                    )
+
+            # Step 3: Open red packet
             if shared_click_res:
                 open_click_res = self.wait_and_click(os.path.join(ASSETS_DIR, 'gift_open_btn.png'), timeout=5)
                 if open_click_res:
