@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
 """Unit tests for the SQLite activity logger and dig captures."""
+import logging
 import os
+import sys
 import tempfile
 import unittest
 
 import cv2
 import numpy as np
 
-from core.logger import ActivityLogger, save_capture
+from core.logger import ActivityLogger, read_recent_logs, save_capture, setup_file_logging
 
 
 class TestActivityLogger(unittest.TestCase):
@@ -110,6 +112,65 @@ class TestCapture(unittest.TestCase):
             self.assertIsNotNone(file_name)
             self.assertNotIn('%f', file_name)
             self.assertRegex(file_name, r'^dig_\d{8}_\d{6}_\d{6}\.jpg$')
+
+
+class TestFileLogging(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_stdout = sys.stdout
+        self._orig_stderr = sys.stderr
+
+    def tearDown(self):
+        sys.stdout = self._orig_stdout
+        sys.stderr = self._orig_stderr
+        for name in ('piggy_bot.file', 'mumu_ipc'):
+            lg = logging.getLogger(name)
+            for h in list(lg.handlers):
+                lg.removeHandler(h)
+                try:
+                    h.close()
+                except Exception:
+                    pass
+        self._tmp.cleanup()
+
+    def test_setup_file_logging_is_idempotent_and_writes_timestamped_lines(self):
+        log_path = os.path.join(self._tmp.name, 'bot.log')
+        setup_file_logging(log_path=log_path, max_bytes=4096, backup_count=2)
+        first_stdout = sys.stdout
+        setup_file_logging(log_path=log_path, max_bytes=4096, backup_count=2)
+        # Idempotent: does not double-wrap sys.stdout
+        self.assertIs(sys.stdout, first_stdout)
+
+        print('hello_phase2_log_line')
+        sys.stdout.flush()
+
+        content = read_recent_logs(lines=10, log_path=log_path)
+        self.assertIn('hello_phase2_log_line', content)
+        self.assertRegex(content, r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} hello_phase2_log_line')
+
+    def test_read_recent_logs_missing_clamp_and_truncation(self):
+        missing = os.path.join(self._tmp.name, 'missing.log')
+        self.assertEqual(read_recent_logs(lines=10, log_path=missing), 'No logs recorded yet.')
+
+        log_path = os.path.join(self._tmp.name, 'many.log')
+        with open(log_path, 'w', encoding='utf-8') as f:
+            for i in range(150):
+                f.write(f'line_{i:03d}_payload\n')
+
+        # Clamp upper bound to 100 and lower bound to 1
+        out_max = read_recent_logs(lines=500, log_path=log_path, max_chars=100000)
+        self.assertEqual(len(out_max.splitlines()), 100)
+        self.assertIn('line_050_payload', out_max)
+        self.assertNotIn('line_049_payload', out_max)
+
+        out_min = read_recent_logs(lines=0, log_path=log_path)
+        self.assertEqual(out_min.splitlines(), ['line_149_payload'])
+
+        # Truncation when exceeding max_chars
+        out_trunc = read_recent_logs(lines=50, log_path=log_path, max_chars=80)
+        self.assertTrue(out_trunc.startswith('...(truncated)\n'))
+        self.assertLessEqual(len(out_trunc), 80)
+        self.assertIn('line_149_payload', out_trunc)
 
 
 if __name__ == '__main__':

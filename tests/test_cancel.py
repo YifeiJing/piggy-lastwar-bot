@@ -63,6 +63,21 @@ class TestTaskCancellation(unittest.TestCase):
         t.join(timeout=1)
         self.assertLess(elapsed, 1.0)
 
+    def test_per_task_kill_event_is_isolated_from_global(self):
+        import threading
+
+        ev_a = threading.Event()
+        ev_b = threading.Event()
+        task_a = BaseTask(DummyDriver(), kill_event=ev_a)
+        task_b = BaseTask(DummyDriver(), kill_event=ev_b)
+
+        ev_a.set()
+        with self.assertRaises(TaskKilled):
+            task_a._raise_if_killed()
+        # Task B and global kill_event are unaffected
+        task_b._raise_if_killed()
+        self.assertFalse(kill_event.is_set())
+
 
 if __name__ == '__main__':
     unittest.main()

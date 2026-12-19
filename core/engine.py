@@ -7,9 +7,12 @@ import time
 import traceback
 from enum import Enum
 
+import cv2
+import numpy as np
+
 from config import ASSETS_DIR, ACCOUNTS
 from core.adb_driver import AdbDriver
-from core.cancel import TaskKilled, kill_event
+from core.cancel import TaskKilled, create_kill_event
 from core.logger import ActivityLogger
 from tasks.daily_tasks import (
     AllianceHelpTask,
@@ -96,6 +99,10 @@ class BotEngine:
     VALID_RECOVER_MODES = ('off', 'safe', 'full')
     MAX_STUCK_BACK_ATTEMPTS = 3
     MAX_RESTARTS_PER_HOUR = 3
+    BLACK_FRAME_MEAN_THRESHOLD = 5.0
+    BLACK_FRAME_MAX_THRESHOLD = 15.0
+    MAX_CONSECUTIVE_BLACK_FRAMES = 3
+    DEFAULT_FROZEN_SCREEN_TIMEOUT = 1200.0
     LOGOUT_OCR_KEYWORDS = (
         '其他裝置', '其他設備', '其他设备', '在其他', '異地', '异地',
         '重新登錄', '重新登录', '頂號', '顶号', 'another device', 'logged in',
@@ -105,7 +112,8 @@ class BotEngine:
     def __init__(self, driver: AdbDriver, cycle_interval: float = 3.0,
                  logger: ActivityLogger = None, user_id: str = '',
                  enabled_tasks=None, recover_mode: str = None,
-                 game_package: str = None):
+                 game_package: str = None,
+                 frozen_screen_timeout: float = DEFAULT_FROZEN_SCREEN_TIMEOUT):
         self.user_id = user_id
         self.driver = driver
         self.stats = Stats()
@@ -114,6 +122,7 @@ class BotEngine:
         self.cycle_interval = cycle_interval
         self.logger = logger or ActivityLogger(user_id=user_id)
         self.command_queue = queue.Queue()
+        self.kill_event = create_kill_event()
         self.stop_event = threading.Event()   # set = auto loop stopped
         self.pause_event = threading.Event()  # set = paused
         self.exit_event = threading.Event()   # set = process shutdown
@@ -130,6 +139,10 @@ class BotEngine:
         self._consecutive_screenshot_failures = 0
         self._consecutive_errors = 0
         self._consecutive_stuck = 0
+        self._consecutive_black_frames = 0
+        self._frozen_screen_timeout = float(frozen_screen_timeout)
+        self._last_frame_thumb = None
+        self._last_frame_change_ts = time.monotonic()
         self._restart_timestamps = []
         self._logout_locked = False
         self._driver_disconnected_notified = False
@@ -173,6 +186,8 @@ class BotEngine:
             task.set_photo_notifier(self._photo_notifier)
         if hasattr(task, 'set_image_notifier'):
             task.set_image_notifier(self._image_notifier)
+        if hasattr(task, 'set_kill_event'):
+            task.set_kill_event(self.kill_event)
 
     # ---- remote control API ----
 
@@ -376,6 +391,9 @@ class BotEngine:
         self._consecutive_screenshot_failures = 0
         self._consecutive_errors = 0
         self._consecutive_stuck = 0
+        self._consecutive_black_frames = 0
+        self._last_frame_thumb = None
+        self._last_frame_change_ts = time.monotonic()
         self._logout_locked = False
         self._driver_disconnected_notified = False
         self.stop_event.clear()
@@ -432,12 +450,12 @@ class BotEngine:
     def kill_task(self):
         """Abort the currently running task (dead-loop rescue).
 
-        Sets the kill event; the task raises TaskKilled at its next
-        check_exists/wait_and_click call and the engine keeps running."""
+        Sets this engine's kill event; the task raises TaskKilled at its next
+        check_exists/wait_and_click/sleep call and the engine keeps running."""
         if self.current_task is None:
             self._notify('ℹ️ No task is currently running.')
             return
-        kill_event.set()
+        self.kill_event.set()
         self._notify('🗡️ Kill signal sent — the task will abort at its next screen check.')
 
     def reset_stats(self):
@@ -481,7 +499,7 @@ class BotEngine:
     def _sleep(self, seconds: float):
         end = time.time() + seconds
         while time.time() < end and not self.exit_event.is_set():
-            if self.stop_event.is_set() or self.pause_event.is_set() or kill_event.is_set():
+            if self.stop_event.is_set() or self.pause_event.is_set() or self.kill_event.is_set():
                 return
             time.sleep(min(0.5, end - time.time()))
 
@@ -495,7 +513,7 @@ class BotEngine:
                 self._run_task_once(name)
 
     def _run_task_once(self, name: str):
-        kill_event.clear()
+        self.kill_event.clear()
         with self._config_lock:
             rally_pref = self._rally_preference
             dig_strategy = self._dig_strategy
@@ -551,7 +569,7 @@ class BotEngine:
             print(f"[-] Photo notifier error: {e}")
 
     def _game_cycle(self):
-        kill_event.clear()
+        self.kill_event.clear()
         self.current_task = 'auto cycle'
         try:
             self._cycle_tasks()
@@ -619,6 +637,54 @@ class BotEngine:
             if self.matcher.find_template(screen, os.path.join(ASSETS_DIR, asset), threshold=0.8):
                 return True
         return False
+
+    def _is_black_frame(self, screen) -> bool:
+        """Detect genuinely all-black/blank frames without false-triggering on
+        dark gameplay or synthetic canvases containing bright UI icons."""
+        if screen is None or getattr(screen, 'size', 0) == 0:
+            return False
+        return (
+            float(screen.mean()) < self.BLACK_FRAME_MEAN_THRESHOLD
+            and float(screen.max()) <= self.BLACK_FRAME_MAX_THRESHOLD
+        )
+
+    @staticmethod
+    def _make_frame_thumb(screen):
+        if screen is None or getattr(screen, 'size', 0) == 0:
+            return None
+        if screen.ndim == 3:
+            if screen.shape[2] == 4:
+                gray = cv2.cvtColor(screen, cv2.COLOR_BGRA2GRAY)
+            elif screen.shape[2] == 3:
+                gray = cv2.cvtColor(screen, cv2.COLOR_BGR2GRAY)
+            else:
+                gray = screen[:, :, 0]
+        else:
+            gray = screen
+        return cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA)
+
+    def _reset_frozen_watchdog(self):
+        self._last_frame_thumb = None
+        self._last_frame_change_ts = time.monotonic()
+
+    def _update_frozen_watchdog(self, screen) -> bool:
+        thumb = self._make_frame_thumb(screen)
+        if thumb is None:
+            return False
+        now = time.monotonic()
+        if self._last_frame_thumb is None or thumb.shape != self._last_frame_thumb.shape:
+            self._last_frame_thumb = thumb
+            self._last_frame_change_ts = now
+            return False
+        diff = float(np.mean(np.abs(thumb.astype(np.int16) - self._last_frame_thumb.astype(np.int16))))
+        if diff >= 1.0:
+            self._last_frame_thumb = thumb
+            self._last_frame_change_ts = now
+            return False
+        return (
+            self._frozen_screen_timeout > 0
+            and (now - self._last_frame_change_ts) >= self._frozen_screen_timeout
+        )
 
     def _handle_stuck_recovery(self, screen):
         """Escalating stuck recovery with mandatory double-guard logout checks."""
@@ -706,18 +772,20 @@ class BotEngine:
         self.driver.restart_app(pkg)
 
         launch_task = GameLaunchTask(self.driver)
+        if hasattr(launch_task, 'set_kill_event'):
+            launch_task.set_kill_event(self.kill_event)
         deadline = time.monotonic() + 90.0
         while time.monotonic() < deadline and not (
             self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set()
         ):
-            if kill_event.is_set():
+            if self.kill_event.is_set():
                 raise TaskKilled('task killed during restart wait')
             wait_s = min(5.0, max(0.0, deadline - time.monotonic()))
             if wait_s > 0:
                 self._sleep(wait_s)
             if self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set():
                 return
-            if kill_event.is_set():
+            if self.kill_event.is_set():
                 raise TaskKilled('task killed during restart wait')
             frame = self.driver.screenshot()
             if frame is None:
@@ -727,6 +795,8 @@ class BotEngine:
                 return
             if hasattr(launch_task, '_is_game_ready') and launch_task._is_game_ready(frame):
                 self._consecutive_stuck = 0
+                self._consecutive_black_frames = 0
+                self._reset_frozen_watchdog()
                 self.is_fresh_start = False
                 self._notify('✅ Game restarted and recovered — resuming auto loop.')
                 return
@@ -784,12 +854,18 @@ class BotEngine:
             self._notify('✅ Driver reconnected — resuming auto loop.')
         self._consecutive_screenshot_failures = 0
 
+        is_black = self._is_black_frame(screen)
+        if not is_black:
+            self._consecutive_black_frames = 0
+
         # Check logout before GameLaunchTask so a logout overlay is never skipped.
         if self._check_logout(screen, check_ocr=False):
             self._handle_logout_detected(screen)
             return
 
         launch_task = GameLaunchTask(self.driver)
+        if hasattr(launch_task, 'set_kill_event'):
+            launch_task.set_kill_event(self.kill_event)
         allow_launch = bool(self.is_fresh_start or mode == 'full')
         try:
             launch_ok = launch_task.run(screen=screen, allow_launch=allow_launch)
@@ -797,8 +873,10 @@ class BotEngine:
             launch_ok = launch_task.run(screen=screen)
 
         if launch_ok:
+            self._consecutive_black_frames = 0
             if getattr(launch_task, 'just_launched', False):
                 self._consecutive_stuck = 0
+                self._reset_frozen_watchdog()
                 self._record_task('launch', launch_task)
                 return
             self.is_fresh_start = False
@@ -816,6 +894,7 @@ class BotEngine:
 
                 task = self._task_instances[name]
                 print(f"[Engine] Trigger matched: {name} at {pos}")
+                self._reset_frozen_watchdog()
                 if task.run(trigger_pos=pos):
                     self._consecutive_stuck = 0
                     if name == 'help':
@@ -833,6 +912,7 @@ class BotEngine:
                         self.stats.congratulations_count += 1
                     self._record_task(name, task)
                     self._notify_capture(name, task)
+                self._reset_frozen_watchdog()
                 return  # one action per cycle; next cycle rescans
         elif mode == 'safe' and not self.is_fresh_start and self._is_on_launcher(launch_task, screen):
             self.stats.print_stats()
@@ -845,17 +925,45 @@ class BotEngine:
             return
 
         # When game is NOT ready (not launch_ok), run Layer-2 OCR logout guard BEFORE
-        # ExitStuckStateTask so a logout modal missed by template matching is never tapped
-        # (and 'off' mode still hard-stops cleanly with OCR logout protection).
+        # black-frame handling and ExitStuckStateTask so a logout modal missed by template
+        # matching is never tapped (and 'off' mode still hard-stops cleanly).
         if not launch_ok and self._check_logout(screen, check_ocr=True):
             self._handle_logout_detected(screen)
+            return
+
+        if not launch_ok and is_black:
+            if mode == 'off':
+                self._handle_stuck_recovery(screen)
+                return
+            self._consecutive_black_frames += 1
+            print(
+                f"[-] Black frame detected ({self._consecutive_black_frames}/"
+                f"{self.MAX_CONSECUTIVE_BLACK_FRAMES}, mode={mode})"
+            )
+            if self._consecutive_black_frames >= self.MAX_CONSECUTIVE_BLACK_FRAMES:
+                self._handle_stuck_recovery(screen)
             return
 
         # Game not in the foreground and the icon wasn't found (or healthy idle frame):
         # run ExitStuckStateTask, and escalate via _handle_stuck_recovery on failure.
         exit_stuck_task = ExitStuckStateTask(self.driver)
+        if hasattr(exit_stuck_task, 'set_kill_event'):
+            exit_stuck_task.set_kill_event(self.kill_event)
         if exit_stuck_task.run(screen=screen):
             self._consecutive_stuck = 0
+            if launch_ok and self._update_frozen_watchdog(screen):
+                self._last_frame_change_ts = time.monotonic()
+                if self._check_logout(screen, check_ocr=True):
+                    self._handle_logout_detected(screen, force_hard_stop=True)
+                    return
+                if mode == 'full':
+                    self._notify('⚠️ Frozen screen detected — initiating recovery...')
+                    self._image_notify('frozen', screen)
+                    self._consecutive_stuck = max(self._consecutive_stuck, 1)
+                    self._handle_stuck_recovery(screen)
+                else:
+                    self._notify('⚠️ Frozen screen detected (screen unchanged) — please check emulator.')
+                    self._image_notify('frozen', screen)
             return
         self._handle_stuck_recovery(screen)
 

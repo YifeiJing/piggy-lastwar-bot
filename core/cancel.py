@@ -12,3 +12,8 @@ class TaskKilled(Exception):
 
 
 kill_event = threading.Event()
+
+
+def create_kill_event() -> threading.Event:
+    """Create an independent per-engine cancellation event."""
+    return threading.Event()

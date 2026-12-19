@@ -72,24 +72,32 @@ class SendChatFlowerTask(BaseTask):
     def run(self):
         self._raise_if_killed()
         go_to_chat_task = GoToChatTask(self.driver)
+        if hasattr(go_to_chat_task, 'set_kill_event'):
+            go_to_chat_task.set_kill_event(getattr(self, '_kill_event', None))
         if not go_to_chat_task.run():
             return False
-        if self.check_exists(os.path.join(ASSETS_DIR, 'chat_alliance_btn.png'), threshold=0.82):
-            if not self.wait_and_click(os.path.join(ASSETS_DIR, 'chat_alliance_btn.png'), timeout=1):
-                print("[-] Failed to open alliance chat.")
-                self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=1)
-                return False
-        if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_emoji_btn.png'), timeout=1):
-            self._sleep(0.5)
-            if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_flower_emoji.png'), timeout=1):
+
+        navigated = True
+        succeeded = False
+        try:
+            if self.check_exists(os.path.join(ASSETS_DIR, 'chat_alliance_btn.png'), threshold=0.82):
+                if not self.wait_and_click(os.path.join(ASSETS_DIR, 'chat_alliance_btn.png'), timeout=1):
+                    print("[-] Failed to open alliance chat.")
+                    return False
+            if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_emoji_btn.png'), timeout=1):
                 self._sleep(0.5)
-                if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_msg_btn.png'), timeout=1):
+                if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_flower_emoji.png'), timeout=1):
                     self._sleep(0.5)
-                    print("[+] Flower sent successfully.")
-                    self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=1)
-                    return True
-        self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=1)
-        return False
+                    if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_msg_btn.png'), timeout=1):
+                        self._sleep(0.5)
+                        print("[+] Flower sent successfully.")
+                        self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=1)
+                        succeeded = True
+                        return True
+            return False
+        finally:
+            if navigated and not succeeded:
+                self.return_to_home()
 
 class ExitStuckStateTask(BaseTask):
     """Exit any stuck screen state.
@@ -177,8 +185,8 @@ class ExitStuckStateTask(BaseTask):
 
 class GameLaunchTask(BaseTask):
     """Launch the game from the home screen if it isn't running yet."""
-    def __init__(self, driver, launch_timeout: float = 90.0):
-        super().__init__(driver)
+    def __init__(self, driver, launch_timeout: float = 90.0, kill_event=None):
+        super().__init__(driver, kill_event=kill_event)
         self.just_launched = False
         self.launch_timeout = launch_timeout
 
@@ -238,11 +246,12 @@ class GameLaunchTask(BaseTask):
 
 class DigTask(BaseTask):
     """Digging task"""
-    def __init__(self, driver, dig_strategy='check_and_tap'):
-        super().__init__(driver)
+    def __init__(self, driver, dig_strategy='check_and_tap', kill_event=None):
+        super().__init__(driver, kill_event=kill_event)
         self.last_capture_id = None
         self.dig_strategy = dig_strategy
         self.capture_dump_dir = DUMP_DIR
+        self.dig_site_present = False
         self.dig_detector = GameObjectDetector(os.path.join(MODEL_DIR, 'dig_model.onnx'))
 
     def _detect_dig_object(self, img):
@@ -273,6 +282,8 @@ class DigTask(BaseTask):
         """
         deadline = time.monotonic() + timeout
         open_chat_task = GoToChatTask(self.driver)
+        if hasattr(open_chat_task, 'set_kill_event'):
+            open_chat_task.set_kill_event(getattr(self, '_kill_event', None))
 
         for _ in range(max_nav_attempts):
             self._raise_if_killed()
@@ -337,6 +348,7 @@ class DigTask(BaseTask):
         """
         This function is expected to call after navigation to the excavator
         """
+        self.dig_site_present = False
         deadline = time.monotonic() + timeout
 
         for attempt in range(max_attempts):
@@ -351,6 +363,7 @@ class DigTask(BaseTask):
 
             dig_type, center = self._detect_dig_object(img)
             if dig_type == DigType.UN:
+                self.dig_site_present = False
                 if self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'share_btn.png')) is not None:
                     self._notify('[Dig Task] Already collected for this task')
                     return False
@@ -358,6 +371,7 @@ class DigTask(BaseTask):
                 self._image_notify('Failed screen', img)
                 return False
 
+            self.dig_site_present = True
             dig_label = 'Excavator' if dig_type is DigType.Excavator else 'Drone'
             self._notify(f'[Dig Task] Go to {dig_label}')
             tap_x, tap_y = center if center is not None else (450, 740)
@@ -390,20 +404,30 @@ class DigTask(BaseTask):
 
             self.driver.tap(dig_btn_pos[0], dig_btn_pos[1])
 
-            # Send the squad out (expects at least one squad available)
+            # Send the squad out; if no squad is available, stay at the dig site to collect treasure
             if not self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=7):
-                self._notify('Could not send out Squad, please check if there is at least 1 squad available')
                 screen = self.driver.screenshot()
                 if screen is not None:
                     self._image_notify('Failed screen: ', screen)
                     self.gather_captures()
                     if (self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'dig_btn.png'), threshold=0.85, scan_area=(200, 800, 700, 1500)) is not None
-                            or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'fix_btn.png'), threshold=0.85, scan_area=(200, 800, 700, 1500)) is not None):
+                            or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'fix_btn.png'), threshold=0.85, scan_area=(200, 800, 700, 1500)) is not None
+                            or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'go_back_btn.png'), threshold=0.8) is not None):
                         self.driver.press_back()
+                self._notify('[Dig Task] Could not send squad — staying at dig site to collect treasure')
                 return False
 
             return True
 
+        if self.dig_site_present:
+            screen = self.driver.screenshot()
+            if screen is not None and (
+                self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'dig_btn.png'), threshold=0.85, scan_area=(200, 800, 700, 1500)) is not None
+                or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'fix_btn.png'), threshold=0.85, scan_area=(200, 800, 700, 1500)) is not None
+                or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'go_back_btn.png'), threshold=0.8) is not None
+            ):
+                self.driver.press_back()
+            self._notify('[Dig Task] Could not send squad — staying at dig site to collect treasure')
         return False
 
     def get_counter_seconds(self, max_wait: float = 60.0) -> int:
@@ -567,25 +591,39 @@ class DigTask(BaseTask):
 
     def run_new(self, trigger_pos=None):
         self._raise_if_killed()
+        self.dig_site_present = False
         icon_dig = os.path.join(ASSETS_DIR, 'extravacator_notification.png')
         pos = trigger_pos if trigger_pos is not None else self.check_exists(icon_dig, threshold=0.8)
         if pos is None:
             return False
 
-        self._notify("[*] Starting: Digging Task... - strategy: " + self.dig_strategy)
-        self.driver.tap(pos[0], pos[1], jitter=3, sleep_time=0.3)
+        navigated = False
+        succeeded = False
+        try:
+            self._notify("[*] Starting: Digging Task... - strategy: " + self.dig_strategy)
+            self.driver.tap(pos[0], pos[1], jitter=3, sleep_time=0.3)
+            navigated = True
 
-        if not self.navigate_to_dig_location():
-            return False
-        if not self.go_to_dig():
-            return False
-        if not self.wait_and_collect_gift():
-            return False
-        if not self.determine_result():
-            return False
-        send_chat_flower_task = SendChatFlowerTask(self.driver)
-        send_chat_flower_task.run()
-        return True
+            if not self.navigate_to_dig_location():
+                return False
+            sent = self.go_to_dig()
+            if not sent and not getattr(self, 'dig_site_present', False):
+                return False
+            if not self.wait_and_collect_gift():
+                return False
+            if not self.determine_result():
+                return False
+            send_chat_flower_task = SendChatFlowerTask(self.driver)
+            if hasattr(send_chat_flower_task, 'set_kill_event'):
+                send_chat_flower_task.set_kill_event(getattr(self, '_kill_event', None))
+            if getattr(self, '_notifier', None) and hasattr(send_chat_flower_task, 'set_notifier'):
+                send_chat_flower_task.set_notifier(self._notifier)
+            send_chat_flower_task.run()
+            succeeded = True
+            return True
+        finally:
+            if navigated and not succeeded:
+                self.return_to_home()
 
     def run(self, trigger_pos=None):
         return self.run_new(trigger_pos)
@@ -599,8 +637,8 @@ class TestTask(BaseTask):
         return True
 
 class LuckyGiftTask(BaseTask):
-    def __init__(self, driver):
-        super().__init__(driver)
+    def __init__(self, driver, kill_event=None):
+        super().__init__(driver, kill_event=kill_event)
         self.last_capture_id = None
 
     def run(self, trigger_pos=None):
@@ -611,7 +649,12 @@ class LuckyGiftTask(BaseTask):
             lucky_gift_notification_res = True
         else:
             lucky_gift_notification_res = self.wait_and_click(os.path.join(ASSETS_DIR, 'lucky_gift_notification.png'), 0.1)
-        if lucky_gift_notification_res:
+        if not lucky_gift_notification_res:
+            return False
+
+        navigated = True
+        succeeded = False
+        try:
             self._notify('[*] Started collecting Lucky gift')
             shared_click_res = self.wait_and_click(os.path.join(ASSETS_DIR, 'lucky_gift_share_frame.png'), timeout=5)
             if shared_click_res:
@@ -624,13 +667,16 @@ class LuckyGiftTask(BaseTask):
                     self.wait_and_click(os.path.join(ASSETS_DIR, 'lucky_gift_list_exit.jpg'), timeout=2)
                     self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=2)
                     self._notify('[+] Lucky gift collected.')
+                    succeeded = True
                     return True
-            self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=2)
-        return False
+            return False
+        finally:
+            if navigated and not succeeded:
+                self.return_to_home()
 
 class JoinRallyTask(BaseTask):
-    def __init__(self, driver, rally_preference=None):
-        super().__init__(driver)
+    def __init__(self, driver, rally_preference=None, kill_event=None):
+        super().__init__(driver, kill_event=kill_event)
         self._rally_preference = rally_preference if rally_preference is not None else []
         self.last_join_info = None
         self._last_join_positions = []
@@ -728,115 +774,121 @@ class JoinRallyTask(BaseTask):
         first_rally_pos = (460, 460)
         second_rally_pos = (460, 870)
         rally_join_btns = [first_rally_pos, second_rally_pos]
-        self.driver.tap(trigger_pos[0], trigger_pos[1])
-        self._sleep(0.5)
-        if not self._wait_for_war_page(timeout=2.0):
-            print(f"[Rally] War page did not open after tapping {trigger_pos}")
-            return False
-        analyze_rally_res = self.analyze_rally_info()
-        prefs = self._rally_preference or []
-        current_target = -1
-        join_whitelist = False
-        for i in range(len(analyze_rally_res)):
-            if join_whitelist:
-                break
-            m_type, m_level, joinable, m_lead = analyze_rally_res[i]
-            if not joinable:
-                continue
+        navigated = False
+        succeeded = False
+        try:
+            self.driver.tap(trigger_pos[0], trigger_pos[1])
+            navigated = True
+            self._sleep(0.5)
+            if not self._wait_for_war_page(timeout=2.0):
+                print(f"[Rally] War page did not open after tapping {trigger_pos}")
+                return False
+            analyze_rally_res = self.analyze_rally_info()
+            prefs = self._rally_preference or []
+            current_target = -1
+            join_whitelist = False
+            for i in range(len(analyze_rally_res)):
+                if join_whitelist:
+                    break
+                m_type, m_level, joinable, m_lead = analyze_rally_res[i]
+                if not joinable:
+                    continue
 
-            if m_type is MonsterType.DE:
-                for pref in prefs:
-                    if pref.get('name') == 'DE' and pref.get('enabled'):
-                        for name in (pref.get('whitelist') or []):
-                            if name in m_lead:
-                                join_whitelist = True
-                                current_target = i
+                if m_type is MonsterType.DE:
+                    for pref in prefs:
+                        if pref.get('name') == 'DE' and pref.get('enabled'):
+                            for name in (pref.get('whitelist') or []):
+                                if name in m_lead:
+                                    join_whitelist = True
+                                    current_target = i
+                                    break
+                            if join_whitelist:
                                 break
-                        if join_whitelist:
-                            break
-                        max_level = pref.get('level', 0)
-                        if current_target != -1:
-                            if analyze_rally_res[current_target][0] is MonsterType.DE:
-                                if m_level <= max_level and m_level > analyze_rally_res[current_target][1]:
-                                    current_target = i
-                        else:
-                            if m_level <= max_level:
-                                current_target = i
-            elif m_type is MonsterType.DW:
-                for pref in prefs:
-                    if pref.get('name') == 'DW' and pref.get('enabled'):
-                        for name in (pref.get('whitelist') or []):
-                            if name in m_lead:
-                                join_whitelist = True
-                                current_target = i
-                                break
-                        if join_whitelist:
-                            break
-                        max_level = pref.get('level', 0)
-                        if current_target != -1:
-                            if analyze_rally_res[current_target][0] is MonsterType.DW:
-                                if m_level <= max_level and m_level > analyze_rally_res[current_target][1]:
-                                    current_target = i
-                            elif analyze_rally_res[current_target][0] is MonsterType.DE:
-                                if m_level <= max_level:
-                                    current_target = i
-                        else:
-                            if m_level <= max_level:
-                                current_target = i
-            elif m_type is MonsterType.ZB:
-                for pref in prefs:
-                    if pref.get('name') == 'ZB' and pref.get('enabled'):
-                        for name in (pref.get('whitelist') or []):
-                            if name in m_lead:
-                                join_whitelist = True
-                                current_target = i
-                                break
-                        if join_whitelist:
-                            break
-                        max_level = pref.get('level', 0)
-                        if current_target != -1:
-                            if analyze_rally_res[current_target][0] is MonsterType.ZB:
-                                if m_level <= max_level and m_level > analyze_rally_res[current_target][1]:
-                                    current_target = i
+                            max_level = pref.get('level', 0)
+                            if current_target != -1:
+                                if analyze_rally_res[current_target][0] is MonsterType.DE:
+                                    if m_level <= max_level and m_level > analyze_rally_res[current_target][1]:
+                                        current_target = i
                             else:
                                 if m_level <= max_level:
                                     current_target = i
-                        else:
-                            if m_level <= max_level:
-                                current_target = i
+                elif m_type is MonsterType.DW:
+                    for pref in prefs:
+                        if pref.get('name') == 'DW' and pref.get('enabled'):
+                            for name in (pref.get('whitelist') or []):
+                                if name in m_lead:
+                                    join_whitelist = True
+                                    current_target = i
+                                    break
+                            if join_whitelist:
+                                break
+                            max_level = pref.get('level', 0)
+                            if current_target != -1:
+                                if analyze_rally_res[current_target][0] is MonsterType.DW:
+                                    if m_level <= max_level and m_level > analyze_rally_res[current_target][1]:
+                                        current_target = i
+                                elif analyze_rally_res[current_target][0] is MonsterType.DE:
+                                    if m_level <= max_level:
+                                        current_target = i
+                            else:
+                                if m_level <= max_level:
+                                    current_target = i
+                elif m_type is MonsterType.ZB:
+                    for pref in prefs:
+                        if pref.get('name') == 'ZB' and pref.get('enabled'):
+                            for name in (pref.get('whitelist') or []):
+                                if name in m_lead:
+                                    join_whitelist = True
+                                    current_target = i
+                                    break
+                            if join_whitelist:
+                                break
+                            max_level = pref.get('level', 0)
+                            if current_target != -1:
+                                if analyze_rally_res[current_target][0] is MonsterType.ZB:
+                                    if m_level <= max_level and m_level > analyze_rally_res[current_target][1]:
+                                        current_target = i
+                                else:
+                                    if m_level <= max_level:
+                                        current_target = i
+                            else:
+                                if m_level <= max_level:
+                                    current_target = i
 
-        if current_target != -1:
-            monster = analyze_rally_res[current_target]
-            join_pos = (
-                self._last_join_positions[current_target]
-                if current_target < len(self._last_join_positions) and self._last_join_positions[current_target] is not None
-                else rally_join_btns[current_target]
-            )
-            print(
-                f"[Rally] Tapping join at {join_pos} for {monster[0].value} "
-                f"Lv.{monster[1]} (lead={monster[3]!r})"
-            )
-            self.driver.tap(join_pos[0], join_pos[1])
+            if current_target != -1:
+                monster = analyze_rally_res[current_target]
+                join_pos = (
+                    self._last_join_positions[current_target]
+                    if current_target < len(self._last_join_positions) and self._last_join_positions[current_target] is not None
+                    else rally_join_btns[current_target]
+                )
+                print(
+                    f"[Rally] Tapping join at {join_pos} for {monster[0].value} "
+                    f"Lv.{monster[1]} (lead={monster[3]!r})"
+                )
+                self.driver.tap(join_pos[0], join_pos[1])
 
-            if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=5):
-                self.last_join_info = f'{monster[0].value} Lv.{monster[1]}'
-                print(f"[Rally] Joined rally: {monster[0].value} Lv.{monster[1]}, lead={monster[3]!r}")
-                self._notify(f'Joining rally: {monster[0].value}, Lv.{monster[1]}, lead: {monster[3]}')
-                return monster
-            else:
-                print(f"[Rally] Timed out waiting for send_out_btn.png after tapping {join_pos}")
-                screen_tap_join = self.driver.screenshot()
-                if screen_tap_join is not None and self.ocr_engine.check_text_exists(screen_tap_join, '名片', (200, 0, 350, 100)):
-                    # Rally filled before joining and tapped through to profile card; dismiss it
-                    self.driver.tap(850, 25)
-                    self._sleep(0.3)
-                    self.driver.tap(50, 1500)
-                self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=2)
-                return False
+                if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=5):
+                    self.last_join_info = f'{monster[0].value} Lv.{monster[1]}'
+                    print(f"[Rally] Joined rally: {monster[0].value} Lv.{monster[1]}, lead={monster[3]!r}")
+                    self._notify(f'Joining rally: {monster[0].value}, Lv.{monster[1]}, lead: {monster[3]}')
+                    succeeded = True
+                    return monster
+                else:
+                    print(f"[Rally] Timed out waiting for send_out_btn.png after tapping {join_pos}")
+                    screen_tap_join = self.driver.screenshot()
+                    if screen_tap_join is not None and self.ocr_engine.check_text_exists(screen_tap_join, '名片', (200, 0, 350, 100)):
+                        # Rally filled before joining and tapped through to profile card; dismiss it
+                        self.driver.tap(850, 25)
+                        self._sleep(0.3)
+                        self.driver.tap(50, 1500)
+                    return False
 
-        print(f"[Rally] No matching joinable rally found (parsed {len(analyze_rally_res)} slot(s))")
-        self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=2)
-        return False
+            print(f"[Rally] No matching joinable rally found (parsed {len(analyze_rally_res)} slot(s))")
+            return False
+        finally:
+            if navigated and not succeeded:
+                self.return_to_home()
 
 class CongratulationsTask(BaseTask):
     """When members' base is upgraded, need to collect the congratulation gift"""

@@ -5,6 +5,7 @@ import traceback
 from config import TELEGRAM_BOT_TOKEN
 from core.adb_driver import AdbDriver
 from core.engine import BotEngine
+from core.logger import setup_file_logging
 from telegram_controller import TelegramController
 
 try:
@@ -52,6 +53,7 @@ def _shutdown(engines, drivers):
 
 
 def main():
+    setup_file_logging()
     print("==========================================")
     print("       Last War: Survival Bot Engine       ")
     print("==========================================")

@@ -644,5 +644,212 @@ class TestJoinRallyTaskRegressions(unittest.TestCase):
         self.assertEqual(task.ocr_engine.calls, 0)
 
 
+class TestPhase2TaskFeatures(unittest.TestCase):
+    def setUp(self):
+        kill_event.clear()
+
+    def tearDown(self):
+        kill_event.clear()
+
+    def _make_dig(self, driver=None, detections=None):
+        task = object.__new__(DigTask)
+        task.driver = driver or FakeDriver()
+        task.matcher = FakeMatcherByTemplate({})
+        task.ocr_engine = FakeOCR()
+        task._notifier = None
+        task._photo_notifier = None
+        task._image_notifier = None
+        task._kill_event = None
+        task.last_capture_id = None
+        task.dig_strategy = 'pre_tap'
+        task.dig_site_present = False
+        task.capture_dump_dir = '.'
+        task.dig_detector = FakeDetector(detections)
+        return task
+
+    def test_dig_camps_at_site_when_no_squad_available(self):
+        # 1. go_to_dig() sets dig_site_present=True and dismisses popup when send_out_btn times out
+        driver = FakeDriver()
+        task = self._make_dig(
+            driver=driver,
+            detections=[{'class_id': 1, 'confidence': 0.9, 'box': [200, 300, 400, 500]}],
+        )
+        notes = []
+        task.set_notifier(notes.append)
+        task.gather_captures = lambda: None
+        task._sleep = lambda _s: None
+        task.matcher = FakeMatcherByTemplate({'dig_btn.png': (450, 900)})
+        task.wait_and_click = lambda path, **kw: False  # send_out_btn.png times out
+
+        self.assertFalse(task.go_to_dig(max_attempts=1, timeout=1.0))
+        self.assertTrue(task.dig_site_present)
+        self.assertEqual(driver.backs, 1)
+        self.assertTrue(any('staying at dig site' in n for n in notes))
+
+        # 2. run_new() proceeds to wait_and_collect_gift + determine_result when dig_site_present=True
+        task2 = self._make_dig()
+        steps = []
+        task2.navigate_to_dig_location = lambda: steps.append('nav') or True
+
+        def fake_go_to_dig():
+            steps.append('go_to_dig')
+            task2.dig_site_present = True
+            return False
+
+        task2.go_to_dig = fake_go_to_dig
+        task2.wait_and_collect_gift = lambda: steps.append('wait') or True
+        task2.determine_result = lambda: steps.append('result') or True
+
+        orig_flower = dt_mod.SendChatFlowerTask
+
+        class FakeFlower:
+            def __init__(self, d):
+                pass
+
+            def set_kill_event(self, ev):
+                pass
+
+            def run(self):
+                steps.append('flower')
+                return True
+
+        dt_mod.SendChatFlowerTask = FakeFlower
+        try:
+            self.assertTrue(task2.run_new(trigger_pos=(10, 10)))
+        finally:
+            dt_mod.SendChatFlowerTask = orig_flower
+        self.assertEqual(steps, ['nav', 'go_to_dig', 'wait', 'result', 'flower'])
+
+        # 3. When dig_site_present=False, run_new() aborts before wait_and_collect_gift
+        task3 = self._make_dig()
+        task3.navigate_to_dig_location = lambda: True
+
+        def fake_missing():
+            task3.dig_site_present = False
+            return False
+
+        task3.go_to_dig = fake_missing
+        wait_called = []
+        task3.wait_and_collect_gift = lambda: wait_called.append(True) or True
+        task3.return_to_home = lambda: True
+        self.assertFalse(task3.run_new(trigger_pos=(10, 10)))
+        self.assertEqual(wait_called, [])
+
+    def test_try_finally_return_to_home_unwind_across_tasks(self):
+        # DigTask: unwinds on TaskKilled after navigation, skips on pre-tap short-circuit
+        dig = self._make_dig()
+        unwinds = []
+        dig.return_to_home = lambda: unwinds.append('dig') or True
+        self.assertFalse(dig.run_new(trigger_pos=None))
+        self.assertEqual(unwinds, [])  # short-circuited before navigation
+
+        def explode_nav():
+            raise TaskKilled('killed mid-dig')
+
+        dig.navigate_to_dig_location = explode_nav
+        with self.assertRaises(TaskKilled):
+            dig.run_new(trigger_pos=(10, 10))
+        self.assertEqual(unwinds, ['dig'])
+
+        # JoinRallyTask: unwinds on TaskKilled after tapping trigger_pos; skips when disabled
+        rally_disabled = JoinRallyTask(FakeDriver(), rally_preference=[])
+        rally_disabled.return_to_home = lambda: unwinds.append('rally_disabled') or True
+        self.assertFalse(rally_disabled.run(trigger_pos=(800, 1000)))
+        self.assertEqual(unwinds, ['dig'])
+
+        rally = JoinRallyTask(FakeDriver(), rally_preference=[{'name': 'DE', 'enabled': True, 'level': 30}])
+        rally._sleep = lambda _s: None
+        rally.return_to_home = lambda: unwinds.append('rally') or True
+        rally._wait_for_war_page = lambda timeout=2.0: (_ for _ in ()).throw(TaskKilled('killed'))
+        with self.assertRaises(TaskKilled):
+            rally.run(trigger_pos=(800, 1000))
+        self.assertEqual(unwinds, ['dig', 'rally'])
+
+        # LuckyGiftTask: unwinds on exception after navigation
+        lucky = LuckyGiftTask(FakeDriver())
+        lucky.return_to_home = lambda: unwinds.append('lucky') or True
+        lucky.wait_and_click = lambda *a, **kw: (_ for _ in ()).throw(TaskKilled('killed'))
+        with self.assertRaises(TaskKilled):
+            lucky.run(trigger_pos=(10, 10))
+        self.assertEqual(unwinds, ['dig', 'rally', 'lucky'])
+
+        # SendChatFlowerTask: unwinds on TaskKilled after chat opens
+        orig_chat = dt_mod.GoToChatTask
+
+        class OkChat:
+            def __init__(self, driver):
+                pass
+
+            def set_kill_event(self, ev):
+                pass
+
+            def run(self):
+                return True
+
+        dt_mod.GoToChatTask = OkChat
+        try:
+            flower = SendChatFlowerTask(FakeDriver())
+            flower.return_to_home = lambda: unwinds.append('flower') or True
+            flower.check_exists = lambda *a, **kw: (_ for _ in ()).throw(TaskKilled('killed'))
+            with self.assertRaises(TaskKilled):
+                flower.run()
+        finally:
+            dt_mod.GoToChatTask = orig_chat
+        self.assertEqual(unwinds, ['dig', 'rally', 'lucky', 'flower'])
+
+    def test_return_to_home_works_even_when_kill_event_is_set(self):
+        driver = FakeDriver()
+        task = LuckyGiftTask(driver)
+        # First screenshot shows go_back_btn; second shows base_btn -> stops cleanly
+        frames = [
+            {'go_back_btn.png': (50, 1500)},
+            {'base_btn.png': (100, 100)},
+        ]
+
+        class StepMatcher:
+            def __init__(self):
+                self._idx = 0
+
+            def find_template(self, screen, path, threshold=0.82, scan_area=None):
+                cur = frames[min(self._idx, len(frames) - 1)]
+                name = os.path.basename(path)
+                pos = cur.get(name)
+                if name == 'go_back_btn.png' and pos is not None:
+                    self._idx += 1
+                return pos
+
+        task.matcher = StepMatcher()
+        kill_event.set()
+        # Must NOT raise TaskKilled while unwinding!
+        self.assertTrue(task.return_to_home(max_clicks=3))
+        self.assertEqual(driver.taps, [(50, 1500)])
+
+    def test_subtask_kill_event_propagation(self):
+        import threading
+
+        custom_ev = threading.Event()
+        seen_ev = []
+        orig_chat = dt_mod.GoToChatTask
+
+        class CaptureChat:
+            def __init__(self, driver):
+                pass
+
+            def set_kill_event(self, ev):
+                seen_ev.append(ev)
+
+            def run(self):
+                return False
+
+        dt_mod.GoToChatTask = CaptureChat
+        try:
+            flower = SendChatFlowerTask(FakeDriver())
+            flower.set_kill_event(custom_ev)
+            self.assertFalse(flower.run())
+        finally:
+            dt_mod.GoToChatTask = orig_chat
+        self.assertEqual(seen_ev, [custom_ev])
+
+
 if __name__ == '__main__':
     unittest.main()

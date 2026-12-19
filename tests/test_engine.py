@@ -243,11 +243,14 @@ class TestKillTask(EngineTestCase):
     def test_kill_rescues_dead_loop_task(self):
         class DeadLoopTask:
             def __init__(self, driver):
-                pass
+                self._kill_event = kill_event
+
+            def set_kill_event(self, ev):
+                self._kill_event = ev
 
             def run(self):
                 while True:
-                    if kill_event.is_set():
+                    if self._kill_event.is_set():
                         raise TaskKilled('killed by user')
                     time.sleep(0.01)
 
@@ -274,7 +277,7 @@ class TestKillTask(EngineTestCase):
         e.start()
         e.kill_task()
         self.assertIn('ℹ️ No task is currently running.', self.messages)
-        self.assertFalse(kill_event.is_set())
+        self.assertFalse(e.kill_event.is_set())
 
 
 class TestFullDryRun(EngineTestCase):
@@ -953,6 +956,177 @@ class TestRecoverAndLogoutGuards(EngineTestCase):
         e._cycle_tasks()
         self.assertTrue(any('Driver reconnected' in m for m in self.messages))
         self.assertEqual(e._consecutive_screenshot_failures, 0)
+
+
+class TestPhase2EngineFeatures(EngineTestCase):
+    def make_engine(self):
+        return BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, recover_mode='safe')
+
+    def test_two_engine_kill_event_isolation(self):
+        started_a = threading.Event()
+        started_b = threading.Event()
+        release_b = threading.Event()
+        killed_by = []
+
+        class BlockingTask:
+            def __init__(self, driver):
+                self.driver = driver
+                self._kill_event = None
+
+            def set_kill_event(self, ev):
+                self._kill_event = ev
+
+            def run(self):
+                tag = self.driver.tag
+                (started_a if tag == 'A' else started_b).set()
+                while not (tag == 'B' and release_b.is_set()):
+                    if self._kill_event is not None and self._kill_event.is_set():
+                        killed_by.append(tag)
+                        raise TaskKilled(f'{tag} killed')
+                    time.sleep(0.01)
+                return True
+
+        drv_a = RecoverDriver()
+        drv_a.tag = 'A'
+        drv_b = RecoverDriver()
+        drv_b.tag = 'B'
+        msgs_a, msgs_b = [], []
+        eng_a = BotEngine(drv_a, cycle_interval=0.2, logger=self.logger, user_id='acctA')
+        eng_b = BotEngine(drv_b, cycle_interval=0.2, logger=self.logger, user_id='acctB')
+        eng_a.set_notifier(msgs_a.append)
+        eng_b.set_notifier(msgs_b.append)
+        self.assertIsNot(eng_a.kill_event, eng_b.kill_event)
+
+        engine_mod.TASK_MAP['help'] = BlockingTask
+        try:
+            eng_a.start()
+            eng_b.start()
+            eng_a.run_task('help')
+            eng_b.run_task('help')
+            self.assertTrue(started_a.wait(timeout=5))
+            self.assertTrue(started_b.wait(timeout=5))
+
+            # Kill Engine A only: Engine B must NOT be killed, and clearing B's event must not affect A
+            eng_a.kill_task()
+            self.assertTrue(wait_for(lambda: any("Task 'help' killed." in m for m in msgs_a), timeout=5))
+            self.assertEqual(killed_by, ['A'])
+            self.assertFalse(eng_b.kill_event.is_set())
+            self.assertEqual(eng_b.current_task, 'help')
+
+            # Now release Engine B cleanly and verify it finishes normally
+            release_b.set()
+            self.assertTrue(wait_for(lambda: any("Task 'help' succeeded." in m for m in msgs_b), timeout=5))
+        finally:
+            release_b.set()
+            eng_a.exit_event.set()
+            eng_b.exit_event.set()
+            if eng_a._thread:
+                eng_a._thread.join(timeout=5)
+            if eng_b._thread:
+                eng_b._thread.join(timeout=5)
+
+    def test_black_frame_watchdog_threshold_and_dark_ui_exemption(self):
+        all_black = np.zeros((1600, 900, 3), dtype=np.uint8)
+        dark_with_icon = np.zeros((1600, 900, 3), dtype=np.uint8)
+        dark_with_icon[50:80, 50:80] = 255  # mean < 1.0, max == 255
+
+        drv = RecoverDriver(frames=[all_black, all_black, all_black])
+        e = BotEngine(drv, cycle_interval=0.1, logger=self.logger, recover_mode='safe')
+        e._sleep = lambda _s: None
+        e.set_notifier(self.messages.append)
+        e.ocr_engine = FakeOCRTexts([[]])
+        e.stop_event.clear()
+
+        self.assertTrue(e._is_black_frame(all_black))
+        self.assertFalse(e._is_black_frame(dark_with_icon))
+
+        recovery_calls = []
+        e._handle_stuck_recovery = lambda scr: recovery_calls.append(True)
+        engine_mod.GameLaunchTask = make_task_class(False)
+        exit_calls = []
+
+        class SpyExit:
+            def __init__(self, driver):
+                pass
+
+            def run(self, screen=None):
+                exit_calls.append(True)
+                return False
+
+        engine_mod.ExitStuckStateTask = SpyExit
+
+        # Frames 1 & 2 do not escalate yet; frame 3 triggers _handle_stuck_recovery
+        e._cycle_tasks()
+        e._cycle_tasks()
+        self.assertEqual(recovery_calls, [])
+        self.assertEqual(exit_calls, [])
+        e._cycle_tasks()
+        self.assertEqual(len(recovery_calls), 1)
+        self.assertEqual(exit_calls, [])
+
+    def test_frozen_screen_watchdog_full_safe_and_logout_guard(self):
+        static_frame = np.full((200, 120, 3), 120, dtype=np.uint8)
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        # 1. 'full' mode: triggers recovery starting at press_back
+        drv_full = RecoverDriver(frames=[static_frame, static_frame, static_frame])
+        e_full = BotEngine(
+            drv_full, cycle_interval=0.1, logger=self.logger,
+            recover_mode='full', frozen_screen_timeout=0.05,
+        )
+        e_full._sleep = lambda _s: None
+        e_full.set_notifier(self.messages.append)
+        e_full.ocr_engine = FakeOCRTexts([[]])
+        e_full.enabled_tasks = set()
+        e_full.stop_event.clear()
+        e_full._cycle_tasks()  # baseline thumb
+        time.sleep(0.06)
+        e_full._cycle_tasks()  # frozen -> escalates to press_back
+        self.assertEqual(drv_full.backs, 1)
+        self.assertTrue(any('Frozen screen detected — initiating recovery' in m for m in self.messages))
+
+        # 2. 'safe' mode: alerts + sends screenshot without stopping/tapping/backing
+        drv_safe = RecoverDriver(frames=[static_frame, static_frame])
+        e_safe = BotEngine(
+            drv_safe, cycle_interval=0.1, logger=self.logger,
+            recover_mode='safe', frozen_screen_timeout=0.05,
+        )
+        e_safe._sleep = lambda _s: None
+        safe_msgs, safe_imgs = [], []
+        e_safe.set_notifier(safe_msgs.append)
+        e_safe.set_image_notifier(lambda name, img: safe_imgs.append(name))
+        e_safe.ocr_engine = FakeOCRTexts([[]])
+        e_safe.enabled_tasks = set()
+        e_safe.stop_event.clear()
+        e_safe._cycle_tasks()
+        time.sleep(0.06)
+        e_safe._cycle_tasks()
+        self.assertFalse(e_safe.stop_event.is_set())
+        self.assertEqual(drv_safe.backs, 0)
+        self.assertEqual(drv_safe.restarts, [])
+        self.assertEqual(safe_imgs, ['frozen'])
+        self.assertTrue(any('Frozen screen detected (screen unchanged)' in m for m in safe_msgs))
+
+        # 3. Frozen screen with OCR logout keyword hard-stops without press_back/tap/restart
+        drv_lo = RecoverDriver(frames=[static_frame, static_frame])
+        e_lo = BotEngine(
+            drv_lo, cycle_interval=0.1, logger=self.logger,
+            recover_mode='full', frozen_screen_timeout=0.05,
+        )
+        e_lo._sleep = lambda _s: None
+        e_lo.set_notifier(self.messages.append)
+        e_lo.ocr_engine = FakeOCRTexts([['已在其他裝置登入']])
+        e_lo.enabled_tasks = set()
+        e_lo.stop_event.clear()
+        e_lo._cycle_tasks()
+        time.sleep(0.06)
+        e_lo._cycle_tasks()
+        self.assertTrue(e_lo.stop_event.is_set())
+        self.assertTrue(e_lo._logout_locked)
+        self.assertEqual(drv_lo.taps, [])
+        self.assertEqual(drv_lo.backs, 0)
+        self.assertEqual(drv_lo.restarts, [])
 
 
 if __name__ == '__main__':

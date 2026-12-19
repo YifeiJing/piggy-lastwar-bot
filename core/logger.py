@@ -2,10 +2,14 @@
 """Activity storage: SQLite records of help/dig completions plus dig gift
 screen captures. Records live in logs/activity.db; captures are JPEGs in
 dig_captures/ referenced by file name from the dig record."""
+import logging
+import logging.handlers
 import os
 import sqlite3
+import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime
 from typing import Optional
 
@@ -14,6 +18,166 @@ import cv2
 from config import DIG_CAPTURE_DIR, LOG_DIR
 
 LOG_DB = os.path.join(LOG_DIR, 'activity.db')
+BOT_LOG_PATH = os.path.join(LOG_DIR, 'bot.log')
+
+_FILE_LOGGER_NAME = 'piggy_bot.file'
+_LOGGING_SETUP_LOCK = threading.Lock()
+
+
+class _TeeStream:
+    """Thread-safe stdout/stderr tee that preserves console output and appends
+    timestamped complete lines to the rotating file logger."""
+
+    _is_bot_tee = True
+
+    def __init__(self, orig_stream, file_logger: logging.Logger, level: int = logging.INFO):
+        self._orig = orig_stream
+        self._logger = file_logger
+        self._level = level
+        self._lock = threading.Lock()
+        self._buf = ''
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        text = str(data)
+        if self._orig is not None:
+            try:
+                self._orig.write(text)
+            except Exception:
+                pass
+        lines_to_log = []
+        with self._lock:
+            self._buf += text
+            while '\n' in self._buf:
+                line, self._buf = self._buf.split('\n', 1)
+                line = line.rstrip('\r')
+                if line:
+                    lines_to_log.append(line)
+        for line in lines_to_log:
+            try:
+                self._logger.log(self._level, line)
+            except Exception:
+                pass
+        return len(text)
+
+    def flush(self):
+        if self._orig is not None:
+            try:
+                self._orig.flush()
+            except Exception:
+                pass
+        for handler in list(self._logger.handlers):
+            try:
+                handler.flush()
+            except Exception:
+                pass
+
+    def isatty(self) -> bool:
+        return bool(self._orig and hasattr(self._orig, 'isatty') and self._orig.isatty())
+
+    def fileno(self) -> int:
+        if self._orig is not None and hasattr(self._orig, 'fileno'):
+            return self._orig.fileno()
+        raise OSError('Underlying stream has no fileno')
+
+    @property
+    def encoding(self):
+        return getattr(self._orig, 'encoding', 'utf-8')
+
+    def __getattr__(self, name):
+        return getattr(self._orig, name)
+
+
+def setup_file_logging(
+    log_path: str = BOT_LOG_PATH,
+    max_bytes: int = 5 * 1024 * 1024,
+    backup_count: int = 5,
+) -> str:
+    """Configure rotating file logging and idempotently tee stdout/stderr to it."""
+    log_dir = os.path.dirname(log_path)
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+
+    with _LOGGING_SETUP_LOCK:
+        handler = logging.handlers.RotatingFileHandler(
+            log_path,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding='utf-8',
+        )
+        handler.setFormatter(
+            logging.Formatter('%(asctime)s %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
+        )
+
+        file_logger = logging.getLogger(_FILE_LOGGER_NAME)
+        file_logger.setLevel(logging.DEBUG)
+        file_logger.propagate = False
+        for old in list(file_logger.handlers):
+            file_logger.removeHandler(old)
+            try:
+                old.close()
+            except Exception:
+                pass
+        file_logger.addHandler(handler)
+
+        mumu_logger = logging.getLogger('mumu_ipc')
+        mumu_logger.setLevel(logging.DEBUG)
+        mumu_logger.propagate = False
+        for old in list(mumu_logger.handlers):
+            if isinstance(old, logging.handlers.RotatingFileHandler):
+                mumu_logger.removeHandler(old)
+        mumu_logger.addHandler(handler)
+
+        if not getattr(sys.stdout, '_is_bot_tee', False):
+            sys.stdout = _TeeStream(sys.stdout, file_logger, logging.INFO)
+        else:
+            sys.stdout._logger = file_logger
+
+        if not getattr(sys.stderr, '_is_bot_tee', False):
+            sys.stderr = _TeeStream(sys.stderr, file_logger, logging.ERROR)
+        else:
+            sys.stderr._logger = file_logger
+
+    return log_path
+
+
+def read_recent_logs(
+    lines: int = 30,
+    log_path: str = BOT_LOG_PATH,
+    max_chars: int = 3800,
+) -> str:
+    """Return the last N lines from the bot log file, safely bounded for Telegram."""
+    try:
+        n = max(1, min(100, int(lines)))
+    except (TypeError, ValueError):
+        n = 30
+
+    if not log_path or not os.path.exists(log_path):
+        return 'No logs recorded yet.'
+
+    try:
+        with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
+            recent = list(deque(f, maxlen=n))
+    except Exception as e:
+        return f'Failed to read logs: {e}'
+
+    content = ''.join(recent).strip()
+    if not content:
+        return 'No logs recorded yet.'
+
+    if max_chars and len(content) > max_chars:
+        prefix = '...(truncated)\n'
+        budget = max(0, max_chars - len(prefix))
+        trimmed_lines = content.splitlines()
+        while len(trimmed_lines) > 1 and len('\n'.join(trimmed_lines)) > budget:
+            trimmed_lines.pop(0)
+        tail = '\n'.join(trimmed_lines)
+        if len(tail) > budget:
+            tail = tail[-budget:] if budget > 0 else ''
+        content = prefix + tail
+
+    return content
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS activity (

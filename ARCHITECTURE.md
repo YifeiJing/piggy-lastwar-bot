@@ -1,6 +1,6 @@
 # `piggy-lastwar-bot` Architecture Guide
 
-Agent-oriented technical reference for the **Last War: Survival** automation bot (`piggy-lastwar-bot`). Reflects the codebase post-Phase 1 reliability fixes, live rally/OCR diagnostics, and `/recover` with double-guard logout protection.
+Agent-oriented technical reference for the **Last War: Survival** automation bot (`piggy-lastwar-bot`). Reflects the codebase post-Phase 1 & Phase 2 reliability upgrades (`/recover`, double-guard logout lock, rotating file logs + `/logs`, black/frozen screen watchdog, per-engine `kill_event`, squadless `DigTask` camping, and `try/finally` `return_to_home()` unwinding).
 
 ---
 
@@ -11,21 +11,22 @@ The bot automates repetitive alliance & world-map actions across one or more And
 ### Process & Threading Model
 
 ```text
-main.py (Main Thread)
+main.py (Main Thread — calls setup_file_logging() -> logs/bot.log 5MB×5)
  ├── Per-account BotEngine._loop()  [daemon thread: "bot-engine", one per account]
+ │     ├── Per-engine kill_event (create_kill_event()) propagated to all tasks & sub-tasks
  │     ├── Driver (MuMu12IPC or AdbDriver)  [guarded by per-driver threading.RLock]
  │     ├── ActivityLogger (SQLite WAL, timeout=10s, busy_timeout=10000ms) [per-instance RLock]
  │     └── Tasks (BaseTask subclasses) -> TemplateMatcher / OCREngine / GameObjectDetector
  └── TelegramController.run()       [Main thread asyncio event loop via PTB v21]
        ├── concurrent_updates(True), drop_pending_updates=True, backoff reconnect loop
-       ├── Blocking driver/SQLite/disk/JPEG work offloaded via asyncio.to_thread()
+       ├── Blocking driver/SQLite/disk/JPEG/log reads offloaded via asyncio.to_thread()
        └── Outbound notifications from engine threads via asyncio.run_coroutine_threadsafe()
 
 Shared Process-Wide Singletons / Caches:
  ├── vision.ocr.OCREngine.shared()          [lazy RapidOCR 3.x + _load_lock + _infer_lock]
  ├── vision.detector.GameObjectDetector     [_session_cache keyed by abspath(model) + per-session Lock]
  ├── vision.matcher.TemplateMatcher         [_template_cache keyed by (path, grayscale) + mtime + Lock]
- └── core.cancel.kill_event                 [module-global threading.Event — see §5]
+ └── core.logger._TeeStream                 [idempotent stdout/stderr -> RotatingFileHandler logs/bot.log]
 ```
 
 ### UI, Coordinate & Locale Assumptions
@@ -41,7 +42,7 @@ Shared Process-Wide Singletons / Caches:
 - `stop_event` (initially **set**): Halts automatic `_game_cycle()` while keeping the engine thread alive to service queued manual `/run` commands.
 - `pause_event`: Temporarily pauses automatic cycles; `/resume` clears it.
 - `exit_event`: Process shutdown signal (checked before `_drain_commands()`, before `_game_cycle()`, and inside `_sleep()`).
-- `kill_event` (`core/cancel.py`): Cooperative abort signal set by `/kill`; tasks raise `TaskKilled` on `_raise_if_killed()` / `_sleep()` / `check_exists()` / `wait_and_click()` / `check_text_exists()`.
+- `self.kill_event` (`core/cancel.py` via `create_kill_event()`): Per-engine cooperative abort signal set by `/kill` (isolated across multi-account engines; standalone tasks fall back to module-global `core.cancel.kill_event`). Tasks raise `TaskKilled` on `_raise_if_killed()` / `_sleep()` / `check_exists()` / `wait_and_click()` / `check_text_exists()`.
 - `command_queue`: Thread-safe `queue.Queue` holding `('run', task_name)` tuples drained in `_loop()` whether the engine is `RUNNING`, `PAUSED`, or `STOPPED`.
 
 ### Single-Screenshot Decision Pipeline (`BotEngine._cycle_tasks()`)
@@ -74,11 +75,13 @@ Each cycle captures **one** screenshot and uses it across every check until a ta
      | 4 | `congratulations` | `congrats_notification.png` | `0.80` | `(600, 1300, 750, 1480)` |
      | 5 | `help` | `help_btn.png` | `0.82` | `(645, 1060, 960, 1190)` |
    - Logs `[Engine] Trigger matched: {name} at {pos}`, runs `self._task_instances[name].run(trigger_pos=pos)`. On truthy result, resets `_consecutive_stuck = 0`, updates `Stats` / `team_state`, writes SQLite record, pushes reward photo, and returns.
-6. **Logout Layer 2 Double-Guard (on non-ready frames)**:
-   - When `not launch_ok`, runs `_detect_logout(screen, check_ocr=True)` (checks `logout_confirm_btn.png` if present + `LOGOUT_OCR_KEYWORDS` in `LOGOUT_OCR_SCAN_AREA = (80, 450, 820, 1250)`) **before** `ExitStuckStateTask`, preventing any accidental tap on a logout dialog missed by template matching.
-7. **Stuck-State Fallback & Escalating Recovery (`ExitStuckStateTask` → `_handle_stuck_recovery`)**:
-   - If `ExitStuckStateTask.run(screen=screen)` returns `True`, resets `_consecutive_stuck = 0` and returns.
-   - Otherwise `_handle_stuck_recovery(screen)` runs according to `recover_mode` (`'off' | 'safe' | 'full'`, default `'safe'`):
+6. **Logout Layer 2 Double-Guard & Black-Frame Watchdog (on non-ready frames)**:
+   - When `not launch_ok`, runs `_detect_logout(screen, check_ocr=True)` (checks `logout_confirm_btn.png` if present + `LOGOUT_OCR_KEYWORDS` in `LOGOUT_OCR_SCAN_AREA = (80, 450, 820, 1250)`) **before** black-frame handling and `ExitStuckStateTask`, preventing any accidental tap on a logout dialog missed by template matching.
+   - If `not launch_ok` and `_is_black_frame(screen)` (`mean < 5.0` AND `max <= 15.0` — ignores dark UI with bright icons): in `'off'` mode escalates immediately; in `'safe'`/`'full'` waits for `MAX_CONSECUTIVE_BLACK_FRAMES = 3` before escalating via `_handle_stuck_recovery(screen)` (skipping `ExitStuckStateTask` on transient black transitions).
+7. **Stuck-State Fallback, Frozen-Screen Watchdog & Escalating Recovery (`ExitStuckStateTask` → `_handle_stuck_recovery`)**:
+   - If `ExitStuckStateTask.run(screen=screen)` returns `True`, resets `_consecutive_stuck = 0`. When `launch_ok` is also `True`, checks `_update_frozen_watchdog(screen)` (32×32 grayscale thumbnail diff `< 1.0` for `DEFAULT_FROZEN_SCREEN_TIMEOUT = 1200s` / 20 min):
+     - On frozen detection: runs mandatory Layer-2 OCR logout guard (`force_hard_stop=True`); in `'full'` mode notifies + sends screenshot and escalates `_handle_stuck_recovery(screen)` starting at `press_back` (`_consecutive_stuck = max(..., 1)`); in `'safe'`/`'off'` sends alert + screenshot without stopping or tapping.
+   - If `ExitStuckStateTask` returns `False`, `_handle_stuck_recovery(screen)` runs according to `recover_mode` (`'off' | 'safe' | 'full'`, default `'safe'`):
      - **`off`**: immediate stop + notify.
      - **`safe` / `full`**: runs Layer-2 OCR logout check (`force_hard_stop=True`), clears `is_fresh_start`, and escalates across consecutive stuck cycles:
        - Attempt 1: wait `3.0s` (transient loading/animation).
@@ -102,12 +105,15 @@ Each cycle captures **one** screenshot and uses it across every check until a ta
   - Enforces `timeout=10.0` on all `subprocess.run()` and `Popen.communicate()` calls; kills and reaps `Popen` on `TimeoutExpired`/error.
   - Auto-reconnects (`_ensure_connection()`) on failures (with one retry in `_run_shell()`).
   - Full parity with `MuMu12IPC`: `swipe(..., duration_ms=350, steps=30)`, clamped `tap()`, `close_app(pkg)` (`am force-stop`), `launch_app(pkg)` (`monkey`), `restart_app(pkg, delay=2.0)`, `reconnect()`, and `close()`.
-- **`core/cancel.py`**: Defines `TaskKilled(Exception)` and module-global `kill_event = threading.Event()`.
-- **`core/logger.py`**: `ActivityLogger` (`logs/activity.db` with `PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=10000`, `timeout=10.0`, per-user `user_id` scoping, idempotent `close()`) and `save_capture()` (encodes JPEG quality 85 via `cv2.imencode` to avoid Telegram `Image_process_failed`, catches encoding/I/O errors and returns `None`).
+- **`core/cancel.py`**: Defines `TaskKilled(Exception)`, `create_kill_event() -> threading.Event` for per-engine isolation, and legacy module-global `kill_event`.
+- **`core/logger.py`**:
+  - Rotating file logging: `BOT_LOG_PATH = logs/bot.log`, idempotent thread-safe `_TeeStream` + `setup_file_logging(log_path, max_bytes=5MB, backup_count=5)` (attaches timestamped `RotatingFileHandler` to `piggy_bot.file` & `mumu_ipc` and tees `sys.stdout`/`sys.stderr`), and `read_recent_logs(lines=30, log_path=BOT_LOG_PATH, max_chars=3800)` (clamped `1..100`, top-trimmed with `'...(truncated)\n'`).
+  - `ActivityLogger` (`logs/activity.db` with `PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=10000`, `timeout=10.0`, per-user `user_id` scoping, idempotent `close()`) and `save_capture()` (encodes JPEG quality 85 via `cv2.imencode` to avoid Telegram `Image_process_failed`, catches encoding/I/O errors and returns `None`).
 
 ### `tasks/`
-- **`tasks/base_task.py`**: `BaseTask` holding `driver`, `TemplateMatcher()`, `OCREngine.shared()`, and notifier callbacks (`_notify`, `_photo_notify`, `_image_notify`).
-  - `_raise_if_killed()` and interruptible `_sleep(seconds)` (`kill_event.wait(seconds)`).
+- **`tasks/base_task.py`**: `BaseTask(driver, kill_event=None)` holding `driver`, `TemplateMatcher()`, `OCREngine.shared()`, notifier callbacks, and per-engine `set_kill_event()` / `_get_kill_event()`.
+  - `_raise_if_killed()` and interruptible `_sleep(seconds)` (`_get_kill_event().wait(seconds)`).
+  - `return_to_home(max_clicks=3) -> bool`: best-effort `finally:` cleanup that checks `base_btn.png`/`world_btn.png` (`0.82`) and taps `go_back_btn.png` (`0.8`), never checks `kill_event` and swallows exceptions so upstream errors/`TaskKilled` are never masked.
   - `wait_and_click(template_path, timeout=10, interval=0.8, scan_area=None, threshold=0.82)` using `time.monotonic()` deadlines and capped sleep steps.
   - `check_exists()`, `check_text_exists()` (both call `_raise_if_killed()`), and `dismiss_popups()`.
 - **`tasks/daily_tasks.py`**:
@@ -116,16 +122,16 @@ Each cycle captures **one** screenshot and uses it across every check until a ta
   - **`SendChatFlowerTask`**: Opens chat via `GoToChatTask` → optional `chat_alliance_btn.png` (0.82) → `send_emoji_btn.png` → `send_flower_emoji.png` → `send_msg_btn.png` → `go_back_btn.png` (cleans up with `go_back_btn.png` on failure).
   - **`ExitStuckStateTask`**: Single-frame prioritized check: `go_back_btn.png` (0.8) → `base_distance_btn.png` (0.8) → `dialog_continue_btn.png` `(750, 1400, 880, 1580)` → `gather_location_confirm_frame.png` + `gather_location_cancel_btn.png` (0.8; returns `False` if cancel missing) → **healthy check** `base_btn.png`/`world_btn.png` (`0.82`, **skips OCR when healthy**) → `dig_result_page_close_btn.png` `(787, 144, 882, 248)` → `share_location_close_btn.png` `(776, 252, 874, 354)` → OCR `'跳過'` via `get_text_position()` → OCR `'任意位置'` `(300, 1400, 500, 1500)` tapping `(810, 1420)` → `shop_btn.png` + `shop_exit_btn.png` (1s).
   - **`GameLaunchTask`**: Resets `just_launched = False`, exposes `is_on_launcher(img)` (`game_app_large.png`/`game_app_small.png`) and `_is_game_ready(img)` (`world_btn.png`/`base_btn.png`, `0.82`). `run(screen=None, allow_launch=True)` skips tapping launcher icons when `allow_launch=False` (used by `'safe'` steady-state mode); otherwise polls `_is_game_ready()` up to `launch_timeout=90s`.
-  - **`DigTask`**: Uses `GameObjectDetector(models/dig_model.onnx)` (`0=Drone`, `1=Excavator`).
-    1. `run_new()` returns `False` immediately if `trigger_pos` and notification icon are absent.
-    2. `navigate_to_dig_location(max_nav_attempts=3, timeout=90s)`: opens chat, searches `location_share_frame.png` (dismissing `notification_close_btn.jpg`, scrolling up), polls up to 3s for dig object; exits chat with `go_back_btn.png` on failure.
-    3. `go_to_dig(max_attempts=3, timeout=45s)`: taps YOLO box center (fallback `(450, 740)`), polls `dig_btn.png`/`fix_btn.png` (`threshold=0.85`, `(200, 800, 700, 1500)`), clicks `send_out_btn.png` (7s).
+  - **`DigTask`**: Uses `GameObjectDetector(models/dig_model.onnx)` (`0=Drone`, `1=Excavator`); highest priority in `CYCLE_DETECTORS` with **no** failure cooldown.
+    1. `run_new()` returns `False` immediately if `trigger_pos` and notification icon are absent; wraps navigated body in `try / finally: if navigated and not succeeded: self.return_to_home()`.
+    2. `navigate_to_dig_location(max_nav_attempts=3, timeout=90s)`: opens chat (propagating `_kill_event`), searches `location_share_frame.png` (dismissing `notification_close_btn.jpg`, scrolling up), polls up to 3s for dig object; exits chat with `go_back_btn.png` on failure.
+    3. `go_to_dig(max_attempts=3, timeout=45s)`: sets `self.dig_site_present = True` as soon as Excavator/Drone is detected, taps YOLO box center (fallback `(450, 740)`), polls `dig_btn.png`/`fix_btn.png` (`threshold=0.85`, `(200, 800, 700, 1500)`), clicks `send_out_btn.png` (7s). **Squadless camping**: if no squad can be dispatched, dismisses leftover popup (`press_back()`), notifies `staying at dig site to collect treasure`, and returns `False` with `dig_site_present=True` — `run_new()` still proceeds to `wait_and_collect_gift()` and `determine_result()`!
     4. `wait_and_collect_gift(pre_tap_times=15, timeout=300s)`:
        - `pre_tap`: filters white pixels (`[240,240,245]..[255,255,255]`) in `(370, 600, 510, 770)`, OCRs countdown via `get_counter_seconds(max_wait=60s)` + regex `extract_digits_from_txts()` (`HH:MM:SS`, `MM:SS`, plain seconds), sleeps to `<=5s`, pre-taps `(445, 730)` 15×.
        - `check_and_tap`: polls `gift_available.png` (`interval=0.07s`) in `(370, 600, 510, 770)`, checks `share_btn.png`/`DigType.UN` every 10 rounds.
-    5. `determine_result()`: checks `dig_result_double.png`/`dig_result_normal.png`, saves capture, closes result/share popups. Only triggers `SendChatFlowerTask` and returns `True` when `determine_result()` succeeds.
-  - **`LuckyGiftTask`**: Notification → `lucky_gift_share_frame.png` (5s) → `gift_open_btn.png` (5s) → optional `like_btn.png` (2s) → `save_capture(..., prefix='lucky_gift')` → `lucky_gift_list_exit.jpg` → `go_back_btn.png` (unwinds with `go_back_btn.png` on failure).
-  - **`JoinRallyTask`**: Short-circuits if `_has_enabled_preference()` is `False`. Taps `trigger_pos` → `_wait_for_war_page(timeout=2.0)` polling `go_back_btn.png` (0.8; aborts without OCR if War page doesn't open) → `analyze_rally_info()` scans 2 rally cards `(30, 225, 862, 615)` and `(36, 644, 860, 1025)` (max 3 attempts/slot, regex `r'Lv\.?\s*(\d+)'`, checks `join_party_btn.png`). Selection prefers whitelisted leaders, then ZB > DW > DE within configured `level` caps. Taps matched `join_party_btn` coords (fallback `(460, 460)`/`(460, 870)`) → `send_out_btn.png` (5s); on timeout dismisses `'名片'` profile card (`(200, 0, 350, 100)` → tap `(850, 25)` & `(50, 1500)`) and clicks `go_back_btn.png`.
+    5. `determine_result()`: checks `dig_result_double.png`/`dig_result_normal.png`, saves capture, closes result/share popups. Only triggers `SendChatFlowerTask` (propagating `_kill_event` & `_notifier`) and returns `True` when `determine_result()` succeeds.
+  - **`LuckyGiftTask`**: Notification → `lucky_gift_share_frame.png` (5s) → `gift_open_btn.png` (5s) → optional `like_btn.png` (2s) → `save_capture(..., prefix='lucky_gift')` → `lucky_gift_list_exit.jpg` → `go_back_btn.png`, wrapped in `try / finally: return_to_home()`.
+  - **`JoinRallyTask`**: Short-circuits if `_has_enabled_preference()` is `False`. Wrapped in `try / finally: return_to_home()` after tapping `trigger_pos`: `_wait_for_war_page(timeout=2.0)` polling `go_back_btn.png` (0.8; aborts without OCR if War page doesn't open) → `analyze_rally_info()` scans 2 rally cards `(30, 225, 862, 615)` and `(36, 644, 860, 1025)` (max 3 attempts/slot, regex `r'Lv\.?\s*(\d+)'`, checks `join_party_btn.png`). Selection prefers whitelisted leaders, then ZB > DW > DE within configured `level` caps. Taps matched `join_party_btn` coords (fallback `(460, 460)`/`(460, 870)`) → `send_out_btn.png` (5s); on timeout dismisses `'名片'` profile card (`(200, 0, 350, 100)` → tap `(850, 25)` & `(50, 1500)`) and unwinds via `return_to_home()`.
   - **`CongratulationsTask`**: Taps `congrats_notification.png` `(600, 1300, 750, 1480)` → `congrats_btn.png` (5s).
 
 ### `vision/`
@@ -135,11 +141,11 @@ Each cycle captures **one** screenshot and uses it across every check until a ta
 - **`vision/annotate.py`**: `annotate_coordinates(img, step=100)` draws a non-mutating 100px green grid overlay for `/screenshot`.
 
 ### `telegram_controller.py`, `main.py`, `config.py`, `tools/`, `tests/`
-- **`telegram_controller.py`**: PTB v21 async controller with `TELEGRAM_CHAT_ACCESS` IAM (`'admin'` or list of `user_id`s) + legacy `TELEGRAM_ALLOWED_CHATS`, per-chat `/setuser` routing, `_engine_cmds` / `_driver_cmds` guards on all commands (including `/recover`, `/resetstats`, `/setde`, `/setdw`, `/setzb`, `/setzbwhitelist`, `/setdig`, `/ocr`, `/status`), `/recover [off|safe|full]` runtime mode control, input bounds (`/tap`/`/swipe` coords `0..4096`, swipe `50..10000`ms, `/history` `1..20`), `asyncio.to_thread` offloading for all blocking I/O and driver ops, `_on_error` handler, exponential-backoff reconnect in `_run()`, and `_loop_lock`-guarded `send_message`/`send_image`/`send_capture`.
-- **`main.py`**: Per-account `try/except` initialization via `build_driver()`, single OCR warmup, Telegram or headless startup, and `try/finally` `_shutdown()` cleanup (`exit_event`, thread join, `logger.close()`, `driver.close()`).
+- **`telegram_controller.py`**: PTB v21 async controller with `TELEGRAM_CHAT_ACCESS` IAM (`'admin'` or list of `user_id`s) + legacy `TELEGRAM_ALLOWED_CHATS`, per-chat `/setuser` routing, `_engine_cmds` / `_driver_cmds` guards on all account/driver commands (including `/recover`, `/resetstats`, `/setde`, `/setdw`, `/setzb`, `/setzbwhitelist`, `/setdig`, `/ocr`, `/status`), `/recover [off|safe|full]` runtime mode control, `/logs [n]` (`1..100`, default `30`, via `asyncio.to_thread(read_recent_logs, n)` for any authorized chat), input bounds (`/tap`/`/swipe` coords `0..4096`, swipe `50..10000`ms, `/history` `1..20`), `asyncio.to_thread` offloading for all blocking I/O and driver ops, `_on_error` handler, exponential-backoff reconnect in `_run()`, and `_loop_lock`-guarded `send_message`/`send_image`/`send_capture`.
+- **`main.py`**: Calls `setup_file_logging()` at startup, per-account `try/except` initialization via `build_driver()`, single OCR warmup, Telegram or headless startup, and `try/finally` `_shutdown()` cleanup (`exit_event`, thread join, `logger.close()`, `driver.close()`).
 - **`config.py` / `config.example.py`**: `config.py` is gitignored and holds local emulator paths, account configs (`ACCOUNTS`, `rally_preference`, `dig_strategy`, `recover`, `game_package`), Telegram bot token, and chat IAM. Never commit `config.py` or copy secrets from it.
-- **`tools/`**: Standalone capture, perf benchmarking, and annotation utilities (`capture_tool.py`, `detect_dig.py`, `driver_test.py`, `perf_test.py`, `photo_annotator.py`).
-- **`tests/`**: 138 unit tests across 9 modules (`test_annotate`, `test_cancel`, `test_daily_tasks`, `test_drivers`, `test_engine`, `test_logger`, `test_ocr`, `test_telegram`, `test_vision`) — fully mocked, no emulator or network required. Run with:
+- **`tools/`**: Hardened standalone capture, detection, perf benchmarking, and annotation utilities (`capture_tool.py`, `detect_dig.py`, `driver_test.py`, `perf_test.py`, `photo_annotator.py`), all with project-root `sys.path` guards, `None` image checks, Python 3.9+ syntax, and `try/finally` driver cleanup.
+- **`tests/`**: 149 unit tests across 9 modules (`test_annotate`, `test_cancel`, `test_daily_tasks`, `test_drivers`, `test_engine`, `test_logger`, `test_ocr`, `test_telegram`, `test_vision`) — fully mocked, no emulator or network required. Run with:
   ```powershell
   .\venv\Scripts\python.exe -m unittest discover -s tests -v
   ```
@@ -158,10 +164,9 @@ Each cycle captures **one** screenshot and uses it across every check until a ta
 
 ---
 
-## 5. Known Limitations & Phase 2 Backlog
+## 5. Remaining Limitations & Future Backlog
 
-- **Global `kill_event` (`core/cancel.py`)**: Still a process-wide singleton. In multi-account setups, `/kill` on Account A affects Account B, and Account B's `_game_cycle()` clears `kill_event`. Planned fix: per-`BotEngine` cancellation tokens passed into tasks.
-- **Trigger-match recovery bypass (`core/engine.py:550-577`)**: If a `CYCLE_DETECTORS` template matches persistently while `task.run()` returns `False`, `_cycle_tasks()` returns early without running `ExitStuckStateTask` and can starve lower-priority triggers (`help` is last). Planned fix: per-trigger failure counters + cooldowns and escalating recovery.
-- **No frozen/black-frame watchdog or rotating file logs**: Neither driver rejects all-black/frozen frames; ctypes DLL calls have no external watchdog timeout; logs go to stdout only (no rotating log file).
-- **No unified `ScreenState` classifier / `try/finally` unwinding**: Multi-step tasks handle cleanup ad hoc via `go_back_btn.png` rather than a shared screen-state machine with guaranteed unwind on failure or cancellation.
-- **Standalone tools & `host-setup.ps1`**: Offline scripts in `tools/` (`detect_dig.py`, `capture_tool.py`, `driver_test.py`, `perf_test.py`) and hardcoded WSL IP/firewall rules in `host-setup.ps1` remain uncleaned.
+- **Intentional no-cooldown `CYCLE_DETECTORS` (`core/engine.py`)**: By user design, `dig` always remains priority #1 with no task failure cooldown; if a notification icon stays matched while failing, `_cycle_tasks()` returns early without running `ExitStuckStateTask`.
+- **Native ctypes DLL timeout**: `MuMu12IPC` subprocess calls have 10s timeouts, but synchronous `ctypes` calls into `external_renderer_ipc.dll` have no external watchdog thread/process boundary.
+- **No formal `ScreenState` classifier**: Tasks rely on `return_to_home()` (`go_back_btn.png` + `base_btn`/`world_btn`) rather than a full multi-screen classifier enum.
+- **`host-setup.ps1`**: Still uses a hardcoded WSL2 IP and broad TCP 5555 firewall rule for optional ADB bridging.

@@ -375,6 +375,34 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self.assertTrue(any("Invalid recover mode 'bogus'" in r for r in msg.replies))
         self.assertIn('/recover', ctrl.help_text())
 
+    def test_logs_command_default_custom_clamp_and_invalid(self):
+        # Works even when multiple engines exist and no /setuser is selected
+        ctrl = TelegramController({'a': self.eng_a, 'b': self.eng_b}, {'a': FakeDriver(), 'b': FakeDriver()})
+        seen_n = []
+        orig_read = tg_mod.read_recent_logs
+        tg_mod.read_recent_logs = lambda n=30: seen_n.append(n) or f'log-tail-{n}'
+        try:
+            msg_default = FakeMessage()
+            self._run(ctrl._dispatch('/logs', [], msg_default, 100))
+            self.assertEqual(msg_default.replies, ['log-tail-30'])
+
+            msg_custom = FakeMessage()
+            self._run(ctrl._dispatch('/logs', ['500'], msg_custom, 100))
+            self.assertEqual(msg_custom.replies, ['log-tail-100'])
+
+            msg_low = FakeMessage()
+            self._run(ctrl._dispatch('/logs', ['-2'], msg_low, 100))
+            self.assertEqual(msg_low.replies, ['log-tail-1'])
+
+            msg_bad = FakeMessage()
+            self._run(ctrl._dispatch('/logs', ['abc'], msg_bad, 100))
+            self.assertTrue(any('Usage: /logs' in r for r in msg_bad.replies))
+        finally:
+            tg_mod.read_recent_logs = orig_read
+
+        self.assertEqual(seen_n, [30, 100, 1])
+        self.assertIn('/logs', ctrl.help_text())
+
 
 if __name__ == '__main__':
     unittest.main()

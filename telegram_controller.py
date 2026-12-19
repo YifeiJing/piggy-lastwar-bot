@@ -11,7 +11,7 @@ from telegram.ext import Application, MessageHandler, filters
 
 from config import DIG_CAPTURE_DIR, TELEGRAM_ALLOWED_CHATS, TELEGRAM_BOT_TOKEN
 from core.engine import TASK_MAP
-from core.logger import save_capture
+from core.logger import read_recent_logs, save_capture
 from vision.annotate import annotate_coordinates
 
 try:
@@ -23,6 +23,8 @@ MAX_COORD = 4096
 MIN_SWIPE_MS = 50
 MAX_SWIPE_MS = 10000
 MAX_HISTORY_LIMIT = 20
+DEFAULT_LOGS_LINES = 30
+MAX_LOGS_LINES = 100
 
 
 def _encode_jpeg(img, quality: int = 80):
@@ -362,6 +364,7 @@ class TelegramController:
             '/report — stats + screenshot\n'
             '/history [n] — last N records (text only)\n'
             '/record <id> — one record + its capture image\n'
+            '/logs [n] — last N lines from bot log (1-100, default 30)\n'
             '/tap <x> <y> — tap the screen\n'
             '/swipe <x1> <y1> <x2> <y2> [ms] — swipe\n'
             '/back — Android back button\n'
@@ -505,6 +508,19 @@ class TelegramController:
                 await msg.reply_text('Usage: /record <id> — id from /history')
                 return
             await self._send_record(chat_id, engine, record_id)
+        elif cmd == '/logs':
+            try:
+                n = int(args[0]) if args else DEFAULT_LOGS_LINES
+            except ValueError:
+                await msg.reply_text(f'Usage: /logs [n] (1-{MAX_LOGS_LINES})')
+                return
+            n = max(1, min(MAX_LOGS_LINES, n))
+            content = await asyncio.to_thread(read_recent_logs, n)
+            if not content:
+                content = '📋 Log file is empty.'
+            elif len(content) > 4096:
+                content = '...\n' + content[-4092:]
+            await msg.reply_text(content)
         elif cmd == '/run':
             if not args:
                 await msg.reply_text(f"Usage: /run <task>. Available: {', '.join(TASK_MAP)}")
