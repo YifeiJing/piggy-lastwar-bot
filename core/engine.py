@@ -96,8 +96,6 @@ class TeamState(Enum):
     RETURNING = 7
 
 
-team_states = [TeamState.UNKNOWN for i in range(4)]
-
 class Stats:
     DAILY_RESET_HOUR = 11
 
@@ -252,7 +250,10 @@ class BotEngine:
     SQUAD_SCAN_AREA = (10, 340, 115, 760)
     SQUAD_TEMPLATE_MIN_STD = 25.0
     SQUAD_MOVING_RECHECK_SECONDS = 15.0
+    SQUAD_GATHERING_RECHECK_SECONDS = 60.0
     MAX_SQUAD_CONFIRM_BASE_ATTEMPTS = 3
+    MAX_WORLD_NAV_ATTEMPTS = 4
+    SQUAD_IDLE_MISS_THRESHOLD = 2
     LOGOUT_OCR_KEYWORDS = (
         '其他裝置', '其他設備', '其他设备', '在其他', '異地', '异地',
         '重新登錄', '重新登录', '頂號', '顶号', 'another device', 'logged in',
@@ -275,7 +276,9 @@ class BotEngine:
         self.driver = driver
         self._now_fn = datetime.now
         self.stats = Stats(now_fn=lambda: self._now_fn())
+        # Lock order: never acquire _config_lock while holding _squad_lock.
         self._config_lock = threading.RLock()
+        self._squad_lock = threading.RLock()
         self.enabled_tasks: set = set(enabled_tasks) if enabled_tasks is not None else set(CYCLE_TASKS)
         self.cycle_interval = cycle_interval
         self.logger = logger or ActivityLogger(user_id=user_id)
@@ -297,8 +300,11 @@ class BotEngine:
         self.squad_positions = {sid: None for sid in self.SQUAD_IDS}
         self.squad_status_details = {sid: '' for sid in self.SQUAD_IDS}
         self._squad_ocr_checked_at = {sid: 0.0 for sid in self.SQUAD_IDS}
+        self._squad_miss_counts = {sid: 0 for sid in self.SQUAD_IDS}
         self.team_state = self.squad_states[1]
         self._squad_templates = {}
+        self._pending_world_nav = False
+        self._pending_recall_gathering = False
         self._pending_squad_confirm = False
         self._squad_confirm_base_attempts = 0
         self._gather_cooldown_until = 0.0
@@ -390,6 +396,16 @@ class BotEngine:
         )
 
         self._load_saved_settings()
+
+        # Reconcile rally/gather mutual exclusion at startup (after persisted
+        # settings load so runtime preferences take precedence).
+        if 'rally' in self.enabled_tasks and 'gather' in self.enabled_tasks:
+            if any(p.get('enabled', False) for p in self._rally_preference):
+                self.enabled_tasks.discard('gather')
+                print("[*] Startup task reconciliation: rally sub-task enabled — disabled 'gather'.")
+            else:
+                self.enabled_tasks.discard('rally')
+                print("[*] Startup task reconciliation: no rally sub-task enabled — disabled 'rally'.")
 
         self._load_initial_squad_templates()
 
@@ -625,6 +641,7 @@ class BotEngine:
                 self._thread.join(timeout=1)
         except KeyboardInterrupt:
             self.exit_event.set()
+            self.kill_event.set()
             if self._thread:
                 self._thread.join(timeout=5)
 
@@ -1035,12 +1052,13 @@ class BotEngine:
             except Exception as e:
                 print(f"[-] format_squads live refresh error: {e}")
         with self._config_lock:
-            states = dict(self.squad_states)
-            details = dict(self.squad_status_details)
             templates = dict(self._squad_templates)
             gather_squads = list(self._gather_squads)
             gather_levels = list(self._gather_levels)
             rally_snapshot = copy.deepcopy(self._rally_preference)
+        with self._squad_lock:
+            states = dict(self.squad_states)
+            details = dict(self.squad_status_details)
         rally_squads_map = {name: tuple(DEFAULT_RALLY_SQUADS[name]) for name in ('DW', 'ZB', 'DE')}
         for pref in rally_snapshot:
             pname = str(pref.get('name', '')).strip().upper()
@@ -1071,6 +1089,7 @@ class BotEngine:
     def build_squad_preview(self):
         with self._config_lock:
             templates = dict(self._squad_templates)
+        with self._squad_lock:
             states = dict(self.squad_states)
         try:
             return build_squad_preview_image(templates, states, squad_ids=self.SQUAD_IDS)
@@ -1367,6 +1386,7 @@ class BotEngine:
         self._last_frame_change_ts = time.monotonic()
         self._logout_locked = False
         self._driver_disconnected_notified = False
+        self._pending_world_nav = True
         self._pending_squad_confirm = True
         self._squad_confirm_base_attempts = 0
         self._gather_cooldown_until = 0.0
@@ -1397,6 +1417,7 @@ class BotEngine:
         if not self.pause_event.is_set():
             self._notify('ℹ️ Auto loop is not paused.')
             return
+        self._pending_world_nav = True
         self._reset_frozen_watchdog()
         self.pause_event.clear()
         self._notify('▶️ Resumed.')
@@ -1477,6 +1498,7 @@ class BotEngine:
                 )
                 self.enabled_tasks.add('gather')
                 self._disable_all_rally_subtasks_locked()
+            self._pending_recall_gathering = False
             msg = "✅ Cycle task 'gather' enabled."
             if rally_was_on:
                 msg += " Auto-disabled 'rally' (all DE/DW/ZB sub-tasks off)."
@@ -1587,71 +1609,174 @@ class BotEngine:
                 action, name = self.command_queue.get_nowait()
             except queue.Empty:
                 return
-            if action == 'run':
-                self._run_task_once(name)
-            elif action == 'recall_gathering':
-                self._recall_all_gathering_squads()
+            try:
+                if action == 'run':
+                    self._run_task_once(name)
+                elif action == 'recall_gathering':
+                    if self.stop_event.is_set() or self.pause_event.is_set():
+                        self._pending_recall_gathering = True
+                    else:
+                        self._pending_recall_gathering = False
+                        self._recall_all_gathering_squads()
+            except Exception as e:
+                print(traceback.format_exc())
+                print(f"[-] Queued command ({action!r}, {name!r}) error: {e}")
+
+    def _ensure_world_map(self, screen):
+        """Navigate to the World Map (up to MAX_WORLD_NAV_ATTEMPTS) after /start or /resume.
+
+        Always clears self._pending_world_nav on exit (success, stop/pause/kill, or give-up)
+        and resets the frozen watchdog. Returns the latest screen frame.
+        """
+        cur = screen
+        try:
+            for attempt in range(1, self.MAX_WORLD_NAV_ATTEMPTS + 1):
+                if self.kill_event.is_set():
+                    raise TaskKilled('task killed during world-map navigation')
+                if self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set():
+                    return cur
+                if cur is None:
+                    cur = self.driver.screenshot()
+                    if cur is None:
+                        break
+                if (
+                    self.matcher.find_template(
+                        cur, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82
+                    )
+                    is not None
+                ):
+                    return cur
+
+                world_pos = self.matcher.find_template(
+                    cur, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82
+                )
+                if world_pos is not None:
+                    print(
+                        f"[Engine] Navigating to World Map: tapping world_btn at {world_pos} "
+                        f"(attempt {attempt}/{self.MAX_WORLD_NAV_ATTEMPTS})"
+                    )
+                    self.driver.tap(world_pos[0], world_pos[1], jitter=3, sleep_time=0)
+                    self._sleep(1.5)
+                else:
+                    back_pos = self.matcher.find_template(
+                        cur, os.path.join(ASSETS_DIR, 'go_back_btn.png'), threshold=0.8
+                    )
+                    if back_pos is not None:
+                        print(
+                            f"[Engine] Navigating to World Map: tapping go_back_btn at {back_pos} "
+                            f"(attempt {attempt}/{self.MAX_WORLD_NAV_ATTEMPTS})"
+                        )
+                        self.driver.tap(back_pos[0], back_pos[1], jitter=3, sleep_time=0)
+                    else:
+                        print(
+                            f"[Engine] Navigating to World Map: press_back() "
+                            f"(attempt {attempt}/{self.MAX_WORLD_NAV_ATTEMPTS})"
+                        )
+                        self.driver.press_back()
+                    self._sleep(0.8)
+
+                if self.kill_event.is_set():
+                    raise TaskKilled('task killed during world-map navigation')
+                if self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set():
+                    return cur
+
+                fresh = self.driver.screenshot()
+                if fresh is not None:
+                    cur = fresh
+                if (
+                    cur is not None
+                    and self.matcher.find_template(
+                        cur, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82
+                    )
+                    is not None
+                ):
+                    return cur
+
+            print(
+                f"[Engine] _ensure_world_map: could not reach World Map after "
+                f"{self.MAX_WORLD_NAV_ATTEMPTS} attempts — continuing anyway."
+            )
+            return cur
+        finally:
+            self._pending_world_nav = False
+            self._reset_frozen_watchdog()
 
     def _is_gathering_status(self, sid: int) -> bool:
-        if self.squad_states.get(sid) is TeamState.GATHERING:
-            return True
-        detail = (self.squad_status_details.get(sid) or '').lower()
+        with self._squad_lock:
+            if self.squad_states.get(sid) is TeamState.GATHERING:
+                return True
+            detail = (self.squad_status_details.get(sid) or '').lower()
         return any(kw.lower() in detail for kw in GATHERING_STATUS_KEYWORDS)
 
     def _recall_all_gathering_squads(self):
         """Inspect live World Map sidebar and recall every squad currently gathering."""
+        prev_task = self.current_task
         self.kill_event.clear()
-        screen = self.driver.screenshot()
-        if screen is None:
-            print('[-] _recall_all_gathering_squads: screenshot returned None')
-            return []
-        self._update_squad_state(screen, force_ocr=True)
+        self.current_task = 'recall_gathering'
         recalled = []
-        for sid in self.SQUAD_IDS:
-            pos = self.squad_positions.get(sid)
-            if pos is None or not self._is_gathering_status(sid):
-                continue
-            with self._config_lock:
-                avatar_tmpl = self._squad_templates.get(sid)
-            try:
-                task = RecallGatheringSquadTask(
-                    self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl,
-                    reason='switching to rally',
-                )
-            except TypeError:
+        try:
+            screen = self.driver.screenshot()
+            if screen is None:
+                print('[-] _recall_all_gathering_squads: screenshot returned None')
+                return []
+            self._update_squad_state(screen, force_ocr=True)
+            for sid in self.SQUAD_IDS:
+                with self._squad_lock:
+                    pos = self.squad_positions.get(sid)
+                if pos is None or not self._is_gathering_status(sid):
+                    continue
+                with self._config_lock:
+                    avatar_tmpl = self._squad_templates.get(sid)
                 try:
                     task = RecallGatheringSquadTask(
-                        self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl
+                        self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl,
+                        reason='switching to rally',
                     )
                 except TypeError:
-                    task = RecallGatheringSquadTask(self.driver, sid, pos, screen=screen)
-            self._wire_task_notifiers(task)
-            try:
-                ok = task.run()
-            except TaskKilled:
-                raise
-            except Exception as e:
-                print(f"[-] Recall Squad {sid} error: {e}")
-                ok = False
-            if ok:
-                recalled.append(sid)
-                self.squad_states[sid] = TeamState.RETURNING
-                self.squad_status_details[sid] = ''
-                self._squad_ocr_checked_at[sid] = time.monotonic()
-                if sid == 1:
-                    self.team_state = TeamState.RETURNING
-                fresh = self.driver.screenshot()
-                if fresh is not None:
-                    screen = fresh
-                    self._update_squad_state(screen, force_ocr=True)
-        if recalled:
-            names = ', '.join(f'Squad {s}' for s in recalled)
-            self._notify(f"↩️ Recalled gathering squad(s): {names}")
-        return recalled
+                    try:
+                        task = RecallGatheringSquadTask(
+                            self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl
+                        )
+                    except TypeError:
+                        task = RecallGatheringSquadTask(self.driver, sid, pos, screen=screen)
+                self._wire_task_notifiers(task)
+                try:
+                    ok = task.run()
+                except TaskKilled:
+                    raise
+                except Exception as e:
+                    print(f"[-] Recall Squad {sid} error: {e}")
+                    ok = False
+                if ok:
+                    recalled.append(sid)
+                    with self._squad_lock:
+                        self.squad_states[sid] = TeamState.RETURNING
+                        self.squad_status_details[sid] = ''
+                        self._squad_ocr_checked_at[sid] = time.monotonic()
+                        self._squad_miss_counts[sid] = 0
+                        if sid == 1:
+                            self.team_state = TeamState.RETURNING
+                    fresh = self.driver.screenshot()
+                    if fresh is not None:
+                        screen = fresh
+                        self._update_squad_state(screen, force_ocr=True)
+            if recalled:
+                names = ', '.join(f'Squad {s}' for s in recalled)
+                self._notify(f"↩️ Recalled gathering squad(s): {names}")
+            return recalled
+        except TaskKilled:
+            self._notify("🗡️ Task 'recall_gathering' killed.")
+            return recalled
+        except Exception as e:
+            print(traceback.format_exc())
+            print(f"[-] _recall_all_gathering_squads error: {e}")
+            return recalled
+        finally:
+            self.current_task = prev_task if prev_task == 'auto cycle' else None
 
     def _get_returning_squads(self) -> set:
         """Return the set of squad IDs currently in TeamState.RETURNING."""
-        with self._config_lock:
+        with self._squad_lock:
             return {
                 sid for sid in self.SQUAD_IDS
                 if self.squad_states.get(sid) is TeamState.RETURNING
@@ -1661,11 +1786,13 @@ class BotEngine:
         """Determine whether any enabled rally type has an eligible squad."""
         with self._config_lock:
             rally_prefs = copy.deepcopy(self._rally_preference)
+        with self._squad_lock:
             states = dict(self.squad_states)
+            team_st = self.team_state
         idle_squads = {sid for sid in self.SQUAD_IDS if states.get(sid, TeamState.IDLE) is TeamState.IDLE}
         returning_squads = {sid for sid in self.SQUAD_IDS if states.get(sid) is TeamState.RETURNING}
         # Respect direct mutations to self.team_state (e.g. in unit tests)
-        if self.team_state is not TeamState.IDLE:
+        if team_st is not TeamState.IDLE:
             idle_squads.discard(1)
 
         for pref in rally_prefs:
@@ -1694,7 +1821,7 @@ class BotEngine:
     def _run_task_once(self, name: str):
         self.kill_event.clear()
         with self._config_lock:
-            rally_pref = self._rally_preference
+            rally_pref = copy.deepcopy(self._rally_preference)
             dig_strategy = self._dig_strategy
         if name == 'rally':
             task = TASK_MAP[name](self.driver, rally_pref)
@@ -1708,17 +1835,49 @@ class BotEngine:
         self.current_task = name
         self._notify(f"▶️ Starting task: {name}")
         try:
-            result = task.run()
+            if name == 'rally':
+                _, idle_squads = self._eligible_rally_check()
+                returning_squads = self._get_returning_squads()
+                try:
+                    result = task.run(
+                        available_squads=idle_squads,
+                        returning_squads=returning_squads,
+                    )
+                except TypeError:
+                    try:
+                        result = task.run(available_squads=idle_squads)
+                    except TypeError:
+                        result = task.run()
+            else:
+                result = task.run()
             if result:
-                if name == 'gather':
+                if name == 'help':
+                    self.stats.record_help()
+                elif name == 'dig':
+                    self.stats.record_dig()
+                elif name == 'lucky_gift':
+                    self.stats.record_lucky_gift()
+                elif name == 'congratulations':
+                    self.stats.record_congratulations()
+                elif name == 'gather':
                     self.stats.record_gather()
+                    dispatched = getattr(task, 'dispatched_squad', None)
+                    with self._squad_lock:
+                        if dispatched in self.squad_states:
+                            self.squad_states[dispatched] = TeamState.MOVING
+                            self.squad_status_details[dispatched] = ''
+                            self._squad_ocr_checked_at[dispatched] = time.monotonic()
+                            self._squad_miss_counts[dispatched] = 0
+                        self.team_state = self.squad_states[1]
                 elif name == 'rally':
                     dispatched = getattr(task, 'dispatched_squad', None) or 1
-                    if dispatched in self.squad_states:
-                        self.squad_states[dispatched] = TeamState.RALLYING
-                        self.squad_status_details[dispatched] = ''
-                        self._squad_ocr_checked_at[dispatched] = time.monotonic()
-                    self.team_state = self.squad_states[1]
+                    with self._squad_lock:
+                        if dispatched in self.squad_states:
+                            self.squad_states[dispatched] = TeamState.RALLYING
+                            self.squad_status_details[dispatched] = ''
+                            self._squad_ocr_checked_at[dispatched] = time.monotonic()
+                            self._squad_miss_counts[dispatched] = 0
+                        self.team_state = self.squad_states[1]
                     joined_type = getattr(task, 'last_joined_type', None)
                     if joined_type is None and isinstance(result, (tuple, list)) and result:
                         joined_type = result[0]
@@ -1835,46 +1994,65 @@ class BotEngine:
         now_mono = time.monotonic()
         with self._config_lock:
             templates = dict(self._squad_templates)
-        for sid in self.SQUAD_IDS:
-            prev = self.squad_states.get(sid, TeamState.IDLE)
-            tmpl = templates.get(sid)
-            if tmpl is not None and hasattr(self.matcher, 'find_template_img'):
-                pos = self.matcher.find_template_img(
-                    screen, tmpl, threshold=0.80, scan_area=sidebar_roi
-                )
-            elif sid == 1:
-                pos = self.matcher.find_template(
-                    screen, os.path.join(ASSETS_DIR, 'quad_leader.png'), scan_area=sidebar_roi
-                )
-            else:
-                pos = None
-
-            if pos is None:
-                new_state = TeamState.IDLE
-                self.squad_status_details[sid] = ''
-                self._squad_ocr_checked_at[sid] = 0.0
-            else:
-                need_ocr = (
-                    force_ocr
-                    or prev is TeamState.IDLE
-                    or (
-                        prev in (TeamState.MOVING, TeamState.RALLYING)
-                        and (now_mono - self._squad_ocr_checked_at.get(sid, 0.0)) >= self.SQUAD_MOVING_RECHECK_SECONDS
+        with self._squad_lock:
+            for sid in self.SQUAD_IDS:
+                prev = self.squad_states.get(sid, TeamState.IDLE)
+                tmpl = templates.get(sid)
+                if tmpl is not None and hasattr(self.matcher, 'find_template_img'):
+                    pos = self.matcher.find_template_img(
+                        screen, tmpl, threshold=0.80, scan_area=sidebar_roi
                     )
-                )
-                if need_ocr:
-                    new_state, detail = self._classify_sidebar_state(screen, sid, pos)
-                    self.squad_status_details[sid] = detail
-                    self._squad_ocr_checked_at[sid] = now_mono
+                elif sid == 1:
+                    pos = self.matcher.find_template(
+                        screen, os.path.join(ASSETS_DIR, 'quad_leader.png'), scan_area=sidebar_roi
+                    )
                 else:
-                    new_state = prev
+                    pos = None
 
-            self.squad_positions[sid] = pos
-            self.squad_states[sid] = new_state
-            if new_state is not prev:
-                detail_str = f" ({self.squad_status_details[sid]})" if self.squad_status_details[sid] else ''
-                print(f"[*] Squad {sid} state: {prev.name} -> {new_state.name}{detail_str} (pos={pos})")
-        self.team_state = self.squad_states[1]
+                if pos is None:
+                    if prev is TeamState.IDLE:
+                        new_state = TeamState.IDLE
+                        self._squad_miss_counts[sid] = 0
+                        self.squad_status_details[sid] = ''
+                        self._squad_ocr_checked_at[sid] = 0.0
+                    else:
+                        misses = self._squad_miss_counts.get(sid, 0) + 1
+                        self._squad_miss_counts[sid] = misses
+                        if misses >= self.SQUAD_IDLE_MISS_THRESHOLD:
+                            new_state = TeamState.IDLE
+                            self._squad_miss_counts[sid] = 0
+                            self.squad_status_details[sid] = ''
+                            self._squad_ocr_checked_at[sid] = 0.0
+                        else:
+                            new_state = prev
+                else:
+                    self._squad_miss_counts[sid] = 0
+                    age = now_mono - self._squad_ocr_checked_at.get(sid, 0.0)
+                    need_ocr = (
+                        force_ocr
+                        or prev is TeamState.IDLE
+                        or (
+                            prev in (TeamState.MOVING, TeamState.RALLYING, TeamState.BUSY)
+                            and age >= self.SQUAD_MOVING_RECHECK_SECONDS
+                        )
+                        or (
+                            prev is TeamState.GATHERING
+                            and age >= self.SQUAD_GATHERING_RECHECK_SECONDS
+                        )
+                    )
+                    if need_ocr:
+                        new_state, detail = self._classify_sidebar_state(screen, sid, pos)
+                        self.squad_status_details[sid] = detail
+                        self._squad_ocr_checked_at[sid] = now_mono
+                    else:
+                        new_state = prev
+
+                self.squad_positions[sid] = pos
+                self.squad_states[sid] = new_state
+                if new_state is not prev:
+                    detail_str = f" ({self.squad_status_details[sid]})" if self.squad_status_details[sid] else ''
+                    print(f"[*] Squad {sid} state: {prev.name} -> {new_state.name}{detail_str} (pos={pos})")
+            self.team_state = self.squad_states[1]
 
     def _check_logout(self, screen, check_ocr: bool = False) -> bool:
         """Invoke _detect_logout safely, tolerating 1-arg subclass overrides."""
@@ -2127,8 +2305,10 @@ class BotEngine:
             needs_reassign = []
             has_non_gathering_busy = False
             has_unreadable = False
+            with self._squad_lock:
+                positions_snap = dict(self.squad_positions)
             for sid in self.MONDAY_GATHER_SQUADS:
-                pos = self.squad_positions.get(sid)
+                pos = positions_snap.get(sid)
                 if pos is None:
                     needs_reassign.append(sid)
                     continue
@@ -2183,8 +2363,12 @@ class BotEngine:
             if task.run():
                 self._consecutive_stuck = 0
                 self.stats.record_gather()
-                if target_sid in self.squad_states:
-                    self.squad_states[target_sid] = TeamState.MOVING
+                with self._squad_lock:
+                    if target_sid in self.squad_states:
+                        self.squad_states[target_sid] = TeamState.MOVING
+                        self.squad_status_details[target_sid] = ''
+                        self._squad_ocr_checked_at[target_sid] = time.monotonic()
+                        self._squad_miss_counts[target_sid] = 0
                 self._record_task('gather', task)
                 self._monday_gather_cooldown_until = time.monotonic() + self.GATHER_SUCCESS_COOLDOWN
                 self._reset_frozen_watchdog()
@@ -2213,8 +2397,10 @@ class BotEngine:
             if not on_world_map:
                 return (False, True)
 
+            with self._squad_lock:
+                positions_snap = dict(self.squad_positions)
             for sid in self.MONDAY_GATHER_SQUADS:
-                pos = self.squad_positions.get(sid)
+                pos = positions_snap.get(sid)
                 if pos is None:
                     continue
                 status_txt, _ = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
@@ -2238,6 +2424,14 @@ class BotEngine:
                     self._wire_task_notifiers(task)
                     if task.run():
                         self._consecutive_stuck = 0
+                        with self._squad_lock:
+                            if sid in self.squad_states:
+                                self.squad_states[sid] = TeamState.RETURNING
+                                self.squad_status_details[sid] = ''
+                                self._squad_ocr_checked_at[sid] = time.monotonic()
+                                self._squad_miss_counts[sid] = 0
+                            if sid == 1:
+                                self.team_state = TeamState.RETURNING
                     self._reset_frozen_watchdog()
                     return (True, True)
 
@@ -2349,7 +2543,42 @@ class BotEngine:
                 self._record_task('launch', launch_task)
                 return
             self.is_fresh_start = False
-            self._update_squad_state(screen)
+            if self._pending_world_nav:
+                screen = self._ensure_world_map(screen)
+                if (
+                    self.exit_event.is_set()
+                    or self.stop_event.is_set()
+                    or self.pause_event.is_set()
+                    or screen is None
+                ):
+                    return
+            if self._pending_recall_gathering:
+                self._pending_recall_gathering = False
+                self._recall_all_gathering_squads()
+                if (
+                    self.exit_event.is_set()
+                    or self.stop_event.is_set()
+                    or self.pause_event.is_set()
+                    or self.kill_event.is_set()
+                ):
+                    return
+                fresh_after_recall = self.driver.screenshot()
+                if fresh_after_recall is not None:
+                    screen = fresh_after_recall
+                self._reset_frozen_watchdog()
+
+            on_home_view = (
+                self.matcher.find_template(
+                    screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82
+                )
+                is not None
+                or self.matcher.find_template(
+                    screen, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82
+                )
+                is not None
+            )
+            if on_home_view:
+                self._update_squad_state(screen)
             if self._pending_squad_confirm:
                 on_world = (
                     self.matcher.find_template(
@@ -2460,13 +2689,16 @@ class BotEngine:
                         self.stats.record_lucky_gift()
                     elif name == 'rally':
                         dispatched = getattr(task, 'dispatched_squad', None) or 1
-                        prev = self.squad_states.get(dispatched, TeamState.IDLE)
-                        if dispatched in self.squad_states:
-                            self.squad_states[dispatched] = TeamState.RALLYING
-                            self.squad_status_details[dispatched] = ''
-                            self._squad_ocr_checked_at[dispatched] = time.monotonic()
-                        self.team_state = self.squad_states[1]
-                        if self.squad_states.get(dispatched) is not prev:
+                        with self._squad_lock:
+                            prev = self.squad_states.get(dispatched, TeamState.IDLE)
+                            if dispatched in self.squad_states:
+                                self.squad_states[dispatched] = TeamState.RALLYING
+                                self.squad_status_details[dispatched] = ''
+                                self._squad_ocr_checked_at[dispatched] = time.monotonic()
+                                self._squad_miss_counts[dispatched] = 0
+                            self.team_state = self.squad_states[1]
+                            new_st = self.squad_states.get(dispatched)
+                        if new_st is not prev:
                             print(f"[*] Squad {dispatched} state: {prev.name} -> RALLYING (joined rally)")
                         joined_type = getattr(task, 'last_joined_type', None)
                         if joined_type is None and isinstance(task_result, (tuple, list)) and task_result:
@@ -2518,10 +2750,11 @@ class BotEngine:
                     if on_world_map:
                         with self._config_lock:
                             gather_squads = list(self._gather_squads)
-                        idle_squads = [
-                            sid for sid in gather_squads
-                            if self.squad_states.get(sid, TeamState.IDLE) is TeamState.IDLE
-                        ]
+                        with self._squad_lock:
+                            idle_squads = [
+                                sid for sid in gather_squads
+                                if self.squad_states.get(sid, TeamState.IDLE) is TeamState.IDLE
+                            ]
                         if idle_squads:
                             print(f"[Engine] Triggering gather (idle squads: {idle_squads})")
                             self._reset_frozen_watchdog()
@@ -2530,8 +2763,12 @@ class BotEngine:
                                 self._consecutive_stuck = 0
                                 self.stats.record_gather()
                                 dispatched = getattr(task, 'dispatched_squad', None)
-                                if dispatched in self.squad_states:
-                                    self.squad_states[dispatched] = TeamState.MOVING
+                                with self._squad_lock:
+                                    if dispatched in self.squad_states:
+                                        self.squad_states[dispatched] = TeamState.MOVING
+                                        self.squad_status_details[dispatched] = ''
+                                        self._squad_ocr_checked_at[dispatched] = time.monotonic()
+                                        self._squad_miss_counts[dispatched] = 0
                                 self._record_task('gather', task)
                                 self._gather_cooldown_until = time.monotonic() + self.GATHER_SUCCESS_COOLDOWN
                             else:
@@ -2610,15 +2847,4 @@ class BotEngine:
                     if kw.lower() in lower:
                         print(f"[Engine] Detected logout state via OCR keyword {kw!r} in {text!r}")
                         return True
-        return False
-
-    def _detect_stuck(self) -> bool:
-        img = self.driver.screenshot()
-        if img is None:
-            return False
-        matcher = TemplateMatcher()
-        pos_base = matcher.find_template(img, os.path.join(ASSETS_DIR, 'base_btn.png'))
-        pos_world = matcher.find_template(img, os.path.join(ASSETS_DIR, 'world_btn.png'))
-        if not pos_base and not pos_world:
-            return True
         return False

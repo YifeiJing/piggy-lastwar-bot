@@ -47,14 +47,24 @@ def _shutdown(engines, drivers):
     """Cleanly stop engine threads, close SQLite loggers, and release drivers."""
     for eng in engines.values():
         eng.exit_event.set()
+        eng.kill_event.set()
+    alive_uids = set()
     for uid, eng in engines.items():
         if eng._thread and eng._thread.is_alive():
             eng._thread.join(timeout=5)
+            if eng._thread.is_alive():
+                alive_uids.add(uid)
+                print(
+                    f"[-] {uid}: engine thread still alive after 5s shutdown join "
+                    "— skipping driver close."
+                )
         try:
             eng.logger.close()
         except Exception as e:
             print(f"[-] {uid}: logger close error: {e}")
     for uid, drv in drivers.items():
+        if uid in alive_uids:
+            continue
         if hasattr(drv, 'close'):
             try:
                 drv.close()
@@ -132,7 +142,7 @@ def main(argv=None) -> int:
 
     if not engines:
         print("[-] No accounts initialized successfully — exiting.")
-        return 0
+        return 1
 
     exit_code = 0
     try:
