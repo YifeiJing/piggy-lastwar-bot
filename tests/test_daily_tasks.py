@@ -456,7 +456,10 @@ class TestSendChatFlowerTask(unittest.TestCase):
                 return chat_opens
 
         dt_mod.GoToChatTask = FakeGoToChat
-        return ScriptedFlowerTask(self.driver, script)
+        task = ScriptedFlowerTask(self.driver, script)
+        task._sleep = lambda _s: None
+        task.return_to_home = lambda: True
+        return task
 
     def test_flower_sent_successfully(self):
         task = self._make_task([
@@ -1208,35 +1211,41 @@ class TestJoinRallyTaskRegressions(unittest.TestCase):
         self.assertEqual(task._last_join_positions, [(500, 450)])
 
     def test_de_level_cap_missing_whitelist_and_go_back_on_failure(self):
-        driver = FakeDriver()
-        # Omit 'whitelist' key (matches config.example.py) and set DE level cap to 20
-        prefs = [{'name': 'DE', 'enabled': True, 'level': 20}]
-        task = JoinRallyTask(driver, rally_preference=prefs)
-        task.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
+        from unittest import mock
 
-        # DE Lv.26 exceeds cap of 20 -> must NOT join, must tap go_back_btn
-        task.analyze_rally_info = lambda: [(MonsterType.DE, 26, True, 'LeaderA')]
-        self.assertFalse(task.run(trigger_pos=(800, 1000)))
-        self.assertIn((60, 1500), driver.taps)
+        with mock.patch('tasks.base_task.time.sleep'):
+            driver = FakeDriver()
+            # Omit 'whitelist' key (matches config.example.py) and set DE level cap to 20
+            prefs = [{'name': 'DE', 'enabled': True, 'level': 20}]
+            task = JoinRallyTask(driver, rally_preference=prefs)
+            task._sleep = lambda _s: None
+            task.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
 
-        # DE Lv.18 within cap, but send_out_btn missing -> taps matched join btn then go_back_btn
-        driver2 = FakeDriver()
-        task2 = JoinRallyTask(driver2, rally_preference=prefs)
-        task2.ocr_engine = FakeOCR()
-        task2.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
-        task2._last_join_positions = [(512, 468)]
-        task2.analyze_rally_info = lambda: [(MonsterType.DE, 18, True, 'LeaderA')]
-        orig_wac = task2.wait_and_click
+            # DE Lv.26 exceeds cap of 20 -> must NOT join, must tap go_back_btn
+            task.analyze_rally_info = lambda: [(MonsterType.DE, 26, True, 'LeaderA')]
+            self.assertFalse(task.run(trigger_pos=(800, 1000)))
+            self.assertIn((60, 1500), driver.taps)
 
-        def fake_wac(path, timeout=10, interval=0.8, **kwargs):
-            if os.path.basename(path) == 'send_out_btn.png':
-                return False
-            return orig_wac(path, timeout=0.05, interval=0.01)
+            # DE Lv.18 within cap, but send_out_btn missing -> taps matched join btn then go_back_btn
+            driver2 = FakeDriver()
+            task2 = JoinRallyTask(driver2, rally_preference=prefs)
+            task2._sleep = lambda _s: None
+            task2.ocr_engine = FakeOCR()
+            task2.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
+            task2._last_join_positions = [(512, 468)]
+            task2.analyze_rally_info = lambda: [(MonsterType.DE, 18, True, 'LeaderA')]
+            task2._wait_for_send_out_screen = lambda timeout=5.0: None
+            orig_wac = task2.wait_and_click
 
-        task2.wait_and_click = fake_wac
-        self.assertFalse(task2.run(trigger_pos=(800, 1000)))
-        self.assertIn((512, 468), driver2.taps)
-        self.assertIn((60, 1500), driver2.taps)
+            def fake_wac(path, timeout=10, interval=0.8, **kwargs):
+                if os.path.basename(path) == 'send_out_btn.png':
+                    return False
+                return orig_wac(path, timeout=0.05, interval=0.01)
+
+            task2.wait_and_click = fake_wac
+            self.assertFalse(task2.run(trigger_pos=(800, 1000)))
+            self.assertIn((512, 468), driver2.taps)
+            self.assertIn((60, 1500), driver2.taps)
 
     def test_analyze_rally_info_raises_on_kill_event(self):
         task = JoinRallyTask(FakeDriver(), rally_preference=[{'name': 'DE', 'enabled': True, 'level': 30}])
@@ -1276,6 +1285,12 @@ class TestJoinRallyTaskRegressions(unittest.TestCase):
         self.assertEqual(parse(None), (0, 0))
 
     def test_de_level_range_filtering_and_available_squads_gating(self):
+        from unittest import mock
+
+        with mock.patch('tasks.base_task.time.sleep'):
+            self._run_de_level_range_filtering_and_available_squads_gating()
+
+    def _run_de_level_range_filtering_and_available_squads_gating(self):
         prefs = [
             {'name': 'DE', 'enabled': True, 'level': [20, 30], 'whitelist': []},
             {'name': 'DW', 'enabled': True, 'level': 170, 'whitelist': []},
@@ -1944,7 +1959,7 @@ class TestPhase2TaskFeatures(unittest.TestCase):
         try:
             flower = SendChatFlowerTask(FakeDriver())
             flower.return_to_home = lambda: unwinds.append('flower') or True
-            flower.check_exists = lambda *a, **kw: (_ for _ in ()).throw(TaskKilled('killed'))
+            flower.wait_and_click = lambda *a, **kw: (_ for _ in ()).throw(TaskKilled('killed'))
             with self.assertRaises(TaskKilled):
                 flower.run()
         finally:
@@ -2701,7 +2716,8 @@ class TestMondayGatherTask(unittest.TestCase):
         self.assertEqual(drv2.taps, [])
         self.assertEqual(notified2, [])
 
-        # 3. Backward-compat avatar_template=None + fallback (285, cy) with zero extra screenshots/OCR + contextual reason
+        # 3. Backward-compat avatar_template=None + fallback (285, cy) verifies sidebar OCR shows gathering + contextual reason
+        gathering_ocr = FakeOCR(texts=['採集中 01:00:00'])
         drv3 = FakeDriver(screen=empty_frame)
         notified3 = []
         t3 = dt_mod.RecallGatheringSquadTask(
@@ -2709,10 +2725,7 @@ class TestMondayGatherTask(unittest.TestCase):
         )
         t3.set_notifier(notified3.append)
         t3.matcher = type('NoMatch', (), {'find_template': lambda self, *a, **kw: None})()
-        t3.ocr_engine = type(
-            'NoOCR', (),
-            {'extract_texts': lambda self, *a, **kw: (_ for _ in ()).throw(AssertionError('Zero OCR expected'))},
-        )()
+        t3.ocr_engine = gathering_ocr
         self.assertTrue(t3.run())
         self.assertEqual(drv3.screenshots, 0)
         self.assertEqual(drv3.taps, [(285, 403)])
@@ -2725,6 +2738,7 @@ class TestMondayGatherTask(unittest.TestCase):
         )
         t4.set_notifier(notified4.append)
         t4.matcher = t3.matcher
+        t4.ocr_engine = gathering_ocr
         self.assertTrue(t4.run())
         self.assertEqual(notified4, ['↩️ Recalled gathering Squad 4 (Tue pre-11:00)'])
 
@@ -2734,6 +2748,7 @@ class TestMondayGatherTask(unittest.TestCase):
         )
         t5.set_notifier(notified5.append)
         t5.matcher = t3.matcher
+        t5.ocr_engine = gathering_ocr
         self.assertTrue(t5.run())
         self.assertEqual(notified5, ['↩️ Recalled gathering Squad 4'])
 
@@ -2817,6 +2832,9 @@ class TestGoToChatTask(unittest.TestCase):
         class SlowRenderMatcher:
             def find_template(self, screen, path, threshold=0.8, scan_area=None):
                 name = os.path.basename(path)
+                # Initial home/world view shows base_btn.png so A6 allows tapping chat bar (400, 1500)
+                if now[0] < 202.5 and name == 'base_btn.png':
+                    return (800, 1450)
                 # Renders at +2.5s (well within 6.0s open_timeout)
                 if now[0] >= 202.5:
                     if name == 'chat_alliance_selected.png':
@@ -2844,7 +2862,8 @@ class TestGoToChatTask(unittest.TestCase):
         now = [300.0]
         drv = FakeDriver()
         task = dt_mod.GoToChatTask(drv)
-        # Only send_emoji_btn.png matches; neither chat_alliance_selected nor chat_alliance_btn appears
+        # Only send_emoji_btn.png matches; neither chat_alliance_selected nor chat_alliance_btn nor home/world appears
+        # Per A6: refuses to blind-tap (400, 1500) when neither base_btn nor world_btn is visible
         task.matcher = FakeMatcherByTemplate({'send_emoji_btn.png': (750, 1500)})
         task._sleep = lambda sec: now.__setitem__(0, now[0] + sec)
 
@@ -2852,8 +2871,282 @@ class TestGoToChatTask(unittest.TestCase):
             ok = task.run(open_timeout=6.0, switch_timeout=3.0)
 
         self.assertFalse(ok)
-        self.assertEqual(drv.taps, [(400, 1500)])
-        self.assertAlmostEqual(now[0], 306.0, places=5)
+        self.assertEqual(drv.taps, [])
+        self.assertAlmostEqual(now[0], 300.0, places=5)
+
+    def test_a6_go_to_chat_navigates_go_back_to_home_and_refuses_blind_tap(self):
+        from unittest import mock
+
+        # 1. Popup with go_back_btn -> taps go_back_btn -> reveals world_btn -> taps (400, 1500) -> opens Alliance chat
+        now = [400.0]
+        step = [0]
+
+        class NavDriver(FakeDriver):
+            def tap(self, x, y, jitter=3, sleep_time=0.5):
+                self.taps.append((x, y))
+                if (x, y) == (60, 1500):
+                    step[0] = 1
+                elif (x, y) == (400, 1500):
+                    step[0] = 2
+                return True
+
+        class NavMatcher:
+            def find_template(self, screen, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if step[0] == 0 and name == 'go_back_btn.png':
+                    return (60, 1500)
+                if step[0] == 1 and name == 'world_btn.png':
+                    return (800, 1450)
+                if step[0] == 2 and name in ('chat_alliance_selected.png', 'send_emoji_btn.png'):
+                    return (337, 163) if 'alliance' in name else (750, 1500)
+                return None
+
+        drv = NavDriver()
+        t = dt_mod.GoToChatTask(drv)
+        t.matcher = NavMatcher()
+        t._sleep = lambda sec: now.__setitem__(0, now[0] + sec)
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            self.assertTrue(t.run(open_timeout=6.0, switch_timeout=3.0))
+        self.assertEqual(drv.taps, [(60, 1500), (400, 1500)])
+
+        # 2. go_back_btn never reveals home/world -> caps at 2 go_back taps and NEVER blind-taps (400, 1500)
+        drv2 = FakeDriver()
+        t2 = dt_mod.GoToChatTask(drv2)
+        t2.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
+        t2._sleep = lambda _s: None
+        self.assertFalse(t2.run(open_timeout=6.0, switch_timeout=3.0))
+        self.assertEqual(drv2.taps, [(60, 1500), (60, 1500)])
+        self.assertNotIn((400, 1500), drv2.taps)
+
+
+class TestReviewFixesTasks(unittest.TestCase):
+    def setUp(self):
+        kill_event.clear()
+
+    def tearDown(self):
+        kill_event.clear()
+
+    def test_a1_dig_get_counter_seconds_checks_gift_on_ocr_miss_and_1s_retry(self):
+        from unittest import mock
+
+        # 1. OCR misses while gift_available.png is visible -> returns 0 immediately with zero retry sleep
+        drv1 = FakeDriver()
+        t1 = DigTask(drv1, dig_strategy='pre_tap')
+        t1.determine_dig_type = lambda _img: dt_mod.DigType.Excavator
+        t1.ocr_engine = FakeOCR(texts=[])
+        t1.matcher = FakeMatcherByTemplate({'gift_available.png': (445, 720)})
+        sleeps1 = []
+        t1._sleep = sleeps1.append
+        self.assertEqual(t1.get_counter_seconds(max_wait=10.0), 0)
+        self.assertEqual(sleeps1, [])
+
+        # 2. OCR misses and gift_available.png absent -> sleeps 1.0s (not 5.0s) between retries
+        now = [100.0]
+        drv2 = FakeDriver()
+        t2 = DigTask(drv2, dig_strategy='pre_tap')
+        t2.determine_dig_type = lambda _img: dt_mod.DigType.Excavator
+        t2.ocr_engine = FakeOCR(texts=[])
+        t2.matcher = FakeMatcherByTemplate({})
+        sleeps2 = []
+
+        def fake_sleep(sec):
+            sleeps2.append(sec)
+            now[0] += sec
+
+        t2._sleep = fake_sleep
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            self.assertEqual(t2.get_counter_seconds(max_wait=2.5), -1)
+        self.assertEqual(sleeps2, [1.0, 1.0, 0.5])
+
+    def test_a5_flower_lucky_congrats_unwind_and_lucky_gift_exit_in_stuck_and_home(self):
+        from unittest import mock
+
+        # 1. SendChatFlowerTask: go_to_chat_task raising TaskKilled triggers return_to_home(); missing final go_back unwinds and returns True
+        orig_chat = dt_mod.GoToChatTask
+        try:
+            class KillChat:
+                def __init__(self, drv):
+                    pass
+
+                def set_kill_event(self, ev):
+                    pass
+
+                def run(self):
+                    raise TaskKilled('killed in chat')
+
+            dt_mod.GoToChatTask = KillChat
+            f1 = SendChatFlowerTask(FakeDriver())
+            unwinds1 = []
+            f1.return_to_home = lambda: unwinds1.append(True) or True
+            with self.assertRaises(TaskKilled):
+                f1.run()
+            self.assertEqual(unwinds1, [True])
+
+            class OkChat:
+                def __init__(self, drv):
+                    pass
+
+                def set_kill_event(self, ev):
+                    pass
+
+                def run(self):
+                    return True
+
+            dt_mod.GoToChatTask = OkChat
+            f2 = SendChatFlowerTask(FakeDriver())
+            f2._sleep = lambda _s: None
+            unwinds2 = []
+            f2.return_to_home = lambda: unwinds2.append(True) or True
+            f2.wait_and_click = lambda path, **kw: os.path.basename(path) != 'go_back_btn.png'
+            self.assertTrue(f2.run())
+            self.assertEqual(unwinds2, [True])
+        finally:
+            dt_mod.GoToChatTask = orig_chat
+
+        # 2. LuckyGiftTask: screenshot() returning None guards save_capture, and failed exit click calls return_to_home while returning True
+        drv_lg = FakeDriver()
+        drv_lg.screenshot = lambda: None
+        lg = LuckyGiftTask(drv_lg)
+        lg._sleep = lambda _s: None
+        lg.wait_and_click = lambda path, **kw: os.path.basename(path) in ('gift_open_btn.png', 'like_btn.png')
+        lg_unwinds = []
+        lg.return_to_home = lambda: lg_unwinds.append(True) or True
+        with mock.patch.object(dt_mod, '_poll_and_click_any', return_value=True):
+            self.assertTrue(lg.run(trigger_pos=(650, 1380)))
+        self.assertIsNone(lg.last_capture_id)
+        self.assertEqual(lg_unwinds, [True])
+
+        # 3. CongratulationsTask: failure after tapping notification unwinds via return_to_home()
+        cg = dt_mod.CongratulationsTask(FakeDriver())
+        cg._sleep = lambda _s: None
+        cg.wait_and_click = lambda *a, **kw: False
+        cg_unwinds = []
+        cg.return_to_home = lambda: cg_unwinds.append(True) or True
+        self.assertFalse(cg.run(trigger_pos=(650, 1380)))
+        self.assertEqual(cg_unwinds, [True])
+
+        # 4. ExitStuckStateTask and BaseTask.return_to_home both handle lucky_gift_list_exit.jpg
+        drv_es = FakeDriver()
+        es = ExitStuckStateTask(drv_es)
+        es._sleep = lambda _s: None
+        es.matcher = FakeMatcherByTemplate({'lucky_gift_list_exit.jpg': (820, 260)})
+        self.assertTrue(es.run())
+        self.assertIn((820, 260), drv_es.taps)
+
+        drv_rh = FakeDriver()
+        rh = dt_mod.CongratulationsTask(drv_rh)
+        frames = [{'lucky_gift_list_exit.jpg': (820, 260)}, {'base_btn.png': (100, 100)}]
+
+        class StepMatcher:
+            def __init__(self):
+                self.i = 0
+
+            def find_template(self, scr, path, threshold=0.8, scan_area=None):
+                cur = frames[min(self.i, len(frames) - 1)]
+                return cur.get(os.path.basename(path))
+
+        sm = StepMatcher()
+        orig_tap = drv_rh.tap
+
+        def tap_step(x, y, **kw):
+            sm.i += 1
+            return orig_tap(x, y, **kw)
+
+        drv_rh.tap = tap_step
+        rh.matcher = sm
+        with mock.patch('tasks.base_task.time.sleep'):
+            self.assertTrue(rh.return_to_home())
+        self.assertEqual(drv_rh.taps, [(820, 260)])
+
+    def test_a7_recall_fallback_rejects_non_gathering_sidebar_status(self):
+        frame = np.full((1600, 900, 3), 30, dtype=np.uint8)
+        drv = FakeDriver(screen=frame)
+        notified = []
+        task = dt_mod.RecallGatheringSquadTask(drv, squad_id=2, avatar_pos=(58, 403), screen=frame, reason='switching to rally')
+        task.set_notifier(notified.append)
+        task.matcher = FakeMatcherByTemplate({})  # squad_recall_btn.png absent
+        task.ocr_engine = FakeOCR(texts=['返回 00:00:20'])
+        self.assertFalse(task.run())
+        self.assertEqual(drv.taps, [])
+        self.assertEqual(notified, [])
+
+    def test_a8_gather_adjust_level_dispatch_cleanup_and_b6_persistent_conflict(self):
+        # 1. A8: OCR level outside 1..15 (e.g. '100') uses +9 reset fallback without caching 100
+        drv1 = FakeDriver()
+        g1 = dt_mod.GatherGoldTask(drv1, gather_squads=[2], gather_levels=[8])
+        g1._sleep = lambda _s: None
+        g1.ocr_engine = FakeOCR(texts=['100'])
+        lv = g1._adjust_search_level(8, current_lv=None)
+        self.assertEqual(lv, 8)
+        self.assertEqual(drv1.taps.count(dt_mod.SEARCH_PLUS_POS), 9)
+        self.assertEqual(drv1.taps.count(dt_mod.SEARCH_MINUS_POS), 2)
+
+        # 2. A8: _adjust_search_level returns None on screenshot() is None -> _open_mine_dispatch_for_level aborts without Search Confirm
+        drv2 = FakeDriver()
+        drv2.screenshot = lambda: None
+        g2 = dt_mod.GatherGoldTask(drv2, gather_squads=[2], gather_levels=[10])
+        g2._sleep = lambda _s: None
+        g2._open_search_popup = lambda: True
+        self.assertIsNone(g2._open_mine_dispatch_for_level(10))
+        self.assertNotIn(dt_mod.SEARCH_CONFIRM_POS, drv2.taps)
+
+        # 3. A8: _wait_for_dispatch_screen() returning None calls _close_dispatch_to_world()
+        drv3 = FakeDriver()
+        g3 = dt_mod.GatherGoldTask(drv3, gather_squads=[2], gather_levels=[10])
+        g3._sleep = lambda _s: None
+        g3._open_search_popup = lambda: True
+        g3._adjust_search_level = lambda target_lv, current_lv=None: target_lv
+        g3._poll_template = lambda *a, **kw: (450, 800)
+        g3._wait_for_dispatch_screen = lambda timeout=4.0: None
+        closed = []
+        g3._close_dispatch_to_world = lambda: closed.append(True) or True
+        self.assertIsNone(g3._open_mine_dispatch_for_level(10))
+        self.assertEqual(closed, [True])
+
+        # 4. B6: _dismiss_march_conflict returns True when screenshot is None OR modal persists after 2nd confirm tap
+        drv4 = FakeDriver()
+        drv4.screenshot = lambda: None
+        g4 = dt_mod.GatherGoldTask(drv4, gather_squads=[2], gather_levels=[10])
+        g4._sleep = lambda _s: None
+        self.assertTrue(g4._dismiss_march_conflict())
+
+        drv5 = FakeDriver()
+        g5 = dt_mod.GatherGoldTask(drv5, gather_squads=[2], gather_levels=[10])
+        g5._sleep = lambda _s: None
+        g5.matcher = FakeMatcherByTemplate({'gather_conflict_cancel_btn.png': (300, 1100)})
+        g5.ocr_engine = FakeOCR(texts=['黑色區域 繼續前往採集'])
+        self.assertTrue(g5._dismiss_march_conflict())
+        self.assertIn((300, 1100), drv5.taps)
+
+    def test_b5_rally_zb_level_range_and_empty_whitelist_ignored(self):
+        from unittest import mock
+
+        with mock.patch('tasks.base_task.time.sleep'):
+            # Empty/whitespace whitelist entries must NOT match arbitrary leaders; ZB list/None level must not raise TypeError
+            prefs = [
+                {'name': 'DE', 'enabled': True, 'level': [10, 15], 'squads': [2, 3], 'whitelist': ['', '   ']},
+                {'name': 'DW', 'enabled': True, 'level': [100, 110], 'squads': [1], 'whitelist': ['']},
+                {'name': 'ZB', 'enabled': True, 'level': [50, 65], 'squads': [1], 'whitelist': ['  ']},
+            ]
+            drv = FakeDriver()
+            t = JoinRallyTask(drv, rally_preference=prefs)
+            t._sleep = lambda _s: None
+            t._wait_for_war_page = lambda timeout=2.0: True
+            t.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
+            # Levels exceed all caps -> empty whitelist MUST NOT override and join
+            t.analyze_rally_info = lambda: [
+                (MonsterType.DE, 30, True, 'AnyLead'),
+                (MonsterType.ZB, 80, True, 'AnyLead2'),
+            ]
+            self.assertFalse(t.run(trigger_pos=(800, 1000), available_squads={1, 2, 3}))
+
+            # ZB with level=None doesn't crash with TypeError
+            t_none = JoinRallyTask(FakeDriver(), rally_preference=[{'name': 'ZB', 'enabled': True, 'level': None, 'whitelist': ['']}])
+            t_none._sleep = lambda _s: None
+            t_none._wait_for_war_page = lambda timeout=2.0: True
+            t_none.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
+            t_none.analyze_rally_info = lambda: [(MonsterType.ZB, 50, True, 'Lead')]
+            self.assertFalse(t_none.run(trigger_pos=(800, 1000), available_squads={1}))
 
 
 if __name__ == '__main__':

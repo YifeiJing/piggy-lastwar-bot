@@ -80,6 +80,7 @@ class BaseTask:
         try:
             base_path = os.path.join(ASSETS_DIR, 'base_btn.png')
             world_path = os.path.join(ASSETS_DIR, 'world_btn.png')
+            lucky_exit_path = os.path.join(ASSETS_DIR, 'lucky_gift_list_exit.jpg')
             back_path = os.path.join(ASSETS_DIR, 'go_back_btn.png')
             for _ in range(max_clicks):
                 screen = self.driver.screenshot()
@@ -88,7 +89,9 @@ class BaseTask:
                 if (self.matcher.find_template(screen, base_path, threshold=0.82) is not None
                         or self.matcher.find_template(screen, world_path, threshold=0.82) is not None):
                     return True
-                pos = self.matcher.find_template(screen, back_path, threshold=0.8)
+                pos = self.matcher.find_template(screen, lucky_exit_path, threshold=0.8)
+                if pos is None:
+                    pos = self.matcher.find_template(screen, back_path, threshold=0.8)
                 if pos:
                     self.driver.tap(pos[0], pos[1])
                     time.sleep(0.3)
@@ -135,15 +138,6 @@ class BaseTask:
         if screen is None:
             return False
         return self.ocr_engine.check_text_exists(screen, target_text, scan_area=scan_area)
-
-    def dismiss_popups(self, close_btn_template: str, max_attempts: int = 3):
-        for _ in range(max_attempts):
-            pos = self.check_exists(close_btn_template, threshold=0.8)
-            if pos:
-                self.driver.tap(pos[0], pos[1])
-                self._sleep(0.6)
-            else:
-                break
 
     def run(self):
         raise NotImplementedError("Subclasses must implement run()")
