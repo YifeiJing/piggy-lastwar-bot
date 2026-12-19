@@ -491,6 +491,39 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self.assertIn('/learnsquads', help_txt)
         self.assertIn('gather', help_txt)
 
+    def test_squads_calls_format_squads_with_refresh_true_and_handles_zero_arg_fallback(self):
+        # 1. Engine supporting refresh=True receives refresh=True
+        refresh_args = []
+
+        class LiveSquadsEngine(RecordingEngine):
+            def format_squads(self, refresh=False):
+                refresh_args.append(refresh)
+                return 'Squad status:\n🟠 Squad 1 (Rally/Dig): GATHERING (採集中 02:45:10) [tracked]'
+
+        eng_live = LiveSquadsEngine(self.logger)
+        eng_live.preview_img = None
+        ctrl_live = TelegramController({'live': eng_live}, {'live': FakeDriver()})
+        msg_live = FakeMessage()
+        self._run(ctrl_live._dispatch('/squads', [], msg_live, 100))
+        self.assertEqual(refresh_args, [True])
+        self.assertTrue(any('GATHERING (採集中 02:45:10)' in r for r in msg_live.replies), msg_live.replies)
+
+        # 2. Legacy 0-arg format_squads() fake falls back cleanly on TypeError
+        zero_arg_calls = []
+
+        class ZeroArgSquadsEngine(RecordingEngine):
+            def format_squads(self):
+                zero_arg_calls.append(True)
+                return 'Squad status:\n🟢 Squad 1 (Rally/Dig): IDLE [untracked]'
+
+        eng_legacy = ZeroArgSquadsEngine(self.logger)
+        eng_legacy.preview_img = None
+        ctrl_legacy = TelegramController({'legacy': eng_legacy}, {'legacy': FakeDriver()})
+        msg_legacy = FakeMessage()
+        self._run(ctrl_legacy._dispatch('/squads', [], msg_legacy, 100))
+        self.assertEqual(zero_arg_calls, [True])
+        self.assertTrue(any('Squad 1 (Rally/Dig): IDLE' in r for r in msg_legacy.replies), msg_legacy.replies)
+
     def test_monday_gather_command_branches_and_help_text(self):
         ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
 

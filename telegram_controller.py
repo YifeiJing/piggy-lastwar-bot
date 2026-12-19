@@ -665,7 +665,14 @@ class TelegramController:
             elif not getattr(engine, '_notifier', None):
                 await msg.reply_text(f'✅ Recover mode set to: {mode}')
         elif cmd == '/squads':
-            await msg.reply_text(engine.format_squads())
+            def _format_squads_live():
+                try:
+                    return engine.format_squads(refresh=True)
+                except TypeError:
+                    return engine.format_squads()
+
+            text_status = await asyncio.to_thread(_format_squads_live)
+            await msg.reply_text(text_status)
             preview = await asyncio.to_thread(engine.build_squad_preview)
             if preview is not None:
                 img_bytes = await asyncio.to_thread(_encode_jpeg, preview, 85)

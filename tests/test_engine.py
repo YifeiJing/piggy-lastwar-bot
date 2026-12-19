@@ -2142,5 +2142,147 @@ class TestPeriodicCaptureCleanup(EngineTestCase):
             self.assertFalse(e.stop_event.is_set())
 
 
+class TestSquadSidebarClassification(EngineTestCase):
+    def setUp(self):
+        super().setUp()
+        self._orig_log_dir = engine_mod.LOG_DIR
+        engine_mod.LOG_DIR = self._tmp.name
+
+    def tearDown(self):
+        engine_mod.LOG_DIR = self._orig_log_dir
+        super().tearDown()
+
+    def test_classify_sidebar_state_all_categories_timer_dedup_and_fallback(self):
+        from unittest import mock
+
+        TeamState = engine_mod.TeamState
+        e = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='classify_u', enabled_tasks=set(), recover_mode='safe',
+        )
+        frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+
+        cases = [
+            (1, ('採集中 02:45:10', 9910), TeamState.GATHERING, '採集中 02:45:10'),
+            (1, ('採集中', 9910), TeamState.GATHERING, '採集中 02:45:10'),
+            (2, ('挖掘中', 120), TeamState.DIGGING, '挖掘中 00:02:00'),
+            (1, ('集結中', 60), TeamState.RALLYING, '集結中 00:01:00'),
+            (2, ('行軍中', 35), TeamState.MOVING, '行軍中 00:00:35'),
+            (3, ('返回', 20), TeamState.MOVING, '返回 00:00:20'),
+            (4, ('駐守中', None), TeamState.BUSY, '駐守中'),
+            (1, ('', None), TeamState.RALLYING, ''),
+            (2, ('', None), TeamState.MOVING, ''),
+        ]
+        for sid, ocr_ret, expected_state, expected_detail in cases:
+            with mock.patch.object(engine_mod, 'read_sidebar_status_and_remaining', return_value=ocr_ret):
+                st, detail = e._classify_sidebar_state(frame, sid, (58, 420))
+            self.assertEqual(st, expected_state, (sid, ocr_ret))
+            self.assertEqual(detail, expected_detail, (sid, ocr_ret))
+
+        # OCR exception falls back safely without raising
+        with mock.patch.object(engine_mod, 'read_sidebar_status_and_remaining', side_effect=RuntimeError('ocr boom')):
+            self.assertEqual(e._classify_sidebar_state(frame, 1, (58, 420)), (TeamState.RALLYING, ''))
+            self.assertEqual(e._classify_sidebar_state(frame, 2, (58, 420)), (TeamState.MOVING, ''))
+
+    def test_update_squad_state_steady_no_ocr_moving_20s_recheck_and_format_squads_refresh(self):
+        from unittest import mock
+
+        TeamState = engine_mod.TeamState
+        frame = np.full((1600, 900, 3), 50, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='sidebar_u', enabled_tasks=set(), recover_mode='safe',
+            gather_squads=[2, 3], gather_levels=[10, 9, 8, 7],
+        )
+
+        # Register high-contrast templates for Squad 1 and Squad 2
+        rng = np.random.RandomState(42)
+        t1 = rng.randint(0, 256, (40, 58, 3), dtype=np.uint8)
+        t2 = rng.randint(0, 256, (40, 58, 3), dtype=np.uint8)
+        e.set_squad_template(1, t1)
+        e.set_squad_template(2, t2)
+        self.assertIn(1, e._squad_templates)
+        self.assertIn(2, e._squad_templates)
+
+        visible_positions = {1: (58, 420), 2: (58, 520)}
+
+        class PosMatcher:
+            def find_template_img(self, scr, tmpl, threshold=0.80, scan_area=None):
+                if np.array_equal(tmpl, t1):
+                    return visible_positions.get(1)
+                if np.array_equal(tmpl, t2):
+                    return visible_positions.get(2)
+                return None
+
+            def find_template(self, *a, **kw):
+                return None
+
+        e.matcher = PosMatcher()
+
+        now = [100.0]
+        ocr_by_y = {
+            420: ('採集中 02:45:10', 9910),
+            520: ('行軍中', 15),
+        }
+        ocr_calls = []
+
+        def fake_read(scr, pos, ocr_engine):
+            ocr_calls.append((pos[1], now[0]))
+            return ocr_by_y[pos[1]]
+
+        with (
+            mock.patch.object(engine_mod.time, 'monotonic', side_effect=lambda: now[0]),
+            mock.patch.object(engine_mod, 'read_sidebar_status_and_remaining', side_effect=fake_read),
+        ):
+            # 1. IDLE -> busy transition runs OCR once per busy squad
+            e._update_squad_state(frame)
+            self.assertEqual(e.squad_states[1], TeamState.GATHERING)
+            self.assertEqual(e.team_state, TeamState.GATHERING)
+            self.assertEqual(e.squad_states[2], TeamState.MOVING)
+            self.assertEqual([y for y, _ in ocr_calls], [420, 520])
+            txt1 = e.format_squads(refresh=False)
+            self.assertIn('🟠 Squad 1 (Rally/Dig): GATHERING (採集中 02:45:10) [tracked]', txt1)
+            self.assertIn('🟠 Squad 2 (Gather): MOVING (行軍中 00:00:15) [tracked]', txt1)
+
+            # 2. Steady 3s cycle -> ZERO extra OCR calls
+            now[0] = 103.0
+            e._update_squad_state(frame)
+            self.assertEqual(len(ocr_calls), 2)
+
+            # 3. After 20s -> ONLY MOVING Squad 2 re-checks OCR (Squad 1 GATHERING skipped)
+            now[0] = 121.0
+            ocr_by_y[520] = ('採集中 05:00:00', 18000)
+            e._update_squad_state(frame)
+            self.assertEqual([y for y, _ in ocr_calls], [420, 520, 520])
+            self.assertEqual(e.squad_states[2], TeamState.GATHERING)
+            self.assertEqual(e.squad_status_details[2], '採集中 05:00:00')
+
+            # 4. Both GATHERING -> ZERO extra OCR even after 30s
+            now[0] = 151.0
+            e._update_squad_state(frame)
+            self.assertEqual(len(ocr_calls), 3)
+
+            # 5. format_squads(refresh=True) takes live screenshot and forces OCR on all busy squads
+            now[0] = 152.0
+            ocr_by_y[420] = ('採集中 02:44:19', 9859)
+            live_shots = []
+            orig_shot = drv.screenshot
+            drv.screenshot = lambda: (live_shots.append(True) or orig_shot())
+            txt_live = e.format_squads(refresh=True)
+            self.assertEqual(len(live_shots), 1)
+            self.assertEqual([y for y, _ in ocr_calls[3:]], [420, 520])
+            self.assertIn('🟠 Squad 1 (Rally/Dig): GATHERING (採集中 02:44:19) [tracked]', txt_live)
+            self.assertIn('🟠 Squad 2 (Gather): GATHERING (採集中 05:00:00) [tracked]', txt_live)
+
+            # 6. Squad 1 disappears -> transitions to IDLE and clears stale detail
+            visible_positions[1] = None
+            e._update_squad_state(frame)
+            self.assertEqual(e.squad_states[1], TeamState.IDLE)
+            self.assertEqual(e.team_state, TeamState.IDLE)
+            self.assertEqual(e.squad_status_details[1], '')
+            self.assertIn('🟢 Squad 1 (Rally/Dig): IDLE [tracked]', e.format_squads(refresh=False))
+
+
 if __name__ == '__main__':
     unittest.main()

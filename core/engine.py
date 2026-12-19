@@ -72,6 +72,8 @@ class TeamState(Enum):
     IDLE = 2
     RALLYING = 3
     MOVING = 4
+    GATHERING = 5
+    BUSY = 6
 
 
 team_states = [TeamState.UNKNOWN for i in range(4)]
@@ -142,6 +144,7 @@ class BotEngine:
     SQUAD_IDS = (1, 2, 3, 4)
     SQUAD_SCAN_AREA = (10, 340, 115, 760)
     SQUAD_TEMPLATE_MIN_STD = 25.0
+    SQUAD_MOVING_RECHECK_SECONDS = 20.0
     LOGOUT_OCR_KEYWORDS = (
         '其他裝置', '其他設備', '其他设备', '在其他', '異地', '异地',
         '重新登錄', '重新登录', '頂號', '顶号', 'another device', 'logged in',
@@ -178,6 +181,8 @@ class BotEngine:
         self._thread = None
         self.squad_states = {sid: TeamState.IDLE for sid in self.SQUAD_IDS}
         self.squad_positions = {sid: None for sid in self.SQUAD_IDS}
+        self.squad_status_details = {sid: '' for sid in self.SQUAD_IDS}
+        self._squad_ocr_checked_at = {sid: 0.0 for sid in self.SQUAD_IDS}
         self.team_state = self.squad_states[1]
         self._squad_templates = {}
         self._pending_squad_confirm = False
@@ -516,9 +521,17 @@ class BotEngine:
                 self._task_instances['dig'].dig_strategy = strategy
         self._notify(f"✅ Dig strategy updated to: {strategy}")
 
-    def format_squads(self) -> str:
+    def format_squads(self, refresh: bool = False) -> str:
+        if refresh:
+            try:
+                screen = self.driver.screenshot()
+                if screen is not None:
+                    self._update_squad_state(screen, force_ocr=True)
+            except Exception as e:
+                print(f"[-] format_squads live refresh error: {e}")
         with self._config_lock:
             states = dict(self.squad_states)
+            details = dict(self.squad_status_details)
             templates = dict(self._squad_templates)
             gather_squads = list(self._gather_squads)
             gather_levels = list(self._gather_levels)
@@ -533,7 +546,9 @@ class BotEngine:
             else:
                 role = 'Reserve'
             avatar = 'tracked' if sid in templates else 'untracked'
-            lines.append(f'{icon} Squad {sid} ({role}): {st.name} [{avatar}]')
+            detail = details.get(sid, '')
+            detail_str = f' ({detail})' if (st is not TeamState.IDLE and detail) else ''
+            lines.append(f'{icon} Squad {sid} ({role}): {st.name}{detail_str} [{avatar}]')
         if gather_levels:
             lv_str = (
                 f"Lv.{gather_levels[0]}→{gather_levels[-1]}"
@@ -969,7 +984,7 @@ class BotEngine:
                 self._record_task(name, task)
                 self._notify_capture(name, task)
                 if name == 'learn_squads':
-                    self._notify(self.format_squads())
+                    self._notify(self.format_squads(refresh=True))
                     preview = self.build_squad_preview()
                     if preview is not None:
                         self._image_notify('squads', preview)
@@ -1036,8 +1051,44 @@ class BotEngine:
         finally:
             self.current_task = None
 
-    def _update_squad_state(self, screen):
+    def _classify_sidebar_state(self, screen, sid: int, pos) -> Tuple[TeamState, str]:
+        """Classify a busy squad's live sidebar status via OCR, with safe fallback."""
+        fallback = TeamState.RALLYING if sid == 1 else TeamState.MOVING
+        try:
+            status_text, rem_sec = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
+        except Exception as e:
+            print(f"[-] Squad {sid} sidebar OCR classify error: {e}")
+            return fallback, ''
+
+        clean_text = ' '.join(str(status_text or '').split())
+        detail = clean_text
+        if rem_sec is not None:
+            total = max(0, int(rem_sec))
+            h, rem = divmod(total, 3600)
+            m, s = divmod(rem, 60)
+            hms = f'{h:02d}:{m:02d}:{s:02d}'
+            if not clean_text:
+                detail = hms
+            elif not re.search(r'\d{1,2}\s*:\s*\d{2}\s*:\s*\d{2}', clean_text):
+                detail = f'{clean_text} {hms}'
+
+        lower = clean_text.lower()
+        gather_kws = tuple(GATHERING_STATUS_KEYWORDS) + ('採集', '采集', '采矿', '採礦', 'gather')
+        if any(kw.lower() in lower for kw in gather_kws):
+            return TeamState.GATHERING, detail
+        if any(kw in lower for kw in ('挖掘', '挖寶', '挖宝', 'dig')):
+            return TeamState.DIGGING, detail
+        if any(kw in lower for kw in ('集結', '集结', '準備', '准备', 'rally')):
+            return TeamState.RALLYING, detail
+        if any(kw in lower for kw in ('行軍', '行军', '返回', '回城', 'march', 'return')):
+            return TeamState.MOVING, detail
+        if clean_text:
+            return TeamState.BUSY, detail
+        return fallback, detail
+
+    def _update_squad_state(self, screen, force_ocr: bool = False):
         sidebar_roi = self.SQUAD_SCAN_AREA
+        now_mono = time.monotonic()
         with self._config_lock:
             templates = dict(self._squad_templates)
         for sid in self.SQUAD_IDS:
@@ -1053,11 +1104,32 @@ class BotEngine:
                 )
             else:
                 pos = None
-            new_state = (TeamState.RALLYING if sid == 1 else TeamState.MOVING) if pos else TeamState.IDLE
+
+            if pos is None:
+                new_state = TeamState.IDLE
+                self.squad_status_details[sid] = ''
+                self._squad_ocr_checked_at[sid] = 0.0
+            else:
+                need_ocr = (
+                    force_ocr
+                    or prev is TeamState.IDLE
+                    or (
+                        prev is TeamState.MOVING
+                        and (now_mono - self._squad_ocr_checked_at.get(sid, 0.0)) >= self.SQUAD_MOVING_RECHECK_SECONDS
+                    )
+                )
+                if need_ocr:
+                    new_state, detail = self._classify_sidebar_state(screen, sid, pos)
+                    self.squad_status_details[sid] = detail
+                    self._squad_ocr_checked_at[sid] = now_mono
+                else:
+                    new_state = prev
+
             self.squad_positions[sid] = pos
             self.squad_states[sid] = new_state
             if new_state is not prev:
-                print(f"[*] Squad {sid} state: {prev.name} -> {new_state.name} (pos={pos})")
+                detail_str = f" ({self.squad_status_details[sid]})" if self.squad_status_details[sid] else ''
+                print(f"[*] Squad {sid} state: {prev.name} -> {new_state.name}{detail_str} (pos={pos})")
         self.team_state = self.squad_states[1]
 
     def _check_logout(self, screen, check_ocr: bool = False) -> bool:
@@ -1558,7 +1630,7 @@ class BotEngine:
                         fresh_screen = self.driver.screenshot()
                         if fresh_screen is not None:
                             screen = fresh_screen
-                            self._update_squad_state(screen)
+                            self._update_squad_state(screen, force_ocr=True)
                         self._reset_frozen_watchdog()
                     self._notify(self.format_squads())
                     preview = self.build_squad_preview()
