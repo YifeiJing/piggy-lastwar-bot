@@ -200,6 +200,34 @@ class TestMuMuDriver(unittest.TestCase):
             self.assertFalse(m.reconnect())
         self.assertEqual(mock_reset.call_count, 2)
 
+    def test_mumu_back_fallback_returns_keyevent_bool_and_swipe_always_lifts(self):
+        m = self._make_mumu()
+        # back() returns bool(send_keyevent(4)) when _player_shell fails
+        with patch.object(m, '_player_shell', return_value=False), \
+             patch.object(m, 'send_keyevent', return_value=True):
+            self.assertTrue(m.back())
+        with patch.object(m, '_player_shell', return_value=False), \
+             patch.object(m, 'send_keyevent', return_value=False):
+            self.assertFalse(m.back())
+
+        # _swipe_path calls touch_up() in finally when a mid-swipe touch_down fails
+        td_results = [True, False]
+        with patch.object(m, 'touch_down', side_effect=lambda *a: td_results.pop(0)), \
+             patch.object(m, 'touch_up', return_value=True) as mock_up, \
+             patch('core.mumu_driver.time.sleep'):
+            self.assertFalse(m._swipe_path(100, 100, 300, 300, duration=0.1, steps=4, lift=True))
+        mock_up.assert_called_once()
+
+    def test_adb_tap_hold_time_and_negative_jitter_clamp(self):
+        with patch.object(AdbDriver, '_ensure_connection', return_value=True):
+            drv = AdbDriver('127.0.0.1:5555')
+        shell_cmds = []
+        with patch.object(drv, '_run_shell', side_effect=lambda *a: shell_cmds.append(a) or (True, '')):
+            self.assertTrue(drv.tap(100, 200, jitter=-5, sleep_time=0, hold_time=0.025))
+            self.assertTrue(drv.tap(100, 200, jitter=-3, sleep_time=0))
+        self.assertEqual(shell_cmds[0], ('input swipe 100 200 100 200 25',))
+        self.assertEqual(shell_cmds[1], ('input tap 100 200',))
+
 
 if __name__ == '__main__':
     unittest.main()

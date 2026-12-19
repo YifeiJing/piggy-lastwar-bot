@@ -24,10 +24,11 @@ Public methods preserved for compatibility:
   - key_down(), key_up(), touch_down(), touch_up()
   - finger_touch_down(), finger_touch_up()
   - tap(), send_keyevent(), back(), press_back()
-  - swipe(), swipe_ext()
+  - swipe()
 """
 import ctypes
 import json
+import logging
 import os
 import random
 import re
@@ -57,23 +58,30 @@ class MuMuIpcError(RuntimeError):
     pass
 
 
+_mumu_log = logging.getLogger('mumu_ipc')
+
+
 class Logger:
 
     def debug(self, msg: str):
-        print(f"[DEBUG] {msg}")
+        if _mumu_log.handlers:
+            _mumu_log.debug(f"[DEBUG] {msg}")
+        else:
+            print(f"[DEBUG] {msg}")
 
     def info(self, msg: str):
-        print(f"[INFO] {msg}")
+        if _mumu_log.handlers:
+            _mumu_log.info(f"[INFO] {msg}")
+        else:
+            print(f"[INFO] {msg}")
 
     def error(self, msg: str):
-        print(f"[ERROR] {msg}")
+        if _mumu_log.handlers:
+            _mumu_log.error(f"[ERROR] {msg}")
+        else:
+            print(f"[ERROR] {msg}")
 
 logger = Logger()
-
-
-class Device:
-    def exit(self):
-        logger.info("Device exit called.")
 
 
 class MuMu12IPC:
@@ -82,7 +90,7 @@ class MuMu12IPC:
     12 external_renderer_ipc.dll.
     """
 
-    def __init__(self, device: Device = None, simulator_index: Optional[int] = None,
+    def __init__(self, device=None, simulator_index: Optional[int] = None,
                  folder: Optional[str] = None):
         self.device = device
         # Normalize emulator folder from config (compatible with your project layout)
@@ -215,19 +223,6 @@ class MuMu12IPC:
         ]
         self._dll.nemu_input_event_key_up.restype = ctypes.c_int
 
-    def _manager_json(self, subcmd: str) -> dict:
-        """
-        Call MuMuManager.exe to get JSON for 'setting' or 'info' and decode.
-        """
-        cmd = [self._manager, subcmd, "-v", str(self._index), "-a"]
-        try:
-            out = subprocess.run(
-                cmd, capture_output=True, text=True, check=True, timeout=SUBPROCESS_TIMEOUT
-            ).stdout.strip()
-            return json.loads(out)
-        except Exception as e:
-            raise Exception(f"MuMuManager `{subcmd}` failed: {e}")
-
     def get_setting_core_version(self) -> str:
         """获取模拟器 core_version 信息，只执行一次并缓存"""
         if self._setting_info is None:
@@ -308,27 +303,29 @@ class MuMu12IPC:
         """
         Establish IPC connection to emulator if running.
         """
-        if self._emu_state() != "running":
-            raise MuMuIpcError("模拟器未启动，请启动模拟器")
-        self._conn = self._dll.nemu_connect(ctypes.c_wchar_p(self._emu_root), self._index)
-        if self._conn == 0:
-            raise MuMuIpcError("连接模拟器失败，请启动模拟器")
-        logger.info(f"MuMu IPC connected (root={self._emu_root!r}, index={self._index}).")
+        with self._lock:
+            if self._emu_state() != "running":
+                raise MuMuIpcError("模拟器未启动，请启动模拟器")
+            self._conn = self._dll.nemu_connect(ctypes.c_wchar_p(self._emu_root), self._index)
+            if self._conn == 0:
+                raise MuMuIpcError("连接模拟器失败，请启动模拟器")
+            logger.info(f"MuMu IPC connected (root={self._emu_root!r}, index={self._index}).")
 
     def get_display_id(self) -> int:
         """
         Bind to the emulator display. Display id 0 is valid, so failures are
         reported as negative values and -1 means "not bound yet".
         """
-        last = -1
-        for pkg in (b"", "MuMu安卓设备".encode("utf-8")):
-            display_id = self._dll.nemu_get_display_id(self._conn, pkg, self._app_index)
-            if display_id >= 0:
-                self._display_id = display_id
-                logger.debug(f"Display bound: id={display_id} (pkg={pkg!r})")
-                return display_id
-            last = display_id
-        raise MuMuIpcError(f"获取Display ID失败 (last={last})")
+        with self._lock:
+            last = -1
+            for pkg in (b"", "MuMu安卓设备".encode("utf-8")):
+                display_id = self._dll.nemu_get_display_id(self._conn, pkg, self._app_index)
+                if display_id >= 0:
+                    self._display_id = display_id
+                    logger.debug(f"Display bound: id={display_id} (pkg={pkg!r})")
+                    return display_id
+                last = display_id
+            raise MuMuIpcError(f"获取Display ID失败 (last={last})")
 
     def _ensure_ready(self):
         """
@@ -633,8 +630,7 @@ class MuMu12IPC:
         if self._player_shell("go_back"):
             return True
         logger.error("go_back 失败，尝试 IPC keyevent 4")
-        self.send_keyevent(4)
-        return False
+        return bool(self.send_keyevent(4))
 
     def press_back(self) -> bool:
         """AdbDriver-compatible back press (+ settle)."""
@@ -663,24 +659,36 @@ class MuMu12IPC:
         if steps <= 0:
             steps = 1
 
-        if fall and not self.touch_down(x0, y0):
-            return False
+        touched_down = False
+        try:
+            if fall:
+                if not self.touch_down(x0, y0):
+                    return False
+                touched_down = True
 
-        # 每步耗时
-        dt = duration / steps
+            # 每步耗时
+            dt = duration / steps
 
-        for i in range(1, steps + 1):
-            tx = int(x0 + (x1 - x0) * (i / steps))
-            ty = int(y0 + (y1 - y0) * (i / steps))
-            if not self.touch_down(tx, ty):
-                return False
-            time.sleep(dt)
+            for i in range(1, steps + 1):
+                tx = int(x0 + (x1 - x0) * (i / steps))
+                ty = int(y0 + (y1 - y0) * (i / steps))
+                if not self.touch_down(tx, ty):
+                    return False
+                touched_down = True
+                time.sleep(dt)
 
-        if lift:
-            if interval:
-                time.sleep(interval)
-            return self.touch_up()
-        return True
+            if lift:
+                if interval:
+                    time.sleep(interval)
+                touched_down = False
+                return self.touch_up()
+            return True
+        finally:
+            if lift and touched_down:
+                try:
+                    self.touch_up()
+                except Exception:
+                    pass
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 350,
               steps: int = 30) -> bool:
@@ -696,44 +704,11 @@ class MuMu12IPC:
             time.sleep(random.uniform(0.4, 0.6))
         return ok
 
-    def swipe_ext(
-        self,
-        points: Sequence[Tuple[int, int]],
-        durations: Sequence[int],
-        update: bool = False,
-        interval: float = 0.0,
-        func: Callable[[np.ndarray], Any] = lambda _: None,
-    ) -> bool:
-        if len(points) < 2 or len(durations) != len(points) - 1:
-            raise ValueError(
-                "swipe_ext requires at least 2 points and len(durations)==len(points)-1"
-            )
-
-        ok = True
-        with self._lock:
-            for i, (p0, p1, d_ms) in enumerate(zip(points[:-1], points[1:], durations)):
-                if not self._swipe_path(
-                    p0[0],
-                    p0[1],
-                    p1[0],
-                    p1[1],
-                    duration=max(0.01, d_ms / 1000.0),
-                    fall=(i == 0),
-                    lift=(i == len(durations) - 1),
-                    interval=interval if i == len(durations) - 1 else 0.0,
-                ):
-                    ok = False
-                    break
-
-        if ok and update:
-            func(self.capture_display())
-        return ok
-
 
 if __name__ == "__main__":
     import cv2
 
-    ipc = MuMu12IPC(device=Device())
+    ipc = MuMu12IPC()
     ipc.connect()
     start = time.perf_counter()
     frame = ipc.screenshot()

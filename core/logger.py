@@ -257,6 +257,8 @@ class ActivityLogger:
 
     def _insert(self, event: str, capture: Optional[str], info: Optional[str] = None) -> int:
         with self._lock:
+            if self._closed:
+                return 0
             cur = self._conn.execute(
                 'INSERT INTO activity (time, user_id, event, capture, info) VALUES (?, ?, ?, ?, ?)',
                 (time.strftime('%Y-%m-%d %H:%M:%S'), self.user_id, event, capture, info),
@@ -277,6 +279,8 @@ class ActivityLogger:
             query += ' LIMIT ?'
             params.append(int(limit))
         with self._lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(query, params).fetchall()
         return [dict(r) for r in reversed(rows)]
 
@@ -288,6 +292,8 @@ class ActivityLogger:
             where += ' AND user_id = ?'
             params.append(self.user_id)
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 f'SELECT * FROM activity WHERE {where}', params
             ).fetchone()

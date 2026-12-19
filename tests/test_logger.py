@@ -346,6 +346,18 @@ class TestCaptureCleanup(unittest.TestCase):
             finally:
                 logger2.close()
 
+    def test_closed_logger_guards_insert_and_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logger = ActivityLogger(os.path.join(tmp, 'closed_guard.db'), user_id='u1')
+            try:
+                rec_id = logger._insert('help', None)
+                self.assertGreater(rec_id, 0)
+            finally:
+                logger.close()
+            self.assertEqual(logger._insert('help', None), 0)
+            self.assertEqual(logger.fetch_all(), [])
+            self.assertIsNone(logger.fetch_by_id(rec_id))
+
 
 if __name__ == '__main__':
     unittest.main()

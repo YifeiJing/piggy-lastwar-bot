@@ -118,16 +118,24 @@ class AdbDriver:
             self._screen_h, self._screen_w = img.shape[:2]
             return img
 
-    def tap(self, x: int, y: int, jitter: int = 4, sleep_time: float = 0.4) -> bool:
-        actual_x = int(x + random.randint(-jitter, jitter))
-        actual_y = int(y + random.randint(-jitter, jitter))
+    def tap(self, x: int, y: int, jitter: int = 4, sleep_time: float = 0.4,
+            hold_time: Optional[float] = None) -> bool:
+        j = max(0, int(jitter))
+        actual_x = int(x + random.randint(-j, j))
+        actual_y = int(y + random.randint(-j, j))
         if self._screen_w > 0 and self._screen_h > 0:
             actual_x = max(0, min(self._screen_w - 1, actual_x))
             actual_y = max(0, min(self._screen_h - 1, actual_y))
         else:
             actual_x = max(0, actual_x)
             actual_y = max(0, actual_y)
-        ok, _ = self._run_shell(f"input tap {actual_x} {actual_y}")
+        if hold_time is not None:
+            duration_ms = max(1, int(round(float(hold_time) * 1000.0)))
+            ok, _ = self._run_shell(
+                f"input swipe {actual_x} {actual_y} {actual_x} {actual_y} {duration_ms}"
+            )
+        else:
+            ok, _ = self._run_shell(f"input tap {actual_x} {actual_y}")
         if ok and sleep_time:
             time.sleep(sleep_time + random.uniform(0.05, 0.15))
         return ok
