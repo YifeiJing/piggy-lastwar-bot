@@ -2732,6 +2732,37 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         e.squad_states[4] = TeamState.IDLE
         self.assertEqual(e._eligible_rally_check(), (True, {2, 3, 4}))
 
+    def test_resume_resets_frozen_watchdog_without_pending_squad_confirm(self):
+        from unittest import mock
+
+        now = [1000.0]
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        with mock.patch.object(engine_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            e = BotEngine(
+                RecoverDriver(frames=[frame]), cycle_interval=0.1, logger=self.logger,
+                user_id='resume_wd_u', enabled_tasks=set(), recover_mode='safe',
+            )
+            e.stop_event.clear()
+            e._pending_squad_confirm = False
+            # Prime frozen watchdog thumbnail at t=1000
+            self.assertFalse(e._update_frozen_watchdog(frame))
+            self.assertIsNotNone(e._last_frame_thumb)
+
+            # Pause for > 20 minutes (3600s > DEFAULT_FROZEN_SCREEN_TIMEOUT=1200s)
+            e.pause()
+            self.assertTrue(e.pause_event.is_set())
+            now[0] = 4600.0
+
+            # Resume resets frozen watchdog without setting _pending_squad_confirm
+            e.resume()
+            self.assertFalse(e.pause_event.is_set())
+            self.assertIsNone(e._last_frame_thumb)
+            self.assertEqual(e._last_frame_change_ts, 4600.0)
+            self.assertFalse(e._pending_squad_confirm)
+
+            # Next identical frame immediately after resume must NOT trip the frozen watchdog
+            self.assertFalse(e._update_frozen_watchdog(frame))
+
 
 if __name__ == '__main__':
     unittest.main()

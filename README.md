@@ -11,7 +11,7 @@ Modular, multi-account automation bot for **Last War: Survival** on Windows Andr
 - `tasks/`: `BaseTask` (`base_task.py`) and game workflows (`daily_tasks.py`).
 - `tools/`: Capture, detection, driver, perf, and annotation utilities (`capture_tool.py`, `detect_dig.py`, `driver_test.py`, `perf_test.py`, `photo_annotator.py`).
 - `assets/`: Template images for UI detection (900×1600 portrait).
-- `tests/`: 236 fully mocked unit tests across 10 test modules.
+- `tests/`: 237 fully mocked unit tests across 10 test modules.
 - `config.example.py` → `config.py`: Local configuration template (`config.py` is gitignored).
 - `ARCHITECTURE.md`: Deep-dive technical & contract reference.
 
@@ -115,7 +115,7 @@ sqlite3 logs/activity.db "SELECT * FROM activity ORDER BY id DESC LIMIT 10;"
 ```
 
 ## Tests & Architecture
-Run the full unit test suite (236 mocked tests — no emulator or network required):
+Run the full unit test suite (237 mocked tests — no emulator or network required):
 ```powershell
 .\venv\Scripts\python.exe -m unittest discover -s tests -v
 ```

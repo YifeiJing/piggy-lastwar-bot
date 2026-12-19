@@ -41,7 +41,7 @@ Shared Process-Wide Singletons / Caches:
 
 ### Lifecycle & Synchronization Signals
 - `stop_event` (initially **set**): Halts automatic `_game_cycle()` while keeping the engine thread alive to service queued manual `/run` commands.
-- `pause_event`: Temporarily pauses automatic cycles; `/resume` clears it.
+- `pause_event`: Temporarily pauses automatic cycles; `/resume` resets the frozen-screen watchdog (`_reset_frozen_watchdog()`) and clears `pause_event` (lightweight — no `_pending_squad_confirm` or avatar re-learn).
 - `exit_event`: Process shutdown signal (checked before `_drain_commands()`, before `_game_cycle()`, and inside `_sleep()`).
 - `self.kill_event` (`core/cancel.py` via `create_kill_event()`): Per-engine cooperative abort signal set by `/kill` (isolated across multi-account engines; standalone tasks fall back to module-global `core.cancel.kill_event`). Tasks raise `TaskKilled` on `_raise_if_killed()` / `_sleep()` / `check_exists()` / `wait_and_click()` / `check_text_exists()`.
 - `command_queue`: Thread-safe `queue.Queue` holding `('run', task_name)` tuples drained in `_loop()` whether the engine is `RUNNING`, `PAUSED`, or `STOPPED`.
@@ -161,7 +161,7 @@ Each cycle captures **one** screenshot and uses it across every check until a ta
 - **`main.py`**: Exposes `parse_args(argv=None)` (`-s` / `--start`), `_spawn_self_reboot(auto_start: bool)`, and `main(argv=None) -> int` (`sys.exit(main() or 0)` in `__main__`); calls `setup_file_logging()` and guarded `cleanup_old_files()` + `prune_activity_db()` (30-day retention for `dig_captures/`, `dumps/`, and `logs/activity.db`) at startup, per-account `try/except` initialization via `build_driver()`, single OCR warmup, Telegram (`auto_start=args.start`) or headless startup, and `try/finally` `_shutdown()` cleanup (`exit_event`, thread join, `logger.close()`, `driver.close()`). After `_shutdown()` completes, if `controller.run()` returned `EXIT_REBOOT (42)` or `EXIT_REBOOT_START (43)`, returns that exit code directly when `BOT_SUPERVISED == '1'` (for `supervisor.py`), or falls back to `_spawn_self_reboot(auto_start=...)` (Windows `CREATE_NEW_CONSOLE` / POSIX `start_new_session=True`) and returns `0` when run standalone.
 - **`config.py` / `config.example.py`**: `config.py` is gitignored and holds local emulator paths, account configs (`ACCOUNTS`, `rally_preference`, `dig_strategy`, `recover`, `game_package`, `gather_preference: {'squads', 'levels', 'monday_gather', 'pause_sat'}`), Telegram bot token, and chat IAM. Never commit `config.py` or copy secrets from it.
 - **`tools/`**: Hardened standalone capture, detection, perf benchmarking, and annotation utilities (`capture_tool.py`, `detect_dig.py`, `driver_test.py`, `perf_test.py`, `photo_annotator.py`), all with project-root `sys.path` guards, `None` image checks, Python 3.9+ syntax, and `try/finally` driver cleanup.
-- **`tests/`**: 236 unit tests across 10 modules (`test_annotate`, `test_cancel`, `test_daily_tasks`, `test_drivers`, `test_engine`, `test_logger`, `test_ocr`, `test_supervisor`, `test_telegram`, `test_vision`) — fully mocked, no emulator or network required. Run with:
+- **`tests/`**: 237 unit tests across 10 modules (`test_annotate`, `test_cancel`, `test_daily_tasks`, `test_drivers`, `test_engine`, `test_logger`, `test_ocr`, `test_supervisor`, `test_telegram`, `test_vision`) — fully mocked, no emulator or network required. Run with:
   ```powershell
   .\venv\Scripts\python.exe -m unittest discover -s tests -v
   ```

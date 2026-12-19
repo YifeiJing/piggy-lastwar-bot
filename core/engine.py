@@ -1151,6 +1151,7 @@ class BotEngine:
         if not self.pause_event.is_set():
             self._notify('ℹ️ Auto loop is not paused.')
             return
+        self._reset_frozen_watchdog()
         self.pause_event.clear()
         self._notify('▶️ Resumed.')
 
