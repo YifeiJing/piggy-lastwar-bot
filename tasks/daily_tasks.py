@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from datetime import datetime, timedelta
 import os
+import random
 import re
 import time
 
@@ -253,6 +254,7 @@ class DigTask(BaseTask):
         self.dig_strategy = dig_strategy
         self.capture_dump_dir = DUMP_DIR
         self.dig_site_present = False
+        self._last_counter_snap_ts = None
         self.dig_detector = GameObjectDetector(os.path.join(MODEL_DIR, 'dig_model.onnx'))
 
     def _detect_dig_object(self, img):
@@ -446,6 +448,7 @@ class DigTask(BaseTask):
                     return -1
                 self._sleep(min(1.0, remaining))
                 continue
+            self._last_counter_snap_ts = time.monotonic()
 
             # Filter white timer text from overlapping player names
             mask = cv2.inRange(current_frame, lower_white, upper_white)
@@ -469,7 +472,36 @@ class DigTask(BaseTask):
 
             self._sleep(min(5.0, remaining))
 
-    def wait_and_collect_gift(self, pre_tap_times: int = 15, timeout: float = 300.0) -> bool:
+    def _try_rescue_gift(self, img=None, timeout: float = 1.5) -> bool:
+        """Check if gift_available.png is visible and tap it before giving up."""
+        gift_scan_area = (370, 600, 510, 770)
+        gift_path = os.path.join(ASSETS_DIR, 'gift_available.png')
+        if img is not None:
+            pos = self.matcher.find_template(img, gift_path, scan_area=gift_scan_area)
+            if pos is not None:
+                self.driver.tap(pos[0], pos[1], jitter=4, sleep_time=0.2)
+                self._sleep(0.5)
+                return True
+        if timeout > 0 and self.wait_and_click(
+            gift_path, timeout=timeout, interval=0.1, scan_area=gift_scan_area
+        ):
+            self._sleep(0.5)
+            return True
+        return False
+
+    def _has_dig_result(self, img) -> bool:
+        return img is not None and (
+            self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'dig_result_double.png')) is not None
+            or self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'dig_result_normal.png')) is not None
+        )
+
+    def wait_and_collect_gift(
+        self,
+        pre_tap_times: int = 15,
+        timeout: float = 300.0,
+        pre_tap_lead: float = 2.0,
+        pre_tap_duration: float = 4.0,
+    ) -> bool:
         self._raise_if_killed()
         self._notify("[Dig Task] Waiting for gift to be available")
         gift_scan_area = (370, 600, 510, 770)
@@ -480,23 +512,42 @@ class DigTask(BaseTask):
                 self._raise_if_killed()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if self._try_rescue_gift(timeout=1.0):
+                        return True
                     self._notify('[Dig Task] Timed out waiting for gift (pre_tap)')
                     return False
 
+                self._last_counter_snap_ts = None
                 seconds = self.get_counter_seconds(max_wait=min(60.0, remaining))
                 if seconds == -1:
+                    if self._try_rescue_gift(timeout=1.0):
+                        return True
                     return False
 
                 if seconds <= 5:
-                    self._notify(f"[!] Pre-tapping {pre_tap_times} times before the gift is ready.")
-                    if seconds > 1:
-                        self._sleep(seconds - 1)
-                    for _ in range(pre_tap_times):
+                    snap_ts = getattr(self, '_last_counter_snap_ts', None)
+                    elapsed = max(0.0, time.monotonic() - snap_ts) if snap_ts is not None else 0.0
+                    wait_before_tap = max(0.0, (seconds - pre_tap_lead) - elapsed)
+                    self._notify(
+                        f"[!] Pre-tapping for {pre_tap_duration:.1f}s "
+                        f"(lead {pre_tap_lead:.1f}s before gift is ready)."
+                    )
+                    if wait_before_tap > 0:
+                        self._sleep(wait_before_tap)
+                    tap_end = time.monotonic() + pre_tap_duration
+                    while True:
                         self._raise_if_killed()
-                        self.driver.tap(445, 730, jitter=2, sleep_time=0.1)
+                        self.driver.tap(445, 730, jitter=8, sleep_time=0)
+                        left = tap_end - time.monotonic()
+                        if left <= 0:
+                            break
+                        self._sleep(min(random.uniform(0.03, 0.09), left))
                     return True
 
-                wait_step = min(4.0, max(0.5, seconds - 5.0), remaining)
+                snap_ts = getattr(self, '_last_counter_snap_ts', None)
+                elapsed = max(0.0, time.monotonic() - snap_ts) if snap_ts is not None else 0.0
+                effective_seconds = max(0.0, seconds - elapsed)
+                wait_step = min(4.0, max(0.5, effective_seconds - 5.0), remaining)
                 self._sleep(wait_step)
         else:
             cnt = 0
@@ -536,10 +587,14 @@ class DigTask(BaseTask):
         self._raise_if_killed()
         self._sleep(0.3)
         img = self.driver.screenshot()
-        if img is not None and (
-            self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'dig_result_double.png')) is not None
-            or self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'dig_result_normal.png')) is not None
-        ):
+        collected = self._has_dig_result(img)
+        if not collected:
+            if self._try_rescue_gift(img=img, timeout=1.5):
+                self._notify('[Dig Task] gift_available still present — tapped to collect')
+                img = self.driver.screenshot()
+                collected = self._has_dig_result(img)
+
+        if collected:
             self._notify('[Dig Task] Gift collected successfully')
             self.last_capture_id = save_capture(img)
             self.driver.press_back()

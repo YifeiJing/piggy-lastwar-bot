@@ -543,6 +543,249 @@ class TestDigTaskRegressions(unittest.TestCase):
         kill_event.clear()
         self.assertFalse(task.navigate_to_dig_location(max_nav_attempts=1, timeout=0.05))
 
+    def test_pre_tap_compensates_ocr_latency_and_starts_immediately_when_past_lead(self):
+        from unittest import mock
+
+        for ocr_text, ocr_delay, expected_pre_sleep in (
+            ('00:04', 0.8, 1.2),  # 4.0 - 2.0 - 0.8 = 1.2s
+            ('00:04', 2.5, 0.0),  # elapsed (2.5) >= seconds - lead (2.0) -> immediate
+            ('00:02', 0.1, 0.0),  # seconds (2) <= lead (2.0) -> immediate
+        ):
+            now = [1000.0]
+            events = []
+
+            class TimingDriver(FakeDriver):
+                def tap(self, x, y, jitter=3, sleep_time=0.5):
+                    events.append(('tap', x, y, jitter, sleep_time))
+                    now[0] += 0.05
+                    return True
+
+            class DelayedOCR:
+                def extract_texts(self, image, scan_area=None):
+                    now[0] += ocr_delay
+                    return [ocr_text]
+
+            task = self._make_dig(driver=TimingDriver(), strategy='pre_tap')
+            task.ocr_engine = DelayedOCR()
+            task._last_counter_snap_ts = None
+            notices = []
+            task._notifier = notices.append
+
+            def fake_sleep(sec):
+                events.append(('sleep', sec))
+                now[0] += sec
+
+            task._sleep = fake_sleep
+
+            with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+                ok = task.wait_and_collect_gift(timeout=30.0)
+
+            self.assertTrue(ok, (ocr_text, ocr_delay))
+            self.assertTrue(any('4.0s' in n and 'lead 2.0s' in n for n in notices), notices)
+            if expected_pre_sleep > 0:
+                self.assertEqual(events[0][0], 'sleep')
+                self.assertAlmostEqual(events[0][1], expected_pre_sleep, places=5)
+                self.assertEqual(events[1][0], 'tap')
+            else:
+                # Must start tapping immediately with zero pre-sleep
+                self.assertEqual(events[0][0], 'tap', f'Unexpected pre-sleep for {(ocr_text, ocr_delay)}: {events[:2]}')
+
+    def test_pre_tap_burst_taps_with_human_cadence_and_stops_on_kill(self):
+        from unittest import mock
+
+        now = [500.0]
+        tap_calls = []
+        burst_sleeps = []
+
+        class BurstDriver(FakeDriver):
+            def tap(self, x, y, jitter=3, sleep_time=0.5):
+                tap_calls.append((x, y, jitter, sleep_time))
+                now[0] += 0.05  # simulate MuMu hold_time
+                return True
+
+        task = self._make_dig(driver=BurstDriver(), strategy='pre_tap')
+        task._last_counter_snap_ts = None
+        task.get_counter_seconds = lambda max_wait=60.0: 1  # immediate burst
+
+        def fake_sleep(sec):
+            burst_sleeps.append(sec)
+            now[0] += sec
+
+        task._sleep = fake_sleep
+
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            ok = task.wait_and_collect_gift(timeout=30.0, pre_tap_lead=2.0, pre_tap_duration=4.0)
+
+        self.assertTrue(ok)
+        self.assertGreaterEqual(len(tap_calls), 25)
+        self.assertTrue(all(c == (445, 730, 8, 0) for c in tap_calls), tap_calls[:5])
+        self.assertTrue(all(0.0 < s <= 0.09 for s in burst_sleeps), burst_sleeps)
+        # All sleeps before the last one come strictly from random.uniform(0.03, 0.09)
+        self.assertTrue(all(0.03 <= s <= 0.09 for s in burst_sleeps[:-1]), burst_sleeps)
+        self.assertGreater(len(set(round(s, 5) for s in burst_sleeps[:-1])), 1)
+        # Total burst duration covered >= 4.0s
+        self.assertGreaterEqual(now[0] - 500.0, 4.0)
+
+        # Mid-burst kill aborts immediately via _raise_if_killed()
+        now2 = [600.0]
+        kill_taps = []
+
+        class KillMidBurstDriver(FakeDriver):
+            def tap(self, x, y, jitter=3, sleep_time=0.5):
+                kill_taps.append((x, y))
+                now2[0] += 0.05
+                if len(kill_taps) == 3:
+                    kill_event.set()
+                return True
+
+        task2 = self._make_dig(driver=KillMidBurstDriver(), strategy='pre_tap')
+        task2._last_counter_snap_ts = None
+        task2.get_counter_seconds = lambda max_wait=60.0: 1
+
+        def killable_sleep(sec):
+            if kill_event.is_set():
+                raise TaskKilled()
+            now2[0] += sec
+
+        task2._sleep = killable_sleep
+
+        try:
+            with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now2[0]):
+                with self.assertRaises(TaskKilled):
+                    task2.wait_and_collect_gift(timeout=30.0, pre_tap_lead=2.0, pre_tap_duration=4.0)
+        finally:
+            kill_event.clear()
+
+        self.assertEqual(len(kill_taps), 3)
+
+    def test_pre_tap_mocked_get_counter_seconds_falls_back_to_zero_elapsed(self):
+        from unittest import mock
+
+        now = [2000.0]
+        sleeps = []
+
+        class FastDriver(FakeDriver):
+            def tap(self, x, y, jitter=3, sleep_time=0.5):
+                now[0] += 0.5
+                return True
+
+        task = self._make_dig(driver=FastDriver(), strategy='pre_tap')
+        # Stale timestamp from a previous cycle must be cleared before calling get_counter_seconds
+        task._last_counter_snap_ts = 100.0
+        task.get_counter_seconds = lambda max_wait=60.0: 4
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            now[0] += sec
+
+        task._sleep = fake_sleep
+
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            ok = task.wait_and_collect_gift(timeout=30.0, pre_tap_duration=1.0)
+
+        self.assertTrue(ok)
+        self.assertIsNone(task._last_counter_snap_ts)
+        # Fallback elapsed=0.0 -> wait_before_tap = 4 - 2.0 = 2.0s
+        self.assertAlmostEqual(sleeps[0], 2.0, places=5)
+
+    def test_determine_result_rescues_gift_available_before_closing_and_succeeds(self):
+        from unittest import mock
+
+        frame_gift = np.full((1600, 900, 3), 10, dtype=np.uint8)
+        frame_result = np.full((1600, 900, 3), 20, dtype=np.uint8)
+        frame_clean = np.full((1600, 900, 3), 30, dtype=np.uint8)
+        frames = [frame_gift, frame_result, frame_clean]
+        actions = []
+
+        class RescueDriver(FakeDriver):
+            def screenshot(self):
+                self.screenshots += 1
+                return frames.pop(0) if frames else frame_clean
+
+            def tap(self, x, y, jitter=3, sleep_time=0.5):
+                actions.append(('tap', x, y, jitter, sleep_time))
+                return True
+
+            def press_back(self):
+                actions.append(('press_back',))
+                return True
+
+        class RescueMatcher:
+            def find_template(self, screen, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                val = int(screen[0, 0, 0])
+                if val == 10:
+                    if name == 'gift_available.png':
+                        return (440, 680)
+                    if name == 'dig_result_page_close_btn.png':
+                        return (830, 190)  # must NOT be tapped before rescue!
+                    return None
+                if val == 20 and name == 'dig_result_normal.png':
+                    return (450, 500)
+                return None
+
+        task = self._make_dig(driver=RescueDriver(), strategy='pre_tap')
+        task.matcher = RescueMatcher()
+        task._sleep = lambda _s: None
+        notices = []
+        task._notifier = notices.append
+
+        with mock.patch.object(dt_mod, 'save_capture', return_value='rescued_capture.jpg'):
+            ok = task.determine_result()
+
+        self.assertTrue(ok)
+        self.assertEqual(task.last_capture_id, 'rescued_capture.jpg')
+        # First action MUST be tapping gift_available.png (not close or back), then press_back after result
+        self.assertEqual(actions, [('tap', 440, 680, 4, 0.2), ('press_back',)])
+        self.assertTrue(any('gift_available still present' in n for n in notices), notices)
+        self.assertTrue(any('Gift collected successfully' in n for n in notices), notices)
+
+    def test_determine_result_fails_cleanly_without_spurious_taps_when_no_gift_or_result(self):
+        from unittest import mock
+
+        now = [100.0]
+
+        class QuietDriver(FakeDriver):
+            def __init__(self):
+                super().__init__()
+                self.back_presses = 0
+
+            def press_back(self):
+                self.back_presses += 1
+                return True
+
+        driver = QuietDriver()
+        task = self._make_dig(driver=driver, strategy='pre_tap')
+        task.matcher = FakeMatcherByTemplate({})
+        notices = []
+        task._notifier = notices.append
+
+        def fake_sleep(sec):
+            now[0] += sec
+
+        task._sleep = fake_sleep
+
+        with mock.patch('tasks.base_task.time.monotonic', side_effect=lambda: now[0]):
+            ok = task.determine_result()
+
+        self.assertFalse(ok)
+        self.assertIsNone(task.last_capture_id)
+        self.assertEqual(driver.taps, [])
+        self.assertEqual(driver.back_presses, 0)
+        self.assertIn('[Dig Task] Gift collect failed', notices)
+
+    def test_pre_tap_rescues_gift_available_when_get_counter_seconds_returns_minus_one(self):
+        driver = FakeDriver()
+        task = self._make_dig(driver=driver, strategy='pre_tap')
+        task.matcher = FakeMatcherByTemplate({'gift_available.png': (442, 685)})
+        task._sleep = lambda _s: None
+        task.get_counter_seconds = lambda max_wait=60.0: -1
+
+        ok = task.wait_and_collect_gift(timeout=10.0)
+
+        self.assertTrue(ok)
+        self.assertEqual(driver.taps, [(442, 685)])
+
 
 class TestJoinRallyTaskRegressions(unittest.TestCase):
     def setUp(self):
