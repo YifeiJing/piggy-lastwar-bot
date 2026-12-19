@@ -16,7 +16,7 @@ import numpy as np
 from config import ASSETS_DIR, ACCOUNTS, LOG_DIR
 from core.adb_driver import AdbDriver
 from core.cancel import TaskKilled, create_kill_event
-from core.logger import ActivityLogger
+from core.logger import ActivityLogger, cleanup_old_files
 from tasks.daily_tasks import (
     AllianceHelpTask,
     DigTask,
@@ -120,6 +120,7 @@ class BotEngine:
     BLACK_FRAME_MAX_THRESHOLD = 15.0
     MAX_CONSECUTIVE_BLACK_FRAMES = 3
     DEFAULT_FROZEN_SCREEN_TIMEOUT = 1200.0
+    CAPTURE_CLEANUP_INTERVAL_SECONDS = 86400.0
     GATHER_SUCCESS_COOLDOWN = 15.0
     GATHER_FAIL_COOLDOWN = 600.0
     SAT_GATHER_PAUSE_START_WEEKDAY = 5  # Saturday
@@ -199,6 +200,7 @@ class BotEngine:
         self._frozen_screen_timeout = float(frozen_screen_timeout)
         self._last_frame_thumb = None
         self._last_frame_change_ts = time.monotonic()
+        self._last_capture_cleanup_ts = time.monotonic()
         self._restart_timestamps = []
         self._logout_locked = False
         self._driver_disconnected_notified = False
@@ -1433,6 +1435,21 @@ class BotEngine:
             self._notify('⏰ Monday Gather Phase 1 ended (Mon 11:00) — normal gathering resumed until Tue 10:50 recall.')
         return (False, False)
 
+    def _maybe_cleanup_old_captures(self):
+        now_mono = time.monotonic()
+        if now_mono - self._last_capture_cleanup_ts < self.CAPTURE_CLEANUP_INTERVAL_SECONDS:
+            return
+        self._last_capture_cleanup_ts = now_mono
+        try:
+            cleanup_old_files()
+        except Exception as e:
+            print(f"[-] Periodic capture/dump cleanup error: {e}")
+        try:
+            if hasattr(self.logger, 'prune_old_records'):
+                self.logger.prune_old_records()
+        except Exception as e:
+            print(f"[-] Periodic activity.db cleanup error: {e}")
+
     def _cycle_tasks(self):
         """One detection pass on a SINGLE screenshot (~0.7s each, so screenshots
         dominate idle time). The frame decides logout, game launch, which cycle
@@ -1442,6 +1459,7 @@ class BotEngine:
         if self._logout_locked:
             self.stop_event.set()
             return
+        self._maybe_cleanup_old_captures()
         mode = self.recover_mode
         screen = self.driver.screenshot()
         if screen is None:

@@ -2067,5 +2067,80 @@ class TestMondayGatherScheduling(EngineTestCase):
         self.assertFalse(any(ln.strip().startswith(('✅ monday_gather', '❌ monday_gather')) for ln in lines))
 
 
+class TestPeriodicCaptureCleanup(EngineTestCase):
+    def test_maybe_cleanup_old_captures_24h_interval_and_error_isolation(self):
+        from unittest import mock
+
+        self.assertEqual(BotEngine.CAPTURE_CLEANUP_INTERVAL_SECONDS, 86400.0)
+        now = [1000.0]
+        file_cleanup_calls = []
+        db_prune_calls = []
+
+        def fake_cleanup():
+            file_cleanup_calls.append(now[0])
+            if len(file_cleanup_calls) == 2:
+                raise RuntimeError('simulated disk error')
+            return 0
+
+        def fake_prune():
+            db_prune_calls.append(now[0])
+            if len(db_prune_calls) == 3:
+                raise RuntimeError('simulated db error')
+            return 0
+
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        with (
+            mock.patch.object(engine_mod.time, 'monotonic', side_effect=lambda: now[0]),
+            mock.patch.object(engine_mod, 'cleanup_old_files', side_effect=fake_cleanup),
+        ):
+            e = BotEngine(
+                drv, cycle_interval=0.1, logger=self.logger,
+                user_id='cleanup_user', enabled_tasks=set(), recover_mode='safe',
+            )
+            e.logger.prune_old_records = fake_prune
+            e._update_squad_state = lambda _scr: None
+            e.stop_event.clear()
+            self.assertEqual(e._last_capture_cleanup_ts, 1000.0)
+
+            # Before 24h elapsed -> both skipped
+            now[0] = 1000.0 + 86399.0
+            e._cycle_tasks()
+            self.assertEqual(file_cleanup_calls, [])
+            self.assertEqual(db_prune_calls, [])
+            self.assertEqual(e._last_capture_cleanup_ts, 1000.0)
+
+            # At 24h elapsed -> both run once and update timestamp
+            now[0] = 1000.0 + 86400.0
+            e._cycle_tasks()
+            self.assertEqual(file_cleanup_calls, [87400.0])
+            self.assertEqual(db_prune_calls, [87400.0])
+            self.assertEqual(e._last_capture_cleanup_ts, 87400.0)
+
+            # Immediately after -> both skipped
+            now[0] = 87410.0
+            e._cycle_tasks()
+            self.assertEqual(file_cleanup_calls, [87400.0])
+            self.assertEqual(db_prune_calls, [87400.0])
+
+            # Next 24h -> cleanup_old_files raises, but prune_old_records STILL runs and _cycle_tasks survives
+            now[0] = 87400.0 + 86400.0
+            e._cycle_tasks()
+            self.assertEqual(file_cleanup_calls, [87400.0, 173800.0])
+            self.assertEqual(db_prune_calls, [87400.0, 173800.0])
+            self.assertEqual(e._last_capture_cleanup_ts, 173800.0)
+            self.assertFalse(e.stop_event.is_set())
+
+            # Third 24h -> prune_old_records raises, but cleanup_old_files ran and _cycle_tasks survives
+            now[0] = 173800.0 + 86400.0
+            e._cycle_tasks()
+            self.assertEqual(file_cleanup_calls, [87400.0, 173800.0, 260200.0])
+            self.assertEqual(db_prune_calls, [87400.0, 173800.0, 260200.0])
+            self.assertFalse(e.stop_event.is_set())
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -2,14 +2,24 @@
 """Unit tests for the SQLite activity logger and dig captures."""
 import logging
 import os
+import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 
 import cv2
 import numpy as np
 
-from core.logger import ActivityLogger, read_recent_logs, save_capture, setup_file_logging
+from core.logger import (
+    ActivityLogger,
+    CAPTURE_RETENTION_DAYS,
+    cleanup_old_files,
+    prune_activity_db,
+    read_recent_logs,
+    save_capture,
+    setup_file_logging,
+)
 
 
 class TestActivityLogger(unittest.TestCase):
@@ -186,6 +196,155 @@ class TestFileLogging(unittest.TestCase):
             self.assertIsNone(rec['capture'])
         finally:
             logger.close()
+
+
+class TestCaptureCleanup(unittest.TestCase):
+    def test_cleanup_old_files_retention_dotfiles_subdirs_and_missing_dirs(self):
+        self.assertEqual(CAPTURE_RETENTION_DAYS, 30)
+        fixed_now = 1_800_000_000.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cap_dir = os.path.join(tmp, 'dig_captures')
+            dump_dir = os.path.join(tmp, 'dumps')
+            missing_dir = os.path.join(tmp, 'does_not_exist')
+            os.makedirs(cap_dir)
+            os.makedirs(dump_dir)
+
+            def _touch(path, age_days):
+                with open(path, 'wb') as f:
+                    f.write(b'data')
+                ts = fixed_now - age_days * 86400.0
+                os.utime(path, (ts, ts))
+
+            old_cap = os.path.join(cap_dir, 'dig_old.jpg')
+            recent_cap = os.path.join(cap_dir, 'dig_recent.jpg')
+            dotfile = os.path.join(cap_dir, '.gitkeep')
+            nested_dir = os.path.join(cap_dir, 'nested')
+            os.makedirs(nested_dir)
+            nested_old = os.path.join(nested_dir, 'nested_old.jpg')
+            old_dump = os.path.join(dump_dir, 'dump_old.jpg')
+            fresh_dump = os.path.join(dump_dir, 'dump_fresh.jpg')
+
+            _touch(old_cap, 31.0)
+            _touch(recent_cap, 29.0)
+            _touch(dotfile, 60.0)
+            _touch(nested_old, 60.0)
+            _touch(old_dump, 45.0)
+            _touch(fresh_dump, 0.0)
+
+            removed = cleanup_old_files(
+                directories=(cap_dir, dump_dir, missing_dir),
+                max_age_days=CAPTURE_RETENTION_DAYS,
+                now=fixed_now,
+            )
+
+            self.assertEqual(removed, 2)
+            self.assertFalse(os.path.exists(old_cap))
+            self.assertFalse(os.path.exists(old_dump))
+            self.assertTrue(os.path.exists(recent_cap))
+            self.assertTrue(os.path.exists(fresh_dump))
+            self.assertTrue(os.path.exists(dotfile))
+            self.assertTrue(os.path.isdir(nested_dir))
+            self.assertTrue(os.path.exists(nested_old))
+
+    def test_cleanup_old_files_isolates_oserror_on_remove(self):
+        from unittest import mock
+
+        fixed_now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            f1 = os.path.join(tmp, 'a_locked.jpg')
+            f2 = os.path.join(tmp, 'b_removable.jpg')
+            for p in (f1, f2):
+                with open(p, 'wb') as f:
+                    f.write(b'x')
+                ts = fixed_now - 40.0 * 86400.0
+                os.utime(p, (ts, ts))
+
+            real_remove = os.remove
+
+            def flaky_remove(path):
+                if os.path.basename(path) == 'a_locked.jpg':
+                    raise PermissionError('simulated lock')
+                real_remove(path)
+
+            with mock.patch('core.logger.os.remove', side_effect=flaky_remove):
+                removed = cleanup_old_files(directories=(tmp,), max_age_days=30, now=fixed_now)
+
+            self.assertEqual(removed, 1)
+            self.assertTrue(os.path.exists(f1))
+            self.assertFalse(os.path.exists(f2))
+
+    def test_activity_logger_prune_old_records_and_closed_safety(self):
+        fixed_now = 1_800_000_000.0
+        ts_old = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(fixed_now - 31 * 86400.0))
+        ts_exact = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(fixed_now - 30 * 86400.0))
+        ts_recent = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(fixed_now - 10 * 86400.0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, 'activity.db')
+            logger = ActivityLogger(db_path)
+            try:
+                with logger._lock:
+                    logger._conn.executemany(
+                        'INSERT INTO activity (time, user_id, event, capture, info) VALUES (?, ?, ?, ?, ?)',
+                        [
+                            (ts_old, 'u1', 'help', None, 'old'),
+                            (ts_exact, 'u1', 'dig', None, 'boundary'),
+                            (ts_recent, 'u1', 'gather', None, 'recent'),
+                        ],
+                    )
+                    logger._conn.commit()
+
+                deleted = logger.prune_old_records(max_age_days=CAPTURE_RETENTION_DAYS, now=fixed_now)
+                self.assertEqual(deleted, 1)
+                remaining = [r['info'] for r in logger.fetch_all()]
+                self.assertEqual(remaining, ['boundary', 'recent'])
+            finally:
+                logger.close()
+
+            # Closed logger must return 0 safely without raising
+            self.assertEqual(logger.prune_old_records(max_age_days=30, now=fixed_now), 0)
+
+    def test_prune_activity_db_deletes_old_and_handles_missing_or_empty_db(self):
+        fixed_now = 1_800_000_000.0
+        ts_old = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(fixed_now - 45 * 86400.0))
+        ts_recent = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(fixed_now - 5 * 86400.0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Missing DB -> returns 0 and does not create file
+            missing_db = os.path.join(tmp, 'missing.db')
+            self.assertEqual(prune_activity_db(missing_db, max_age_days=30, now=fixed_now), 0)
+            self.assertFalse(os.path.exists(missing_db))
+
+            # 2. Uninitialized DB without activity table -> returns 0 safely
+            empty_db = os.path.join(tmp, 'empty.db')
+            conn = sqlite3.connect(empty_db)
+            conn.close()
+            self.assertEqual(prune_activity_db(empty_db, max_age_days=30, now=fixed_now), 0)
+
+            # 3. Populated DB -> deletes >30d rows, keeps <=30d rows
+            db_path = os.path.join(tmp, 'populated.db')
+            logger = ActivityLogger(db_path)
+            with logger._lock:
+                logger._conn.executemany(
+                    'INSERT INTO activity (time, user_id, event, capture, info) VALUES (?, ?, ?, ?, ?)',
+                    [
+                        (ts_old, 'u1', 'help', None, 'old1'),
+                        (ts_old, 'u2', 'dig', None, 'old2'),
+                        (ts_recent, 'u1', 'gather', None, 'fresh'),
+                    ],
+                )
+                logger._conn.commit()
+            logger.close()
+
+            deleted = prune_activity_db(db_path, max_age_days=30, now=fixed_now)
+            self.assertEqual(deleted, 2)
+
+            logger2 = ActivityLogger(db_path)
+            try:
+                self.assertEqual([r['info'] for r in logger2.fetch_all()], ['fresh'])
+            finally:
+                logger2.close()
 
 
 if __name__ == '__main__':

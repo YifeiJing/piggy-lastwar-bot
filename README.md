@@ -1,63 +1,122 @@
-# Last War: Survival WSL Automation Toolkit
+# piggy-lastwar-bot — Last War: Survival Automation Bot
 
-Modular, lightweight automation toolkit tailored for Windows Android Emulators,
-driven either over ADB (WSL2-friendly) or directly through MuMu Player's IPC.
+Modular, multi-account automation bot for **Last War: Survival** on Windows Android Emulators (900×1600 portrait, Traditional Chinese UI), driven either over **MuMu Player 12 IPC** or **ADB**, with full **Telegram** remote control, per-chat IAM, crash supervision, and automatic recovery.
 
 ## Structure
-- `core/`: Low-overhead screencap and human-like input tap/swipe drivers
-  (`adb_driver.py`, `mumu_driver.py`).
-- `vision/`: Normalized cross-correlation template matching.
-- `tasks/`: Composable daily task workflows (Alliance Tech, Resource harvesting).
-- `tools/`: Screenshot capture tool for quick asset sampling.
-- `assets/`: Sub-images for template matching.
-- `config.py`: Host ADB bridge IP and resolution configurations.
+- `main.py`: Multi-account entry point (`--start` / `-s`, startup cleanup, OCR warmup, clean driver/logger shutdown, and `/reboot` exit-code / standalone self-respawn handling).
+- `supervisor.py`: Stdlib-only process supervisor (`BOT_SUPERVISED=1`) supporting Telegram `/reboot [start]` and automatic crash recovery with exponential backoff.
+- `telegram_controller.py`: Async PTB v21 Telegram remote controller with per-chat IAM (`TELEGRAM_CHAT_ACCESS`), `/setuser` routing, and non-blocking `asyncio.to_thread` I/O.
+- `core/`: Emulator drivers (`mumu_driver.py`, `adb_driver.py`), auto-cycle engine (`engine.py`), per-engine cancellation (`cancel.py`), and rotating file logging + SQLite activity logger + 30-day retention cleanup (`logger.py`).
+- `vision/`: Template matching (`matcher.py`), lazy RapidOCR 3.x wrapper (`ocr.py`), ONNX YOLO dig detector (`detector.py`), and coordinate grid overlay (`annotate.py`).
+- `tasks/`: `BaseTask` (`base_task.py`) and game workflows (`daily_tasks.py`).
+- `tools/`: Capture, detection, driver, perf, and annotation utilities (`capture_tool.py`, `detect_dig.py`, `driver_test.py`, `perf_test.py`, `photo_annotator.py`).
+- `assets/`: Template images for UI detection (900×1600 portrait).
+- `tests/`: 206 fully mocked unit tests across 10 test modules.
+- `config.example.py` → `config.py`: Local configuration template (`config.py` is gitignored).
+- `ARCHITECTURE.md`: Deep-dive technical & contract reference.
 
-## Drivers
-Each account picks its driver with the `driver` key in `config.py`:
+## Drivers & Account Configuration
+Copy `config.example.py` to `config.py` and configure one entry per emulator instance in `ACCOUNTS`:
 
-- `'adb'` (default) — connects to `device_id`, e.g. `172.29.160.1:5555`.
-- `'mumu'` — talks to `external_renderer_ipc.dll` directly, so no ADB bridge is
-  needed. Give it the emulator's `simulator_index` (0-based, as used by
-  `MuMuManager.exe -v <index>`); the emulator folder comes from the top-level
-  `MUMU_SIMULATOR_FOLDER`.
+- **`'mumu'`** (recommended) — talks directly to `external_renderer_ipc.dll` + `MuMuManager.exe` (~8 ms/frame vs ~700 ms over ADB). Set `simulator_index` (0-based) and top-level `MUMU_SIMULATOR_FOLDER`. Smoke-test standalone with `python -m core.mumu_driver`.
+- **`'adb'`** (default) — connects to `device_id` (e.g. `172.29.160.1:5555`, WSL2-friendly).
 
 ```python
 ACCOUNTS = [
-    {'user_id': 'player1', 'driver': 'mumu', 'simulator_index': 0},
-    # {'user_id': 'player2', 'driver': 'adb', 'device_id': '172.29.160.1:5555'},
+    {
+        'user_id': 'player1',
+        'driver': 'mumu',            # 'mumu' or 'adb'
+        'simulator_index': 0,        # MuMu index (or 'device_id' for adb)
+        # Omit 'enabled_tasks' to enable all cycle tasks:
+        # ['dig', 'lucky_gift', 'rally', 'congratulations', 'help', 'gather']
+        'dig_strategy': 'check_and_tap',  # 'check_and_tap' or 'pre_tap'
+        'recover': 'safe',                # 'off', 'safe', or 'full'
+        'game_package': 'com.fun.lastwar.gp',
+        'gather_preference': {
+            'squads': [2, 3],             # Squads 2..4 (Squad 1 reserved)
+            'levels': [10, 9, 8, 7],      # Gold Mine levels 1..10
+            'monday_gather': False,       # Weekly Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall
+            'pause_sat': True,            # Auto-pause gather Sat 11:00–Sun 11:00
+        },
+        'rally_preference': [
+            {'name': 'DE', 'enabled': False, 'level': 30,  'whitelist': []},
+            {'name': 'DW', 'enabled': False, 'level': 170, 'whitelist': []},
+            {'name': 'ZB', 'enabled': True,  'level': 70,  'whitelist': []},
+        ],
+    },
 ]
+
+MUMU_SIMULATOR_FOLDER = 'E:\\mumu\\MuMuPlayer\\nx_main'
+TELEGRAM_BOT_TOKEN = ''  # From @BotFather; leave empty for headless auto-start
+TELEGRAM_CHAT_ACCESS = {
+    # 123456789: 'admin',        # full access to all accounts
+    # 987654321: ['player1'],    # restricted to specific account(s)
+}
 ```
 
-MuMu IPC capture is roughly two orders of magnitude faster than `adb exec-out
-screencap` (~8 ms vs ~700 ms per frame), which is the main reason to prefer it.
-Smoke-test the MuMu path on its own with `python -m core.mumu_driver` — it
-connects, grabs one frame and saves it.
+## Quickstart & Running Modes
+1. Copy `config.example.py` to `config.py` and edit your emulator/Telegram settings.
+2. Install dependencies:
+   ```powershell
+   pip install -r requirements.txt
+   ```
+3. Launch the bot using the mode that fits your setup:
+   - **Paused startup (default)**: waits in `STOPPED` state until `/start` is sent in Telegram.
+     ```powershell
+     python main.py
+     ```
+   - **Auto-start (`--start` / `-s`)**: automatically calls `start_loop()` on all initialized accounts once Telegram polling is ready.
+     ```powershell
+     python main.py -s
+     ```
+   - **Supervised 24/7 mode (recommended)**: runs `main.py` under `supervisor.py` with `BOT_SUPERVISED=1`, enabling clean Telegram `/reboot` (paused) and `/reboot start` (`-s`) restarts plus crash auto-recovery with exponential backoff (`--min-backoff`, `--max-backoff`, `--stable-seconds`, `--no-crash-restart`).
+     ```powershell
+     python supervisor.py -s
+     ```
+   - **Headless mode**: if `TELEGRAM_BOT_TOKEN` is empty, `main.py` starts all engines automatically without Telegram.
 
-## Quickstart
-1. `pip install -r requirements.txt`
-2. Run `python3 tools/capture_tool.py` to get standard frames and slice buttons into `assets/`.
-3. Run `python3 main.py`.
+## Core Features
+- **Single-Screenshot Priority Cycle**: Captures one frame per cycle and dispatches the highest-priority match:
+  1. **`dig`** (priority #1, no failure cooldown): YOLO Excavator/Drone detection, **squadless camping** (stays to collect treasure even when no squad is free), `check_and_tap` or `pre_tap` (**2.0s OCR-compensated lead + 4.0s human-like tap burst** with `jitter=8`), plus **`gift_available.png` rescue fallback** before giving up or closing result screens.
+  2. **`lucky_gift`**, 3. **`rally`** (gated on Squad 1 idle, supports DE/DW/ZB level caps & leader whitelist), 4. **`congratulations`**, 5. **`help`**, 6. **`gather`** (lowest priority).
+- **Automatic Gold Gathering (`gather_preference`)**:
+  - Uses Squads 2–4 (Squad 1 reserved) across configured Gold Mine levels (e.g. `10→9→8→7`) with black-zone confirmation and other-commander march-conflict cancel/retry handling.
+  - **Squad 1–4 Avatar Tracking**: Automatically learns leader portraits on first `/start` (and on demand via `/learnsquads`), inspects live sidebar states via `/squads`, and sends a 4-squad preview strip.
+  - **Weekly `monday_gather` Schedule**: Automatically prepares Squads 2/3/4 on **Sun 23:00–Mon 11:00** to finish after Mon 11:00 (PC local time, never interrupting non-gathering busy squads), and recalls gathering squads on **Tue 10:50–10:59** with live avatar row-shift re-location.
+  - **Saturday Kill Event Pause (`pause_sat`)**: Automatically pauses regular gathering **Sat 11:00–Sun 11:00** (while keeping alerts/other tasks active).
+- **Auto-Recovery & Logout Safety (`/recover off|safe|full`)**:
+  - **`safe`** (default): `driver.reconnect()` with exponential backoff + escalating `press_back()`, **never** relaunches the app so another logged-in phone is never kicked.
+  - **`full`**: Also permits up to 3 app restarts/hour when stuck or frozen.
+  - **Black-Frame & Frozen-Screen Watchdog**: Detects black frames (3 consecutive) and frozen screens (20-minute thumbnail diff).
+  - **Double-Guard Logout Lock**: Template match + OCR keyword check (`logout_notification.png` + multilingual keywords) before launch, recovery, back-press, and restart — hard-stops the loop until manual `/start`.
 
 ## Telegram Remote Control
-1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token.
-2. Set `TELEGRAM_BOT_TOKEN` in `config.py`.
-3. Run `python3 main.py` and send any message to your bot — it replies with your chat id.
-4. Add that id to `TELEGRAM_ALLOWED_CHATS` in `config.py` and restart.
+1. Create a bot with [@BotFather](https://t.me/BotFather) and set `TELEGRAM_BOT_TOKEN` in `config.py`.
+2. Start the bot and send any message to learn your chat ID, then add it to `TELEGRAM_CHAT_ACCESS` in `config.py` and restart.
 
-Commands: `/status`, `/screenshot`, `/capture [prefix]`, `/ocr [text]`,
-`/run <help|dig|lucky_gift|launch|flower>`, `/pause`, `/resume`, `/stop`, `/start`,
-`/kill`, `/stats`, `/report`, `/history [n]`, `/record <id>`, `/tap <x> <y>`,
-`/swipe <x1> <y1> <x2> <y2> [ms]`, `/back`, `/help`.
+| Category | Commands |
+| :--- | :--- |
+| **Lifecycle & Reboot** | `/start`, `/stop`, `/pause`, `/resume`, `/kill` (abort active task), `/reboot [start]` (restart `main.py` paused or with `-s`) |
+| **Status, Diagnostics & Logs** | `/status` (state + stats + settings + screenshot), `/report`, `/stats`, `/resetstats`, `/screenshot` (100px grid), `/capture [prefix]`, `/ocr [text]`, `/history [n]` (1–20), `/record <id>`, `/logs [n]` (1–100, default 30) |
+| **Tasks & Preferences** | `/tasks`, `/enable <task>`, `/disable <task>`, `/run <help\|dig\|lucky_gift\|launch\|flower\|rally\|congratulations\|gather\|learn_squads>`, `/setdig <check_and_tap\|pre_tap>`, `/setde <enabled> <level>`, `/setdw <enabled> <level>`, `/setzb <enabled> <level>`, `/setzbwhitelist <enabled> <name>`, `/recover [off\|safe\|full]`, `/setgather [monday\|satpause\|squads\|levels] ...`, `/monday_gather [on\|off]` |
+| **Squad Avatars** | `/squads` (Squad 1–4 live states + avatar strip), `/learnsquads` (re-capture portraits without dispatching) |
+| **Raw Device Actions** | `/tap <x> <y>`, `/swipe <x1> <y1> <x2> <y2> [ms]`, `/back` |
+| **Multi-Account & Help** | `/users`, `/setuser <user_id>`, `/help` |
 
-## Activity Log
-Every completed help/dig/lucky-gift task and every actual game launch is stored in
-the SQLite database `logs/activity.db` (table `activity`: `id`, `time`, `event`,
-`capture`). The reward screen is captured right after the gift is collected and
-saved to `dig_captures/` (`dig_*.jpg` / `lucky_gift_*.jpg`); the record references
-it by file name.
+## Logging, Storage & Automatic Retention
+- **Rotating Bot Log (`logs/bot.log`)**: All stdout/stderr and driver logs are teed to `logs/bot.log` (`5 MB × 5` backups, ~30 MB cap) and viewable remotely via `/logs [n]`.
+- **Activity Database & Captures**: Completed tasks are recorded in `logs/activity.db` (SQLite WAL, scoped by `user_id`), and reward screenshots are stored in `dig_captures/`.
+- **Automatic 30-Day Retention**: On startup (`main.py`) and every 24 hours (`BotEngine`), old records in `logs/activity.db` and files older than 30 days in `dig_captures/` and `dumps/` are automatically pruned (dotfiles, subdirectories, and symlinks are preserved).
 
-Example query:
-`sqlite3 logs/activity.db "SELECT * FROM activity ORDER BY id DESC LIMIT 10;"`
+Example SQLite query:
+```powershell
+sqlite3 logs/activity.db "SELECT * FROM activity ORDER BY id DESC LIMIT 10;"
+```
 
-## Tests
-Dry-run tests (fake screen, no device/Telegram): `venv/bin/python -m unittest discover -s tests -v`.
+## Tests & Architecture
+Run the full unit test suite (206 mocked tests — no emulator or network required):
+```powershell
+.\venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed threading, decision-pipeline, and cross-module contracts.

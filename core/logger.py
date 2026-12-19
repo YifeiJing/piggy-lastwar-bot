@@ -16,9 +16,14 @@ from typing import Optional
 import cv2
 
 from config import DIG_CAPTURE_DIR, LOG_DIR
+try:
+    from config import DUMP_DIR
+except ImportError:
+    DUMP_DIR = os.path.join(os.path.dirname(DIG_CAPTURE_DIR), 'dumps')
 
 LOG_DB = os.path.join(LOG_DIR, 'activity.db')
 BOT_LOG_PATH = os.path.join(LOG_DIR, 'bot.log')
+CAPTURE_RETENTION_DAYS = 30
 
 _FILE_LOGGER_NAME = 'piggy_bot.file'
 _LOGGING_SETUP_LOCK = threading.Lock()
@@ -288,6 +293,26 @@ class ActivityLogger:
             ).fetchone()
         return dict(row) if row else None
 
+    def prune_old_records(
+        self,
+        max_age_days: float = CAPTURE_RETENTION_DAYS,
+        now: Optional[float] = None,
+    ) -> int:
+        """Delete activity rows older than max_age_days (based on local YYYY-MM-DD HH:MM:SS time)."""
+        cutoff_ts = (time.time() if now is None else float(now)) - float(max_age_days) * 86400.0
+        cutoff_str = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(cutoff_ts))
+        with self._lock:
+            if self._closed:
+                return 0
+            cur = self._conn.execute('DELETE FROM activity WHERE time < ?', (cutoff_str,))
+            self._conn.commit()
+            deleted = max(0, cur.rowcount or 0)
+        if deleted > 0:
+            print(
+                f"[*] Cleanup: pruned {deleted} activity.db record(s) older than {int(max_age_days)} days."
+            )
+        return deleted
+
     def close(self):
         with self._lock:
             if not self._closed:
@@ -318,3 +343,68 @@ def save_capture(img, prefix: str = 'dig', capture_dir: str = DIG_CAPTURE_DIR) -
     except Exception as e:
         print(f"[-] Failed to save capture: {e}")
         return None
+
+
+def cleanup_old_files(
+    directories=(DIG_CAPTURE_DIR, DUMP_DIR),
+    max_age_days: float = CAPTURE_RETENTION_DAYS,
+    now: Optional[float] = None,
+) -> int:
+    """Delete regular non-hidden files older than max_age_days from the given directories.
+
+    Subdirectories, dotfiles (e.g. .gitkeep), symlinks, and missing directories are skipped.
+    Returns the total number of files deleted.
+    """
+    cutoff = (time.time() if now is None else float(now)) - float(max_age_days) * 86400.0
+    removed = 0
+    for directory in directories or ():
+        if not directory or not os.path.isdir(directory):
+            continue
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name.startswith('.'):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                            os.remove(entry.path)
+                            removed += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    if removed > 0:
+        print(
+            f"[*] Cleanup: removed {removed} file(s) older than {int(max_age_days)} days from captures/dumps."
+        )
+    return removed
+
+
+def prune_activity_db(
+    db_path: str = LOG_DB,
+    max_age_days: float = CAPTURE_RETENTION_DAYS,
+    now: Optional[float] = None,
+) -> int:
+    """Standalone helper to prune old rows from activity.db without creating an ActivityLogger."""
+    if not db_path or not os.path.isfile(db_path):
+        return 0
+    cutoff_ts = (time.time() if now is None else float(now)) - float(max_age_days) * 86400.0
+    cutoff_str = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(cutoff_ts))
+    conn = sqlite3.connect(db_path, timeout=10.0)
+    try:
+        conn.execute('PRAGMA busy_timeout=10000;')
+        try:
+            cur = conn.execute('DELETE FROM activity WHERE time < ?', (cutoff_str,))
+            conn.commit()
+            deleted = max(0, cur.rowcount or 0)
+        except sqlite3.OperationalError:
+            return 0
+    finally:
+        conn.close()
+    if deleted > 0:
+        print(
+            f"[*] Cleanup: pruned {deleted} activity.db record(s) older than {int(max_age_days)} days."
+        )
+    return deleted

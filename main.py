@@ -9,7 +9,7 @@ import traceback
 from config import TELEGRAM_BOT_TOKEN
 from core.adb_driver import AdbDriver
 from core.engine import BotEngine
-from core.logger import setup_file_logging
+from core.logger import cleanup_old_files, prune_activity_db, setup_file_logging
 from telegram_controller import EXIT_REBOOT, EXIT_REBOOT_START, TelegramController
 
 try:
@@ -85,6 +85,14 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
     setup_file_logging()
+    try:
+        cleanup_old_files()
+    except Exception as e:
+        print(f"[-] Capture/dump cleanup error: {e}")
+    try:
+        prune_activity_db()
+    except Exception as e:
+        print(f"[-] Activity DB cleanup error: {e}")
     print("==========================================")
     print("       Last War: Survival Bot Engine       ")
     print("==========================================")

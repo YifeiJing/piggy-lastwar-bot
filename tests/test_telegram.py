@@ -904,6 +904,8 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
                     env_dict.pop('BOT_SUPERVISED', None)
                 with (
                     mock.patch.object(main_mod, 'setup_file_logging'),
+                    mock.patch.object(main_mod, 'cleanup_old_files', return_value=0),
+                    mock.patch.object(main_mod, 'prune_activity_db', return_value=0),
                     mock.patch.object(main_mod, 'ACCOUNTS', [{'user_id': 'acc_a', 'device_id': 'fake'}]),
                     mock.patch.object(main_mod, 'build_driver', return_value=FakeDriver()),
                     mock.patch.object(main_mod, 'BotEngine', DummyEngine),
@@ -943,6 +945,39 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
             args, kwargs = popen_mock.call_args
             self.assertEqual(args[0], [sys.executable, expected_script, '-s'])
             self.assertEqual(kwargs['cwd'], expected_cwd)
+
+    def test_main_runs_startup_cleanup_and_survives_cleanup_error(self):
+        from unittest import mock
+        import main as main_mod
+
+        for fail_files, fail_db in ((False, False), (True, False), (False, True), (True, True)):
+            order = []
+
+            def fake_setup():
+                order.append('setup_file_logging')
+
+            def fake_cleanup():
+                order.append('cleanup_old_files')
+                if fail_files:
+                    raise RuntimeError('simulated cleanup error')
+                return 0
+
+            def fake_prune():
+                order.append('prune_activity_db')
+                if fail_db:
+                    raise RuntimeError('simulated db prune error')
+                return 0
+
+            with (
+                mock.patch.object(main_mod, 'setup_file_logging', side_effect=fake_setup),
+                mock.patch.object(main_mod, 'cleanup_old_files', side_effect=fake_cleanup),
+                mock.patch.object(main_mod, 'prune_activity_db', side_effect=fake_prune),
+                mock.patch.object(main_mod, 'ACCOUNTS', []),
+            ):
+                rc = main_mod.main([])
+
+            self.assertEqual(rc, 0, (fail_files, fail_db))
+            self.assertEqual(order, ['setup_file_logging', 'cleanup_old_files', 'prune_activity_db'])
 
 
 if __name__ == '__main__':
