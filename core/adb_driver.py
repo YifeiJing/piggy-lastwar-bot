@@ -144,6 +144,29 @@ class AdbDriver:
             time.sleep(0.5)
         return ok
 
+    def close_app(self, package: str) -> bool:
+        if not package:
+            return False
+        ok, _ = self._run_shell(f"am force-stop {package}")
+        return ok
+
+    def launch_app(self, package: str) -> bool:
+        if not package:
+            return False
+        ok, _ = self._run_shell(f"monkey -p {package} -c android.intent.category.LAUNCHER 1")
+        return ok
+
+    def restart_app(self, package: str, delay: float = 2.0) -> bool:
+        if not package:
+            return False
+        self.close_app(package)
+        if delay and delay > 0:
+            time.sleep(delay)
+        return self.launch_app(package)
+
+    def reconnect(self) -> bool:
+        return self._ensure_connection()
+
     def close(self):
         """Release driver resources (no-op for ADB; parity with MuMu12IPC)."""
         pass

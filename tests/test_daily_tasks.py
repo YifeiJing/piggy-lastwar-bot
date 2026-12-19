@@ -277,6 +277,25 @@ class TestGameLaunchTask(unittest.TestCase):
         self.assertFalse(task.run())
         self.assertFalse(task.just_launched)
 
+    def test_is_on_launcher_and_allow_launch_false(self):
+        frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+        driver = FakeDriver(screen=frame)
+        task = GameLaunchTask(driver)
+        task.matcher = FakeMatcherByTemplate({'game_app_large.png': (200, 300)})
+        self.assertTrue(task.is_on_launcher(frame))
+        self.assertFalse(task.is_on_launcher(None))
+        # allow_launch=False must NOT tap the launcher icon
+        self.assertFalse(task.run(screen=frame, allow_launch=False))
+        self.assertFalse(task.just_launched)
+        self.assertEqual(driver.taps, [])
+
+        # When game is already ready, allow_launch=False still returns True
+        task.matcher = FakeMatcherByTemplate({'base_btn.png': (100, 100)})
+        self.assertFalse(task.is_on_launcher(frame))
+        self.assertTrue(task.run(screen=frame, allow_launch=False))
+        self.assertFalse(task.just_launched)
+        self.assertEqual(driver.taps, [])
+
 
 class TestPreDetectedInputs(unittest.TestCase):
     """Cycle pre-detection paths: run() reuses the frame/position the engine

@@ -249,12 +249,26 @@ class RecordingEngine:
         self.status = 'STOPPED'
         self.whitelist_calls = []
         self.reset_calls = 0
+        self.recover_mode = 'safe'
+        self.recover_calls = []
+        self._notifier = None
 
     def set_ZB_whitelist(self, enabled, name):
         self.whitelist_calls.append((enabled, name))
 
     def reset_stats(self):
         self.reset_calls += 1
+
+    def set_recover_mode(self, mode):
+        self.recover_calls.append(mode)
+        if mode in ('off', 'safe', 'full'):
+            self.recover_mode = mode
+            return True
+        return False
+
+    def format_recover_status(self):
+        icon = '✅' if self.recover_mode != 'off' else '❌'
+        return f'{icon} Recover: {self.recover_mode}\nGame package: com.fun.lastwar.gp\nRestarts (last 1h): 0/3'
 
 
 class TestDispatchGuardsAndBounds(unittest.TestCase):
@@ -287,6 +301,7 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
             ('/setzb', ['on', '60']),
             ('/setzbwhitelist', ['on', 'Alice']),
             ('/setdig', ['pre_tap']),
+            ('/recover', ['safe']),
             ('/ocr', []),
             ('/status', []),
         ]:
@@ -331,6 +346,34 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self._run(ctrl._dispatch('/history', ['999'], msg, 100))
         self._run(ctrl._dispatch('/history', ['-5'], msg, 100))
         self.assertEqual(seen_limits, [20, 1])
+
+    def test_recover_status_valid_and_invalid_modes(self):
+        ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
+
+        # No args -> prints status + usage
+        msg = FakeMessage()
+        self._run(ctrl._dispatch('/recover', [], msg, 100))
+        self.assertTrue(any('✅ Recover: safe' in r and 'Usage: /recover' in r for r in msg.replies))
+
+        # Valid modes (case-insensitive)
+        for mode in ('off', 'SAFE', 'full'):
+            msg = FakeMessage()
+            self._run(ctrl._dispatch('/recover', [mode], msg, 100))
+            self.assertEqual(self.eng_a.recover_mode, mode.lower())
+            self.assertTrue(any(f'Recover mode set to: {mode.lower()}' in r for r in msg.replies))
+
+        # Verify ❌ icon when mode is off
+        self._run(ctrl._dispatch('/recover', ['off'], FakeMessage(), 100))
+        msg_off = FakeMessage()
+        self._run(ctrl._dispatch('/recover', [], msg_off, 100))
+        self.assertTrue(any('❌ Recover: off' in r for r in msg_off.replies))
+
+        # Invalid mode -> usage error, mode unchanged
+        msg = FakeMessage()
+        self._run(ctrl._dispatch('/recover', ['bogus'], msg, 100))
+        self.assertEqual(self.eng_a.recover_mode, 'off')
+        self.assertTrue(any("Invalid recover mode 'bogus'" in r for r in msg.replies))
+        self.assertIn('/recover', ctrl.help_text())
 
 
 if __name__ == '__main__':

@@ -93,10 +93,19 @@ class BotEngine:
 
     MAX_CONSECUTIVE_SCREENSHOT_FAILURES = 5
     MAX_CONSECUTIVE_ERRORS = 5
+    VALID_RECOVER_MODES = ('off', 'safe', 'full')
+    MAX_STUCK_BACK_ATTEMPTS = 3
+    MAX_RESTARTS_PER_HOUR = 3
+    LOGOUT_OCR_KEYWORDS = (
+        '其他裝置', '其他設備', '其他设备', '在其他', '異地', '异地',
+        '重新登錄', '重新登录', '頂號', '顶号', 'another device', 'logged in',
+    )
+    LOGOUT_OCR_SCAN_AREA = (80, 450, 820, 1250)
 
     def __init__(self, driver: AdbDriver, cycle_interval: float = 3.0,
                  logger: ActivityLogger = None, user_id: str = '',
-                 enabled_tasks=None):
+                 enabled_tasks=None, recover_mode: str = None,
+                 game_package: str = None):
         self.user_id = user_id
         self.driver = driver
         self.stats = Stats()
@@ -120,6 +129,10 @@ class BotEngine:
         self.team_state = TeamState.IDLE
         self._consecutive_screenshot_failures = 0
         self._consecutive_errors = 0
+        self._consecutive_stuck = 0
+        self._restart_timestamps = []
+        self._logout_locked = False
+        self._driver_disconnected_notified = False
 
         matched_acc = None
         for acc in ACCOUNTS:
@@ -128,6 +141,21 @@ class BotEngine:
                 break
         self._rally_preference = copy.deepcopy(matched_acc.get('rally_preference', [])) if matched_acc else []
         self._dig_strategy = matched_acc.get('dig_strategy', 'check_and_tap') if matched_acc else 'check_and_tap'
+
+        raw_mode = recover_mode if recover_mode is not None else (
+            matched_acc.get('recover', 'safe') if matched_acc else 'safe'
+        )
+        normalized_mode = str(raw_mode).strip().lower() if raw_mode is not None else 'safe'
+        if normalized_mode not in self.VALID_RECOVER_MODES:
+            print(f"[!] Invalid recover mode {raw_mode!r}; defaulting to 'safe'.")
+            normalized_mode = 'safe'
+        self._recover_mode = normalized_mode
+
+        self._game_package = (
+            game_package
+            if game_package is not None
+            else (matched_acc.get('game_package', 'com.fun.lastwar.gp') if matched_acc else 'com.fun.lastwar.gp')
+        )
 
         # create all task instances here
         self._task_instances = {name: TASK_MAP[name](self.driver) for name in TASK_MAP}
@@ -248,6 +276,43 @@ class BotEngine:
                     self._notify(f"Rally preference updated: ZB - Enabled: {enabled}, Level: {level}")
                     break
 
+    @property
+    def recover_mode(self) -> str:
+        with self._config_lock:
+            return self._recover_mode
+
+    def _recent_restart_count(self) -> int:
+        now = time.time()
+        with self._config_lock:
+            self._restart_timestamps = [ts for ts in self._restart_timestamps if now - ts < 3600.0]
+            return len(self._restart_timestamps)
+
+    def set_recover_mode(self, mode: str) -> bool:
+        """Set recovery mode ('off', 'safe', or 'full')."""
+        normalized = str(mode).strip().lower() if mode is not None else ''
+        if normalized not in self.VALID_RECOVER_MODES:
+            self._notify(
+                f"❌ Invalid recover mode: {mode!r}. "
+                f"Must be one of: {', '.join(self.VALID_RECOVER_MODES)}."
+            )
+            return False
+        with self._config_lock:
+            self._recover_mode = normalized
+        self._notify(f"✅ Recover mode updated to: {normalized}")
+        return True
+
+    def format_recover_status(self) -> str:
+        recent = self._recent_restart_count()
+        with self._config_lock:
+            mode = self._recover_mode
+            pkg = self._game_package
+        recover_icon = '✅' if mode != 'off' else '❌'
+        return (
+            f"{recover_icon} Recover: {mode}\n"
+            f"Game package: {pkg}\n"
+            f"Restarts (last 1h): {recent}/{self.MAX_RESTARTS_PER_HOUR}"
+        )
+
     def set_dig_strategy(self, strategy: str):
         """Set the dig strategy for the DigTask."""
         if strategy not in ['check_and_tap', 'pre_tap']:
@@ -260,10 +325,12 @@ class BotEngine:
         self._notify(f"✅ Dig strategy updated to: {strategy}")
 
     def format_tasks(self) -> str:
+        recent = self._recent_restart_count()
         with self._config_lock:
             enabled_snapshot = set(self.enabled_tasks)
             rally_snapshot = copy.deepcopy(self._rally_preference)
             dig_strategy = getattr(self._task_instances.get('dig'), 'dig_strategy', self._dig_strategy)
+            mode = self._recover_mode
 
         lines = []
         for name in sorted(CYCLE_TASKS):
@@ -286,8 +353,12 @@ class BotEngine:
 
             lines.append(f'{icon} {name} {desc}')
 
-        return 'Cycle tasks:\n' + '\n'.join(lines)
-    
+        recover_icon = '✅' if mode != 'off' else '❌'
+        recover_line = f"{recover_icon} Recover: {mode}"
+        if recent > 0:
+            recover_line += f" ({recent}/{self.MAX_RESTARTS_PER_HOUR} restarts/hr)"
+        return 'Cycle tasks:\n' + '\n'.join(lines) + '\n' + recover_line
+
     def format_settings(self) -> str:
         lines = [
             f"User ID: {self.user_id}",
@@ -297,13 +368,16 @@ class BotEngine:
             self.format_tasks(),
         ]
         return '\n'.join(lines)
-    
+
     def start_loop(self):
         if not self.stop_event.is_set() and not self.pause_event.is_set():
             self._notify('ℹ️ Auto loop is already running.')
             return
         self._consecutive_screenshot_failures = 0
         self._consecutive_errors = 0
+        self._consecutive_stuck = 0
+        self._logout_locked = False
+        self._driver_disconnected_notified = False
         self.stop_event.clear()
         self.pause_event.clear()
         self.is_fresh_start = True
@@ -379,6 +453,14 @@ class BotEngine:
             except Exception as e:
                 print(f"[-] Notifier error: {e}")
 
+    def _image_notify(self, name: str, img):
+        if img is None or not self._image_notifier:
+            return
+        try:
+            self._image_notifier(name, img)
+        except Exception as e:
+            print(f"[-] Image notifier error: {e}")
+
     def _loop(self):
         print("[*] Bot engine loop started.")
         while not self.exit_event.is_set():
@@ -399,7 +481,7 @@ class BotEngine:
     def _sleep(self, seconds: float):
         end = time.time() + seconds
         while time.time() < end and not self.exit_event.is_set():
-            if self.stop_event.is_set() or self.pause_event.is_set():
+            if self.stop_event.is_set() or self.pause_event.is_set() or kill_event.is_set():
                 return
             time.sleep(min(0.5, end - time.time()))
 
@@ -501,46 +583,222 @@ class BotEngine:
         if self.team_state is not prev:
             print(f"[*] Squad state: {prev.name} -> {self.team_state.name} (quad_leader={pos})")
 
+    def _check_logout(self, screen, check_ocr: bool = False) -> bool:
+        """Invoke _detect_logout safely, tolerating 1-arg subclass overrides."""
+        if not check_ocr:
+            return self._detect_logout(screen)
+        try:
+            return self._detect_logout(screen, check_ocr=True)
+        except TypeError:
+            return self._detect_logout(screen)
+
+    def _handle_logout_detected(self, screen=None, force_hard_stop: bool = False):
+        """Hard-stop on steady-state logout (or forced during recovery); never tap/back/restart automatically."""
+        self.stats.print_stats()
+        if force_hard_stop or not self.is_fresh_start:
+            self._logout_locked = True
+            self.is_fresh_start = False
+            self.stop_event.set()
+            self._notify(
+                '⚠️ Logout / other-device login detected — auto loop hard-stopped '
+                '(recovery disabled). Send /start to resume.'
+            )
+            self._image_notify('logout', screen)
+        else:
+            self.driver.tap(450, 900)
+            self._notify('⚠️ Logout detected — restarting game.')
+            self.is_fresh_start = False
+
+    def _is_on_launcher(self, launch_task, screen) -> bool:
+        if hasattr(launch_task, 'is_on_launcher'):
+            try:
+                return bool(launch_task.is_on_launcher(screen))
+            except Exception:
+                pass
+        for asset in ('game_app_large.png', 'game_app_small.png'):
+            if self.matcher.find_template(screen, os.path.join(ASSETS_DIR, asset), threshold=0.8):
+                return True
+        return False
+
+    def _handle_stuck_recovery(self, screen):
+        """Escalating stuck recovery with mandatory double-guard logout checks."""
+        if self._logout_locked:
+            self.stop_event.set()
+            return
+
+        mode = self.recover_mode
+        if mode == 'off':
+            self.stats.print_stats()
+            self.stop_event.set()
+            self._notify('⚠️ Stuck state detected and recovery failed — auto loop stopped. Send /start to resume.')
+            return
+
+        # Step 0 (Mandatory Double-Guard): never recover if logout/other-device dialog is visible.
+        if self._check_logout(screen, check_ocr=True):
+            self._handle_logout_detected(screen, force_hard_stop=True)
+            return
+
+        self.is_fresh_start = False
+        self._consecutive_stuck += 1
+        attempt = self._consecutive_stuck
+
+        if attempt == 1:
+            print('[Engine] Stuck state attempt 1: waiting 3.0s for transient UI/loading...')
+            self._sleep(3.0)
+            return
+
+        if 2 <= attempt <= 1 + self.MAX_STUCK_BACK_ATTEMPTS:
+            fresh = self.driver.screenshot()
+            check_frame = fresh if fresh is not None else screen
+            if self._check_logout(check_frame, check_ocr=True):
+                self._handle_logout_detected(check_frame, force_hard_stop=True)
+                return
+            if attempt == 2:
+                self._notify('⚠️ Stuck state detected — attempting recovery (press_back)...')
+                self._image_notify('stuck', check_frame)
+            print(f"[Engine] Stuck recovery attempt {attempt}/{1 + self.MAX_STUCK_BACK_ATTEMPTS}: press_back()")
+            self.driver.press_back()
+            self._sleep(2.0)
+            return
+
+        # Back attempts exhausted
+        if mode == 'safe':
+            self.stats.print_stats()
+            self.stop_event.set()
+            self._notify(
+                "⚠️ Stuck recovery (press_back) exhausted in 'safe' mode — auto loop stopped. "
+                "Send /start or /recover full."
+            )
+            self._image_notify('stuck', screen)
+            return
+
+        # mode == 'full': one final logout double-guard before app restart
+        fresh = self.driver.screenshot()
+        check_frame = fresh if fresh is not None else screen
+        if self._check_logout(check_frame, check_ocr=True):
+            self._handle_logout_detected(check_frame, force_hard_stop=True)
+            return
+
+        now = time.time()
+        with self._config_lock:
+            self._restart_timestamps = [ts for ts in self._restart_timestamps if now - ts < 3600.0]
+            recent_count = len(self._restart_timestamps)
+            pkg = self._game_package
+
+        if recent_count >= self.MAX_RESTARTS_PER_HOUR or not pkg or not hasattr(self.driver, 'restart_app'):
+            self.stats.print_stats()
+            self.stop_event.set()
+            self._notify(
+                f"⚠️ Restart limit reached ({self.MAX_RESTARTS_PER_HOUR}/hr) or unavailable — "
+                "auto loop stopped. Send /start to resume."
+            )
+            self._image_notify('stuck', check_frame)
+            return
+
+        with self._config_lock:
+            self._restart_timestamps.append(now)
+            recent_count = len(self._restart_timestamps)
+
+        self._notify(
+            f"🔄 Recovering: restarting {pkg} ({recent_count}/{self.MAX_RESTARTS_PER_HOUR} this hour)..."
+        )
+        self._image_notify('stuck_restart', check_frame)
+        self.driver.restart_app(pkg)
+
+        launch_task = GameLaunchTask(self.driver)
+        deadline = time.monotonic() + 90.0
+        while time.monotonic() < deadline and not (
+            self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set()
+        ):
+            if kill_event.is_set():
+                raise TaskKilled('task killed during restart wait')
+            wait_s = min(5.0, max(0.0, deadline - time.monotonic()))
+            if wait_s > 0:
+                self._sleep(wait_s)
+            if self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set():
+                return
+            if kill_event.is_set():
+                raise TaskKilled('task killed during restart wait')
+            frame = self.driver.screenshot()
+            if frame is None:
+                continue
+            if self._check_logout(frame, check_ocr=True):
+                self._handle_logout_detected(frame, force_hard_stop=True)
+                return
+            if hasattr(launch_task, '_is_game_ready') and launch_task._is_game_ready(frame):
+                self._consecutive_stuck = 0
+                self.is_fresh_start = False
+                self._notify('✅ Game restarted and recovered — resuming auto loop.')
+                return
+
+        self._consecutive_stuck = 0
+        print('[Engine] Restart boot wait timed out after 90s; next cycle will re-evaluate.')
+
     def _cycle_tasks(self):
         """One detection pass on a SINGLE screenshot (~0.7s each, so screenshots
         dominate idle time). The frame decides logout, game launch, which cycle
         task triggers, and the stuck check. The first matching task acts and the
         cycle ends, so the next pass rescans a settled screen (tasks re-screenshot
         internally while they navigate)."""
+        if self._logout_locked:
+            self.stop_event.set()
+            return
+        mode = self.recover_mode
         screen = self.driver.screenshot()
         if screen is None:
             self._consecutive_screenshot_failures += 1
+            n = self._consecutive_screenshot_failures
             print(
-                f"[-] Screenshot returned None ({self._consecutive_screenshot_failures}/"
-                f"{self.MAX_CONSECUTIVE_SCREENSHOT_FAILURES})"
+                f"[-] Screenshot returned None ({n}/"
+                f"{self.MAX_CONSECUTIVE_SCREENSHOT_FAILURES}, mode={mode})"
             )
-            if self._consecutive_screenshot_failures >= self.MAX_CONSECUTIVE_SCREENSHOT_FAILURES:
-                self.stop_event.set()
+            if mode == 'off':
+                if n >= self.MAX_CONSECUTIVE_SCREENSHOT_FAILURES:
+                    self.stop_event.set()
+                    self._notify(
+                        f'⚠️ Screenshot failed {n} times in a row — '
+                        'auto loop stopped. Send /start to resume.'
+                    )
+                else:
+                    self._sleep(min(2.0 * n, 10.0))
+                return
+
+            # 'safe' / 'full': reconnect with exponential backoff
+            if hasattr(self.driver, 'reconnect'):
+                try:
+                    self.driver.reconnect()
+                except Exception as e:
+                    print(f"[-] Driver reconnect error: {e}")
+            if n == self.MAX_CONSECUTIVE_SCREENSHOT_FAILURES and not self._driver_disconnected_notified:
+                self._driver_disconnected_notified = True
                 self._notify(
-                    f'⚠️ Screenshot failed {self._consecutive_screenshot_failures} times in a row — '
-                    'auto loop stopped. Send /start to resume.'
+                    f"⚠️ Screenshot failed {n} times in a row — driver disconnected, "
+                    f"continuing reconnect in '{mode}' mode."
                 )
-            else:
-                self._sleep(min(2.0 * self._consecutive_screenshot_failures, 10.0))
+            delay = min(5.0 * (2 ** min(n - 1, 4)), 60.0)
+            self._sleep(delay)
             return
 
+        if self._driver_disconnected_notified:
+            self._driver_disconnected_notified = False
+            self._notify('✅ Driver reconnected — resuming auto loop.')
         self._consecutive_screenshot_failures = 0
 
         # Check logout before GameLaunchTask so a logout overlay is never skipped.
-        if self._detect_logout(screen):
-            self.stats.print_stats()
-            if not self.is_fresh_start:
-                self.stop_event.set()
-                self._notify('⚠️ Logout detected — auto loop stopped. Send /start to resume.')
-            else:
-                self.driver.tap(450, 900)
-                self._notify('⚠️ Logout detected — restarting game.')
-                self.is_fresh_start = False
+        if self._check_logout(screen, check_ocr=False):
+            self._handle_logout_detected(screen)
             return
 
         launch_task = GameLaunchTask(self.driver)
-        if launch_task.run(screen=screen):
-            if launch_task.just_launched:
+        allow_launch = bool(self.is_fresh_start or mode == 'full')
+        try:
+            launch_ok = launch_task.run(screen=screen, allow_launch=allow_launch)
+        except TypeError:
+            launch_ok = launch_task.run(screen=screen)
+
+        if launch_ok:
+            if getattr(launch_task, 'just_launched', False):
+                self._consecutive_stuck = 0
                 self._record_task('launch', launch_task)
                 return
             self.is_fresh_start = False
@@ -559,6 +817,7 @@ class BotEngine:
                 task = self._task_instances[name]
                 print(f"[Engine] Trigger matched: {name} at {pos}")
                 if task.run(trigger_pos=pos):
+                    self._consecutive_stuck = 0
                     if name == 'help':
                         self.stats.alliance_help_count += 1
                     elif name == 'dig':
@@ -575,23 +834,56 @@ class BotEngine:
                     self._record_task(name, task)
                     self._notify_capture(name, task)
                 return  # one action per cycle; next cycle rescans
-        # Game not in the foreground and the icon wasn't found: fall
-        # through — the stuck check on this frame stops the loop, same
-        # as before.
-
-        exit_stuck_task = ExitStuckStateTask(self.driver)
-        if not exit_stuck_task.run(screen=screen):
+        elif mode == 'safe' and not self.is_fresh_start and self._is_on_launcher(launch_task, screen):
             self.stats.print_stats()
             self.stop_event.set()
-            self._notify('⚠️ Stuck state detected and recovery failed — auto loop stopped. Send /start to resume.')
+            self._notify(
+                "⚠️ Game is on launcher — relaunch skipped in 'safe' mode. "
+                "Send /start or switch to /recover full."
+            )
+            self._image_notify('launcher', screen)
+            return
 
-    def _detect_logout(self, screen) -> bool:
+        # When game is NOT ready (not launch_ok), run Layer-2 OCR logout guard BEFORE
+        # ExitStuckStateTask so a logout modal missed by template matching is never tapped
+        # (and 'off' mode still hard-stops cleanly with OCR logout protection).
+        if not launch_ok and self._check_logout(screen, check_ocr=True):
+            self._handle_logout_detected(screen)
+            return
+
+        # Game not in the foreground and the icon wasn't found (or healthy idle frame):
+        # run ExitStuckStateTask, and escalate via _handle_stuck_recovery on failure.
+        exit_stuck_task = ExitStuckStateTask(self.driver)
+        if exit_stuck_task.run(screen=screen):
+            self._consecutive_stuck = 0
+            return
+        self._handle_stuck_recovery(screen)
+
+    def _detect_logout(self, screen, check_ocr: bool = False) -> bool:
         if screen is None:
             return False
         pos = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'logout_notification.png'))
         if pos:
-            print('Detected logout state...')
+            print('[Engine] Detected logout state via logout_notification.png')
             return True
+        if check_ocr:
+            confirm_path = os.path.join(ASSETS_DIR, 'logout_confirm_btn.png')
+            if os.path.exists(confirm_path):
+                pos_confirm = self.matcher.find_template(screen, confirm_path)
+                if pos_confirm:
+                    print('[Engine] Detected logout state via logout_confirm_btn.png')
+                    return True
+            try:
+                texts = self.ocr_engine.extract_texts(screen, scan_area=self.LOGOUT_OCR_SCAN_AREA)
+            except Exception as e:
+                print(f"[-] Logout OCR guard error: {e}")
+                texts = []
+            for text in texts or ():
+                lower = str(text).lower()
+                for kw in self.LOGOUT_OCR_KEYWORDS:
+                    if kw.lower() in lower:
+                        print(f"[Engine] Detected logout state via OCR keyword {kw!r} in {text!r}")
+                        return True
         return False
 
     def _detect_stuck(self) -> bool:

@@ -1,6 +1,6 @@
 # `piggy-lastwar-bot` Architecture Guide
 
-Agent-oriented technical reference for the **Last War: Survival** automation bot (`piggy-lastwar-bot`). Reflects the codebase post-Phase 1 reliability fixes and live rally/OCR diagnostics.
+Agent-oriented technical reference for the **Last War: Survival** automation bot (`piggy-lastwar-bot`). Reflects the codebase post-Phase 1 reliability fixes, live rally/OCR diagnostics, and `/recover` with double-guard logout protection.
 
 ---
 
@@ -30,7 +30,7 @@ Shared Process-Wide Singletons / Caches:
 
 ### UI, Coordinate & Locale Assumptions
 - **Reference resolution**: **`900 × 1600` portrait** (`SCREEN_WIDTH = 900`, `SCREEN_HEIGHT = 1600`). All `scan_area = (x1, y1, x2, y2)` ROIs and fallback tap coordinates assume `900 × 1600` portrait pixels.
-- **Game language**: **Traditional Chinese (繁體中文)**. Hardcoded OCR targets include `'跳過'`, `'任意位置'`, `'末日精英'`, `'末日遊蕩者'`, `'喪屍首領'`, and `'名片'`.
+- **Game language**: **Traditional Chinese (繁體中文)** (with Simplified/English fallback keywords in logout OCR). Hardcoded OCR targets include `'跳過'`, `'任意位置'`, `'末日精英'`, `'末日遊蕩者'`, `'喪屍首領'`, `'名片'`, and logout keywords (`'其他裝置'`, `'其他設備'`, `'重新登錄'`, `'another device'`, etc.).
 - **Headless mode**: When `TELEGRAM_BOT_TOKEN` is empty, `main.py` starts all engine threads AND calls `eng.start_loop()` automatically. When Telegram is configured, engines start in `STOPPED` state until `/start` is sent.
 
 ---
@@ -48,15 +48,20 @@ Shared Process-Wide Singletons / Caches:
 
 Each cycle captures **one** screenshot and uses it across every check until a task fires (tasks capture fresh frames internally only when navigating):
 
-1. **Capture + Screenshot Circuit Breaker**: `screen = self.driver.screenshot()`.
-   - If `None`: increment `_consecutive_screenshot_failures`; linear backoff `min(2.0 * n, 10.0)`s; at `MAX_CONSECUTIVE_SCREENSHOT_FAILURES = 5`, set `stop_event` and alert Telegram.
-2. **Logout Check (`_detect_logout(screen)`)** — runs **before** `GameLaunchTask` so a logout modal hiding `world_btn`/`base_btn` is never skipped:
+0. **Logout Lock Guard**: If `self._logout_locked` is `True`, sets `stop_event` and returns immediately (only cleared by `/start` → `start_loop()`).
+1. **Capture + Disconnect Handling (`screen is None`)**:
+   - In `'off'` mode: linear backoff `min(2.0 * n, 10.0)`s; stops and alerts at `MAX_CONSECUTIVE_SCREENSHOT_FAILURES = 5`.
+   - In `'safe'` / `'full'` mode: calls `driver.reconnect()` with exponential backoff (`5s .. 60s`), emits one disconnect warning at failure #5 (`_driver_disconnected_notified`), and notifies `"✅ Driver reconnected — resuming auto loop."` once frames return.
+2. **Logout Layer 1 (`_detect_logout(screen, check_ocr=False)`)** — runs **before** `GameLaunchTask` with **zero OCR overhead** on healthy cycles:
    - Matches `logout_notification.png`.
-   - If `is_fresh_start` is `True`: taps `(450, 900)` to restart and clears `is_fresh_start`.
-   - If `is_fresh_start` is `False` (steady state): stops the loop (`stop_event.set()`) **without** tapping `(450, 900)` (avoids kicking a human session).
-3. **Game Launch / Foreground Check (`GameLaunchTask.run(screen=screen)`)**:
-   - Checks `game_app_large.png` / `game_app_small.png` on `screen`; if found, taps and waits up to `launch_timeout=90s` for `world_btn.png` or `base_btn.png`. If `just_launched`, logs `'launch'` and returns.
-   - Otherwise checks `_is_game_ready(screen)` (`world_btn.png` or `base_btn.png` at threshold `0.82`) reusing `screen` (0 extra screenshots). If ready, clears `is_fresh_start`.
+   - `_handle_logout_detected(screen, force_hard_stop=False)`:
+     - When `force_hard_stop or not self.is_fresh_start`: sets `_logout_locked = True`, clears `is_fresh_start`, sets `stop_event`, alerts Telegram + sends screenshot via `_image_notify`, and **never** taps `(450, 900)`, presses back, or restarts.
+     - Only on manual `/start` (`is_fresh_start=True` and `not force_hard_stop`): taps `(450, 900)` and clears `is_fresh_start`.
+3. **Game Launch / Foreground Check (`GameLaunchTask.run(screen=screen, allow_launch=...)`)**:
+   - `allow_launch = bool(self.is_fresh_start or mode == 'full')`.
+   - If `_is_game_ready(screen)` (`world_btn.png` or `base_btn.png` at `0.82`) matches on `screen`, clears `is_fresh_start` and proceeds (0 extra screenshots).
+   - If a launcher icon (`game_app_large.png` / `game_app_small.png`) is visible and `allow_launch=False` (`'safe'` steady state): does **not** relaunch (prevents kicking phone login); stops cleanly with screenshot + Telegram notice.
+   - If `allow_launch=True` and a launcher icon is tapped, waits up to `launch_timeout=90s` for `world_btn.png` or `base_btn.png`, records `'launch'`, resets `_consecutive_stuck`, and returns.
 4. **Squad State Update (`_update_squad_state(screen)`)**:
    - Searches `quad_leader.png` in `(2, 290, 350, 740)` (default threshold `0.82`). Sets `self.team_state = TeamState.RALLYING` if found else `TeamState.IDLE`, logging state transitions `prev -> curr`.
 5. **Priority-Ordered Trigger Scan (`CYCLE_DETECTORS`)**:
@@ -68,27 +73,35 @@ Each cycle captures **one** screenshot and uses it across every check until a ta
      | 3 | `rally` | `party_notification_btn.png` | `0.80` | `(770, 966, 872, 1072)` *(gated on `team_state is TeamState.IDLE`)* |
      | 4 | `congratulations` | `congrats_notification.png` | `0.80` | `(600, 1300, 750, 1480)` |
      | 5 | `help` | `help_btn.png` | `0.82` | `(645, 1060, 960, 1190)` |
-   - Logs `[Engine] Trigger matched: {name} at {pos}`, runs `self._task_instances[name].run(trigger_pos=pos)`. On truthy result, increments `Stats` (or sets `team_state = RALLYING` for `rally`), writes SQLite record (`_record_task`), pushes reward photo (`_notify_capture`), and returns.
-6. **Stuck-State Fallback (`ExitStuckStateTask.run(screen=screen)`)**:
-   - Reached when game isn't ready OR no trigger matched. If recovery returns `False`, sets `stop_event` and notifies Telegram.
-7. **Cycle Exception Circuit Breaker (`_game_cycle()`)**:
-   - Logs full `traceback.format_exc()`, increments `_consecutive_errors` with `min(2.0 * n, 10.0)`s backoff; at `MAX_CONSECUTIVE_ERRORS = 5`, sets `stop_event` and alerts Telegram. `start_loop()` resets both failure counters.
+   - Logs `[Engine] Trigger matched: {name} at {pos}`, runs `self._task_instances[name].run(trigger_pos=pos)`. On truthy result, resets `_consecutive_stuck = 0`, updates `Stats` / `team_state`, writes SQLite record, pushes reward photo, and returns.
+6. **Logout Layer 2 Double-Guard (on non-ready frames)**:
+   - When `not launch_ok`, runs `_detect_logout(screen, check_ocr=True)` (checks `logout_confirm_btn.png` if present + `LOGOUT_OCR_KEYWORDS` in `LOGOUT_OCR_SCAN_AREA = (80, 450, 820, 1250)`) **before** `ExitStuckStateTask`, preventing any accidental tap on a logout dialog missed by template matching.
+7. **Stuck-State Fallback & Escalating Recovery (`ExitStuckStateTask` → `_handle_stuck_recovery`)**:
+   - If `ExitStuckStateTask.run(screen=screen)` returns `True`, resets `_consecutive_stuck = 0` and returns.
+   - Otherwise `_handle_stuck_recovery(screen)` runs according to `recover_mode` (`'off' | 'safe' | 'full'`, default `'safe'`):
+     - **`off`**: immediate stop + notify.
+     - **`safe` / `full`**: runs Layer-2 OCR logout check (`force_hard_stop=True`), clears `is_fresh_start`, and escalates across consecutive stuck cycles:
+       - Attempt 1: wait `3.0s` (transient loading/animation).
+       - Attempts 2–4 (`MAX_STUCK_BACK_ATTEMPTS = 3`): re-capture fresh frame → re-run Layer-2 logout check (`force_hard_stop=True`) → notify + send screenshot on attempt 2 → call `driver.press_back()` → wait `2.0s`.
+       - Attempt 5: **`safe`** stops cleanly with screenshot; **`full`** re-captures + re-runs Layer-2 logout check (`force_hard_stop=True`), enforces `MAX_RESTARTS_PER_HOUR = 3`, calls `driver.restart_app(game_package)`, and polls up to `90s` (checking Layer-2 logout with `force_hard_stop=True` on every frame before `_is_game_ready`).
+8. **Cycle Exception Circuit Breaker (`_game_cycle()`)**:
+   - Logs full `traceback.format_exc()`, increments `_consecutive_errors` with `min(2.0 * n, 10.0)`s backoff; at `MAX_CONSECUTIVE_ERRORS = 5`, sets `stop_event` and alerts Telegram. `start_loop()` resets all failure/stuck counters and clears `_logout_locked`.
 
 ---
 
 ## 3. Module-by-Module Reference
 
 ### `core/`
-- **`core/engine.py`**: `BotEngine`, `Stats`, `TeamState`, `TASK_MAP` (`help`, `dig`, `lucky_gift`, `launch`, `flower`, `rally`, `congratulations`), `CYCLE_TASKS`, `CYCLE_DETECTORS`. Protects `enabled_tasks`, `_rally_preference` (deep-copied per account from `ACCOUNTS`), and `_dig_strategy` with `self._config_lock`. Propagates `set_photo_notifier`/`set_image_notifier` to all pre-instantiated `_task_instances` and wires them into ad-hoc `_run_task_once()` instances.
+- **`core/engine.py`**: `BotEngine`, `Stats`, `TeamState`, `TASK_MAP` (`help`, `dig`, `lucky_gift`, `launch`, `flower`, `rally`, `congratulations`), `CYCLE_TASKS`, `CYCLE_DETECTORS`. Protects `enabled_tasks`, `_rally_preference` (deep-copied per account from `ACCOUNTS`), `_dig_strategy`, `_recover_mode`, and `_restart_timestamps` with `self._config_lock`. Exposes `recover_mode`, `set_recover_mode(mode) -> bool`, `format_recover_status()` (`✅ Recover: <mode>` / `❌ Recover: off`), double-guard logout (`_detect_logout`, `_handle_logout_detected`), and `_handle_stuck_recovery()`. Propagates `set_photo_notifier`/`set_image_notifier` to all pre-instantiated `_task_instances` and wires them into ad-hoc `_run_task_once()` instances.
 - **`core/mumu_driver.py`**: `MuMu12IPC` using `external_renderer_ipc.dll` via `ctypes` + `MuMuManager.exe` CLI.
-  - All `subprocess.run()` calls enforce `SUBPROCESS_TIMEOUT = 10`s; `_player_shell()` is guarded by `self._lock` and parses non-zero `errcode` safely.
+  - Shared `_run_manager(args, label)` runs `MuMuManager.exe` under `self._lock` with `SUBPROCESS_TIMEOUT = 10`s and JSON/non-zero `errcode` checking (powering `_player_shell`, `close_app`, `launch_app`, `restart_app`).
   - `capture_display()` flips bottom-up RGBA → contiguous BGR, validates `w > 0 and h > 0`, and slices `buffer[:w * h * 4]` before `.reshape((h, w, 4))`.
   - Input methods return `bool`: `tap()` clamps jittered coords to `[0, w-1]/[0, h-1]` and skips `touch_up()` if `touch_down()` fails; `_swipe_path()` guards `steps <= 0` and aborts immediately on first step error.
-  - `press_back()` routes through `_player_shell("go_back")` (renderer key events are no-ops on MuMu nx). `close()` is idempotent and calls `nemu_disconnect()`.
+  - `press_back()` routes through `_player_shell("go_back")`. App/connection lifecycle: `close_app(pkg)`, `launch_app(pkg)`, `restart_app(pkg, delay=2.0)`, `reconnect()`, and idempotent `close()`.
 - **`core/adb_driver.py`**: `AdbDriver` wrapping `adb connect/shell/exec-out screencap -p`.
   - Enforces `timeout=10.0` on all `subprocess.run()` and `Popen.communicate()` calls; kills and reaps `Popen` on `TimeoutExpired`/error.
   - Auto-reconnects (`_ensure_connection()`) on failures (with one retry in `_run_shell()`).
-  - `swipe(..., duration_ms=350, steps=30)` matches `MuMu12IPC.swipe()` signature; `tap()` clamps jittered coords; `close()` is a parity no-op.
+  - Full parity with `MuMu12IPC`: `swipe(..., duration_ms=350, steps=30)`, clamped `tap()`, `close_app(pkg)` (`am force-stop`), `launch_app(pkg)` (`monkey`), `restart_app(pkg, delay=2.0)`, `reconnect()`, and `close()`.
 - **`core/cancel.py`**: Defines `TaskKilled(Exception)` and module-global `kill_event = threading.Event()`.
 - **`core/logger.py`**: `ActivityLogger` (`logs/activity.db` with `PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=10000`, `timeout=10.0`, per-user `user_id` scoping, idempotent `close()`) and `save_capture()` (encodes JPEG quality 85 via `cv2.imencode` to avoid Telegram `Image_process_failed`, catches encoding/I/O errors and returns `None`).
 
@@ -102,7 +115,7 @@ Each cycle captures **one** screenshot and uses it across every check until a ta
   - **`GoToChatTask`**: Checks `send_emoji_btn.png`, taps `(400, 1500)`, opens `chat_alliance_btn.png`; `scrollUp()` calls 5-arg `swipe(450, 400, 450, 1200, 900)`.
   - **`SendChatFlowerTask`**: Opens chat via `GoToChatTask` → optional `chat_alliance_btn.png` (0.82) → `send_emoji_btn.png` → `send_flower_emoji.png` → `send_msg_btn.png` → `go_back_btn.png` (cleans up with `go_back_btn.png` on failure).
   - **`ExitStuckStateTask`**: Single-frame prioritized check: `go_back_btn.png` (0.8) → `base_distance_btn.png` (0.8) → `dialog_continue_btn.png` `(750, 1400, 880, 1580)` → `gather_location_confirm_frame.png` + `gather_location_cancel_btn.png` (0.8; returns `False` if cancel missing) → **healthy check** `base_btn.png`/`world_btn.png` (`0.82`, **skips OCR when healthy**) → `dig_result_page_close_btn.png` `(787, 144, 882, 248)` → `share_location_close_btn.png` `(776, 252, 874, 354)` → OCR `'跳過'` via `get_text_position()` → OCR `'任意位置'` `(300, 1400, 500, 1500)` tapping `(810, 1420)` → `shop_btn.png` + `shop_exit_btn.png` (1s).
-  - **`GameLaunchTask`**: Resets `just_launched = False`, checks `game_app_large.png`/`game_app_small.png`, polls `_is_game_ready()` (`world_btn.png` or `base_btn.png`, `0.82`) up to `launch_timeout=90s`.
+  - **`GameLaunchTask`**: Resets `just_launched = False`, exposes `is_on_launcher(img)` (`game_app_large.png`/`game_app_small.png`) and `_is_game_ready(img)` (`world_btn.png`/`base_btn.png`, `0.82`). `run(screen=None, allow_launch=True)` skips tapping launcher icons when `allow_launch=False` (used by `'safe'` steady-state mode); otherwise polls `_is_game_ready()` up to `launch_timeout=90s`.
   - **`DigTask`**: Uses `GameObjectDetector(models/dig_model.onnx)` (`0=Drone`, `1=Excavator`).
     1. `run_new()` returns `False` immediately if `trigger_pos` and notification icon are absent.
     2. `navigate_to_dig_location(max_nav_attempts=3, timeout=90s)`: opens chat, searches `location_share_frame.png` (dismissing `notification_close_btn.jpg`, scrolling up), polls up to 3s for dig object; exits chat with `go_back_btn.png` on failure.
@@ -122,11 +135,11 @@ Each cycle captures **one** screenshot and uses it across every check until a ta
 - **`vision/annotate.py`**: `annotate_coordinates(img, step=100)` draws a non-mutating 100px green grid overlay for `/screenshot`.
 
 ### `telegram_controller.py`, `main.py`, `config.py`, `tools/`, `tests/`
-- **`telegram_controller.py`**: PTB v21 async controller with `TELEGRAM_CHAT_ACCESS` IAM (`'admin'` or list of `user_id`s) + legacy `TELEGRAM_ALLOWED_CHATS`, per-chat `/setuser` routing, `_engine_cmds` / `_driver_cmds` guards on all commands (including `/resetstats`, `/setde`, `/setdw`, `/setzb`, `/setzbwhitelist`, `/setdig`, `/ocr`, `/status`), input bounds (`/tap`/`/swipe` coords `0..4096`, swipe `50..10000`ms, `/history` `1..20`), `asyncio.to_thread` offloading for all blocking I/O and driver ops, `_on_error` handler, exponential-backoff reconnect in `_run()`, and `_loop_lock`-guarded `send_message`/`send_image`/`send_capture`.
+- **`telegram_controller.py`**: PTB v21 async controller with `TELEGRAM_CHAT_ACCESS` IAM (`'admin'` or list of `user_id`s) + legacy `TELEGRAM_ALLOWED_CHATS`, per-chat `/setuser` routing, `_engine_cmds` / `_driver_cmds` guards on all commands (including `/recover`, `/resetstats`, `/setde`, `/setdw`, `/setzb`, `/setzbwhitelist`, `/setdig`, `/ocr`, `/status`), `/recover [off|safe|full]` runtime mode control, input bounds (`/tap`/`/swipe` coords `0..4096`, swipe `50..10000`ms, `/history` `1..20`), `asyncio.to_thread` offloading for all blocking I/O and driver ops, `_on_error` handler, exponential-backoff reconnect in `_run()`, and `_loop_lock`-guarded `send_message`/`send_image`/`send_capture`.
 - **`main.py`**: Per-account `try/except` initialization via `build_driver()`, single OCR warmup, Telegram or headless startup, and `try/finally` `_shutdown()` cleanup (`exit_event`, thread join, `logger.close()`, `driver.close()`).
-- **`config.py` / `config.example.py`**: `config.py` is gitignored and holds local emulator paths, account configs (`ACCOUNTS`, `rally_preference`, `dig_strategy`), Telegram bot token, and chat IAM. Never commit `config.py` or copy secrets from it.
+- **`config.py` / `config.example.py`**: `config.py` is gitignored and holds local emulator paths, account configs (`ACCOUNTS`, `rally_preference`, `dig_strategy`, `recover`, `game_package`), Telegram bot token, and chat IAM. Never commit `config.py` or copy secrets from it.
 - **`tools/`**: Standalone capture, perf benchmarking, and annotation utilities (`capture_tool.py`, `detect_dig.py`, `driver_test.py`, `perf_test.py`, `photo_annotator.py`).
-- **`tests/`**: 128 unit tests across 9 modules (`test_annotate`, `test_cancel`, `test_daily_tasks`, `test_drivers`, `test_engine`, `test_logger`, `test_ocr`, `test_telegram`, `test_vision`) — fully mocked, no emulator or network required. Run with:
+- **`tests/`**: 138 unit tests across 9 modules (`test_annotate`, `test_cancel`, `test_daily_tasks`, `test_drivers`, `test_engine`, `test_logger`, `test_ocr`, `test_telegram`, `test_vision`) — fully mocked, no emulator or network required. Run with:
   ```powershell
   .\venv\Scripts\python.exe -m unittest discover -s tests -v
   ```
@@ -138,10 +151,10 @@ Each cycle captures **one** screenshot and uses it across every check until a ta
 1. **`OCREngine.get_text_position()` return contract**: Always returns `[min_x, min_y, max_x, max_y]` (4 `int`s in full-image coordinates) or `None`. RapidOCR 3.x returns `result.boxes` as a `(N, 4, 2)` `np.ndarray` — **never** write `result.boxes or []` (raises `ValueError` on NumPy truthiness) or index `box[0]`/`box[2]` as scalars without `_box_to_xyxy()`.
 2. **`GameObjectDetector.detect()` contract**: Returns `list[dict]` sorted by **descending `confidence`** after NMS, each `{"class_id": int, "confidence": float, "box": [x1, y1, x2, y2]}`. Class IDs for `dig_model.onnx`: `0 = Drone`, `1 = Excavator`.
 3. **Healthy-screen threshold alignment (`0.82`)**: `GameLaunchTask._is_game_ready()` and `ExitStuckStateTask.run()` MUST use the same threshold (`0.82`) for `base_btn.png` / `world_btn.png`. A stricter threshold in `ExitStuckStateTask` causes healthy screens to fall through into full-screen OCR every cycle.
-4. **Driver parity (`swipe` & `close`)**: Both `AdbDriver` and `MuMu12IPC` accept `swipe(x1, y1, x2, y2, duration_ms=..., steps=30)`, return `bool` from input methods, and expose idempotent `close()`.
+4. **Driver parity (`swipe`, app lifecycle & `close`)**: Both `AdbDriver` and `MuMu12IPC` expose `swipe(x1, y1, x2, y2, duration_ms=..., steps=30)`, `close_app(pkg)`, `launch_app(pkg)`, `restart_app(pkg, delay=2.0)`, `reconnect()`, return `bool` from input methods, and expose idempotent `close()`.
 5. **`set_image_notifier` + `send_image(None)` pairing**: `BotEngine` propagates `set_image_notifier` to tasks (`DigTask` may pass a failed `screenshot()`), so `TelegramController.send_image()` MUST retain its `img is None or img.size == 0` guard.
-6. **Logout before launch check**: `_detect_logout(screen)` MUST stay ahead of `GameLaunchTask.run(screen=screen)` in `_cycle_tasks()`, because a logout popup obscures `world_btn.png`/`base_btn.png`.
-7. **Secrets hygiene**: Keep real tokens, chat IDs, and personal configs strictly inside gitignored `config.py`; keep `config.example.py` schema-aligned (`SCREEN_WIDTH = 900`, `SCREEN_HEIGHT = 1600`, `dig_strategy`, `whitelist: []`).
+6. **Double-guard logout safety invariant**: Layer 1 (`logout_notification.png`) MUST run before `GameLaunchTask`; Layer 2 (`logout_confirm_btn.png` + `LOGOUT_OCR_KEYWORDS`) MUST run before `ExitStuckStateTask` (when `not launch_ok`), before every `press_back()`, before `restart_app()`, and during the 90s boot wait — always passing `force_hard_stop=True` inside recovery so `_logout_locked` prevents kicking a phone session even after `/start` on a stuck screen.
+7. **Secrets hygiene**: Keep real tokens, chat IDs, and personal configs strictly inside gitignored `config.py`; keep `config.example.py` schema-aligned (`SCREEN_WIDTH = 900`, `SCREEN_HEIGHT = 1600`, `dig_strategy`, `recover: 'safe'`, `game_package: 'com.fun.lastwar.gp'`, `whitelist: []`).
 
 ---
 

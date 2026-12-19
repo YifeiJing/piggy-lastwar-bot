@@ -359,6 +359,18 @@ class MuMu12IPC:
         with self._lock:
             self._reset_connection()
 
+    def reconnect(self) -> bool:
+        """Reset the IPC handle and re-establish connection + display binding."""
+        with self._lock:
+            self._reset_connection()
+            try:
+                self._ensure_ready()
+                return True
+            except Exception as e:
+                logger.error(f"MuMu reconnect failed: {e}")
+                self._reset_connection()
+                return False
+
     # -----------------------
     # Capture
     # -----------------------
@@ -550,20 +562,16 @@ class MuMu12IPC:
             time.sleep(hold_time)
             return self.key_up(key_code)
 
-    def _player_shell(self, cmd: str) -> bool:
-        """Run a command in the player's Android shell via MuMuManager.
-
-        MuMu documents this as the equivalent of `adb shell <cmd>`, and it needs
-        no adb connection of our own.
-        """
+    def _run_manager(self, args: list, label: str) -> bool:
+        """Run a MuMuManager.exe command under _lock with timeout & error check."""
         with self._lock:
             try:
                 result = subprocess.run(
-                    [self._manager, "sh", "-v", str(self._index), "--cmd", cmd],
+                    [self._manager] + args,
                     capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT,
                 )
             except Exception as e:
-                logger.error(f"MuMuManager sh {cmd!r} failed: {e}")
+                logger.error(f"MuMuManager {label} failed: {e}")
                 return False
             stdout = result.stdout or ""
             has_nonzero_errcode = False
@@ -574,9 +582,44 @@ class MuMu12IPC:
                 except Exception:
                     has_nonzero_errcode = bool(re.search(r'"?errcode"?\s*[:=]\s*(?!0\b)', stdout))
             if result.returncode != 0 or has_nonzero_errcode:
-                logger.error(f"MuMuManager sh {cmd!r} failed: {stdout.strip()}{(result.stderr or '').strip()}")
+                logger.error(f"MuMuManager {label} failed: {stdout.strip()}{(result.stderr or '').strip()}")
                 return False
             return True
+
+    def _player_shell(self, cmd: str) -> bool:
+        """Run a command in the player's Android shell via MuMuManager.
+
+        MuMu documents this as the equivalent of `adb shell <cmd>`, and it needs
+        no adb connection of our own.
+        """
+        return self._run_manager(["sh", "-v", str(self._index), "--cmd", cmd], f"sh {cmd!r}")
+
+    def close_app(self, package: str) -> bool:
+        """Force-close an Android app package via MuMuManager."""
+        if not package:
+            return False
+        return self._run_manager(
+            ["control", "-v", str(self._index), "app", "close", "-pkg", package],
+            f"app close {package!r}",
+        )
+
+    def launch_app(self, package: str) -> bool:
+        """Launch an Android app package via MuMuManager."""
+        if not package:
+            return False
+        return self._run_manager(
+            ["control", "-v", str(self._index), "app", "launch", "-pkg", package],
+            f"app launch {package!r}",
+        )
+
+    def restart_app(self, package: str, delay: float = 2.0) -> bool:
+        """Close, wait briefly, and relaunch an Android app package."""
+        if not package:
+            return False
+        self.close_app(package)
+        if delay and delay > 0:
+            time.sleep(delay)
+        return self.launch_app(package)
 
     def back(self) -> bool:
         """Press Android BACK.

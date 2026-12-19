@@ -190,32 +190,46 @@ class GameLaunchTask(BaseTask):
             or self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'base_btn.png')) is not None
         )
 
-    def run(self, screen=None):
+    def _find_game_icon(self, img):
+        if img is None:
+            return None
+        for game_icon in ['game_app_large.png', 'game_app_small.png']:
+            game_icon_path = os.path.join(ASSETS_DIR, game_icon)
+            game_icon_pos = self.matcher.find_template(img, game_icon_path)
+            if game_icon_pos:
+                return game_icon_pos
+        return None
+
+    def is_on_launcher(self, img) -> bool:
+        return self._find_game_icon(img) is not None
+
+    def run(self, screen=None, allow_launch: bool = True):
         self._raise_if_killed()
         self.just_launched = False
         img = screen if screen is not None else self.driver.screenshot()
         if img is None:
             print('[-] Screenshot failed during game launch check')
             return False
-        for game_icon in ['game_app_large.png', 'game_app_small.png']:
-            game_icon_path = os.path.join(ASSETS_DIR, game_icon)
-            game_icon_pos = self.matcher.find_template(img, game_icon_path)
 
-            if game_icon_pos:
-                print('Launching the game')
-                self.driver.tap(game_icon_pos[0], game_icon_pos[1])
-                deadline = time.monotonic() + self.launch_timeout
-                while True:
-                    self._raise_if_killed()
-                    frame = self.driver.screenshot()
-                    if self._is_game_ready(frame):
-                        self.just_launched = True
-                        return True
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        print(f'[-] Game launch timed out after {self.launch_timeout}s')
-                        return False
-                    self._sleep(min(5.0, remaining))
+        game_icon_pos = self._find_game_icon(img)
+        if game_icon_pos:
+            if not allow_launch:
+                print('[*] Game launcher detected, but auto-relaunch is disabled.')
+                return False
+            print('Launching the game')
+            self.driver.tap(game_icon_pos[0], game_icon_pos[1])
+            deadline = time.monotonic() + self.launch_timeout
+            while True:
+                self._raise_if_killed()
+                frame = self.driver.screenshot()
+                if self._is_game_ready(frame):
+                    self.just_launched = True
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    print(f'[-] Game launch timed out after {self.launch_timeout}s')
+                    return False
+                self._sleep(min(5.0, remaining))
 
         if not self._is_game_ready(img):
             print('[-] Game not running and no icon found')

@@ -16,6 +16,9 @@ ACCOUNTS = [
         # 'enabled_tasks': ['help', 'dig'],
         # Dig collection strategy: 'check_and_tap' (default) or 'pre_tap'
         'dig_strategy': 'check_and_tap',
+        # Recovery mode: 'off', 'safe' (press_back/reconnect only), or 'full' (also restarts app)
+        'recover': 'safe',
+        'game_package': 'com.fun.lastwar.gp',
         # 'rally_preference' : [
         #     {
         #         'name': 'DE', # Doom Elite

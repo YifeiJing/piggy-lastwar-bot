@@ -187,11 +187,11 @@ class TestStateMachine(EngineTestCase):
 class StuckEngine(BotEngine):
     """Real loop flow, but logout detection is controlled."""
 
-    def __init__(self, driver, logout=False, logger=None):
-        super().__init__(driver, cycle_interval=0.2, logger=logger)
+    def __init__(self, driver, logout=False, logger=None, recover_mode='off'):
+        super().__init__(driver, cycle_interval=0.2, logger=logger, recover_mode=recover_mode)
         self._logout = logout
 
-    def _detect_logout(self, screen):
+    def _detect_logout(self, screen, check_ocr=False):
         return self._logout
 
 
@@ -229,7 +229,12 @@ class TestLoopRecovery(EngineTestCase):
         e.start_loop()
 
         self.assertTrue(wait_for(e.stop_event.is_set, timeout=10))
-        self.assertIn('⚠️ Logout detected — auto loop stopped. Send /start to resume.', self.messages)
+        self.assertIn(
+            '⚠️ Logout / other-device login detected — auto loop hard-stopped '
+            '(recovery disabled). Send /start to resume.',
+            self.messages,
+        )
+        self.assertTrue(e._logout_locked)
         self.assertEqual(game_driver.taps, [(450, 900)])
         self.assertEqual(e.status, 'STOPPED')
 
@@ -276,7 +281,7 @@ class TestFullDryRun(EngineTestCase):
     """End-to-end: real engine, real tasks, real template matcher, fake screen."""
 
     def make_engine(self):
-        return BotEngine(self.driver, cycle_interval=0.5, logger=self.logger)
+        return BotEngine(self.driver, cycle_interval=0.5, logger=self.logger, recover_mode='off')
 
     def test_real_cycle_on_fake_screen_terminates_cleanly(self):
         e = self.engine
@@ -349,7 +354,7 @@ class TestSingleScreenshotCycle(unittest.TestCase):
         return np.zeros((1600, 900, 3), dtype=np.uint8)
 
     def _engine(self, driver):
-        e = BotEngine(driver, cycle_interval=1.0, logger=self.logger)
+        e = BotEngine(driver, cycle_interval=1.0, logger=self.logger, recover_mode='off')
         e.set_notifier(lambda text: None)
         e.stop_event.clear()  # engines start in STOPPED state
         return e
@@ -598,15 +603,20 @@ class TestPhase1EngineRegressions(EngineTestCase):
         e.is_fresh_start = False  # steady-state logout -> stop WITHOUT tapping (450, 900)
         e._cycle_tasks()
         self.assertTrue(e.stop_event.is_set())
+        self.assertTrue(e._logout_locked)
         self.assertEqual(driver.taps, [])
-        self.assertIn('⚠️ Logout detected — auto loop stopped. Send /start to resume.', self.messages)
+        self.assertIn(
+            '⚠️ Logout / other-device login detected — auto loop hard-stopped '
+            '(recovery disabled). Send /start to resume.',
+            self.messages,
+        )
 
     def test_consecutive_screenshot_none_triggers_circuit_breaker(self):
         class NoneDriver:
             def screenshot(self):
                 return None
 
-        e = BotEngine(NoneDriver(), cycle_interval=0.1, logger=self.logger)
+        e = BotEngine(NoneDriver(), cycle_interval=0.1, logger=self.logger, recover_mode='off')
         e._sleep = lambda _seconds: None
         e.set_notifier(self.messages.append)
         e.stop_event.clear()
@@ -660,6 +670,289 @@ class TestPhase1EngineRegressions(EngineTestCase):
         engine_mod.TASK_MAP['help'] = InspectTask
         e._run_task_once('help')
         self.assertEqual(seen_notifiers, [fn])
+
+
+class RecoverDriver:
+    """Fake driver supporting press_back, restart_app, reconnect, and scripted frames."""
+
+    def __init__(self, frames=None):
+        self._default = np.zeros((1600, 900, 3), dtype=np.uint8)
+        self._frames = list(frames) if frames is not None else []
+        self.taps = []
+        self.backs = 0
+        self.restarts = []
+        self.reconnects = 0
+
+    def screenshot(self):
+        if self._frames:
+            return self._frames.pop(0)
+        return self._default
+
+    def tap(self, x, y, **kwargs):
+        self.taps.append((x, y))
+        return True
+
+    def press_back(self):
+        self.backs += 1
+        return True
+
+    def restart_app(self, package, delay=2.0):
+        self.restarts.append(package)
+        return True
+
+    def reconnect(self):
+        self.reconnects += 1
+        return True
+
+
+class FakeOCRTexts:
+    def __init__(self, seq):
+        self._seq = list(seq)
+        self.calls = 0
+
+    def extract_texts(self, image, scan_area=None):
+        self.calls += 1
+        if len(self._seq) > 1:
+            return self._seq.pop(0)
+        return list(self._seq[0]) if self._seq else []
+
+    def check_text_exists(self, image, target_text, scan_area=None):
+        return any(target_text in t for t in self.extract_texts(image, scan_area))
+
+    def get_text_position(self, image, target_text, scan_area=None):
+        return None
+
+
+class TestRecoverAndLogoutGuards(EngineTestCase):
+    def make_engine(self):
+        return BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, recover_mode='safe')
+
+    def _build(self, driver, mode='safe', ocr_seq=None, game_package='com.fun.lastwar.gp'):
+        e = BotEngine(
+            driver,
+            cycle_interval=0.1,
+            logger=self.logger,
+            recover_mode=mode,
+            game_package=game_package,
+        )
+        e._sleep = lambda _seconds: None
+        e.set_notifier(self.messages.append)
+        e.ocr_engine = FakeOCRTexts(ocr_seq if ocr_seq is not None else [[]])
+        e.stop_event.clear()
+        e.is_fresh_start = False
+        return e
+
+    def test_recover_mode_api_and_status_icons(self):
+        e = self._build(RecoverDriver(), mode='safe')
+        self.assertEqual(e.recover_mode, 'safe')
+        self.assertIn('✅ Recover: safe', e.format_recover_status())
+        self.assertIn('✅ Recover: safe', e.format_tasks())
+
+        self.assertTrue(e.set_recover_mode('FULL'))
+        self.assertEqual(e.recover_mode, 'full')
+        self.assertFalse(e.set_recover_mode('bogus'))
+        self.assertEqual(e.recover_mode, 'full')
+        status = e.format_recover_status()
+        self.assertIn('✅ Recover: full', status)
+        self.assertIn('0/3', status)
+        self.assertIn('✅ Recover: full', e.format_tasks())
+
+        self.assertTrue(e.set_recover_mode('off'))
+        self.assertEqual(e.recover_mode, 'off')
+        self.assertIn('❌ Recover: off', e.format_recover_status())
+        self.assertIn('❌ Recover: off', e.format_tasks())
+
+    def test_stuck_escalation_off_vs_safe_vs_full(self):
+        engine_mod.ExitStuckStateTask = make_task_class(False)
+
+        # 1. 'off': immediate stop, 0 backs, 0 restarts
+        drv_off = RecoverDriver()
+        e_off = self._build(drv_off, mode='off')
+        e_off._handle_stuck_recovery(drv_off.screenshot())
+        self.assertTrue(e_off.stop_event.is_set())
+        self.assertEqual(drv_off.backs, 0)
+        self.assertEqual(drv_off.restarts, [])
+
+        # 2. 'safe': attempt 1 wait -> attempts 2..4 press_back (3x) -> attempt 5 stop (0 restarts)
+        drv_safe = RecoverDriver()
+        e_safe = self._build(drv_safe, mode='safe')
+        frame = drv_safe.screenshot()
+        e_safe._handle_stuck_recovery(frame)  # attempt 1: wait
+        self.assertEqual(drv_safe.backs, 0)
+        self.assertFalse(e_safe.stop_event.is_set())
+        for expected_backs in (1, 2, 3):
+            e_safe._handle_stuck_recovery(frame)
+            self.assertEqual(drv_safe.backs, expected_backs)
+            self.assertFalse(e_safe.stop_event.is_set())
+        e_safe._handle_stuck_recovery(frame)  # attempt 5: stop in safe mode
+        self.assertTrue(e_safe.stop_event.is_set())
+        self.assertEqual(drv_safe.restarts, [])
+        self.assertTrue(any("exhausted in 'safe' mode" in m for m in self.messages))
+
+        # 3. 'full': attempt 5 restarts app and resumes when _is_game_ready returns True
+        drv_full = RecoverDriver()
+        e_full = self._build(drv_full, mode='full')
+        e_full._consecutive_stuck = 1 + BotEngine.MAX_STUCK_BACK_ATTEMPTS  # next call is attempt 5
+
+        class ReadyLaunch:
+            def __init__(self, driver):
+                pass
+
+            def _is_game_ready(self, img):
+                return True
+
+        engine_mod.GameLaunchTask = ReadyLaunch
+        e_full._handle_stuck_recovery(frame)
+        self.assertEqual(drv_full.restarts, ['com.fun.lastwar.gp'])
+        self.assertFalse(e_full.stop_event.is_set())
+        self.assertEqual(e_full._consecutive_stuck, 0)
+        self.assertTrue(any('Game restarted and recovered' in m for m in self.messages))
+
+    def test_ocr_logout_blocks_exit_stuck_press_back_and_restart(self):
+        # 1. OCR keyword ('其他裝置') blocks ExitStuckStateTask from tapping before stuck recovery
+        drv = RecoverDriver()
+        e = self._build(drv, mode='full', ocr_seq=[['您的帳號已在其他裝置登入']])
+        exit_called = []
+
+        class SpyExitStuck:
+            def __init__(self, driver):
+                pass
+
+            def run(self, screen=None):
+                exit_called.append(True)
+                return True
+
+        engine_mod.GameLaunchTask = make_task_class(False)
+        engine_mod.ExitStuckStateTask = SpyExitStuck
+        e._cycle_tasks()
+        self.assertTrue(e.stop_event.is_set())
+        self.assertTrue(e._logout_locked)
+        self.assertEqual(exit_called, [])
+        self.assertEqual(drv.taps, [])
+        self.assertEqual(drv.backs, 0)
+        self.assertEqual(drv.restarts, [])
+
+        # 2. OCR keyword ('another device') blocks press_back even if is_fresh_start=True
+        drv2 = RecoverDriver()
+        e2 = self._build(drv2, mode='safe', ocr_seq=[[], ['Logged in on another device']])
+        e2.is_fresh_start = True
+        e2._consecutive_stuck = 1  # next call is attempt 2 (press_back)
+        e2._handle_stuck_recovery(drv2.screenshot())
+        self.assertTrue(e2.stop_event.is_set())
+        self.assertTrue(e2._logout_locked)
+        self.assertEqual(drv2.taps, [])
+        self.assertEqual(drv2.backs, 0)
+
+        # 3. OCR keyword blocks restart_app AND aborts mid-boot polling without tapping/restarting
+        drv3 = RecoverDriver()
+        e3 = self._build(drv3, mode='full', ocr_seq=[[], ['其他裝置登入']])
+        e3.is_fresh_start = True
+        e3._consecutive_stuck = 1 + BotEngine.MAX_STUCK_BACK_ATTEMPTS
+        e3._handle_stuck_recovery(drv3.screenshot())
+        self.assertTrue(e3.stop_event.is_set())
+        self.assertTrue(e3._logout_locked)
+        self.assertEqual(drv3.taps, [])
+        self.assertEqual(drv3.restarts, [])
+
+        # 4. Mid-boot polling catches logout OCR and hard-stops without tapping
+        drv4 = RecoverDriver()
+        e4 = self._build(drv4, mode='full', ocr_seq=[[], [], ['您的帳號已在其他設備登入']])
+        e4.is_fresh_start = True
+        e4._consecutive_stuck = 1 + BotEngine.MAX_STUCK_BACK_ATTEMPTS
+
+        class NotReadyLaunch:
+            def __init__(self, driver):
+                pass
+
+            def _is_game_ready(self, img):
+                return False
+
+        engine_mod.GameLaunchTask = NotReadyLaunch
+        e4._handle_stuck_recovery(drv4.screenshot())
+        self.assertEqual(drv4.restarts, ['com.fun.lastwar.gp'])
+        self.assertTrue(e4.stop_event.is_set())
+        self.assertTrue(e4._logout_locked)
+        self.assertEqual(drv4.taps, [])
+
+        # 5. Once _logout_locked, _cycle_tasks() immediately stops without touching driver
+        drv5 = RecoverDriver()
+        e5 = self._build(drv5, mode='full')
+        e5._logout_locked = True
+        e5._cycle_tasks()
+        self.assertTrue(e5.stop_event.is_set())
+        self.assertEqual(drv5.taps, [])
+
+    def test_safe_mode_launcher_guard_vs_fresh_start_and_full_mode(self):
+        seen_allow = []
+
+        class SpyLauncherTask:
+            def __init__(self, driver):
+                self.just_launched = False
+
+            def is_on_launcher(self, img):
+                return True
+
+            def run(self, screen=None, allow_launch=True):
+                seen_allow.append(allow_launch)
+                if allow_launch:
+                    self.just_launched = True
+                    return True
+                return False
+
+        engine_mod.GameLaunchTask = SpyLauncherTask
+
+        # Steady-state 'safe': allow_launch=False -> stops cleanly without relaunching
+        drv = RecoverDriver()
+        e = self._build(drv, mode='safe')
+        e.is_fresh_start = False
+        e._cycle_tasks()
+        self.assertEqual(seen_allow[-1], False)
+        self.assertTrue(e.stop_event.is_set())
+        self.assertTrue(any("relaunch skipped in 'safe' mode" in m for m in self.messages))
+
+        # Fresh start in 'safe': allow_launch=True
+        e2 = self._build(RecoverDriver(), mode='safe')
+        e2.is_fresh_start = True
+        e2._cycle_tasks()
+        self.assertEqual(seen_allow[-1], True)
+        self.assertFalse(e2.stop_event.is_set())
+
+        # Steady-state 'full': allow_launch=True
+        e3 = self._build(RecoverDriver(), mode='full')
+        e3.is_fresh_start = False
+        e3._cycle_tasks()
+        self.assertEqual(seen_allow[-1], True)
+        self.assertFalse(e3.stop_event.is_set())
+
+    def test_full_mode_enforces_hourly_restart_cap(self):
+        drv = RecoverDriver()
+        e = self._build(drv, mode='full')
+        now = time.time()
+        e._restart_timestamps = [now - 100, now - 50, now - 10]  # 3/hr already used
+        e._consecutive_stuck = 1 + BotEngine.MAX_STUCK_BACK_ATTEMPTS
+        e._handle_stuck_recovery(drv.screenshot())
+        self.assertTrue(e.stop_event.is_set())
+        self.assertEqual(drv.restarts, [])
+        self.assertTrue(any('Restart limit reached' in m for m in self.messages))
+
+    def test_safe_mode_reconnects_on_none_screenshot_and_notifies_recovery(self):
+        valid_frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+        frames = [None] * BotEngine.MAX_CONSECUTIVE_SCREENSHOT_FAILURES + [valid_frame]
+        drv = RecoverDriver(frames=frames)
+        e = self._build(drv, mode='safe')
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        for _ in range(BotEngine.MAX_CONSECUTIVE_SCREENSHOT_FAILURES):
+            e._cycle_tasks()
+            self.assertFalse(e.stop_event.is_set())
+        self.assertEqual(drv.reconnects, BotEngine.MAX_CONSECUTIVE_SCREENSHOT_FAILURES)
+        self.assertTrue(any('driver disconnected' in m for m in self.messages))
+
+        # Next valid frame clears disconnect state and emits recovery notice
+        e._cycle_tasks()
+        self.assertTrue(any('Driver reconnected' in m for m in self.messages))
+        self.assertEqual(e._consecutive_screenshot_failures, 0)
 
 
 if __name__ == '__main__':

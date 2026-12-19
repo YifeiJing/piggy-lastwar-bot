@@ -371,6 +371,7 @@ class TelegramController:
             '/setzb <enabled> <level> — set Zombie Boss preference\n'
             '/setzbwhitelist <enabled> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
             '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
+            '/recover [off|safe|full] — recovery mode (safe = press_back/reconnect only, never kicks phone; full = also restarts app up to 3/hr, still hard-stops on logout)\n'
             + user_cmds +
             '/help — this text'
         )
@@ -406,7 +407,8 @@ class TelegramController:
             '/start', '/stop', '/pause', '/resume', '/run', '/kill',
             '/status', '/stats', '/report', '/history', '/record',
             '/tasks', '/enable', '/disable', '/ocr',
-            '/resetstats', '/setde', '/setdw', '/setzb', '/setzbwhitelist', '/setdig',
+            '/resetstats', '/setde', '/setdw', '/setzb', '/setzbwhitelist',
+            '/setdig', '/recover',
         }
         _driver_cmds = {'/status', '/screenshot', '/capture', '/ocr', '/tap', '/swipe', '/back'}
 
@@ -610,6 +612,20 @@ class TelegramController:
                 await msg.reply_text('Usage: /setdig <strategy>')
                 return
             engine.set_dig_strategy(args[0].lower())
+        elif cmd == '/recover':
+            if not args:
+                await msg.reply_text(
+                    f'{engine.format_recover_status()}\n'
+                    'Usage: /recover <off|safe|full>'
+                )
+                return
+            mode = args[0].lower()
+            if not engine.set_recover_mode(mode):
+                await msg.reply_text(
+                    f"❌ Invalid recover mode '{mode}'. Usage: /recover <off|safe|full>"
+                )
+            elif not getattr(engine, '_notifier', None):
+                await msg.reply_text(f'✅ Recover mode set to: {mode}')
         else:
             await msg.reply_text(f'❓ Unknown command.\n{self.help_text(chat_id)}')
 

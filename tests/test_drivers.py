@@ -53,6 +53,27 @@ class TestAdbDriver(unittest.TestCase):
         self.assertTrue(ok)
         mock_shell.assert_called_once_with('input swipe 10 20 30 40 500')
 
+    def test_app_lifecycle_and_reconnect(self):
+        drv = self._make_driver()
+        with patch.object(drv, '_run_shell', return_value=(True, '')) as mock_shell, \
+             patch('core.adb_driver.time.sleep'):
+            self.assertTrue(drv.close_app('com.fun.lastwar.gp'))
+            self.assertTrue(drv.launch_app('com.fun.lastwar.gp'))
+            self.assertTrue(drv.restart_app('com.fun.lastwar.gp', delay=0))
+            self.assertFalse(drv.close_app(''))
+            self.assertFalse(drv.launch_app(''))
+            self.assertFalse(drv.restart_app(''))
+        cmds = [c.args[0] for c in mock_shell.call_args_list]
+        self.assertEqual(cmds, [
+            'am force-stop com.fun.lastwar.gp',
+            'monkey -p com.fun.lastwar.gp -c android.intent.category.LAUNCHER 1',
+            'am force-stop com.fun.lastwar.gp',
+            'monkey -p com.fun.lastwar.gp -c android.intent.category.LAUNCHER 1',
+        ])
+        with patch.object(drv, '_ensure_connection', return_value=True) as mock_conn:
+            self.assertTrue(drv.reconnect())
+        mock_conn.assert_called_once()
+
 
 class TestMuMuDriver(unittest.TestCase):
     def _make_mumu(self):
@@ -148,6 +169,36 @@ class TestMuMuDriver(unittest.TestCase):
         m.close()
         m._dll.nemu_disconnect.assert_called_once_with(1)
         self.assertEqual(m._conn, 0)
+
+    def test_app_lifecycle_and_reconnect(self):
+        m = self._make_mumu()
+        ok_proc = MagicMock(returncode=0, stdout='{"errcode": 0}', stderr='')
+        with patch('core.mumu_driver.subprocess.run', return_value=ok_proc) as mock_run, \
+             patch('core.mumu_driver.time.sleep'):
+            self.assertTrue(m.close_app('com.fun.lastwar.gp'))
+            self.assertTrue(m.launch_app('com.fun.lastwar.gp'))
+            self.assertTrue(m.restart_app('com.fun.lastwar.gp', delay=0))
+            self.assertFalse(m.close_app(''))
+            self.assertFalse(m.launch_app(''))
+            self.assertFalse(m.restart_app(''))
+        invoked = [c.args[0] for c in mock_run.call_args_list]
+        self.assertEqual(invoked, [
+            ['MuMuManager.exe', 'control', '-v', '0', 'app', 'close', '-pkg', 'com.fun.lastwar.gp'],
+            ['MuMuManager.exe', 'control', '-v', '0', 'app', 'launch', '-pkg', 'com.fun.lastwar.gp'],
+            ['MuMuManager.exe', 'control', '-v', '0', 'app', 'close', '-pkg', 'com.fun.lastwar.gp'],
+            ['MuMuManager.exe', 'control', '-v', '0', 'app', 'launch', '-pkg', 'com.fun.lastwar.gp'],
+        ])
+
+        with patch.object(m, '_reset_connection') as mock_reset, \
+             patch.object(m, '_ensure_ready') as mock_ready:
+            self.assertTrue(m.reconnect())
+        mock_reset.assert_called_once()
+        mock_ready.assert_called_once()
+
+        with patch.object(m, '_reset_connection') as mock_reset, \
+             patch.object(m, '_ensure_ready', side_effect=RuntimeError('down')):
+            self.assertFalse(m.reconnect())
+        self.assertEqual(mock_reset.call_count, 2)
 
 
 if __name__ == '__main__':
