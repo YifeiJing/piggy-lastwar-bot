@@ -2686,7 +2686,7 @@ class TestMondayGatherTask(unittest.TestCase):
         self.assertEqual(drv1.screenshots, 1)  # 1 fresh pre-tap shot, 0 post-tap shots
         self.assertEqual(seen_areas, [(245, 373, 325, 448)])
         self.assertEqual(drv1.taps, [(285, 403)])  # tapped live shifted row, NOT stale y=502
-        self.assertTrue(any('Recalled gathering Squad 3' in m for m in notified1))
+        self.assertEqual(notified1, ['↩️ Recalled gathering Squad 3'])
 
         # 2. Disappeared squad (already returned) -> returns False with 0 taps & 0 notifications
         empty_frame = np.full((1600, 900, 3), 30, dtype=np.uint8)
@@ -2701,9 +2701,13 @@ class TestMondayGatherTask(unittest.TestCase):
         self.assertEqual(drv2.taps, [])
         self.assertEqual(notified2, [])
 
-        # 3. Backward-compat avatar_template=None + fallback (285, cy) with zero extra screenshots/OCR
+        # 3. Backward-compat avatar_template=None + fallback (285, cy) with zero extra screenshots/OCR + contextual reason
         drv3 = FakeDriver(screen=empty_frame)
-        t3 = dt_mod.RecallGatheringSquadTask(drv3, squad_id=2, avatar_pos=(58, 403), screen=empty_frame)
+        notified3 = []
+        t3 = dt_mod.RecallGatheringSquadTask(
+            drv3, squad_id=2, avatar_pos=(58, 403), screen=empty_frame, reason='  switching to rally  ',
+        )
+        t3.set_notifier(notified3.append)
         t3.matcher = type('NoMatch', (), {'find_template': lambda self, *a, **kw: None})()
         t3.ocr_engine = type(
             'NoOCR', (),
@@ -2712,6 +2716,26 @@ class TestMondayGatherTask(unittest.TestCase):
         self.assertTrue(t3.run())
         self.assertEqual(drv3.screenshots, 0)
         self.assertEqual(drv3.taps, [(285, 403)])
+        self.assertEqual(notified3, ['↩️ Recalled gathering Squad 2 (switching to rally)'])
+
+        # 4. Explicit Tue pre-11:00 reason vs whitespace-only reason (omits parentheses)
+        notified4 = []
+        t4 = dt_mod.RecallGatheringSquadTask(
+            FakeDriver(screen=empty_frame), squad_id=4, avatar_pos=(58, 403), screen=empty_frame, reason='Tue pre-11:00',
+        )
+        t4.set_notifier(notified4.append)
+        t4.matcher = t3.matcher
+        self.assertTrue(t4.run())
+        self.assertEqual(notified4, ['↩️ Recalled gathering Squad 4 (Tue pre-11:00)'])
+
+        notified5 = []
+        t5 = dt_mod.RecallGatheringSquadTask(
+            FakeDriver(screen=empty_frame), squad_id=4, avatar_pos=(58, 403), screen=empty_frame, reason='   ',
+        )
+        t5.set_notifier(notified5.append)
+        t5.matcher = t3.matcher
+        self.assertTrue(t5.run())
+        self.assertEqual(notified5, ['↩️ Recalled gathering Squad 4'])
 
 
 class TestGoToChatTask(unittest.TestCase):

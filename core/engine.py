@@ -1482,10 +1482,16 @@ class BotEngine:
                 avatar_tmpl = self._squad_templates.get(sid)
             try:
                 task = RecallGatheringSquadTask(
-                    self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl
+                    self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl,
+                    reason='switching to rally',
                 )
             except TypeError:
-                task = RecallGatheringSquadTask(self.driver, sid, pos, screen=screen)
+                try:
+                    task = RecallGatheringSquadTask(
+                        self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl
+                    )
+                except TypeError:
+                    task = RecallGatheringSquadTask(self.driver, sid, pos, screen=screen)
             self._wire_task_notifiers(task)
             try:
                 ok = task.run()
@@ -2086,10 +2092,16 @@ class BotEngine:
                         avatar_tmpl = self._squad_templates.get(sid)
                     try:
                         task = RecallGatheringSquadTask(
-                            self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl
+                            self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl,
+                            reason='Tue pre-11:00',
                         )
                     except TypeError:
-                        task = RecallGatheringSquadTask(self.driver, sid, pos, screen=screen)
+                        try:
+                            task = RecallGatheringSquadTask(
+                                self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl
+                            )
+                        except TypeError:
+                            task = RecallGatheringSquadTask(self.driver, sid, pos, screen=screen)
                     self._wire_task_notifiers(task)
                     if task.run():
                         self._consecutive_stuck = 0

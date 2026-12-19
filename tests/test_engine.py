@@ -1739,11 +1739,13 @@ class TestMondayGatherScheduling(EngineTestCase):
                 return ok
 
         recalled = []
+        recalled_reasons = []
 
         class SpyRecallTask:
             def __init__(self, driver, squad_id, avatar_pos, screen=None, **kwargs):
                 self.squad_id = squad_id
                 self.avatar_pos = avatar_pos
+                self.reason = kwargs.get('reason')
 
             def set_notifier(self, fn):
                 pass
@@ -1753,6 +1755,7 @@ class TestMondayGatherScheduling(EngineTestCase):
 
             def run(self):
                 recalled.append(self.squad_id)
+                recalled_reasons.append(self.reason)
                 return True
 
         regular_gather_calls = []
@@ -1820,6 +1823,7 @@ class TestMondayGatherScheduling(EngineTestCase):
         reg_before_tue = len(regular_gather_calls)
         e._cycle_tasks()
         self.assertEqual(recalled, [3])
+        self.assertEqual(recalled_reasons, ['Tue pre-11:00'])
         self.assertEqual(len(regular_gather_calls), reg_before_tue)
 
         # Next cycle after Squad 3 is returning: all recalled notice ONCE, 60s cooldown, STILL suppresses regular gather
@@ -2455,12 +2459,16 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
             elif len(recalled_sids) == 1:
                 e.squad_states[2] = TeamState.RETURNING
 
+        recalled_reasons = []
+
         class FakeRecallTask:
-            def __init__(self, driver, squad_id, pos, screen=None, avatar_template=None):
+            def __init__(self, driver, squad_id, pos, screen=None, avatar_template=None, reason=''):
                 self.squad_id = squad_id
+                self.reason = reason
 
             def run(self):
                 recalled_sids.append(self.squad_id)
+                recalled_reasons.append(self.reason)
                 return True
 
         e._update_squad_state = fake_update
@@ -2468,6 +2476,7 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
             e._drain_commands()
 
         self.assertEqual(recalled_sids, [2, 3])
+        self.assertEqual(recalled_reasons, ['switching to rally', 'switching to rally'])
         self.assertEqual(e.squad_states[2], TeamState.RETURNING)
         self.assertEqual(e.squad_states[3], TeamState.RETURNING)
         self.assertTrue(any('Recalled gathering squad(s): Squad 2, Squad 3' in m for m in msgs), msgs)

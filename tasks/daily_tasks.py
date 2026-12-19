@@ -2306,15 +2306,24 @@ class MondayGatherTask(GatherGoldTask):
 
 
 class RecallGatheringSquadTask(BaseTask):
-    """Tap a gathering squad's blue recall button on the World Map sidebar
-    (used during Tuesday 10:50–10:59 pre-11:00 VS recall window)."""
+    """Tap a gathering squad's blue recall button on the World Map sidebar."""
 
-    def __init__(self, driver, squad_id: int, avatar_pos, screen=None, avatar_template=None, kill_event=None):
+    def __init__(
+        self,
+        driver,
+        squad_id: int,
+        avatar_pos,
+        screen=None,
+        avatar_template=None,
+        kill_event=None,
+        reason: str = '',
+    ):
         super().__init__(driver, kill_event=kill_event)
         self.squad_id = int(squad_id)
         self.avatar_pos = avatar_pos
         self._initial_screen = screen
         self._avatar_template = avatar_template
+        self.reason = (reason or '').strip()
 
     def run(self, trigger_pos=None) -> bool:
         self._raise_if_killed()
@@ -2354,5 +2363,10 @@ class RecallGatheringSquadTask(BaseTask):
         tap_pos = recall_pos if recall_pos is not None else (SQUAD_RECALL_FALLBACK_X, cy)
         print(f"[Recall] Tapping recall for Squad {self.squad_id} at {tap_pos} (matched={recall_pos is not None})")
         self.driver.tap(tap_pos[0], tap_pos[1], jitter=2, sleep_time=0.3)
-        self._notify(f"↩️ Recalled gathering Squad {self.squad_id} (Tue pre-11:00)")
+        msg = (
+            f"↩️ Recalled gathering Squad {self.squad_id} ({self.reason})"
+            if self.reason
+            else f"↩️ Recalled gathering Squad {self.squad_id}"
+        )
+        self._notify(msg)
         return True
