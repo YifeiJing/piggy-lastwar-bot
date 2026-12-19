@@ -12,7 +12,15 @@ LABEL_FG = (0, 255, 0)
 
 def annotate_coordinates(img, step: int = 100):
     """Return a copy of img with a coordinate grid and edge labels."""
-    out = img.copy()
+    if img is None or getattr(img, 'size', 0) == 0:
+        return None
+    if step <= 0:
+        raise ValueError(f'step must be positive, got {step!r}')
+
+    if img.ndim == 2:
+        out = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    else:
+        out = img.copy()
     h, w = out.shape[:2]
 
     for x in range(0, w, step):
@@ -22,7 +30,7 @@ def annotate_coordinates(img, step: int = 100):
 
     for x in range(0, w, step):
         _draw_label(out, str(x), (x + 3, 14))
-    for y in range(0, h, step):
+    for y in range(step, h, step):
         _draw_label(out, str(y), (3, y + 14))
 
     return out

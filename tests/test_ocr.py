@@ -92,6 +92,42 @@ class TestOCREngine(unittest.TestCase):
         # Polygon bounds [58, 70, 110, 95] + offset (100, 50)
         self.assertEqual(bbox, [158, 120, 210, 145])
 
+    def test_ocr_min_score_exception_guard_and_verbose_default(self):
+        from io import StringIO
+        from unittest import mock
+
+        poly_boxes = np.array([
+            [[10.0, 20.0], [50.0, 20.0], [50.0, 40.0], [10.0, 40.0]],
+            [[60.0, 70.0], [110.0, 70.0], [110.0, 90.0], [60.0, 90.0]],
+        ], dtype=np.float32)
+
+        class ScoredResult:
+            def __init__(self, txts, boxes, scores):
+                self.txts = txts
+                self.boxes = boxes
+                self.scores = scores
+
+        FakeRapidOCR.next_result = ScoredResult(('低信心', '高信心'), poly_boxes, (0.4, 0.95))
+        engine = OCREngine()
+        img = np.zeros((200, 200, 3), np.uint8)
+
+        # verbose defaults to False -> quiet unless debug=True
+        self.assertFalse(engine.verbose)
+        buf_quiet = StringIO()
+        with mock.patch('sys.stdout', buf_quiet):
+            self.assertEqual(engine.extract_texts(img, min_score=0.7), ['高信心'])
+        self.assertEqual(buf_quiet.getvalue(), '')
+
+        buf_dbg = StringIO()
+        with mock.patch('sys.stdout', buf_dbg):
+            self.assertIsNone(engine.get_text_position(img, '低信心', min_score=0.7, debug=True))
+        self.assertIn('[OCR]', buf_dbg.getvalue())
+
+        # Exception inside _run_ocr is caught and returns [] / None
+        with mock.patch.object(engine, '_run_ocr', side_effect=RuntimeError('degenerate crop')):
+            self.assertEqual(engine.extract_texts(img), [])
+            self.assertIsNone(engine.get_text_position(img, '高信心'))
+
 
 class FakeSharedOCR:
     def __init__(self):

@@ -125,7 +125,7 @@ class TemplateMatcher:
         res = cv2.matchTemplate(screen_gray, template, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
 
-        if max_val >= threshold:
+        if np.isfinite(max_val) and max_val >= threshold:
             center_x = max_loc[0] + t_w // 2 + offset_x
             center_y = max_loc[1] + t_h // 2 + offset_y
             return center_x, center_y
@@ -195,7 +195,7 @@ class TemplateMatcher:
             return []
 
         res = cv2.matchTemplate(screen_crop, template, cv2.TM_CCOEFF_NORMED)
-        loc = np.where(res >= threshold)
+        loc = np.where(np.isfinite(res) & (res >= threshold))
 
         points = []
         for pt in zip(*loc[::-1]):

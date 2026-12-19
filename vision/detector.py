@@ -44,7 +44,17 @@ class GameObjectDetector:
                 except Exception as exc:
                     print(f"[!] onnxruntime preload_dlls skipped: {exc}")
 
-            session = ort.InferenceSession(model_path, providers=providers)
+            try:
+                session = ort.InferenceSession(model_path, providers=providers)
+            except Exception as exc:
+                if providers != ["CPUExecutionProvider"] and "CPUExecutionProvider" in available:
+                    print(
+                        f"[!] ONNX session init failed with {providers} ({exc}); "
+                        "falling back to CPUExecutionProvider"
+                    )
+                    session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+                else:
+                    raise
             entry = (session, threading.Lock())
             cls._session_cache[key] = entry
             return entry
@@ -109,16 +119,23 @@ class GameObjectDetector:
         xyxy_boxes = []
         nms_boxes = []
         nms_scores = []
-        for box, conf in zip(boxes, confidences):
+        kept_class_ids = []
+        for box, conf, cls_id in zip(boxes, confidences, class_ids):
             # 将 (cx, cy, w, h) 转为原始图像坐标
             cx, cy, bw, bh = box
             x1 = max(0, min(orig_w, int((cx - bw / 2 - pad_x) / scale)))
             y1 = max(0, min(orig_h, int((cy - bh / 2 - pad_y) / scale)))
             x2 = max(0, min(orig_w, int((cx + bw / 2 - pad_x) / scale)))
             y2 = max(0, min(orig_h, int((cy + bh / 2 - pad_y) / scale)))
+            if x2 <= x1 or y2 <= y1:
+                continue
             xyxy_boxes.append([x1, y1, x2, y2])
-            nms_boxes.append([x1, y1, max(1, x2 - x1), max(1, y2 - y1)])
+            nms_boxes.append([x1, y1, x2 - x1, y2 - y1])
             nms_scores.append(float(conf))
+            kept_class_ids.append(int(cls_id))
+
+        if not nms_boxes:
+            return []
 
         indices = cv2.dnn.NMSBoxes(nms_boxes, nms_scores, self.conf_thres, self.iou_thres)
         if indices is None or len(indices) == 0:
@@ -127,8 +144,8 @@ class GameObjectDetector:
         results = []
         for idx in np.asarray(indices).flatten().tolist():
             results.append({
-                "class_id": int(class_ids[idx]),
-                "confidence": float(confidences[idx]),
+                "class_id": kept_class_ids[idx],
+                "confidence": nms_scores[idx],
                 "box": xyxy_boxes[idx],
             })
 

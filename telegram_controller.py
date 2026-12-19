@@ -4,6 +4,7 @@ import os
 import threading
 import traceback
 from io import BytesIO
+from typing import Optional
 
 import cv2
 from telegram import Update
@@ -50,6 +51,22 @@ def _load_capture_jpeg(path: str, quality: int = 80):
     return 'ok', data
 
 
+_BOOL_TRUE_TOKENS = frozenset({'1', 'true', 'yes', 'y', 'on', 'enable', 'enabled'})
+_BOOL_FALSE_TOKENS = frozenset({'0', 'false', 'no', 'n', 'off', 'disable', 'disabled'})
+
+
+def _parse_bool_arg(token: str, extra_true=(), extra_false=()) -> Optional[bool]:
+    """Strictly parse a boolean token, returning None on unknown values."""
+    if token is None:
+        return None
+    norm = str(token).strip().lower()
+    if norm in _BOOL_TRUE_TOKENS or norm in extra_true:
+        return True
+    if norm in _BOOL_FALSE_TOKENS or norm in extra_false:
+        return False
+    return None
+
+
 def _parse_level_range_args(level_args):
     """Parse level args like ['210,220'], ['210，220'], ['210', '220'], or ['210'].
 
@@ -77,23 +94,29 @@ def _parse_level_range_args(level_args):
     return None, level, None
 
 
-def _parse_rally_squads_args(squad_args):
-    """Parse rally squad args like ['2,3'], ['2，3'], ['1', '2'] -> unique ints in 1..4, or None."""
-    raw = ' '.join(squad_args).replace('，', ',').replace(',', ' ')
+def _parse_int_list_args(raw_args):
+    """Parse comma (ASCII or full-width `，`) or space-separated ints -> unique ordered list[int], or None."""
+    raw = ' '.join(raw_args).replace('，', ',').replace(',', ' ')
     tokens = [t for t in raw.split() if t]
     if not tokens:
         return None
-    squads = []
+    values = []
     for tok in tokens:
         try:
             val = int(tok)
         except ValueError:
             return None
-        if val not in (1, 2, 3, 4):
-            return None
-        if val not in squads:
-            squads.append(val)
-    return squads or None
+        if val not in values:
+            values.append(val)
+    return values or None
+
+
+def _parse_rally_squads_args(squad_args):
+    """Parse rally squad args like ['2,3'], ['2，3'], ['1', '2'] -> unique ints in 1..4, or None."""
+    values = _parse_int_list_args(squad_args)
+    if not values or any(val not in (1, 2, 3, 4) for val in values):
+        return None
+    return values
 
 
 class TelegramController:
@@ -286,21 +309,25 @@ class TelegramController:
             return None
         return loop
 
-    def _submit_coro(self, coro, label: str = '') -> bool:
-        loop = self._get_active_loop()
-        if loop is None:
-            coro.close()
-            if label:
-                print(f'[TG] (not sent, bot not ready): {label}')
-            else:
-                print('[TG] (not sent, bot not ready)')
-            return False
-        try:
-            future = asyncio.run_coroutine_threadsafe(coro, loop)
-        except RuntimeError as exc:
-            coro.close()
-            print(f'[-] Telegram schedule failed: {exc}')
-            return False
+    def _submit_coro(self, coro_factory, label: str = '') -> bool:
+        with self._loop_lock:
+            loop = self._loop
+            bot = self.application.bot if self.application is not None else None
+            if loop is None or loop.is_closed() or bot is None:
+                if not callable(coro_factory) and hasattr(coro_factory, 'close'):
+                    coro_factory.close()
+                if label:
+                    print(f'[TG] (not sent, bot not ready): {label}')
+                else:
+                    print('[TG] (not sent, bot not ready)')
+                return False
+            coro = coro_factory(bot) if callable(coro_factory) else coro_factory
+            try:
+                future = asyncio.run_coroutine_threadsafe(coro, loop)
+            except RuntimeError as exc:
+                coro.close()
+                print(f'[-] Telegram schedule failed: {exc}')
+                return False
         future.add_done_callback(_log_send_result)
         return True
 
@@ -317,7 +344,9 @@ class TelegramController:
         full_text = prefix + text
         for chat_id in self._route_to_chats(user_id):
             self._submit_coro(
-                self.application.bot.send_message(chat_id=chat_id, text=full_text),
+                lambda bot, cid=chat_id, msg_text=full_text: bot.send_message(
+                    chat_id=cid, text=msg_text
+                ),
                 label=text,
             )
 
@@ -328,8 +357,13 @@ class TelegramController:
         selection: chats watching a different user are skipped."""
         targets = []
         for chat_id in self._all_authorized_chat_ids():
-            if user_id and not self._can_access_user(chat_id, user_id):
-                continue
+            if user_id:
+                if not self._can_access_user(chat_id, user_id):
+                    continue
+            else:
+                accessible = self._get_accessible_users(chat_id)
+                if accessible is not None and len(accessible) == 0:
+                    continue
             active = self._active_user.get(chat_id)
             if active is not None and user_id and active != user_id:
                 continue
@@ -353,8 +387,8 @@ class TelegramController:
 
         for chat_id in self._route_to_chats(user_id):
             self._submit_coro(
-                self.application.bot.send_photo(
-                    chat_id=chat_id, photo=BytesIO(img_bytes), caption=caption
+                lambda bot, cid=chat_id, payload=img_bytes, cap=caption: bot.send_photo(
+                    chat_id=cid, photo=BytesIO(payload), caption=cap
                 ),
             )
         return True
@@ -374,12 +408,14 @@ class TelegramController:
             caption = f'{prefix}📸 {capture_name}'
         for chat_id in self._route_to_chats(user_id):
             self._submit_coro(
-                self._send_capture_photo(chat_id, capture_name, caption),
+                lambda bot, cid=chat_id, cname=capture_name, cap=caption: self._send_capture_photo(
+                    cid, cname, cap, bot=bot
+                ),
                 label=capture_name,
             )
 
-    async def _send_capture_photo(self, chat_id: int, capture_name: str, caption: str):
-        bot = self.application.bot
+    async def _send_capture_photo(self, chat_id: int, capture_name: str, caption: str, bot=None):
+        bot = bot or self.application.bot
         path = os.path.join(DIG_CAPTURE_DIR, os.path.basename(capture_name))
         status, data = await asyncio.to_thread(_load_capture_jpeg, path, 80)
         if status == 'missing':
@@ -426,7 +462,7 @@ class TelegramController:
             '/stop — stop the auto loop\n'
             '/start — start/resume the auto loop\n'
             '/stats — today (11:00–10:59) & total counters\n'
-            '/report — stats + screenshot\n'
+            '/report — stats + settings (text)\n'
             '/history [n] — last N records (text only)\n'
             '/record <id> — one record + its capture image\n'
             '/logs [n] — last N lines from bot log (1-100, default 30)\n'
@@ -437,7 +473,7 @@ class TelegramController:
             '/setde <enabled> <min,max> | squads <2,3> — set Doom Elite preference (default Squads 2/3, e.g. /setde yes 15,30)\n'
             '/setdw <enabled> <min,max> | squads <1> — set Doom Walker preference (e.g. /setdw yes 210,220)\n'
             '/setzb <enabled> <level> | squads <1> | any <60> — set Zombie Boss preference\n'
-            '/setzbwhitelist <enabled> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
+            '/setzbwhitelist <on|off|add|remove> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
             '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
             '/recover [off|safe|full] — recovery mode (safe = press_back/reconnect only, never kicks phone; full = also restarts app up to 3/hr, still hard-stops on logout)\n'
             '/setgather [monday|satpause|squads|levels] ... — view or configure all gold gathering options\n'
@@ -577,6 +613,9 @@ class TelegramController:
                 return
             await self._send_record(chat_id, engine, record_id)
         elif cmd == '/logs':
+            if self._get_accessible_users(chat_id) is not None:
+                await msg.reply_text('⛔ Admin access required for /logs.')
+                return
             try:
                 n = int(args[0]) if args else DEFAULT_LOGS_LINES
             except ValueError:
@@ -683,7 +722,10 @@ class TelegramController:
             if len(args) < 2:
                 await msg.reply_text(usage)
                 return
-            enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
+            enabled = _parse_bool_arg(args[0])
+            if enabled is None:
+                await msg.reply_text(f"❌ Invalid enabled value '{args[0]}'.\n{usage}")
+                return
             min_lv, max_lv, err = _parse_level_range_args(args[1:])
             if err is not None:
                 await msg.reply_text(f'{err}\n{usage}' if err else usage)
@@ -694,11 +736,11 @@ class TelegramController:
                     res = setter(enabled, min_lv, max_lv)
                 except TypeError:
                     res = setter(enabled, max_lv)
-                if res is not False:
+                if res is not False and not getattr(engine, '_notifier', None):
                     await msg.reply_text(f'✅ {label} set to enabled={enabled}, level={min_lv}-{max_lv}')
             else:
                 res = setter(enabled, max_lv)
-                if res is not False:
+                if res is not False and not getattr(engine, '_notifier', None):
                     await msg.reply_text(f'✅ {label} set to enabled={enabled}, level={max_lv}')
         elif cmd == '/setzb':
             if args and args[0].lower() == 'any':
@@ -724,24 +766,39 @@ class TelegramController:
                     else:
                         await msg.reply_text(f'✅ Zombie Boss <= {lv} set to allow any idle/returning squad.')
                 return
+            zb_usage = 'Usage: /setzb <enabled> <level>\nExample: /setzb yes 80'
             if len(args) < 2:
-                await msg.reply_text('Usage: /setzb <enabled> <level>')
+                await msg.reply_text(zb_usage)
                 return
-            enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
+            enabled = _parse_bool_arg(args[0])
+            if enabled is None:
+                await msg.reply_text(f"❌ Invalid enabled value '{args[0]}'.\n{zb_usage}")
+                return
             try:
                 level = int(args[1])
             except ValueError:
                 await msg.reply_text('Level must be an integer.')
                 return
-            engine.set_ZB_preference(enabled, level)
-            await msg.reply_text(f'✅ Zombie Boss set to enabled={enabled}, level={level}')
-        elif cmd == '/setzbwhitelist':
-            if len(args) < 2:
-                await msg.reply_text('Usage: /setzbwhitelist <enabled> <name>')
+            if level < 1:
+                await msg.reply_text(f'❌ Level must be >= 1.\n{zb_usage}')
                 return
-            enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
+            res = engine.set_ZB_preference(enabled, level)
+            if res is not False and not getattr(engine, '_notifier', None):
+                await msg.reply_text(f'✅ Zombie Boss set to enabled={enabled}, level={level}')
+        elif cmd == '/setzbwhitelist':
+            wl_usage = 'Usage: /setzbwhitelist <on|off|add|remove> <name>'
+            if len(args) < 2:
+                await msg.reply_text(wl_usage)
+                return
+            enabled = _parse_bool_arg(args[0], extra_true=('add',), extra_false=('remove', 'del'))
+            if enabled is None:
+                await msg.reply_text(f"❌ Invalid action '{args[0]}'.\n{wl_usage}")
+                return
             name = ' '.join(args[1:])
             engine.set_ZB_whitelist(enabled, name)
+            if not getattr(engine, '_notifier', None):
+                action = 'added' if enabled else 'removed'
+                await msg.reply_text(f'✅ Zombie Boss whitelist {action}: {name}')
         elif cmd == '/setdig':
             if not args:
                 await msg.reply_text('Usage: /setdig <strategy>')
@@ -784,9 +841,10 @@ class TelegramController:
                 engine.queue_task('learn_squads')
             else:
                 engine.run_task('learn_squads')
-            await msg.reply_text(
-                '🔍 Queued squad avatar learning (will capture Squad 1-4 portraits from Dispatch screen)...'
-            )
+            if not getattr(engine, '_notifier', None):
+                await msg.reply_text(
+                    '🔍 Queued squad avatar learning (will capture Squad 1-4 portraits from Dispatch screen)...'
+                )
         elif cmd == '/setgather':
             usage = (
                 'Usage:\n'
@@ -819,17 +877,15 @@ class TelegramController:
                 if len(args) < 2:
                     await msg.reply_text('Usage: /setgather squads <2,3,4>')
                     return
-                raw = ','.join(args[1:])
-                parts = [p.strip() for p in raw.split(',') if p.strip()]
-                try:
-                    squads = [int(p) for p in parts]
-                except ValueError:
+                squads = _parse_int_list_args(args[1:])
+                if squads is None:
                     await msg.reply_text('Usage: /setgather squads <2,3,4>')
                     return
-                if not squads or not engine.set_gather_squads(squads):
-                    await msg.reply_text(
-                        '❌ Invalid squads. Must be non-empty squad IDs in 2..4 (Squad 1 is reserved).'
-                    )
+                if not engine.set_gather_squads(squads):
+                    if not getattr(engine, '_notifier', None):
+                        await msg.reply_text(
+                            '❌ Invalid squads. Must be non-empty squad IDs in 2..4 (Squad 1 is reserved).'
+                        )
                 elif not getattr(engine, '_notifier', None):
                     await msg.reply_text(
                         f"✅ Gather squads set to: {','.join(str(s) for s in squads)}"
@@ -838,17 +894,15 @@ class TelegramController:
                 if len(args) < 2:
                     await msg.reply_text('Usage: /setgather levels <10,9,8,7>')
                     return
-                raw = ','.join(args[1:])
-                parts = [p.strip() for p in raw.split(',') if p.strip()]
-                try:
-                    levels = [int(p) for p in parts]
-                except ValueError:
+                levels = _parse_int_list_args(args[1:])
+                if levels is None:
                     await msg.reply_text('Usage: /setgather levels <10,9,8,7>')
                     return
-                if not levels or not engine.set_gather_levels(levels):
-                    await msg.reply_text(
-                        '❌ Invalid levels. Must be non-empty gold mine levels in 1..10.'
-                    )
+                if not engine.set_gather_levels(levels):
+                    if not getattr(engine, '_notifier', None):
+                        await msg.reply_text(
+                            '❌ Invalid levels. Must be non-empty gold mine levels in 1..10.'
+                        )
                 elif not getattr(engine, '_notifier', None):
                     await msg.reply_text(
                         f"✅ Gather levels set to: {','.join(str(lv) for lv in levels)}"
@@ -874,8 +928,8 @@ class TelegramController:
             else:
                 await msg.reply_text('Usage: /monday_gather <on|off>')
         elif cmd == '/reboot':
-            if not self._accessible_engine_uids(chat_id):
-                await msg.reply_text('⛔ You have no access to any account.')
+            if self._get_accessible_users(chat_id) is not None:
+                await msg.reply_text('⛔ Admin access required for /reboot.')
                 return
             if not args:
                 code = EXIT_REBOOT
@@ -912,8 +966,12 @@ class TelegramController:
         img_bytes = await asyncio.to_thread(_encode_jpeg, img, 80)
         if img_bytes is None:
             return False
-        await self.application.bot.send_photo(
-            chat_id=chat_id, photo=BytesIO(img_bytes), caption=caption)
+        try:
+            await self.application.bot.send_photo(
+                chat_id=chat_id, photo=BytesIO(img_bytes), caption=caption)
+        except Exception as exc:
+            print(f'[-] Telegram screenshot send failed: {exc}')
+            return False
         return True
 
     async def _save_capture(self, chat_id: int, driver, prefix: str) -> bool:
@@ -977,7 +1035,10 @@ class TelegramController:
             if r['capture']:
                 line += f" — {r['capture']}"
             lines.append(line)
-        await bot.send_message(chat_id=chat_id, text='\n'.join(lines))
+        text = '\n'.join(lines)
+        if len(text) > 4096:
+            text = text[:4093] + '...'
+        await bot.send_message(chat_id=chat_id, text=text)
 
     async def _send_record(self, chat_id: int, engine, record_id: int):
         """Checkout one record; includes its capture image if it has one."""

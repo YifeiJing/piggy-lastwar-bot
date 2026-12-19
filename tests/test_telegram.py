@@ -492,6 +492,166 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         # 4. Updated help_text() mentions | any <60>
         self.assertIn('| any <60>', ctrl.help_text(100))
 
+    def test_c1_c2_c3_strict_bool_dedup_and_chinese_commas(self):
+        class FullRallyGatherEngine(RecordingEngine):
+            def __init__(self, logger):
+                super().__init__(logger)
+                self.de_calls = []
+                self.dw_calls = []
+                self.zb_calls = []
+
+            def set_DE_preference(self, enabled, min_lv, max_lv=None):
+                self.de_calls.append((enabled, min_lv, max_lv))
+                return True
+
+            def set_DW_preference(self, enabled, min_lv, max_lv=None):
+                self.dw_calls.append((enabled, min_lv, max_lv))
+                return True
+
+            def set_ZB_preference(self, enabled, level):
+                self.zb_calls.append((enabled, level))
+                return True
+
+        eng = FullRallyGatherEngine(self.logger)
+        ctrl = TelegramController({'a': eng}, {'a': FakeDriver()})
+
+        # C1: strict bool rejects typos with zero engine calls
+        for cmd, bad_args in (
+            ('/setde', ['yse', '15,30']),
+            ('/setdw', ['enablex', '210,220']),
+            ('/setzb', ['nope', '60']),
+            ('/setzbwhitelist', ['bad', 'Alice']),
+        ):
+            msg = FakeMessage()
+            self._run(ctrl._dispatch(cmd, bad_args, msg, 100))
+            self.assertTrue(any('Usage:' in r for r in msg.replies), (cmd, bad_args, msg.replies))
+        self.assertEqual((eng.de_calls, eng.dw_calls, eng.zb_calls, eng.whitelist_calls), ([], [], [], []))
+
+        # C1: valid aliases including enable/disable and whitelist add/remove/del
+        for cmd, ok_args in (
+            ('/setde', ['enable', '15,30']),
+            ('/setdw', ['disable', '210,220']),
+            ('/setzb', ['y', '60']),
+            ('/setzbwhitelist', ['add', 'Alice']),
+            ('/setzbwhitelist', ['remove', 'Alice']),
+            ('/setzbwhitelist', ['del', 'Bob']),
+        ):
+            msg = FakeMessage()
+            self._run(ctrl._dispatch(cmd, ok_args, msg, 100))
+        self.assertEqual(eng.de_calls, [(True, 15, 30)])
+        self.assertEqual(eng.dw_calls, [(False, 210, 220)])
+        self.assertEqual(eng.zb_calls, [(True, 60)])
+        self.assertEqual(eng.whitelist_calls, [(True, 'Alice'), (False, 'Alice'), (False, 'Bob')])
+
+        # C2: /setzb rejects level <= 0
+        for bad_lv in ('0', '-5'):
+            msg = FakeMessage()
+            self._run(ctrl._dispatch('/setzb', ['on', bad_lv], msg, 100))
+            self.assertTrue(any('positive integer' in r.lower() or '>= 1' in r for r in msg.replies), msg.replies)
+        self.assertEqual(len(eng.zb_calls), 1)
+
+        # C2: notifier de-dup suppresses controller duplicate replies on success & error
+        eng._notifier = lambda _t: None
+        for cmd, args in (
+            ('/setde', ['on', '20,30']),
+            ('/setdw', ['on', '210,220']),
+            ('/setzb', ['on', '70']),
+            ('/setzbwhitelist', ['on', 'Alice']),
+            ('/learnsquads', []),
+            ('/setgather', ['squads', '1']),   # invalid (Squad 1 reserved) -> engine notifies
+            ('/setgather', ['levels', '99']),  # invalid level -> engine notifies
+        ):
+            msg = FakeMessage()
+            self._run(ctrl._dispatch(cmd, args, msg, 100))
+            self.assertEqual(msg.replies, [], (cmd, args, msg.replies))
+
+        # C3: Chinese full-width comma support in /setgather squads and levels
+        eng._notifier = None
+        msg_sq = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', ['squads', '2，3，4'], msg_sq, 100))
+        self.assertEqual(eng.gather_squads_calls[-1], [2, 3, 4])
+        msg_lv = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', ['levels', '10，9，8'], msg_lv, 100))
+        self.assertEqual(eng.gather_levels_calls[-1], [10, 9, 8])
+
+    def test_c4_c5_c6_c7_screenshot_history_submit_iam_and_report_help(self):
+        ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
+
+        # C4: _send_screenshot catches send_photo errors -> False
+        class FailingPhotoBot:
+            async def send_photo(self, **kwargs):
+                raise RuntimeError('telegram upload timeout')
+
+        ctrl.application = type('FakeApp', (), {'bot': FailingPhotoBot()})()
+        self.assertFalse(self._run(ctrl._send_screenshot(100, FakeDriver())))
+
+        # C4: _send_history truncates long output to <= 4096 chars
+        for i in range(20):
+            self.logger.log_gather(f'Squad 2 -> Gold Lv.10 ' + ('X' * 260) + f' #{i}')
+        sent_texts = []
+
+        class CaptureTextBot:
+            async def send_message(self, chat_id, text):
+                sent_texts.append(text)
+
+        ctrl.application = type('FakeApp', (), {'bot': CaptureTextBot()})()
+        self._run(ctrl._send_history(100, self.eng_a, 20))
+        self.assertEqual(len(sent_texts), 1)
+        self.assertLessEqual(len(sent_texts[0]), 4096)
+
+        # C5: _submit_coro captures (loop, bot) atomically under _loop_lock and passes bot to factory
+        from unittest import mock
+        sentinel_bot = object()
+        seen_bots = []
+        ctrl.application = type('FakeApp', (), {'bot': sentinel_bot})()
+
+        class FakeLoop:
+            def is_running(self):
+                return True
+
+            def is_closed(self):
+                return False
+
+        ctrl._loop = FakeLoop()
+
+        def fake_rcts(coro, loop):
+            coro.close()
+            return type('FakeFuture', (), {'add_done_callback': lambda self, cb: None})()
+
+        async def _factory(bot):
+            seen_bots.append(bot)
+
+        with mock.patch.object(tg_mod.asyncio, 'run_coroutine_threadsafe', side_effect=fake_rcts):
+            self.assertTrue(ctrl._submit_coro(lambda bot: _factory(bot), label='c5-test'))
+        # Close coroutine only executes factory creation; inspect captured bot via synchronous factory wrapper
+        seen_sync = []
+
+        def _sync_factory(bot):
+            seen_sync.append(bot)
+            async def _noop():
+                pass
+            return _noop()
+
+        with mock.patch.object(tg_mod.asyncio, 'run_coroutine_threadsafe', side_effect=fake_rcts):
+            self.assertTrue(ctrl._submit_coro(_sync_factory, label='c5-sync'))
+        self.assertEqual(seen_sync, [sentinel_bot])
+
+        # C6: /logs requires admin; _route_to_chats('') skips zero-access chats
+        tg_mod.TELEGRAM_CHAT_ACCESS = {100: 'admin', 200: ['a'], 300: []}
+        for non_admin in (200, 300):
+            msg_logs = FakeMessage()
+            self._run(ctrl._dispatch('/logs', [], msg_logs, non_admin))
+            self.assertEqual(msg_logs.replies, ['⛔ Admin access required for /logs.'])
+        unscoped = set(ctrl._route_to_chats(''))
+        self.assertIn(100, unscoped)
+        self.assertIn(200, unscoped)
+        self.assertNotIn(300, unscoped)
+
+        # C7 & C1 help_text wording
+        help_txt = ctrl.help_text(100)
+        self.assertIn('/report — stats + settings (text)', help_txt)
+        self.assertIn('/setzbwhitelist <on|off|add|remove>', help_txt)
+
     def test_recover_status_valid_and_invalid_modes(self):
         ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
 
@@ -1065,14 +1225,15 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
         self.assertIn('/reboot', ctrl.help_text(100))
 
         async def _verify():
-            # 1. IAM guard: chat 300 has access to 0 accounts -> denied, no shutdown
+            # 1. IAM guard (C6): both 0-account chat 300 AND restricted single-account chat 200 are denied (admin-only)
             ev = asyncio.Event()
             ctrl._stop_event = ev
-            msg_denied = FakeMessage()
-            await ctrl._dispatch('/reboot', [], msg_denied, 300)
-            self.assertEqual(msg_denied.replies, ['⛔ You have no access to any account.'])
-            self.assertEqual(ctrl.exit_code, 0)
-            self.assertFalse(ev.is_set())
+            for non_admin_cid in (300, 200):
+                msg_denied = FakeMessage()
+                await ctrl._dispatch('/reboot', [], msg_denied, non_admin_cid)
+                self.assertEqual(msg_denied.replies, ['⛔ Admin access required for /reboot.'])
+                self.assertEqual(ctrl.exit_code, 0)
+                self.assertFalse(ev.is_set())
 
             # 2. Invalid args -> usage reply, no shutdown
             for bad_args in (['foo'], ['start', 'extra']):
@@ -1082,7 +1243,7 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
                 self.assertEqual(ctrl.exit_code, 0)
                 self.assertFalse(ev.is_set())
 
-            # 3. /reboot (no args) works in multi-account mode WITHOUT /setuser -> EXIT_REBOOT (42)
+            # 3. /reboot (no args) works for admin in multi-account mode WITHOUT /setuser -> EXIT_REBOOT (42)
             self.assertNotIn(100, ctrl._active_user)
             msg_paused = FakeMessage()
             await ctrl._dispatch('/reboot', [], msg_paused, 100)
@@ -1091,13 +1252,13 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
             self.assertTrue(ev.is_set())
             self.assertTrue(any('paused' in r for r in msg_paused.replies), msg_paused.replies)
 
-            # 4. /reboot start / -s / --start / s (and restricted chat 200 with 1 accessible account) -> EXIT_REBOOT_START (43)
-            for arg, cid in (('start', 100), ('-s', 100), ('--start', 200), ('s', 200), ('START', 100)):
+            # 4. /reboot start / -s / --start / s / START (admin chat 100) -> EXIT_REBOOT_START (43)
+            for arg in ('start', '-s', '--start', 's', 'START'):
                 ev2 = asyncio.Event()
                 ctrl._stop_event = ev2
                 ctrl.exit_code = 0
                 msg_start = FakeMessage()
-                await ctrl._dispatch('/reboot', [arg], msg_start, cid)
+                await ctrl._dispatch('/reboot', [arg], msg_start, 100)
                 self.assertEqual(ctrl.exit_code, tg_mod.EXIT_REBOOT_START, f'arg={arg}')
                 self.assertEqual(tg_mod.EXIT_REBOOT_START, 43)
                 self.assertTrue(ev2.is_set(), f'arg={arg}')
@@ -1283,8 +1444,60 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
             ):
                 rc = main_mod.main([])
 
-            self.assertEqual(rc, 0, (fail_files, fail_db))
+            self.assertEqual(rc, 1, (fail_files, fail_db))
             self.assertEqual(order, ['setup_file_logging', 'cleanup_old_files', 'prune_activity_db'])
+
+    def test_a9_shutdown_sets_kill_event_and_skips_driver_close_for_hung_thread(self):
+        import threading
+        import main as main_mod
+
+        closed_drivers = []
+        closed_loggers = []
+
+        class StubThread:
+            def __init__(self, alive_after_join):
+                self._alive = alive_after_join
+                self.join_calls = []
+
+            def join(self, timeout=None):
+                self.join_calls.append(timeout)
+
+            def is_alive(self):
+                return self._alive
+
+        class StubLogger:
+            def __init__(self, uid):
+                self.uid = uid
+
+            def close(self):
+                closed_loggers.append(self.uid)
+
+        class StubDriver:
+            def __init__(self, uid):
+                self.uid = uid
+
+            def close(self):
+                closed_drivers.append(self.uid)
+
+        class StubEngine:
+            def __init__(self, uid, alive_after_join):
+                self.exit_event = threading.Event()
+                self.kill_event = threading.Event()
+                self._thread = StubThread(alive_after_join)
+                self.logger = StubLogger(uid)
+
+        e_ok = StubEngine('ok_acc', alive_after_join=False)
+        e_hung = StubEngine('hung_acc', alive_after_join=True)
+        main_mod._shutdown(
+            {'ok_acc': e_ok, 'hung_acc': e_hung},
+            {'ok_acc': StubDriver('ok_acc'), 'hung_acc': StubDriver('hung_acc')},
+        )
+        # Both exit_event and kill_event set on every engine
+        self.assertTrue(e_ok.exit_event.is_set() and e_ok.kill_event.is_set())
+        self.assertTrue(e_hung.exit_event.is_set() and e_hung.kill_event.is_set())
+        # Driver closed ONLY for joined thread; hung thread's driver skipped to avoid native DLL crash
+        self.assertEqual(closed_drivers, ['ok_acc'])
+        self.assertEqual(closed_loggers, ['ok_acc', 'hung_acc'])
 
 
 if __name__ == '__main__':

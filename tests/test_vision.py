@@ -90,6 +90,14 @@ class TestTemplateMatcher(unittest.TestCase):
         self.assertIsNone(TemplateMatcher.find_template_img(np.zeros((10, 10, 3), dtype=np.uint8), self.tpl))
         self.assertIsNone(TemplateMatcher.find_template_img(screen, self.tpl, scan_area=(500, 500, 600, 600)))
 
+    def test_find_template_img_guards_non_finite_match_value(self):
+        from unittest import mock
+
+        screen = np.full((100, 100, 3), 128, dtype=np.uint8)
+        tmpl = np.full((20, 20, 3), 128, dtype=np.uint8)
+        with mock.patch('vision.matcher.cv2.minMaxLoc', return_value=(0.0, float('nan'), (0, 0), (10, 10))):
+            self.assertIsNone(TemplateMatcher.find_template_img(screen, tmpl, threshold=0.5))
+
 
 class _FakeSession:
     def __init__(self, output):
@@ -136,6 +144,54 @@ class TestGameObjectDetector(unittest.TestCase):
         self.assertAlmostEqual(results[0]['confidence'], 0.92, places=2)
         self.assertEqual(results[1]['class_id'], 0)
         self.assertAlmostEqual(results[1]['confidence'], 0.78, places=2)
+
+    def test_degenerate_edge_boxes_dropped_before_nms_and_cpu_fallback(self):
+        from unittest import mock
+        import vision.detector as det_mod
+
+        # Degenerate off-screen box (-50, 320, 20, 20) clamps to x1=0, x2=0 -> MUST be dropped before NMS
+        preds = [
+            [-50.0, 320.0, 20.0, 20.0, 0.99, 0.01],
+            [200.0, 200.0, 40.0, 40.0, 0.10, 0.85],
+        ]
+        det = self._make_detector(preds, conf_thres=0.5, iou_thres=0.45)
+        frame = np.zeros((640, 640, 3), dtype=np.uint8)
+        results = det.detect(frame)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]['class_id'], 1)
+        self.assertAlmostEqual(results[0]['confidence'], 0.85, places=2)
+
+        # InferenceSession failure on CUDA falls back to ['CPUExecutionProvider'] and caches it
+        calls = []
+
+        class FakeInput:
+            name = 'images'
+            shape = [1, 3, 640, 640]
+
+        class FakeCPUSession:
+            def get_inputs(self):
+                return [FakeInput()]
+
+        def fake_session_ctor(path, providers=None):
+            calls.append(list(providers or []))
+            if providers != ['CPUExecutionProvider']:
+                raise RuntimeError('CUDA init failed')
+            return FakeCPUSession()
+
+        fake_model_path = os.path.join(tempfile.gettempdir(), 'fake_det_cpu_fb.onnx')
+        orig_cache = dict(det_mod.GameObjectDetector._session_cache)
+        try:
+            det_mod.GameObjectDetector._session_cache.clear()
+            with (
+                mock.patch.object(det_mod.ort, 'get_available_providers', return_value=['CUDAExecutionProvider', 'CPUExecutionProvider']),
+                mock.patch.object(det_mod.ort, 'InferenceSession', side_effect=fake_session_ctor),
+            ):
+                d = det_mod.GameObjectDetector(fake_model_path)
+            self.assertEqual(calls, [['CUDAExecutionProvider', 'CPUExecutionProvider'], ['CPUExecutionProvider']])
+            self.assertIsInstance(d.session, FakeCPUSession)
+        finally:
+            det_mod.GameObjectDetector._session_cache.clear()
+            det_mod.GameObjectDetector._session_cache.update(orig_cache)
 
 
 if __name__ == '__main__':

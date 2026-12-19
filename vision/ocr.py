@@ -66,11 +66,14 @@ class OCREngine:
 
     _instance = None
     _instance_lock = threading.Lock()
+    verbose: bool = False
 
-    def __init__(self):
+    def __init__(self, verbose: Optional[bool] = None):
         self._ocr = None
         self._load_lock = threading.Lock()
         self._infer_lock = threading.Lock()
+        if verbose is not None:
+            self.verbose = bool(verbose)
 
     @classmethod
     def shared(cls) -> 'OCREngine':
@@ -91,22 +94,52 @@ class OCREngine:
         with self._infer_lock:
             return engine(image)
 
-    def extract_texts(self, image, scan_area: Optional[Tuple[int, int, int, int]] = None) -> List[str]:
+    def extract_texts(
+        self,
+        image,
+        scan_area: Optional[Tuple[int, int, int, int]] = None,
+        min_score: float = 0.0,
+        debug: bool = False,
+    ) -> List[str]:
         """All recognized text fragments in the image (empty if none/None)."""
         start_time = time.perf_counter()
         cropped, _, _ = _crop_image(image, scan_area)
         if cropped is None:
             return []
-        result = self._run_ocr(cropped)
+        try:
+            result = self._run_ocr(cropped)
+        except Exception as exc:
+            print(f'[-] OCR failed (area={scan_area}): {exc}')
+            return []
         end_time = time.perf_counter()
         txts = getattr(result, 'txts', None) if result is not None else None
-        texts = list(txts) if txts is not None else []
-        print(f'[OCR] area={scan_area} ({end_time - start_time:.2f}s) -> {_format_texts_preview(texts)}')
+        scores = getattr(result, 'scores', None) if result is not None else None
+        if txts is None:
+            texts: List[str] = []
+        elif min_score > 0.0 and scores is not None:
+            texts = [
+                t for t, s in zip(txts, scores)
+                if s is not None and float(s) >= min_score
+            ]
+        else:
+            texts = list(txts)
+        if debug or self.verbose:
+            print(f'[OCR] area={scan_area} ({end_time - start_time:.2f}s) -> {_format_texts_preview(texts)}')
         return texts
 
-    def check_text_exists(self, image, target_text: str, scan_area: Optional[Tuple[int, int, int, int]] = None) -> bool:
+    def check_text_exists(
+        self,
+        image,
+        target_text: str,
+        scan_area: Optional[Tuple[int, int, int, int]] = None,
+        min_score: float = 0.0,
+        debug: bool = False,
+    ) -> bool:
         """True if target_text appears (as a substring) on the screen."""
-        return any(target_text in text for text in self.extract_texts(image, scan_area=scan_area))
+        return any(
+            target_text in text
+            for text in self.extract_texts(image, scan_area=scan_area, min_score=min_score, debug=debug)
+        )
 
     def recognize_text(self, image_path: str) -> str:
         """OCR a file on disk; returns the joined text."""
@@ -120,21 +153,34 @@ class OCREngine:
         image,
         target_text: str,
         scan_area: Optional[Tuple[int, int, int, int]] = None,
+        min_score: float = 0.0,
+        debug: bool = False,
     ) -> Optional[List[int]]:
         """Returns [min_x, min_y, max_x, max_y] of target_text in full-image coordinates, else None."""
         start_time = time.perf_counter()
         cropped, off_x, off_y = _crop_image(image, scan_area)
         if cropped is None:
             return None
-        result = self._run_ocr(cropped)
+        try:
+            result = self._run_ocr(cropped)
+        except Exception as exc:
+            print(f'[-] OCR failed (target={target_text!r}, area={scan_area}): {exc}')
+            return None
         end_time = time.perf_counter()
         txts = getattr(result, 'txts', None) if result is not None else None
         boxes = getattr(result, 'boxes', None) if result is not None else None
+        scores = getattr(result, 'scores', None) if result is not None else None
         texts = list(txts) if txts is not None else []
-        print(f'[OCR] target={target_text!r} area={scan_area} ({end_time - start_time:.2f}s) -> {_format_texts_preview(texts)}')
+        if debug or self.verbose:
+            print(f'[OCR] target={target_text!r} area={scan_area} ({end_time - start_time:.2f}s) -> {_format_texts_preview(texts)}')
         if txts is None or boxes is None:
             return None
-        for text, box in zip(txts, boxes):
+        use_scores = (min_score > 0.0 and scores is not None)
+        for idx, (text, box) in enumerate(zip(txts, boxes)):
+            if use_scores and idx < len(scores):
+                sc = scores[idx]
+                if sc is None or float(sc) < min_score:
+                    continue
             if target_text in text:
                 xyxy = _box_to_xyxy(box, off_x, off_y)
                 if xyxy is not None:
