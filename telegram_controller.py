@@ -25,6 +25,8 @@ MAX_SWIPE_MS = 10000
 MAX_HISTORY_LIMIT = 20
 DEFAULT_LOGS_LINES = 30
 MAX_LOGS_LINES = 100
+EXIT_REBOOT = 42
+EXIT_REBOOT_START = 43
 
 
 def _encode_jpeg(img, quality: int = 80):
@@ -62,7 +64,7 @@ class TelegramController:
     chat to those accounts only. TELEGRAM_ALLOWED_CHATS entries are treated as
     admins for backward compatibility."""
 
-    def __init__(self, engines, driver_map=None):
+    def __init__(self, engines, driver_map=None, auto_start: bool = False):
         # Accept legacy single-engine form: TelegramController(engine, driver)
         if not isinstance(engines, dict):
             uid = getattr(engines, 'user_id', None) or 'default'
@@ -72,6 +74,10 @@ class TelegramController:
             self.engines = engines
             self.driver_map = driver_map or {}
         self._active_user = {}  # chat_id -> user_id
+        self._auto_start = bool(auto_start)
+        self._auto_started = False
+        self.exit_code: int = 0
+        self._stop_event = None
         self._loop = None
         self._loop_lock = threading.Lock()
         self.application = self._build_application()
@@ -150,7 +156,7 @@ class TelegramController:
 
     # ---- Telegram polling loop ----
 
-    def run(self):
+    def run(self) -> int:
         if not self._all_authorized_chat_ids():
             print('[!] No chats configured — send any message to the bot to learn your chat id.')
         print('[*] Telegram controller started, polling...')
@@ -161,6 +167,7 @@ class TelegramController:
         finally:
             for eng in self.engines.values():
                 eng.exit_event.set()
+        return self.exit_code
 
     async def _run(self):
         backoff = 2.0
@@ -171,6 +178,7 @@ class TelegramController:
             first_attempt = False
 
             loop = asyncio.get_running_loop()
+            stop_event = asyncio.Event()
             initialized = False
             started = False
             polling = False
@@ -183,8 +191,16 @@ class TelegramController:
                 polling = True
                 with self._loop_lock:
                     self._loop = loop
+                    self._stop_event = stop_event
+                if self._auto_start and not self._auto_started:
+                    self._auto_started = True
+                    for uid, eng in self.engines.items():
+                        try:
+                            eng.start_loop()
+                        except Exception as exc:
+                            print(f'[-] Auto-start failed for {uid!r}: {exc}')
                 backoff = 2.0
-                await asyncio.Event().wait()  # poll forever until Ctrl+C
+                await stop_event.wait()  # poll forever until Ctrl+C or /reboot
                 return
             except asyncio.CancelledError:
                 raise
@@ -193,6 +209,7 @@ class TelegramController:
             finally:
                 with self._loop_lock:
                     self._loop = None
+                    self._stop_event = None
                 if polling:
                     try:
                         await self.application.updater.stop()
@@ -379,6 +396,7 @@ class TelegramController:
             '/recover [off|safe|full] — recovery mode (safe = press_back/reconnect only, never kicks phone; full = also restarts app up to 3/hr, still hard-stops on logout)\n'
             '/setgather [monday|satpause|squads|levels] ... — view or configure all gold gathering options\n'
             '/monday_gather [on|off] — shortcut for /setgather monday (Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall)\n'
+            '/reboot [start] — restart main.py (paused, or auto-start with start/-s)\n'
             + user_cmds +
             '/help — this text'
         )
@@ -751,6 +769,29 @@ class TelegramController:
                     await msg.reply_text('⏹️ Monday Gather disabled.')
             else:
                 await msg.reply_text('Usage: /monday_gather <on|off>')
+        elif cmd == '/reboot':
+            if not self._accessible_engine_uids(chat_id):
+                await msg.reply_text('⛔ You have no access to any account.')
+                return
+            if not args:
+                code = EXIT_REBOOT
+                label = 'paused'
+            elif len(args) == 1 and args[0].lower() in ('start', '-s', '--start', 's'):
+                code = EXIT_REBOOT_START
+                label = 'auto-start (-s)'
+            else:
+                await msg.reply_text(
+                    'Usage: /reboot [start]\n'
+                    '  /reboot       — restart main.py (paused)\n'
+                    '  /reboot start — restart main.py -s (auto-start)'
+                )
+                return
+            self.exit_code = code
+            await msg.reply_text(f'🔄 Rebooting main.py ({label})...')
+            with self._loop_lock:
+                ev = self._stop_event
+            if ev is not None:
+                ev.set()
         else:
             await msg.reply_text(f'❓ Unknown command.\n{self.help_text(chat_id)}')
 

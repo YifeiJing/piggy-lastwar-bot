@@ -1,4 +1,8 @@
 # -*- coding: utf-8 -*-
+import argparse
+import os
+import subprocess
+import sys
 import time
 import traceback
 
@@ -6,7 +10,7 @@ from config import TELEGRAM_BOT_TOKEN
 from core.adb_driver import AdbDriver
 from core.engine import BotEngine
 from core.logger import setup_file_logging
-from telegram_controller import TelegramController
+from telegram_controller import EXIT_REBOOT, EXIT_REBOOT_START, TelegramController
 
 try:
     from config import ACCOUNTS
@@ -52,7 +56,34 @@ def _shutdown(engines, drivers):
                 print(f"[-] {uid}: driver close error: {e}")
 
 
-def main():
+def _spawn_self_reboot(auto_start: bool):
+    """Fallback self-respawn when main.py is launched directly (without supervisor.py)."""
+    script_path = os.path.abspath(__file__)
+    cmd = [sys.executable, script_path]
+    if auto_start:
+        cmd.append('-s')
+    cwd = os.path.dirname(script_path)
+    kwargs = {'cwd': cwd}
+    if os.name == 'nt':
+        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NEW_CONSOLE', 0)
+    else:
+        kwargs['start_new_session'] = True
+    print(f"[*] Spawning rebooted process: {' '.join(cmd)}")
+    return subprocess.Popen(cmd, **kwargs)
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description='Last War: Survival Bot Engine')
+    parser.add_argument(
+        '-s', '--start',
+        action='store_true',
+        help='Automatically start the auto-loop on launch once Telegram is ready.',
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
     setup_file_logging()
     print("==========================================")
     print("       Last War: Survival Bot Engine       ")
@@ -86,17 +117,18 @@ def main():
 
     if not engines:
         print("[-] No accounts initialized successfully — exiting.")
-        return
+        return 0
 
+    exit_code = 0
     try:
         if TELEGRAM_BOT_TOKEN:
-            controller = TelegramController(engines, drivers)
+            controller = TelegramController(engines, drivers, auto_start=args.start)
             for uid, eng in engines.items():
                 eng.set_notifier(lambda text, u=uid: controller.send_message(text, u))
                 eng.set_photo_notifier(lambda name, capture, u=uid: controller.send_capture(u, capture, name))
                 eng.set_image_notifier(lambda name, image, u=uid: controller.send_image(u, image, name))
                 eng.start()
-            controller.run()  # blocks (polling) until Ctrl+C
+            exit_code = controller.run() or 0  # blocks (polling) until Ctrl+C or /reboot
         else:
             print("[!] TELEGRAM_BOT_TOKEN not set in config.py — running without remote control.")
             for eng in engines.values():
@@ -110,6 +142,14 @@ def main():
     finally:
         _shutdown(engines, drivers)
 
+    if exit_code in (EXIT_REBOOT, EXIT_REBOOT_START):
+        if os.environ.get('BOT_SUPERVISED') == '1':
+            return exit_code
+        print("[*] BOT_SUPERVISED not set — self-respawning main.py directly...")
+        _spawn_self_reboot(auto_start=(exit_code == EXIT_REBOOT_START))
+        return 0
+    return exit_code
+
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main() or 0)

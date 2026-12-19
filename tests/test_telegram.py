@@ -593,5 +593,357 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self.assertIn('/setgather', ctrl.help_text())
 
 
+class TestAutoStartCLIAndLifecycle(unittest.TestCase):
+    def test_main_parse_args_default_and_start_flags(self):
+        import main as main_mod
+
+        self.assertFalse(main_mod.parse_args([]).start)
+        self.assertTrue(main_mod.parse_args(['--start']).start)
+        self.assertTrue(main_mod.parse_args(['-s']).start)
+
+    def _make_fake_app(self, on_polling=None):
+        class FakeUpdater:
+            async def start_polling(self, drop_pending_updates=True):
+                if on_polling:
+                    on_polling()
+
+            async def stop(self):
+                pass
+
+        class FakeApp:
+            def __init__(self):
+                self.updater = FakeUpdater()
+
+            async def initialize(self):
+                pass
+
+            async def start(self):
+                pass
+
+            async def stop(self):
+                pass
+
+            async def shutdown(self):
+                pass
+
+        return FakeApp()
+
+    def test_auto_start_false_does_not_call_start_loop(self):
+        import threading
+
+        class SpyEngine:
+            def __init__(self):
+                self.exit_event = threading.Event()
+                self.start_calls = 0
+
+            def start_loop(self):
+                self.start_calls += 1
+
+        eng = SpyEngine()
+        ctrl = TelegramController({'a': eng}, {'a': FakeDriver()}, auto_start=False)
+        ctrl.application = self._make_fake_app()
+
+        class InstantCancelEvent:
+            async def wait(self):
+                raise asyncio.CancelledError()
+
+        orig_event = tg_mod.asyncio.Event
+        tg_mod.asyncio.Event = InstantCancelEvent
+        try:
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(ctrl._run())
+        finally:
+            tg_mod.asyncio.Event = orig_event
+
+        self.assertEqual(eng.start_calls, 0)
+        self.assertFalse(ctrl._auto_started)
+
+    def test_auto_start_true_fires_after_loop_ready_isolates_errors_and_survives_reconnect(self):
+        import threading
+
+        class FailingEngine:
+            def __init__(self):
+                self.exit_event = threading.Event()
+                self.start_calls = 0
+
+            def start_loop(self):
+                self.start_calls += 1
+                raise RuntimeError('simulated engine start_loop error')
+
+        class GoodEngine:
+            def __init__(self, controller_ref):
+                self.exit_event = threading.Event()
+                self.start_calls = 0
+                self.loop_active_during_start = []
+                self._ctrl_ref = controller_ref
+
+            def start_loop(self):
+                self.start_calls += 1
+                self.loop_active_during_start.append(self._ctrl_ref[0]._get_active_loop() is not None)
+
+        ctrl_ref = [None]
+        eng_bad = FailingEngine()
+        eng_ok = GoodEngine(ctrl_ref)
+        ctrl = TelegramController({'bad': eng_bad, 'ok': eng_ok}, {'bad': FakeDriver(), 'ok': FakeDriver()}, auto_start=True)
+        ctrl_ref[0] = ctrl
+
+        polling_attempts = {'n': 0}
+        ctrl.application = self._make_fake_app(on_polling=lambda: polling_attempts.__setitem__('n', polling_attempts['n'] + 1))
+        ctrl._build_application = lambda: self._make_fake_app(
+            on_polling=lambda: polling_attempts.__setitem__('n', polling_attempts['n'] + 1)
+        )
+
+        wait_calls = {'n': 0}
+
+        class ReconnectOnceEvent:
+            async def wait(self):
+                wait_calls['n'] += 1
+                if wait_calls['n'] == 1:
+                    raise RuntimeError('simulated transient polling drop')
+                raise asyncio.CancelledError()
+
+        async def fast_sleep(_delay):
+            return None
+
+        orig_event = tg_mod.asyncio.Event
+        orig_sleep = tg_mod.asyncio.sleep
+        tg_mod.asyncio.Event = ReconnectOnceEvent
+        tg_mod.asyncio.sleep = fast_sleep
+        try:
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(ctrl._run())
+        finally:
+            tg_mod.asyncio.Event = orig_event
+            tg_mod.asyncio.sleep = orig_sleep
+
+        # Two polling attempts (initial + reconnect), but start_loop fired ONCE per engine
+        self.assertEqual(polling_attempts['n'], 2)
+        self.assertEqual(eng_bad.start_calls, 1)
+        self.assertEqual(eng_ok.start_calls, 1)
+        self.assertEqual(eng_ok.loop_active_during_start, [True])
+        self.assertTrue(ctrl._auto_started)
+
+
+class TestRebootCommandAndMainExit(unittest.TestCase):
+    def setUp(self):
+        self._orig_access = tg_mod.TELEGRAM_CHAT_ACCESS
+        self._orig_allowed = tg_mod.TELEGRAM_ALLOWED_CHATS
+        tg_mod.TELEGRAM_CHAT_ACCESS = {
+            100: 'admin',
+            200: ['acc_a'],
+            300: [],
+        }
+        tg_mod.TELEGRAM_ALLOWED_CHATS = set()
+
+    def tearDown(self):
+        tg_mod.TELEGRAM_CHAT_ACCESS = self._orig_access
+        tg_mod.TELEGRAM_ALLOWED_CHATS = self._orig_allowed
+
+    def _make_stub_engines(self):
+        import threading
+
+        class MinimalEngine:
+            def __init__(self, uid):
+                self.user_id = uid
+                self.exit_event = threading.Event()
+                self.status = 'STOPPED'
+
+        return {'acc_a': MinimalEngine('acc_a'), 'acc_b': MinimalEngine('acc_b')}
+
+    def test_reboot_dispatch_args_iam_no_setuser_and_help_text(self):
+        engines = self._make_stub_engines()
+        ctrl = TelegramController(engines, {'acc_a': FakeDriver(), 'acc_b': FakeDriver()})
+
+        # help_text mentions /reboot
+        self.assertIn('/reboot', ctrl.help_text(100))
+
+        async def _verify():
+            # 1. IAM guard: chat 300 has access to 0 accounts -> denied, no shutdown
+            ev = asyncio.Event()
+            ctrl._stop_event = ev
+            msg_denied = FakeMessage()
+            await ctrl._dispatch('/reboot', [], msg_denied, 300)
+            self.assertEqual(msg_denied.replies, ['⛔ You have no access to any account.'])
+            self.assertEqual(ctrl.exit_code, 0)
+            self.assertFalse(ev.is_set())
+
+            # 2. Invalid args -> usage reply, no shutdown
+            for bad_args in (['foo'], ['start', 'extra']):
+                msg_bad = FakeMessage()
+                await ctrl._dispatch('/reboot', bad_args, msg_bad, 100)
+                self.assertTrue(any('Usage: /reboot [start]' in r for r in msg_bad.replies), msg_bad.replies)
+                self.assertEqual(ctrl.exit_code, 0)
+                self.assertFalse(ev.is_set())
+
+            # 3. /reboot (no args) works in multi-account mode WITHOUT /setuser -> EXIT_REBOOT (42)
+            self.assertNotIn(100, ctrl._active_user)
+            msg_paused = FakeMessage()
+            await ctrl._dispatch('/reboot', [], msg_paused, 100)
+            self.assertEqual(ctrl.exit_code, tg_mod.EXIT_REBOOT)
+            self.assertEqual(tg_mod.EXIT_REBOOT, 42)
+            self.assertTrue(ev.is_set())
+            self.assertTrue(any('paused' in r for r in msg_paused.replies), msg_paused.replies)
+
+            # 4. /reboot start / -s / --start / s (and restricted chat 200 with 1 accessible account) -> EXIT_REBOOT_START (43)
+            for arg, cid in (('start', 100), ('-s', 100), ('--start', 200), ('s', 200), ('START', 100)):
+                ev2 = asyncio.Event()
+                ctrl._stop_event = ev2
+                ctrl.exit_code = 0
+                msg_start = FakeMessage()
+                await ctrl._dispatch('/reboot', [arg], msg_start, cid)
+                self.assertEqual(ctrl.exit_code, tg_mod.EXIT_REBOOT_START, f'arg={arg}')
+                self.assertEqual(tg_mod.EXIT_REBOOT_START, 43)
+                self.assertTrue(ev2.is_set(), f'arg={arg}')
+                self.assertTrue(any('auto-start (-s)' in r for r in msg_start.replies), msg_start.replies)
+
+        asyncio.run(_verify())
+
+    def test_reboot_wakes_run_cleanly_without_reconnect_and_returns_exit_code(self):
+        for args, expected_code in (([], tg_mod.EXIT_REBOOT), (['start'], tg_mod.EXIT_REBOOT_START)):
+            engines = self._make_stub_engines()
+            ctrl = TelegramController(engines, {'acc_a': FakeDriver(), 'acc_b': FakeDriver()})
+            lifecycle = {'polling_starts': 0, 'updater_stops': 0, 'app_stops': 0, 'app_shutdowns': 0}
+
+            class TriggeringUpdater:
+                async def start_polling(self, drop_pending_updates=True):
+                    lifecycle['polling_starts'] += 1
+                    loop = asyncio.get_running_loop()
+
+                    async def _fire_reboot():
+                        # Yield until _run() has registered _stop_event and reached stop_event.wait()
+                        while ctrl._stop_event is None:
+                            await asyncio.sleep(0)
+                        msg = FakeMessage()
+                        await ctrl._dispatch('/reboot', args, msg, 100)
+
+                    loop.create_task(_fire_reboot())
+
+                async def stop(self):
+                    lifecycle['updater_stops'] += 1
+
+            class LifecycleApp:
+                def __init__(self):
+                    self.updater = TriggeringUpdater()
+
+                async def initialize(self):
+                    pass
+
+                async def start(self):
+                    pass
+
+                async def stop(self):
+                    lifecycle['app_stops'] += 1
+
+                async def shutdown(self):
+                    lifecycle['app_shutdowns'] += 1
+
+            ctrl.application = LifecycleApp()
+            ctrl._build_application = lambda: (_ for _ in ()).throw(AssertionError('reconnect loop should not run'))
+
+            rc = ctrl.run()
+            self.assertEqual(rc, expected_code)
+            self.assertEqual(lifecycle['polling_starts'], 1)
+            self.assertEqual(lifecycle['updater_stops'], 1)
+            self.assertEqual(lifecycle['app_stops'], 1)
+            self.assertEqual(lifecycle['app_shutdowns'], 1)
+            self.assertIsNone(ctrl._stop_event)
+            self.assertIsNone(ctrl._loop)
+            self.assertTrue(all(e.exit_event.is_set() for e in engines.values()))
+
+    def test_main_supervised_returns_exit_code_and_unsupervised_spawns_self_after_shutdown(self):
+        from unittest import mock
+        import main as main_mod
+
+        for supervised, ctrl_rc, expected_rc, expected_spawn in (
+            ('1', tg_mod.EXIT_REBOOT, 42, None),
+            ('1', tg_mod.EXIT_REBOOT_START, 43, None),
+            (None, tg_mod.EXIT_REBOOT, 0, False),
+            (None, tg_mod.EXIT_REBOOT_START, 0, True),
+            ('1', 0, 0, None),
+            (None, 0, 0, None),
+        ):
+            events = []
+
+            class DummyOCR:
+                def _engine(self):
+                    return None
+
+            class DummyEngine:
+                def __init__(self, drv, cycle_interval=3.0, user_id='', enabled_tasks=None):
+                    self.ocr_engine = DummyOCR()
+                    self.user_id = user_id
+
+                def set_notifier(self, fn):
+                    pass
+
+                def set_photo_notifier(self, fn):
+                    pass
+
+                def set_image_notifier(self, fn):
+                    pass
+
+                def start(self):
+                    pass
+
+            class DummyController:
+                def __init__(self, engines, drivers, auto_start=False):
+                    self.auto_start = auto_start
+
+                def run(self):
+                    return ctrl_rc
+
+            def fake_shutdown(engines, drivers):
+                events.append('shutdown')
+
+            def fake_spawn(auto_start):
+                events.append(('spawn', auto_start))
+
+            env_patch = {'BOT_SUPERVISED': supervised} if supervised is not None else {}
+            with mock.patch.dict(os.environ, env_patch, clear=False) as env_dict:
+                if supervised is None:
+                    env_dict.pop('BOT_SUPERVISED', None)
+                with (
+                    mock.patch.object(main_mod, 'setup_file_logging'),
+                    mock.patch.object(main_mod, 'ACCOUNTS', [{'user_id': 'acc_a', 'device_id': 'fake'}]),
+                    mock.patch.object(main_mod, 'build_driver', return_value=FakeDriver()),
+                    mock.patch.object(main_mod, 'BotEngine', DummyEngine),
+                    mock.patch.object(main_mod, 'TELEGRAM_BOT_TOKEN', 'dummy-token'),
+                    mock.patch.object(main_mod, 'TelegramController', DummyController),
+                    mock.patch.object(main_mod, '_shutdown', side_effect=fake_shutdown),
+                    mock.patch.object(main_mod, '_spawn_self_reboot', side_effect=fake_spawn),
+                ):
+                    rc = main_mod.main([])
+
+            self.assertEqual(rc, expected_rc, (supervised, ctrl_rc))
+            if expected_spawn is None:
+                self.assertEqual(events, ['shutdown'], (supervised, ctrl_rc))
+            else:
+                self.assertEqual(events, ['shutdown', ('spawn', expected_spawn)], (supervised, ctrl_rc))
+
+    def test_spawn_self_reboot_builds_expected_command(self):
+        import sys
+        from unittest import mock
+        import main as main_mod
+
+        expected_script = os.path.abspath(main_mod.__file__)
+        expected_cwd = os.path.dirname(expected_script)
+
+        with mock.patch.object(main_mod.subprocess, 'Popen') as popen_mock:
+            main_mod._spawn_self_reboot(auto_start=False)
+            args, kwargs = popen_mock.call_args
+            self.assertEqual(args[0], [sys.executable, expected_script])
+            self.assertEqual(kwargs['cwd'], expected_cwd)
+            if os.name == 'nt':
+                self.assertIn('creationflags', kwargs)
+            else:
+                self.assertTrue(kwargs.get('start_new_session'))
+
+        with mock.patch.object(main_mod.subprocess, 'Popen') as popen_mock:
+            main_mod._spawn_self_reboot(auto_start=True)
+            args, kwargs = popen_mock.call_args
+            self.assertEqual(args[0], [sys.executable, expected_script, '-s'])
+            self.assertEqual(kwargs['cwd'], expected_cwd)
+
+
 if __name__ == '__main__':
     unittest.main()
