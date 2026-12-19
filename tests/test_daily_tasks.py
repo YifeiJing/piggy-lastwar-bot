@@ -7,7 +7,17 @@ import numpy as np
 
 import tasks.daily_tasks as dt_mod
 from core.cancel import TaskKilled, kill_event
-from tasks.daily_tasks import AllianceHelpTask, ExitStuckStateTask, GameLaunchTask, LuckyGiftTask, SendChatFlowerTask
+from tasks.daily_tasks import (
+    AllianceHelpTask,
+    DigTask,
+    DigType,
+    ExitStuckStateTask,
+    GameLaunchTask,
+    JoinRallyTask,
+    LuckyGiftTask,
+    MonsterType,
+    SendChatFlowerTask,
+)
 
 
 class FakeDriver:
@@ -209,10 +219,17 @@ class TestExitStuckStateTask(unittest.TestCase):
 
 
 class TestGameLaunchTask(unittest.TestCase):
+    def setUp(self):
+        kill_event.clear()
+
+    def tearDown(self):
+        kill_event.clear()
+
     def test_game_already_running(self):
-        # 1600x900 screen = game is up: success, nothing tapped
+        # Game is ready when world_btn or base_btn is visible: success, nothing tapped
         driver = FakeDriver(screen=np.zeros((1600, 900, 3), dtype=np.uint8))
         task = GameLaunchTask(driver)
+        task.matcher = FakeMatcherByTemplate({'world_btn.png': (100, 100)})
         self.assertTrue(task.run())
         self.assertFalse(task.just_launched)
         self.assertEqual(driver.taps, [])
@@ -224,6 +241,27 @@ class TestGameLaunchTask(unittest.TestCase):
         self.assertTrue(task.run())
         self.assertTrue(task.just_launched)
         self.assertEqual(driver.taps, [(100, 100)])
+
+    def test_launch_accepts_base_btn_and_resets_just_launched(self):
+        driver = FakeDriver(screen=np.zeros((900, 1600, 3), dtype=np.uint8))
+        task = GameLaunchTask(driver, launch_timeout=1.0)
+        task.matcher = FakeMatcherByTemplate({
+            'game_app_large.png': (200, 200),
+            'base_btn.png': (50, 50),
+        })
+        self.assertTrue(task.run())
+        self.assertTrue(task.just_launched)
+        # Re-running when already in-game resets just_launched to False
+        task.matcher = FakeMatcherByTemplate({'base_btn.png': (50, 50)})
+        self.assertTrue(task.run())
+        self.assertFalse(task.just_launched)
+
+    def test_launch_respects_timeout(self):
+        driver = FakeDriver(screen=np.zeros((900, 1600, 3), dtype=np.uint8))
+        task = GameLaunchTask(driver, launch_timeout=0.05)
+        task.matcher = FakeMatcherByTemplate({'game_app_large.png': (200, 200)})
+        self.assertFalse(task.run())
+        self.assertFalse(task.just_launched)
 
     def test_game_icon_not_found(self):
         driver = FakeDriver(screen=np.zeros((900, 1600, 3), dtype=np.uint8))
@@ -269,6 +307,7 @@ class TestPreDetectedInputs(unittest.TestCase):
     def test_game_launch_reuses_given_frame(self):
         driver = FakeDriver()
         task = GameLaunchTask(driver)
+        task.matcher = FakeMatcherByTemplate({'world_btn.png': (100, 100)})
         self.assertTrue(task.run(screen=np.zeros((1600, 900, 3), dtype=np.uint8)))
         self.assertFalse(task.just_launched)
         self.assertEqual(driver.screenshots, 0)
@@ -351,6 +390,239 @@ class TestSendChatFlowerTask(unittest.TestCase):
     def test_chat_failed_to_open_returns_false(self):
         task = self._make_task([], chat_opens=False)
         self.assertFalse(task.run())
+
+
+class FakeOCR:
+    def __init__(self, texts=None, positions=None):
+        self.texts = texts or []
+        self.positions = positions or {}
+        self.calls = 0
+
+    def extract_texts(self, image, scan_area=None):
+        self.calls += 1
+        return list(self.texts)
+
+    def check_text_exists(self, image, target_text, scan_area=None):
+        self.calls += 1
+        return any(target_text in t for t in self.texts)
+
+    def get_text_position(self, image, target_text, scan_area=None):
+        self.calls += 1
+        return self.positions.get(target_text)
+
+
+class FakeDetector:
+    def __init__(self, detections=None):
+        self.detections = detections if detections is not None else []
+
+    def detect(self, img):
+        return list(self.detections)
+
+
+class TestExitStuckPhase1Regressions(unittest.TestCase):
+    def setUp(self):
+        kill_event.clear()
+
+    def tearDown(self):
+        kill_event.clear()
+
+    def test_story_skip_taps_bbox_center(self):
+        driver = FakeDriver()
+        task = ExitStuckStateTask(driver)
+        task.matcher = FakeMatcherByTemplate({})
+        task.ocr_engine = FakeOCR(positions={'跳過': [700, 40, 820, 90]})
+        self.assertTrue(task.run())
+        self.assertEqual(driver.taps, [(760, 65)])
+
+    def test_healthy_screen_skips_ocr_completely(self):
+        driver = FakeDriver()
+        task = ExitStuckStateTask(driver)
+        task.matcher = FakeMatcherByTemplate({'base_btn.png': (100, 100)})
+        task.ocr_engine = FakeOCR()
+        self.assertTrue(task.run())
+        self.assertEqual(task.ocr_engine.calls, 0)
+
+
+class TestDigTaskRegressions(unittest.TestCase):
+    def setUp(self):
+        kill_event.clear()
+
+    def tearDown(self):
+        kill_event.clear()
+
+    def _make_dig(self, driver=None, strategy='pre_tap', detections=None):
+        task = object.__new__(DigTask)
+        task.driver = driver or FakeDriver()
+        task.matcher = FakeMatcherByTemplate({})
+        task.ocr_engine = FakeOCR()
+        task._notifier = None
+        task._photo_notifier = None
+        task._image_notifier = None
+        task.last_capture_id = None
+        task.dig_strategy = strategy
+        task.capture_dump_dir = '.'
+        task.dig_detector = FakeDetector(detections)
+        return task
+
+    def test_extract_digits_from_txts_parses_hms_ms_plain_and_invalid(self):
+        task = self._make_dig()
+        self.assertEqual(task.extract_digits_from_txts(['00:01:23']), 83)
+        self.assertEqual(task.extract_digits_from_txts(['00:04']), 4)
+        self.assertEqual(task.extract_digits_from_txts(['01 : 05']), 65)
+        self.assertEqual(task.extract_digits_from_txts(['12']), 12)
+        self.assertEqual(task.extract_digits_from_txts(['12', '34']), -1)
+        self.assertEqual(task.extract_digits_from_txts(['no digits here']), -1)
+        self.assertEqual(task.extract_digits_from_txts([]), -1)
+
+    def test_run_new_returns_false_when_trigger_missing(self):
+        task = self._make_dig()
+        nav_called = []
+        task.navigate_to_dig_location = lambda: nav_called.append(True) or True
+        self.assertFalse(task.run_new(trigger_pos=None))
+        self.assertEqual(nav_called, [])
+
+    def test_run_new_aborts_on_step_failures(self):
+        task = self._make_dig()
+        task.navigate_to_dig_location = lambda: True
+        task.go_to_dig = lambda: False
+        wait_called = []
+        task.wait_and_collect_gift = lambda: wait_called.append(True) or True
+        self.assertFalse(task.run_new(trigger_pos=(10, 10)))
+        self.assertEqual(wait_called, [])
+
+        task.go_to_dig = lambda: True
+        task.wait_and_collect_gift = lambda: True
+        task.determine_result = lambda: False
+        self.assertFalse(task.run_new(trigger_pos=(10, 10)))
+
+    def test_go_to_dig_taps_yolo_center_and_bounds_retries(self):
+        driver = FakeDriver()
+        task = self._make_dig(
+            driver=driver,
+            detections=[{'class_id': 1, 'confidence': 0.9, 'box': [200, 300, 400, 500]}],
+        )
+        # Never finds dig_btn -> must hit timeout and return False (no infinite recursion)
+        self.assertFalse(task.go_to_dig(max_attempts=1, timeout=0.05))
+        self.assertEqual(driver.taps, [(300, 400)])
+
+    def test_go_to_dig_and_wait_and_collect_respect_kill_and_deadline(self):
+        task = self._make_dig(strategy='pre_tap')
+        kill_event.set()
+        with self.assertRaises(TaskKilled):
+            task.go_to_dig(max_attempts=1, timeout=1.0)
+        with self.assertRaises(TaskKilled):
+            task.wait_and_collect_gift(timeout=1.0)
+        kill_event.clear()
+
+        # Pre-tap deadline exits cleanly
+        task.dig_detector = FakeDetector([{'class_id': 1, 'confidence': 0.9, 'box': [10, 10, 20, 20]}])
+        self.assertFalse(task.wait_and_collect_gift(timeout=0.05))
+
+        # Check-and-tap deadline exits cleanly
+        task.dig_strategy = 'check_and_tap'
+        self.assertFalse(task.wait_and_collect_gift(timeout=0.05))
+
+    def test_navigate_to_dig_location_bounded_and_killable(self):
+        driver = FakeDriver()
+        task = self._make_dig(driver=driver)
+        task.gather_captures = lambda: None
+        kill_event.set()
+        with self.assertRaises(TaskKilled):
+            task.navigate_to_dig_location(max_nav_attempts=1, timeout=1.0)
+        kill_event.clear()
+        self.assertFalse(task.navigate_to_dig_location(max_nav_attempts=1, timeout=0.05))
+
+
+class TestJoinRallyTaskRegressions(unittest.TestCase):
+    def setUp(self):
+        kill_event.clear()
+
+    def tearDown(self):
+        kill_event.clear()
+
+    def test_none_or_disabled_preference_short_circuits_without_tapping(self):
+        driver = FakeDriver()
+        task = JoinRallyTask(driver, rally_preference=None)
+        self.assertFalse(task.run(trigger_pos=(100, 100)))
+        self.assertEqual(driver.taps, [])
+
+        disabled_prefs = [{'name': 'DE', 'enabled': False, 'level': 30}]
+        task2 = JoinRallyTask(driver, rally_preference=disabled_prefs)
+        self.assertFalse(task2.run(trigger_pos=(100, 100)))
+        self.assertEqual(driver.taps, [])
+
+    def test_analyze_rally_info_regex_and_single_token_and_slot0_preserved(self):
+        driver = FakeDriver()
+        task = JoinRallyTask(driver, rally_preference=[{'name': 'DE', 'enabled': True, 'level': 30}])
+        task.matcher = FakeMatcherByTemplate({'join_party_btn.png': (500, 450)})
+
+        # Slot 0 returns a single merged token (len==1, no 'Lv.' dot); slot 1 returns empty -> slot 0 preserved
+        seq = [['末日精英 Lv26'], []]
+
+        class SeqOCR:
+            def extract_texts(self, screen, scan_area=None):
+                return seq.pop(0) if seq else []
+
+        task.ocr_engine = SeqOCR()
+        res = task.analyze_rally_info()
+        self.assertEqual(res, [(MonsterType.DE, 26, True, '')])
+        self.assertEqual(task._last_join_positions, [(500, 450)])
+
+    def test_de_level_cap_missing_whitelist_and_go_back_on_failure(self):
+        driver = FakeDriver()
+        # Omit 'whitelist' key (matches config.example.py) and set DE level cap to 20
+        prefs = [{'name': 'DE', 'enabled': True, 'level': 20}]
+        task = JoinRallyTask(driver, rally_preference=prefs)
+        task.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
+
+        # DE Lv.26 exceeds cap of 20 -> must NOT join, must tap go_back_btn
+        task.analyze_rally_info = lambda: [(MonsterType.DE, 26, True, 'LeaderA')]
+        self.assertFalse(task.run(trigger_pos=(800, 1000)))
+        self.assertIn((60, 1500), driver.taps)
+
+        # DE Lv.18 within cap, but send_out_btn missing -> taps matched join btn then go_back_btn
+        driver2 = FakeDriver()
+        task2 = JoinRallyTask(driver2, rally_preference=prefs)
+        task2.ocr_engine = FakeOCR()
+        task2.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
+        task2._last_join_positions = [(512, 468)]
+        task2.analyze_rally_info = lambda: [(MonsterType.DE, 18, True, 'LeaderA')]
+        orig_wac = task2.wait_and_click
+
+        def fake_wac(path, timeout=10, interval=0.8, **kwargs):
+            if os.path.basename(path) == 'send_out_btn.png':
+                return False
+            return orig_wac(path, timeout=0.05, interval=0.01)
+
+        task2.wait_and_click = fake_wac
+        self.assertFalse(task2.run(trigger_pos=(800, 1000)))
+        self.assertIn((512, 468), driver2.taps)
+        self.assertIn((60, 1500), driver2.taps)
+
+    def test_analyze_rally_info_raises_on_kill_event(self):
+        task = JoinRallyTask(FakeDriver(), rally_preference=[{'name': 'DE', 'enabled': True, 'level': 30}])
+        kill_event.set()
+        with self.assertRaises(TaskKilled):
+            task.analyze_rally_info()
+
+    def test_aborts_without_ocr_when_war_page_does_not_open(self):
+        driver = FakeDriver()
+        prefs = [{'name': 'DE', 'enabled': True, 'level': 30}]
+        task = JoinRallyTask(driver, rally_preference=prefs)
+        task.matcher = FakeMatcherByTemplate({})  # go_back_btn.png never appears
+        task.ocr_engine = FakeOCR(texts=['World Map'])
+        task._sleep = lambda _s: None
+        orig_wait = task._wait_for_war_page
+        task._wait_for_war_page = lambda timeout=2.0: orig_wait(timeout=0.05)
+
+        analyze_called = []
+        orig_analyze = task.analyze_rally_info
+        task.analyze_rally_info = lambda: analyze_called.append(True) or orig_analyze()
+
+        self.assertFalse(task.run(trigger_pos=(800, 1000)))
+        self.assertEqual(driver.taps, [(800, 1000)])
+        self.assertEqual(analyze_called, [])
+        self.assertEqual(task.ocr_engine.calls, 0)
 
 
 if __name__ == '__main__':

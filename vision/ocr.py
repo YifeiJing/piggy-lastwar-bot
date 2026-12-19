@@ -4,11 +4,58 @@
 rapidocr 3.x API: RapidOCR() (bundled PP-OCRv6 models, CPU onnxruntime),
 callable with an image, returns RapidOCROutput with .txts/.boxes/.scores."""
 import threading
+import time
 from typing import List, Optional, Tuple
 
 import cv2
+import numpy as np
 from rapidocr import RapidOCR
-import time
+
+
+def _crop_image(
+    image,
+    scan_area: Optional[Tuple[int, int, int, int]] = None,
+) -> Tuple[Optional[np.ndarray], int, int]:
+    """Clamp scan_area to image bounds and return (cropped, off_x, off_y)."""
+    if image is None or getattr(image, 'size', 0) == 0:
+        return None, 0, 0
+    if scan_area is None:
+        return image, 0, 0
+    h, w = image.shape[:2]
+    x1 = max(0, min(w, int(scan_area[0])))
+    y1 = max(0, min(h, int(scan_area[1])))
+    x2 = max(0, min(w, int(scan_area[2])))
+    y2 = max(0, min(h, int(scan_area[3])))
+    if x2 <= x1 or y2 <= y1:
+        return None, 0, 0
+    return image[y1:y2, x1:x2], x1, y1
+
+
+def _box_to_xyxy(box, off_x: int = 0, off_y: int = 0) -> Optional[List[int]]:
+    """Normalize a 4-point polygon [[x,y], ...] or flat [x1,y1,x2,y2] to [min_x, min_y, max_x, max_y]."""
+    arr = np.asarray(box)
+    if arr.ndim == 2 and arr.shape[0] >= 1 and arr.shape[1] >= 2:
+        min_x = int(np.min(arr[:, 0])) + off_x
+        min_y = int(np.min(arr[:, 1])) + off_y
+        max_x = int(np.max(arr[:, 0])) + off_x
+        max_y = int(np.max(arr[:, 1])) + off_y
+        return [min_x, min_y, max_x, max_y]
+    if arr.ndim == 1 and arr.size == 4:
+        x1, y1, x2, y2 = int(arr[0]), int(arr[1]), int(arr[2]), int(arr[3])
+        return [
+            min(x1, x2) + off_x,
+            min(y1, y2) + off_y,
+            max(x1, x2) + off_x,
+            max(y1, y2) + off_y,
+        ]
+    return None
+
+
+def _format_texts_preview(texts: List[str], max_chars: int = 200) -> str:
+    preview = repr(texts)
+    if len(preview) > max_chars:
+        return preview[:max_chars - 3] + '...'
+    return preview
 
 
 class OCREngine:
@@ -23,6 +70,7 @@ class OCREngine:
     def __init__(self):
         self._ocr = None
         self._load_lock = threading.Lock()
+        self._infer_lock = threading.Lock()
 
     @classmethod
     def shared(cls) -> 'OCREngine':
@@ -38,16 +86,23 @@ class OCREngine:
                     self._ocr = RapidOCR()
         return self._ocr
 
+    def _run_ocr(self, image):
+        engine = self._engine()
+        with self._infer_lock:
+            return engine(image)
+
     def extract_texts(self, image, scan_area: Optional[Tuple[int, int, int, int]] = None) -> List[str]:
         """All recognized text fragments in the image (empty if none/None)."""
-        if image is None:
+        start_time = time.perf_counter()
+        cropped, _, _ = _crop_image(image, scan_area)
+        if cropped is None:
             return []
-        if scan_area:
-            _image = image[scan_area[1]:scan_area[3], scan_area[0]:scan_area[2]]
-        else:
-            _image = image
-        result = self._engine()(_image)
-        return list(result.txts or [])
+        result = self._run_ocr(cropped)
+        end_time = time.perf_counter()
+        txts = getattr(result, 'txts', None) if result is not None else None
+        texts = list(txts) if txts is not None else []
+        print(f'[OCR] area={scan_area} ({end_time - start_time:.2f}s) -> {_format_texts_preview(texts)}')
+        return texts
 
     def check_text_exists(self, image, target_text: str, scan_area: Optional[Tuple[int, int, int, int]] = None) -> bool:
         """True if target_text appears (as a substring) on the screen."""
@@ -59,29 +114,38 @@ class OCREngine:
         if image is None:
             raise ValueError(f"Could not read the image at {image_path}")
         return ' '.join(self.extract_texts(image))
-        
-    def get_text_position(self, image, target_text: str, scan_area: Optional[Tuple[int, int, int, int]] = None):
-        """Returns the bounding box of the target_text if found, else None."""
-        if image is None:
+
+    def get_text_position(
+        self,
+        image,
+        target_text: str,
+        scan_area: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Optional[List[int]]:
+        """Returns [min_x, min_y, max_x, max_y] of target_text in full-image coordinates, else None."""
+        start_time = time.perf_counter()
+        cropped, off_x, off_y = _crop_image(image, scan_area)
+        if cropped is None:
             return None
-        result = self._engine()(image)
-        for text, box in zip(result.txts or [], result.boxes or []):
+        result = self._run_ocr(cropped)
+        end_time = time.perf_counter()
+        txts = getattr(result, 'txts', None) if result is not None else None
+        boxes = getattr(result, 'boxes', None) if result is not None else None
+        texts = list(txts) if txts is not None else []
+        print(f'[OCR] target={target_text!r} area={scan_area} ({end_time - start_time:.2f}s) -> {_format_texts_preview(texts)}')
+        if txts is None or boxes is None:
+            return None
+        for text, box in zip(txts, boxes):
             if target_text in text:
-                if scan_area:
-                    # Adjust the box coordinates based on the scan area
-                    adjusted_box = [
-                        box[0] + scan_area[0],
-                        box[1] + scan_area[1],
-                        box[2] + scan_area[0],
-                        box[3] + scan_area[1]
-                    ]
-                    return adjusted_box
-                else:
-                    return box  # Return the bounding box of the first match
+                xyxy = _box_to_xyxy(box, off_x, off_y)
+                if xyxy is not None:
+                    return xyxy
         return None
+
 
 def measure_ocr_performance(image, iterations: int = 10) -> float:
     """Measures the average time taken for OCR over a number of iterations."""
+    if image is None or iterations <= 0:
+        return 0.0
     ocr_engine = OCREngine.shared()
     total_time = 0.0
     for _ in range(iterations):
@@ -89,5 +153,4 @@ def measure_ocr_performance(image, iterations: int = 10) -> float:
         ocr_engine.extract_texts(image)
         end_time = time.perf_counter()
         total_time += (end_time - start_time)
-    average_time = total_time / iterations
-    return average_time
+    return total_time / iterations

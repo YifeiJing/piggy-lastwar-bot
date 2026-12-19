@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 import asyncio
 import os
+import threading
+import traceback
 from io import BytesIO
 
 import cv2
@@ -16,6 +18,32 @@ try:
     from config import TELEGRAM_CHAT_ACCESS
 except ImportError:
     TELEGRAM_CHAT_ACCESS = {}
+
+MAX_COORD = 4096
+MIN_SWIPE_MS = 50
+MAX_SWIPE_MS = 10000
+MAX_HISTORY_LIMIT = 20
+
+
+def _encode_jpeg(img, quality: int = 80):
+    if img is None or getattr(img, 'size', 0) == 0:
+        return None
+    ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        return None
+    return buf.tobytes()
+
+
+def _load_capture_jpeg(path: str, quality: int = 80):
+    if not os.path.exists(path):
+        return 'missing', None
+    img = cv2.imread(path)
+    if img is None:
+        return 'unreadable', None
+    data = _encode_jpeg(img, quality=quality)
+    if data is None:
+        return 'encode_error', None
+    return 'ok', data
 
 
 class TelegramController:
@@ -42,8 +70,30 @@ class TelegramController:
             self.engines = engines
             self.driver_map = driver_map or {}
         self._active_user = {}  # chat_id -> user_id
-        self.application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
         self._loop = None
+        self._loop_lock = threading.Lock()
+        self.application = self._build_application()
+
+    def _build_application(self) -> Application:
+        app = (
+            Application.builder()
+            .token(TELEGRAM_BOT_TOKEN)
+            .concurrent_updates(True)
+            .connect_timeout(15.0)
+            .read_timeout(30.0)
+            .write_timeout(30.0)
+            .pool_timeout(15.0)
+            .build()
+        )
+        app.add_handler(MessageHandler(filters.TEXT, self._on_message))
+        app.add_error_handler(self._on_error)
+        return app
+
+    async def _on_error(self, update: object, context) -> None:
+        err = getattr(context, 'error', None)
+        print(f'[-] Telegram handler error: {err}')
+        if err is not None:
+            traceback.print_exception(type(err), err, err.__traceback__)
 
     # ---- IAM helpers ----
 
@@ -101,7 +151,6 @@ class TelegramController:
     def run(self):
         if not self._all_authorized_chat_ids():
             print('[!] No chats configured — send any message to the bot to learn your chat id.')
-        self.application.add_handler(MessageHandler(filters.TEXT, self._on_message))
         print('[*] Telegram controller started, polling...')
         try:
             asyncio.run(self._run())
@@ -112,19 +161,83 @@ class TelegramController:
                 eng.exit_event.set()
 
     async def _run(self):
-        self._loop = asyncio.get_running_loop()
-        await self.application.initialize()
-        await self.application.start()
-        await self.application.updater.start_polling()
-        try:
-            await asyncio.Event().wait()  # poll forever until Ctrl+C
-        finally:
-            await self.application.updater.stop()
-            await self.application.stop()
-            await self.application.shutdown()
-            self._loop = None
+        backoff = 2.0
+        first_attempt = True
+        while True:
+            if not first_attempt:
+                self.application = self._build_application()
+            first_attempt = False
+
+            loop = asyncio.get_running_loop()
+            initialized = False
+            started = False
+            polling = False
+            try:
+                await self.application.initialize()
+                initialized = True
+                await self.application.start()
+                started = True
+                await self.application.updater.start_polling(drop_pending_updates=True)
+                polling = True
+                with self._loop_lock:
+                    self._loop = loop
+                backoff = 2.0
+                await asyncio.Event().wait()  # poll forever until Ctrl+C
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f'[-] Telegram polling error: {exc} — retrying in {backoff:.0f}s...')
+            finally:
+                with self._loop_lock:
+                    self._loop = None
+                if polling:
+                    try:
+                        await self.application.updater.stop()
+                    except Exception as exc:
+                        print(f'[-] Error stopping Telegram updater: {exc}')
+                if started:
+                    try:
+                        await self.application.stop()
+                    except Exception as exc:
+                        print(f'[-] Error stopping Telegram application: {exc}')
+                if initialized:
+                    try:
+                        await self.application.shutdown()
+                    except Exception as exc:
+                        print(f'[-] Error shutting down Telegram application: {exc}')
+
+            if self.engines and all(eng.exit_event.is_set() for eng in self.engines.values()):
+                return
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2.0, 30.0)
 
     # ---- outbound notifications ----
+
+    def _get_active_loop(self):
+        with self._loop_lock:
+            loop = self._loop
+        if loop is None or loop.is_closed():
+            return None
+        return loop
+
+    def _submit_coro(self, coro, label: str = '') -> bool:
+        loop = self._get_active_loop()
+        if loop is None:
+            coro.close()
+            if label:
+                print(f'[TG] (not sent, bot not ready): {label}')
+            else:
+                print('[TG] (not sent, bot not ready)')
+            return False
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError as exc:
+            coro.close()
+            print(f'[-] Telegram schedule failed: {exc}')
+            return False
+        future.add_done_callback(_log_send_result)
+        return True
 
     def send_message(self, text: str, user_id: str = ''):
         """Called from an engine thread to push events to Telegram.
@@ -132,17 +245,16 @@ class TelegramController:
         Messages are prefixed with [user_id] when multiple engines are running.
         Each chat only receives messages for users it has IAM access to and
         has selected (or all its accessible users when no /setuser was run)."""
-        if self._loop is None:
+        if self._get_active_loop() is None:
             print(f'[TG] (not sent, bot not ready): {text}')
             return
         prefix = f'[{user_id}] ' if len(self.engines) > 1 and user_id else ''
         full_text = prefix + text
         for chat_id in self._route_to_chats(user_id):
-            future = asyncio.run_coroutine_threadsafe(
+            self._submit_coro(
                 self.application.bot.send_message(chat_id=chat_id, text=full_text),
-                self._loop,
+                label=text,
             )
-            future.add_done_callback(_log_send_result)
 
     def _route_to_chats(self, user_id: str) -> list:
         """Chat ids that should receive a notification for user_id.
@@ -158,33 +270,36 @@ class TelegramController:
                 continue
             targets.append(chat_id)
         return targets
-    
+
     def send_image(self, user_id: str, img, name):
-        if self._loop is None:
-            print(f'[TG] (not sent, bot not ready)')
-            return
+        if img is None or getattr(img, 'size', 0) == 0:
+            return False
+        if self._get_active_loop() is None:
+            print('[TG] (not sent, bot not ready)')
+            return False
         prefix = f'[{user_id}] ' if len(self.engines) > 1 and user_id else ''
         if name:
             caption = f'{prefix}📸 {name}'
         else:
             caption = f'{prefix}📸'
-        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        if not ok:
+        img_bytes = _encode_jpeg(img, quality=80)
+        if img_bytes is None:
             return False
-        
+
         for chat_id in self._route_to_chats(user_id):
-            future = asyncio.run_coroutine_threadsafe(
-                self.application.bot.send_photo(chat_id=chat_id, photo=BytesIO(buf.tobytes()), caption=caption),
-                self._loop,
+            self._submit_coro(
+                self.application.bot.send_photo(
+                    chat_id=chat_id, photo=BytesIO(img_bytes), caption=caption
+                ),
             )
-            future.add_done_callback(_log_send_result)
-            
+        return True
+
     def send_capture(self, user_id: str, capture_name: str, name: str = ''):
         """Called from an engine thread to push a reward capture photo.
 
         IAM-routed like send_message. The file is re-encoded before sending
         (Telegram rejects JPEGs written by cv2.imwrite)."""
-        if self._loop is None:
+        if self._get_active_loop() is None:
             print(f'[TG] (not sent, bot not ready): {capture_name}')
             return
         prefix = f'[{user_id}] ' if len(self.engines) > 1 and user_id else ''
@@ -193,30 +308,28 @@ class TelegramController:
         else:
             caption = f'{prefix}📸 {capture_name}'
         for chat_id in self._route_to_chats(user_id):
-            future = asyncio.run_coroutine_threadsafe(
+            self._submit_coro(
                 self._send_capture_photo(chat_id, capture_name, caption),
-                self._loop,
+                label=capture_name,
             )
-            future.add_done_callback(_log_send_result)
 
     async def _send_capture_photo(self, chat_id: int, capture_name: str, caption: str):
         bot = self.application.bot
         path = os.path.join(DIG_CAPTURE_DIR, os.path.basename(capture_name))
-        if not os.path.exists(path):
+        status, data = await asyncio.to_thread(_load_capture_jpeg, path, 80)
+        if status == 'missing':
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture file {capture_name} is missing.")
             return
-        img = cv2.imread(path)
-        if img is None:
+        if status == 'unreadable':
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {capture_name} is unreadable.")
             return
-        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        if not ok:
+        if status != 'ok' or data is None:
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {capture_name} failed to re-encode.")
             return
         try:
             await bot.send_photo(
                 chat_id=chat_id,
-                photo=BytesIO(buf.tobytes()),
+                photo=BytesIO(data),
                 caption=caption,
             )
         except Exception as e:
@@ -289,10 +402,13 @@ class TelegramController:
         await self._dispatch(cmd, args, msg, chat.id)
 
     async def _dispatch(self, cmd: str, args: list, msg, chat_id: int):
-        _engine_cmds = {'/start', '/stop', '/pause', '/resume', '/run', '/kill',
-                        '/status', '/stats', '/report', '/history', '/record',
-                        '/tasks', '/enable', '/disable'}
-        _driver_cmds = {'/screenshot', '/capture', '/ocr', '/tap', '/swipe', '/back'}
+        _engine_cmds = {
+            '/start', '/stop', '/pause', '/resume', '/run', '/kill',
+            '/status', '/stats', '/report', '/history', '/record',
+            '/tasks', '/enable', '/disable', '/ocr',
+            '/resetstats', '/setde', '/setdw', '/setzb', '/setzbwhitelist', '/setdig',
+        }
+        _driver_cmds = {'/status', '/screenshot', '/capture', '/ocr', '/tap', '/swipe', '/back'}
 
         engine = self._get_engine(chat_id)
         driver = self._get_driver(chat_id)
@@ -308,14 +424,17 @@ class TelegramController:
                 )
             return
         if cmd in _driver_cmds and driver is None:
-            accessible = self._accessible_engine_uids(chat_id)
-            if not accessible:
-                await msg.reply_text('⛔ You have no access to any account.')
+            if engine is not None:
+                await msg.reply_text('❌ No driver configured for this account.')
             else:
-                await msg.reply_text(
-                    f'⚠️ Select an account first.\n'
-                    f'/setuser <user_id>  available: {", ".join(accessible)}'
-                )
+                accessible = self._accessible_engine_uids(chat_id)
+                if not accessible:
+                    await msg.reply_text('⛔ You have no access to any account.')
+                else:
+                    await msg.reply_text(
+                        f'⚠️ Select an account first.\n'
+                        f'/setuser <user_id>  available: {", ".join(accessible)}'
+                    )
             return
 
         if cmd == '/start':
@@ -332,20 +451,20 @@ class TelegramController:
                 lines.append(f'  • {uid} — {eng.status}{marker}')
             await msg.reply_text('\n'.join(lines))
         elif cmd == '/setuser':
+            accessible = self._accessible_engine_uids(chat_id)
             if not args:
-                accessible = self._accessible_engine_uids(chat_id)
                 await msg.reply_text(
                     f'Usage: /setuser <user_id>\nAvailable: {", ".join(accessible)}'
                 )
                 return
             uid = args[0]
-            if uid not in self.engines:
-                await msg.reply_text(
-                    f"❌ Unknown user '{uid}'. Available: {', '.join(self.engines)}"
-                )
-                return
-            if not self._can_access_user(chat_id, uid):
-                await msg.reply_text(f"⛔ You don't have access to '{uid}'.")
+            if uid not in accessible:
+                if uid in self.engines:
+                    await msg.reply_text(f"⛔ You don't have access to '{uid}'.")
+                else:
+                    await msg.reply_text(
+                        f"❌ Unknown user '{uid}'. Available: {', '.join(accessible)}"
+                    )
                 return
             self._active_user[chat_id] = uid
             await msg.reply_text(f'✅ Now watching: {uid}')
@@ -376,7 +495,7 @@ class TelegramController:
             except ValueError:
                 await msg.reply_text('Usage: /history [n] (1-20)')
                 return
-            await self._send_history(chat_id, engine, max(1, n))
+            await self._send_history(chat_id, engine, max(1, min(MAX_HISTORY_LIMIT, n)))
         elif cmd == '/record':
             try:
                 record_id = int(args[0])
@@ -415,7 +534,10 @@ class TelegramController:
             except (ValueError, IndexError):
                 await msg.reply_text('Usage: /tap <x> <y>')
                 return
-            driver.tap(x, y)
+            if not (0 <= x <= MAX_COORD and 0 <= y <= MAX_COORD):
+                await msg.reply_text(f'Coordinates must be within 0..{MAX_COORD}.')
+                return
+            await asyncio.to_thread(driver.tap, x, y)
             await msg.reply_text(f'✅ Tapped ({x}, {y})')
             if not await self._send_screenshot(chat_id, driver, annotated=True):
                 await msg.reply_text('❌ Screenshot failed (device not reachable?)')
@@ -426,10 +548,16 @@ class TelegramController:
             except (ValueError, IndexError):
                 await msg.reply_text('Usage: /swipe <x1> <y1> <x2> <y2> [duration_ms]')
                 return
-            driver.swipe(x1, y1, x2, y2, duration)
+            if not all(0 <= c <= MAX_COORD for c in (x1, y1, x2, y2)):
+                await msg.reply_text(f'Coordinates must be within 0..{MAX_COORD}.')
+                return
+            if not (MIN_SWIPE_MS <= duration <= MAX_SWIPE_MS):
+                await msg.reply_text(f'Duration must be within {MIN_SWIPE_MS}..{MAX_SWIPE_MS} ms.')
+                return
+            await asyncio.to_thread(driver.swipe, x1, y1, x2, y2, duration)
             await msg.reply_text(f'✅ Swiped ({x1},{y1}) -> ({x2},{y2})')
         elif cmd == '/back':
-            driver.press_back()
+            await asyncio.to_thread(driver.press_back)
             await msg.reply_text('✅ Back pressed')
         elif cmd == '/resetstats':
             engine.reset_stats()
@@ -475,7 +603,7 @@ class TelegramController:
                 await msg.reply_text('Usage: /setzbwhitelist <enabled> <name>')
                 return
             enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
-            name = args[1]
+            name = ' '.join(args[1:])
             engine.set_ZB_whitelist(enabled, name)
         elif cmd == '/setdig':
             if not args:
@@ -495,17 +623,19 @@ class TelegramController:
         if annotated:
             img = await asyncio.to_thread(annotate_coordinates, img)
             caption = '🖊️ Grid step = 100 px — x along the top, y along the left.'
-        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        if not ok:
+        img_bytes = await asyncio.to_thread(_encode_jpeg, img, 80)
+        if img_bytes is None:
             return False
         await self.application.bot.send_photo(
-            chat_id=chat_id, photo=BytesIO(buf.tobytes()), caption=caption)
+            chat_id=chat_id, photo=BytesIO(img_bytes), caption=caption)
         return True
 
     async def _save_capture(self, chat_id: int, driver, prefix: str) -> bool:
         """Save the current screen into dig_captures/ without sending it."""
         img = await asyncio.to_thread(driver.screenshot)
-        file_name = save_capture(img, prefix=prefix, capture_dir=DIG_CAPTURE_DIR)
+        file_name = await asyncio.to_thread(
+            save_capture, img, prefix=prefix, capture_dir=DIG_CAPTURE_DIR
+        )
         if file_name:
             await self.application.bot.send_message(
                 chat_id=chat_id, text=f'💾 Saved {file_name} to dig_captures/.')
@@ -547,7 +677,7 @@ class TelegramController:
 
     async def _send_history(self, chat_id: int, engine, limit: int):
         """Send the last N activity records as text (no images)."""
-        records = engine.logger.fetch_all(limit=limit)
+        records = await asyncio.to_thread(engine.logger.fetch_all, limit)
         bot = self.application.bot
         if not records:
             await bot.send_message(chat_id=chat_id, text='📋 No records yet.')
@@ -566,7 +696,7 @@ class TelegramController:
     async def _send_record(self, chat_id: int, engine, record_id: int):
         """Checkout one record; includes its capture image if it has one."""
         bot = self.application.bot
-        record = engine.logger.fetch_by_id(record_id)
+        record = await asyncio.to_thread(engine.logger.fetch_by_id, record_id)
         if record is None:
             await bot.send_message(chat_id=chat_id, text=f'❌ No record with id {record_id}.')
             return
@@ -581,23 +711,22 @@ class TelegramController:
         if not record['capture']:
             return
         path = os.path.join(DIG_CAPTURE_DIR, os.path.basename(record['capture']))
-        if not os.path.exists(path):
-            await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture file {record['capture']} is missing.")
-            return
         # Re-encode through OpenCV: JPEGs written by cv2.imwrite are
         # rejected by Telegram (Image_process_failed); imencode output works.
-        img = cv2.imread(path)
-        if img is None:
+        status, data = await asyncio.to_thread(_load_capture_jpeg, path, 80)
+        if status == 'missing':
+            await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture file {record['capture']} is missing.")
+            return
+        if status == 'unreadable':
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {record['capture']} is unreadable.")
             return
-        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        if not ok:
+        if status != 'ok' or data is None:
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {record['capture']} failed to re-encode.")
             return
         try:
             await bot.send_photo(
                 chat_id=chat_id,
-                photo=BytesIO(buf.tobytes()),
+                photo=BytesIO(data),
                 caption=f"📸 {record['time']} — {record['capture']}",
             )
         except Exception as e:

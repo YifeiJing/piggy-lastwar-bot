@@ -235,5 +235,103 @@ class TestHistoryCommands(unittest.TestCase):
             tg_mod.TELEGRAM_ALLOWED_CHATS = orig_allowed
 
 
+class FakeMessage:
+    def __init__(self):
+        self.replies = []
+
+    async def reply_text(self, text, **kwargs):
+        self.replies.append(text)
+
+
+class RecordingEngine:
+    def __init__(self, logger):
+        self.logger = logger
+        self.status = 'STOPPED'
+        self.whitelist_calls = []
+        self.reset_calls = 0
+
+    def set_ZB_whitelist(self, enabled, name):
+        self.whitelist_calls.append((enabled, name))
+
+    def reset_stats(self):
+        self.reset_calls += 1
+
+
+class TestDispatchGuardsAndBounds(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.logger = ActivityLogger(os.path.join(self._tmp.name, 'activity.db'))
+        self.eng_a = RecordingEngine(self.logger)
+        self.eng_b = RecordingEngine(self.logger)
+        self.orig_access = tg_mod.TELEGRAM_CHAT_ACCESS
+        self.orig_allowed = tg_mod.TELEGRAM_ALLOWED_CHATS
+        tg_mod.TELEGRAM_CHAT_ACCESS = {100: 'admin'}
+        tg_mod.TELEGRAM_ALLOWED_CHATS = []
+
+    def tearDown(self):
+        tg_mod.TELEGRAM_CHAT_ACCESS = self.orig_access
+        tg_mod.TELEGRAM_ALLOWED_CHATS = self.orig_allowed
+        self.logger.close()
+        self._tmp.cleanup()
+
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    def test_missing_engine_guards_on_all_newly_protected_commands(self):
+        # Two engines and no /setuser selected -> _get_engine(100) returns None
+        ctrl = TelegramController({'a': self.eng_a, 'b': self.eng_b}, {'a': FakeDriver(), 'b': FakeDriver()})
+        for cmd, args in [
+            ('/resetstats', []),
+            ('/setde', ['on', '25']),
+            ('/setdw', ['on', '150']),
+            ('/setzb', ['on', '60']),
+            ('/setzbwhitelist', ['on', 'Alice']),
+            ('/setdig', ['pre_tap']),
+            ('/ocr', []),
+            ('/status', []),
+        ]:
+            msg = FakeMessage()
+            self._run(ctrl._dispatch(cmd, args, msg, 100))
+            self.assertTrue(
+                any('Select an account first' in r for r in msg.replies),
+                f"{cmd} did not guard missing engine: {msg.replies}",
+            )
+
+    def test_status_and_ocr_guard_missing_driver(self):
+        ctrl = TelegramController({'a': self.eng_a}, {})
+        for cmd in ('/status', '/ocr'):
+            msg = FakeMessage()
+            self._run(ctrl._dispatch(cmd, [], msg, 100))
+            self.assertTrue(
+                any('No driver configured' in r for r in msg.replies),
+                f"{cmd} did not guard missing driver: {msg.replies}",
+            )
+
+    def test_send_image_none_returns_false_without_crash(self):
+        ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
+        self.assertFalse(ctrl.send_image('a', None, 'failed'))
+        self.assertFalse(ctrl.send_image('a', np.zeros((0, 0, 3), dtype=np.uint8), 'empty'))
+
+    def test_setzbwhitelist_joins_multi_word_names(self):
+        ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
+        msg = FakeMessage()
+        self._run(ctrl._dispatch('/setzbwhitelist', ['on', 'Leader', 'Two', 'Words'], msg, 100))
+        self.assertEqual(self.eng_a.whitelist_calls, [(True, 'Leader Two Words')])
+
+    def test_history_limit_is_capped_at_20(self):
+        ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
+        ctrl.application.bot = FakeBot()
+        seen_limits = []
+
+        async def fake_send_history(chat_id, engine, limit):
+            seen_limits.append(limit)
+
+        ctrl._send_history = fake_send_history
+        msg = FakeMessage()
+        self._run(ctrl._dispatch('/history', ['999'], msg, 100))
+        self._run(ctrl._dispatch('/history', ['-5'], msg, 100))
+        self.assertEqual(seen_limits, [20, 1])
+
+
 if __name__ == '__main__':
     unittest.main()

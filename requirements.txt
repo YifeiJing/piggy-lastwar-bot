@@ -1,6 +1,9 @@
 opencv-python>=4.8.0
-numpy>=1.24.0
-rapidocr
-onnxruntime-gpu
+numpy>=1.24.0,<3
+rapidocr>=3.0,<4
+onnxruntime-gpu>=1.16.0
 python-telegram-bot>=21.0,<22
-pip install onnxruntime-gpu[cuda,cudnn]
+# Optional: for bundled CUDA/cuDNN libraries on NVIDIA GPUs, run:
+#   pip install "onnxruntime-gpu[cuda,cudnn]"
+# Note: rapidocr may install CPU `onnxruntime`; if CUDAExecutionProvider fails,
+# uninstall `onnxruntime` and reinstall `onnxruntime-gpu`.

@@ -38,11 +38,16 @@ class ActivityLogger:
     def __init__(self, db_path: str = LOG_DB, user_id: str = ''):
         self.db_path = db_path
         self.user_id = user_id
-        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        db_dir = os.path.dirname(db_path)
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._closed = False
+        self._conn = sqlite3.connect(db_path, timeout=10.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
+            self._conn.execute('PRAGMA journal_mode=WAL;')
+            self._conn.execute('PRAGMA busy_timeout=10000;')
             self._conn.execute(_SCHEMA)
             self._conn.commit()
             # Add user_id column to databases that predate this field.
@@ -117,7 +122,9 @@ class ActivityLogger:
 
     def close(self):
         with self._lock:
-            self._conn.close()
+            if not self._closed:
+                self._conn.close()
+                self._closed = True
 
 
 def save_capture(img, prefix: str = 'dig', capture_dir: str = DIG_CAPTURE_DIR) -> Optional[str]:
@@ -127,15 +134,19 @@ def save_capture(img, prefix: str = 'dig', capture_dir: str = DIG_CAPTURE_DIR) -
     or None if the image is invalid or saving failed."""
     if img is None:
         return None
-    # Re-encode through imencode: JPEGs written by cv2.imwrite are rejected
-    # by Telegram's image processor when sent later via /history.
-    ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    if not ok:
+    try:
+        # Re-encode through imencode: JPEGs written by cv2.imwrite are rejected
+        # by Telegram's image processor when sent later via /history.
+        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if not ok:
+            return None
+        # datetime.strftime supports %f on every platform; time.strftime does not
+        # (glibc leaves it literal, producing names like dig_..._%f.jpg).
+        file_name = datetime.now().strftime(f'{prefix}_%Y%m%d_%H%M%S_%f.jpg')
+        os.makedirs(capture_dir, exist_ok=True)
+        with open(os.path.join(capture_dir, file_name), 'wb') as f:
+            f.write(buf.tobytes())
+        return file_name
+    except Exception as e:
+        print(f"[-] Failed to save capture: {e}")
         return None
-    # datetime.strftime supports %f on every platform; time.strftime does not
-    # (glibc leaves it literal, producing names like dig_..._%f.jpg).
-    file_name = datetime.now().strftime(f'{prefix}_%Y%m%d_%H%M%S_%f.jpg')
-    os.makedirs(capture_dir, exist_ok=True)
-    with open(os.path.join(capture_dir, file_name), 'wb') as f:
-        f.write(buf.tobytes())
-    return file_name

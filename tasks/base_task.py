@@ -52,18 +52,37 @@ class BaseTask:
         if kill_event.is_set():
             raise TaskKilled('task killed by user')
 
-    def wait_and_click(self, template_path: str, timeout: int = 10, interval: float = 0.8, scan_area: Optional[Tuple[int, int, int, int]] = None) -> bool:
-        start_time = time.time()
-        while time.time() - start_time < timeout:
+    def _sleep(self, seconds: float):
+        """Interruptible sleep: wakes immediately when kill_event is set."""
+        self._raise_if_killed()
+        if seconds <= 0:
+            return
+        if kill_event.wait(seconds):
+            raise TaskKilled('task killed by user')
+
+    def wait_and_click(
+        self,
+        template_path: str,
+        timeout: float = 10,
+        interval: float = 0.8,
+        scan_area: Optional[Tuple[int, int, int, int]] = None,
+        threshold: float = 0.82,
+    ) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
             self._raise_if_killed()
             screen = self.driver.screenshot()
             if screen is not None:
-                pos = self.matcher.find_template(screen, template_path, scan_area=scan_area)
+                pos = self.matcher.find_template(
+                    screen, template_path, threshold=threshold, scan_area=scan_area
+                )
                 if pos:
                     self.driver.tap(pos[0], pos[1])
                     return True
-            time.sleep(interval)
-        return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._sleep(min(interval, remaining))
 
     def check_exists(self, template_path: str, threshold: float = 0.82, scan_area: Optional[Tuple[int, int, int, int]] = None) -> Optional[Tuple[int, int]]:
         self._raise_if_killed()
@@ -73,6 +92,7 @@ class BaseTask:
         return self.matcher.find_template(screen, template_path, threshold, scan_area=scan_area)
 
     def check_text_exists(self, target_text: str, scan_area: Optional[Tuple[int, int, int, int]] = None) -> bool:
+        self._raise_if_killed()
         screen = self.driver.screenshot()
         if screen is None:
             return False
@@ -83,7 +103,7 @@ class BaseTask:
             pos = self.check_exists(close_btn_template, threshold=0.8)
             if pos:
                 self.driver.tap(pos[0], pos[1])
-                time.sleep(0.6)
+                self._sleep(0.6)
             else:
                 break
 

@@ -10,7 +10,7 @@ from vision.ocr import OCREngine, measure_ocr_performance
 
 def main():
     print(f"[*] Capturing screen from {DEVICE_ID}...")
-    driver = MuMu12IPC(simulator_index=0)
+    driver = MuMu12IPC(simulator_index=1)
     driver.connect()
     start_time = time.perf_counter()
     img = driver.screenshot()

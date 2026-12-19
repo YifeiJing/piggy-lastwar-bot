@@ -139,7 +139,12 @@ class TestStateMachine(EngineTestCase):
         e.start_loop()
         self.assertEqual(e.status, 'RUNNING')
 
-        self.assertEqual(self.messages, [
+        # Filter out the dynamic settings summary emitted after each start_loop()
+        non_settings = [m for m in self.messages if not m.startswith('User ID:')]
+        settings_msgs = [m for m in self.messages if m.startswith('User ID:')]
+        self.assertEqual(len(settings_msgs), 2)
+        self.assertTrue(all('Status: RUNNING' in m for m in settings_msgs))
+        self.assertEqual(non_settings, [
             '▶️ Auto loop started.',
             'ℹ️ Auto loop is already running.',
             '⏸️ Paused. Send /resume to continue.',
@@ -164,7 +169,10 @@ class TestStateMachine(EngineTestCase):
             lambda: any("✅ Task 'help' succeeded." == m for m in self.messages), timeout=5))
 
         e.run_task('nope')
-        self.assertIn("❓ Unknown task 'nope'. Available: help, dig, lucky_gift, launch, flower, rally", self.messages)
+        self.assertIn(
+            f"❓ Unknown task 'nope'. Available: {', '.join(engine_mod.TASK_MAP)}",
+            self.messages,
+        )
 
     def test_run_task_reports_failure(self):
         e = self.engine
@@ -355,8 +363,9 @@ class TestSingleScreenshotCycle(unittest.TestCase):
         self.assertTrue(e.stop_event.is_set())  # stuck stop on a blank frame
 
     def test_help_trigger_taps_with_one_screenshot(self):
-        # Paste inside the help detector's scan area (645, 1060, 960, 1190).
+        # Paste base_btn (active game indicator) + help_btn inside its scan area (645, 1060, 960, 1190).
         driver = CanvasDriver(self._blank_canvas())
+        paste_template(driver.canvas, 'base_btn.png', 50, 50)
         img = paste_template(driver.canvas, 'help_btn.png', 645, 1060)
         e = self._engine(driver)
         e._cycle_tasks()
@@ -366,9 +375,10 @@ class TestSingleScreenshotCycle(unittest.TestCase):
         self.assertFalse(e.stop_event.is_set())  # no stuck re-check after an action
 
     def test_first_detector_wins(self):
-        # CYCLE_DETECTORS order is dig > lucky_gift > rally > help: with both
-        # triggers on screen, dig acts and the rest wait for the next cycle.
+        # CYCLE_DETECTORS order is dig > lucky_gift > rally > congratulations > help:
+        # with both triggers on screen, dig acts and the rest wait for the next cycle.
         driver = CanvasDriver(self._blank_canvas())
+        paste_template(driver.canvas, 'base_btn.png', 50, 50)
         paste_template(driver.canvas, 'extravacator_notification.png', 600, 1300)
         paste_template(driver.canvas, 'help_btn.png', 645, 1060)
         orig_dig = engine_mod.TASK_MAP['dig']
@@ -572,6 +582,84 @@ class TestActivityRecording(EngineTestCase):
             lambda: any("✅ Task 'dig' failed." == m for m in self.messages), timeout=5))
         time.sleep(0.3)
         self.assertEqual(photos, [])
+
+
+class TestPhase1EngineRegressions(EngineTestCase):
+    def make_engine(self):
+        e = BotEngine(self.driver, cycle_interval=0.1, logger=self.logger)
+        e._sleep = lambda _seconds: None  # instant backoff in unit tests
+        return e
+
+    def test_logout_detected_even_when_home_buttons_hidden_and_no_tap_when_stopping(self):
+        driver = CanvasDriver(np.zeros((1600, 900, 3), dtype=np.uint8))
+        e = StuckEngine(driver, logout=True, logger=self.logger)
+        e.set_notifier(self.messages.append)
+        e.stop_event.clear()
+        e.is_fresh_start = False  # steady-state logout -> stop WITHOUT tapping (450, 900)
+        e._cycle_tasks()
+        self.assertTrue(e.stop_event.is_set())
+        self.assertEqual(driver.taps, [])
+        self.assertIn('⚠️ Logout detected — auto loop stopped. Send /start to resume.', self.messages)
+
+    def test_consecutive_screenshot_none_triggers_circuit_breaker(self):
+        class NoneDriver:
+            def screenshot(self):
+                return None
+
+        e = BotEngine(NoneDriver(), cycle_interval=0.1, logger=self.logger)
+        e._sleep = lambda _seconds: None
+        e.set_notifier(self.messages.append)
+        e.stop_event.clear()
+
+        for _ in range(BotEngine.MAX_CONSECUTIVE_SCREENSHOT_FAILURES - 1):
+            e._cycle_tasks()
+            self.assertFalse(e.stop_event.is_set())
+
+        e._cycle_tasks()
+        self.assertTrue(e.stop_event.is_set())
+        self.assertTrue(any('Screenshot failed' in m for m in self.messages))
+
+    def test_consecutive_cycle_exceptions_trigger_circuit_breaker(self):
+        class ExplodingDriver:
+            def screenshot(self):
+                raise RuntimeError('boom')
+
+        e = BotEngine(ExplodingDriver(), cycle_interval=0.1, logger=self.logger)
+        e._sleep = lambda _seconds: None
+        e.set_notifier(self.messages.append)
+        e.stop_event.clear()
+
+        for _ in range(BotEngine.MAX_CONSECUTIVE_ERRORS - 1):
+            e._game_cycle()
+            self.assertFalse(e.stop_event.is_set())
+
+        e._game_cycle()
+        self.assertTrue(e.stop_event.is_set())
+        self.assertTrue(any('consecutive cycle errors' in m for m in self.messages))
+
+    def test_set_image_notifier_propagates_to_task_instances_and_manual_run(self):
+        e = self.engine
+        received = []
+        fn = lambda name, img: received.append((name, img))
+        e.set_image_notifier(fn)
+        self.assertIs(e._task_instances['dig']._image_notifier, fn)
+
+        seen_notifiers = []
+
+        class InspectTask:
+            def __init__(self, driver):
+                self._img_fn = None
+
+            def set_image_notifier(self, cb):
+                self._img_fn = cb
+
+            def run(self):
+                seen_notifiers.append(self._img_fn)
+                return True
+
+        engine_mod.TASK_MAP['help'] = InspectTask
+        e._run_task_once('help')
+        self.assertEqual(seen_notifiers, [fn])
 
 
 if __name__ == '__main__':

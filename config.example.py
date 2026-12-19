@@ -14,21 +14,26 @@ ACCOUNTS = [
         # 'launch' always runs and cannot be disabled.
         # List only the tasks you want active for this account:
         # 'enabled_tasks': ['help', 'dig'],
+        # Dig collection strategy: 'check_and_tap' (default) or 'pre_tap'
+        'dig_strategy': 'check_and_tap',
         # 'rally_preference' : [
         #     {
         #         'name': 'DE', # Doom Elite
         #         'enabled': False,
-        #         'level': 30
+        #         'level': 30,
+        #         'whitelist': []
         #     },
         #     {
         #         'name': 'DW', # Doom Walker
         #         'enabled': False,
-        #         'level': 170
+        #         'level': 170,
+        #         'whitelist': []
         #     },
         #     {
         #         'name': 'ZB', # Zombie Boss
         #         'enabled': True,
-        #         'level': 70
+        #         'level': 70,
+        #         'whitelist': []
         #     }
         # ]
     },
@@ -42,7 +47,7 @@ ACCOUNTS = [
 MUMU_SIMULATOR_FOLDER = 'E:\\mumu\\MuMuPlayer\\nx_main'
 # Legacy alias used by capture_tool.py; derived from the first account.
 # Empty when the first account drives MuMu over IPC instead of adb.
-DEVICE_ID = ACCOUNTS[0].get('device_id', '')
+DEVICE_ID = ACCOUNTS[0].get('device_id', '') if ACCOUNTS else ''
 
 SCREEN_WIDTH = 900
 SCREEN_HEIGHT = 1600
@@ -58,6 +63,7 @@ os.makedirs(ASSETS_DIR, exist_ok=True)
 os.makedirs(DUMP_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs(DIG_CAPTURE_DIR, exist_ok=True)
+os.makedirs(MODEL_DIR, exist_ok=True)
 
 # ---- Telegram remote control ----
 # Create a bot with @BotFather and paste the token here.

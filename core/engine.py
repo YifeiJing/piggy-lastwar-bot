@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
+import copy
 import os
 import queue
 import threading
 import time
+import traceback
 from enum import Enum
 
 from config import ASSETS_DIR, ACCOUNTS
@@ -89,12 +91,16 @@ class BotEngine:
     requested tasks. The loop thread never exits; /stop only halts the
     automatic cycle so manual /run commands still work."""
 
+    MAX_CONSECUTIVE_SCREENSHOT_FAILURES = 5
+    MAX_CONSECUTIVE_ERRORS = 5
+
     def __init__(self, driver: AdbDriver, cycle_interval: float = 3.0,
                  logger: ActivityLogger = None, user_id: str = '',
                  enabled_tasks=None):
         self.user_id = user_id
         self.driver = driver
         self.stats = Stats()
+        self._config_lock = threading.RLock()
         self.enabled_tasks: set = set(enabled_tasks) if enabled_tasks is not None else set(CYCLE_TASKS)
         self.cycle_interval = cycle_interval
         self.logger = logger or ActivityLogger(user_id=user_id)
@@ -112,17 +118,32 @@ class BotEngine:
         self._image_notifier = None
         self._thread = None
         self.team_state = TeamState.IDLE
-        self._rally_preference = []
+        self._consecutive_screenshot_failures = 0
+        self._consecutive_errors = 0
+
+        matched_acc = None
         for acc in ACCOUNTS:
-            if user_id == acc['user_id']:
-                self._rally_preference = acc.get('rally_preference', [])
+            if user_id == acc.get('user_id'):
+                matched_acc = acc
+                break
+        self._rally_preference = copy.deepcopy(matched_acc.get('rally_preference', [])) if matched_acc else []
+        self._dig_strategy = matched_acc.get('dig_strategy', 'check_and_tap') if matched_acc else 'check_and_tap'
+
         # create all task instances here
         self._task_instances = {name: TASK_MAP[name](self.driver) for name in TASK_MAP}
-        self._task_instances['rally']._rally_preference = self._rally_preference
-        self._task_instances['dig'].dig_strategy = acc.get('dig_strategy', 'check_and_tap')
+        if 'rally' in self._task_instances:
+            self._task_instances['rally']._rally_preference = self._rally_preference
+        if 'dig' in self._task_instances:
+            self._task_instances['dig'].dig_strategy = self._dig_strategy
         for task in self._task_instances.values():
+            self._wire_task_notifiers(task)
+
+    def _wire_task_notifiers(self, task):
+        if hasattr(task, 'set_notifier'):
             task.set_notifier(self._notify)
+        if hasattr(task, 'set_photo_notifier'):
             task.set_photo_notifier(self._photo_notifier)
+        if hasattr(task, 'set_image_notifier'):
             task.set_image_notifier(self._image_notifier)
 
     # ---- remote control API ----
@@ -134,10 +155,16 @@ class BotEngine:
     def set_photo_notifier(self, fn):
         """fn(name, capture_name) is called when a reward capture is saved."""
         self._photo_notifier = fn
+        for task in self._task_instances.values():
+            if hasattr(task, 'set_photo_notifier'):
+                task.set_photo_notifier(fn)
 
     def set_image_notifier(self, fn):
         """fn(name, img) is called."""
         self._image_notifier = fn
+        for task in self._task_instances.values():
+            if hasattr(task, 'set_image_notifier'):
+                task.set_image_notifier(fn)
 
     @property
     def status(self) -> str:
@@ -167,77 +194,97 @@ class BotEngine:
 
     def set_rally_preference(self, preference: list):
         """Set the rally preference for the JoinRallyTask."""
-        self._rally_preference = preference
-        if 'rally' in self._task_instances:
-            self._task_instances['rally']._rally_preference = preference
+        with self._config_lock:
+            self._rally_preference = copy.deepcopy(preference) if preference is not None else []
+            if 'rally' in self._task_instances:
+                self._task_instances['rally']._rally_preference = self._rally_preference
 
     def set_DE_preference(self, enabled: bool, level: int):
         """Set the rally preference for Doom Elite (DE)."""
-        for pref in self._rally_preference:
-            if pref['name'] == 'DE':
-                pref['enabled'] = enabled
-                pref['level'] = level
-                self._notify(f"Rally preference updated: DE - Enabled: {enabled}, Level: {level}")
-                break
+        with self._config_lock:
+            for pref in self._rally_preference:
+                if pref.get('name') == 'DE':
+                    pref['enabled'] = enabled
+                    pref['level'] = level
+                    self._notify(f"Rally preference updated: DE - Enabled: {enabled}, Level: {level}")
+                    break
 
     def set_DW_preference(self, enabled: bool, level: int):
         """Set the rally preference for Doom Walker (DW)."""
-        for pref in self._rally_preference:
-            if pref['name'] == 'DW':
-                pref['enabled'] = enabled
-                pref['level'] = level
-                self._notify(f"Rally preference updated: DW - Enabled: {enabled}, Level: {level}")
-                break
+        with self._config_lock:
+            for pref in self._rally_preference:
+                if pref.get('name') == 'DW':
+                    pref['enabled'] = enabled
+                    pref['level'] = level
+                    self._notify(f"Rally preference updated: DW - Enabled: {enabled}, Level: {level}")
+                    break
 
     def set_ZB_whitelist(self, enabled: bool, name: str):
         """Set the whitelist preference for ZB rally"""
-        for pref in self._rally_preference:
-            if pref['name'] == 'ZB':
-                if enabled:
-                    found_name = False
-                    if name in pref['whitelist']:
-                        break
-                    pref['whitelist'].append(name)
-                else:
-                    if name in pref['whitelist']:
-                        pref['whitelist'].remove(name)
-                self._notify(f"Rally preference updated: ZB - whitelist: {','.join(pref['whitelist'])}")
-
+        with self._config_lock:
+            for pref in self._rally_preference:
+                if pref.get('name') == 'ZB':
+                    whitelist = pref.get('whitelist')
+                    if whitelist is None:
+                        whitelist = []
+                        pref['whitelist'] = whitelist
+                    if enabled:
+                        if name in whitelist:
+                            break
+                        whitelist.append(name)
+                    else:
+                        if name in whitelist:
+                            whitelist.remove(name)
+                    self._notify(f"Rally preference updated: ZB - whitelist: {','.join(whitelist)}")
+                    break
 
     def set_ZB_preference(self, enabled: bool, level: int):
         """Set the rally preference for Zombie Boss (ZB)."""
-        for pref in self._rally_preference:
-            if pref['name'] == 'ZB':
-                pref['enabled'] = enabled
-                pref['level'] = level
-                self._notify(f"Rally preference updated: ZB - Enabled: {enabled}, Level: {level}")
-                break
-    
+        with self._config_lock:
+            for pref in self._rally_preference:
+                if pref.get('name') == 'ZB':
+                    pref['enabled'] = enabled
+                    pref['level'] = level
+                    self._notify(f"Rally preference updated: ZB - Enabled: {enabled}, Level: {level}")
+                    break
+
     def set_dig_strategy(self, strategy: str):
         """Set the dig strategy for the DigTask."""
         if strategy not in ['check_and_tap', 'pre_tap']:
             self._notify(f"❌ Invalid dig strategy: {strategy}. Must be 'check_and_tap' or 'pre_tap'.")
             return
-        self._task_instances['dig'].dig_strategy = strategy
+        with self._config_lock:
+            self._dig_strategy = strategy
+            if 'dig' in self._task_instances:
+                self._task_instances['dig'].dig_strategy = strategy
         self._notify(f"✅ Dig strategy updated to: {strategy}")
-    
+
     def format_tasks(self) -> str:
+        with self._config_lock:
+            enabled_snapshot = set(self.enabled_tasks)
+            rally_snapshot = copy.deepcopy(self._rally_preference)
+            dig_strategy = getattr(self._task_instances.get('dig'), 'dig_strategy', self._dig_strategy)
+
         lines = []
         for name in sorted(CYCLE_TASKS):
-            icon = '✅' if name in self.enabled_tasks else '❌'
+            icon = '✅' if name in enabled_snapshot else '❌'
             desc = ''
             if name == 'rally':
                 # print the rally preference level if enabled
-                if self._rally_preference:
-                    levels = [f"{pref['name']} (Lv {pref['level']}) {('whitelist: '+','.join(pref['whitelist'])) if pref['whitelist'] is not None else ''}" for pref in self._rally_preference if pref.get('enabled', False)]
+                if rally_snapshot:
+                    levels = []
+                    for pref in rally_snapshot:
+                        if pref.get('enabled', False):
+                            wl = pref.get('whitelist')
+                            wl_desc = f"whitelist: {','.join(wl)}" if wl else ''
+                            levels.append(f"{pref.get('name')} (Lv {pref.get('level')}) {wl_desc}".strip())
                     if levels:
-                       desc = f" - {', '.join(levels)} enabled"
+                        desc = f" - {', '.join(levels)} enabled"
             elif name == 'dig':
                 # print the dig strategy if enabled
-                desc = f" - Strategy: {self._task_instances['dig'].dig_strategy}"
+                desc = f" - Strategy: {dig_strategy}"
 
             lines.append(f'{icon} {name} {desc}')
-            
 
         return 'Cycle tasks:\n' + '\n'.join(lines)
     
@@ -255,6 +302,8 @@ class BotEngine:
         if not self.stop_event.is_set() and not self.pause_event.is_set():
             self._notify('ℹ️ Auto loop is already running.')
             return
+        self._consecutive_screenshot_failures = 0
+        self._consecutive_errors = 0
         self.stop_event.clear()
         self.pause_event.clear()
         self.is_fresh_start = True
@@ -294,14 +343,16 @@ class BotEngine:
         if name not in CYCLE_TASKS:
             self._notify(f"❓ '{name}' is not a cycle task. Toggleable: {', '.join(sorted(CYCLE_TASKS))}")
             return
-        self.enabled_tasks.add(name)
+        with self._config_lock:
+            self.enabled_tasks.add(name)
         self._notify(f"✅ Cycle task '{name}' enabled.")
 
     def disable_task(self, name: str):
         if name not in CYCLE_TASKS:
             self._notify(f"❓ '{name}' is not a cycle task. Toggleable: {', '.join(sorted(CYCLE_TASKS))}")
             return
-        self.enabled_tasks.discard(name)
+        with self._config_lock:
+            self.enabled_tasks.discard(name)
         self._notify(f"⏸️ Cycle task '{name}' disabled.")
 
     def kill_task(self):
@@ -335,9 +386,13 @@ class BotEngine:
             while (self.stop_event.is_set() or self.pause_event.is_set()) and not self.exit_event.is_set():
                 self._drain_commands()
                 time.sleep(0.5)
+            if self.exit_event.is_set():
+                break
             self._drain_commands()
+            if self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set():
+                continue
             self._game_cycle()
-            if not (self.stop_event.is_set() or self.pause_event.is_set()):
+            if not (self.stop_event.is_set() or self.pause_event.is_set() or self.exit_event.is_set()):
                 self._sleep(self.cycle_interval)
         print("[*] Bot engine loop exited.")
 
@@ -359,10 +414,16 @@ class BotEngine:
 
     def _run_task_once(self, name: str):
         kill_event.clear()
+        with self._config_lock:
+            rally_pref = self._rally_preference
+            dig_strategy = self._dig_strategy
         if name == 'rally':
-            task = TASK_MAP[name](self.driver, self._rally_preference)
+            task = TASK_MAP[name](self.driver, rally_pref)
         else:
             task = TASK_MAP[name](self.driver)
+            if name == 'dig':
+                task.dig_strategy = dig_strategy
+        self._wire_task_notifiers(task)
         self.current_task = name
         self._notify(f"▶️ Starting task: {name}")
         try:
@@ -374,6 +435,7 @@ class BotEngine:
         except TaskKilled:
             self._notify(f"🗡️ Task '{name}' killed.")
         except Exception as e:
+            print(traceback.format_exc())
             self._notify(f"❌ Task '{name}' error: {e}")
         finally:
             self.current_task = None
@@ -411,84 +473,117 @@ class BotEngine:
         self.current_task = 'auto cycle'
         try:
             self._cycle_tasks()
+            self._consecutive_errors = 0
         except TaskKilled:
+            self._consecutive_errors = 0
             self._notify('🗡️ Running task killed.')
         except Exception as e:
+            print(traceback.format_exc())
+            self._consecutive_errors += 1
             self._notify(f'Caught error: {e}')
+            if self._consecutive_errors >= self.MAX_CONSECUTIVE_ERRORS:
+                self.stop_event.set()
+                self._notify(
+                    f'⚠️ {self._consecutive_errors} consecutive cycle errors — auto loop stopped. Send /start to resume.'
+                )
+            else:
+                self._sleep(min(2.0 * self._consecutive_errors, 10.0))
         finally:
             self.current_task = None
 
     def _update_squad_state(self, screen):
+        prev = self.team_state
         pos = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'quad_leader.png'), scan_area=(2, 290, 350, 740))
         if pos:
             self.team_state = TeamState.RALLYING
         else:
             self.team_state = TeamState.IDLE
+        if self.team_state is not prev:
+            print(f"[*] Squad state: {prev.name} -> {self.team_state.name} (quad_leader={pos})")
 
     def _cycle_tasks(self):
         """One detection pass on a SINGLE screenshot (~0.7s each, so screenshots
-        dominate idle time). The frame decides game launch, logout, which cycle
+        dominate idle time). The frame decides logout, game launch, which cycle
         task triggers, and the stuck check. The first matching task acts and the
         cycle ends, so the next pass rescans a settled screen (tasks re-screenshot
         internally while they navigate)."""
-        kill_event.clear()
         screen = self.driver.screenshot()
-        if screen is not None:
-            launch_task = GameLaunchTask(self.driver)
-            if launch_task.run(screen=screen):
-                if launch_task.just_launched:
-                    self._record_task('launch', launch_task)
-                    # self._sleep(20)
-                    return
-                # Game is in the foreground — the frame can carry dialogs and
-                # task triggers. (Scan areas assume the game screen's
-                # resolution, so detection only runs here.)
-                if self._detect_logout(screen):
-                    self.stats.print_stats()
-                    self.driver.tap(450, 900)
-                    if not self.is_fresh_start:
-                        self.stop_event.set()
-                        self._notify('⚠️ Logout detected — auto loop stopped. Send /start to resume.')
-                    else:
-                        self._notify('⚠️ Logout detected — restarting game.')
-                        self.is_fresh_start = False
-                    return
-                else:
-                    self.is_fresh_start = False
-                self._update_squad_state(screen)
-                for name, asset, threshold, scan_area in CYCLE_DETECTORS:
-                    if name not in self.enabled_tasks:
-                        continue
-                    if name == 'rally' and self.team_state is not TeamState.IDLE:
-                        continue
-                    pos = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, asset), threshold, scan_area=scan_area)
-                    if not pos:
-                        continue
-
-                    task = self._task_instances[name]
-                    if task.run(trigger_pos=pos):
-                        if name == 'help':
-                            self.stats.alliance_help_count += 1
-                        elif name == 'dig':
-                            self.stats.dig_count += 1
-                        elif name == 'lucky_gift':
-                            self.stats.lucky_gift_count += 1
-                        elif name == 'rally':
-                            self.team_state = TeamState.RALLYING
-                        elif name == 'congratulations':
-                            self.stats.congratulations_count += 1
-                        self._record_task(name, task)
-                        self._notify_capture(name, task)
-                    return  # one action per cycle; next cycle rescans
-            # Game not in the foreground and the icon wasn't found: fall
-            # through — the stuck check on this frame stops the loop, same
-            # as before.
-
-            exit_stuck_task = ExitStuckStateTask(self.driver)
-            if not exit_stuck_task.run(screen=screen):
-                self.stats.print_stats()
+        if screen is None:
+            self._consecutive_screenshot_failures += 1
+            print(
+                f"[-] Screenshot returned None ({self._consecutive_screenshot_failures}/"
+                f"{self.MAX_CONSECUTIVE_SCREENSHOT_FAILURES})"
+            )
+            if self._consecutive_screenshot_failures >= self.MAX_CONSECUTIVE_SCREENSHOT_FAILURES:
                 self.stop_event.set()
-                self._notify('⚠️ Stuck state detected and recovery failed — auto loop stopped. Send /start to resume.')
+                self._notify(
+                    f'⚠️ Screenshot failed {self._consecutive_screenshot_failures} times in a row — '
+                    'auto loop stopped. Send /start to resume.'
+                )
+            else:
+                self._sleep(min(2.0 * self._consecutive_screenshot_failures, 10.0))
+            return
+
+        self._consecutive_screenshot_failures = 0
+
+        # Check logout before GameLaunchTask so a logout overlay is never skipped.
+        if self._detect_logout(screen):
+            self.stats.print_stats()
+            if not self.is_fresh_start:
+                self.stop_event.set()
+                self._notify('⚠️ Logout detected — auto loop stopped. Send /start to resume.')
+            else:
+                self.driver.tap(450, 900)
+                self._notify('⚠️ Logout detected — restarting game.')
+                self.is_fresh_start = False
+            return
+
+        launch_task = GameLaunchTask(self.driver)
+        if launch_task.run(screen=screen):
+            if launch_task.just_launched:
+                self._record_task('launch', launch_task)
+                return
+            self.is_fresh_start = False
+            self._update_squad_state(screen)
+            with self._config_lock:
+                enabled_snapshot = set(self.enabled_tasks)
+            for name, asset, threshold, scan_area in CYCLE_DETECTORS:
+                if name not in enabled_snapshot:
+                    continue
+                if name == 'rally' and self.team_state is not TeamState.IDLE:
+                    continue
+                pos = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, asset), threshold, scan_area=scan_area)
+                if not pos:
+                    continue
+
+                task = self._task_instances[name]
+                print(f"[Engine] Trigger matched: {name} at {pos}")
+                if task.run(trigger_pos=pos):
+                    if name == 'help':
+                        self.stats.alliance_help_count += 1
+                    elif name == 'dig':
+                        self.stats.dig_count += 1
+                    elif name == 'lucky_gift':
+                        self.stats.lucky_gift_count += 1
+                    elif name == 'rally':
+                        prev = self.team_state
+                        self.team_state = TeamState.RALLYING
+                        if self.team_state is not prev:
+                            print(f"[*] Squad state: {prev.name} -> {self.team_state.name} (joined rally)")
+                    elif name == 'congratulations':
+                        self.stats.congratulations_count += 1
+                    self._record_task(name, task)
+                    self._notify_capture(name, task)
+                return  # one action per cycle; next cycle rescans
+        # Game not in the foreground and the icon wasn't found: fall
+        # through — the stuck check on this frame stops the loop, same
+        # as before.
+
+        exit_stuck_task = ExitStuckStateTask(self.driver)
+        if not exit_stuck_task.run(screen=screen):
+            self.stats.print_stats()
+            self.stop_event.set()
+            self._notify('⚠️ Stuck state detected and recovery failed — auto loop stopped. Send /start to resume.')
 
     def _detect_logout(self, screen) -> bool:
         if screen is None:

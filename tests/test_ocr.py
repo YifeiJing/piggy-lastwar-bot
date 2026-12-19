@@ -10,17 +10,23 @@ from vision.ocr import OCREngine
 
 
 class FakeResult:
-    def __init__(self, txts):
+    def __init__(self, txts, boxes=None):
         self.txts = tuple(txts)
+        self.boxes = boxes
 
 
 class FakeRapidOCR:
     instances = 0
+    last_image_shape = None
+    next_result = None
 
     def __init__(self):
         FakeRapidOCR.instances += 1
 
     def __call__(self, image):
+        FakeRapidOCR.last_image_shape = getattr(image, 'shape', None)
+        if FakeRapidOCR.next_result is not None:
+            return FakeRapidOCR.next_result
         return FakeResult(('Gift Available', 'Claim', 'x50'))
 
 
@@ -31,10 +37,13 @@ class TestOCREngine(unittest.TestCase):
         OCREngine._instance = None
         ocr_mod.RapidOCR = FakeRapidOCR
         FakeRapidOCR.instances = 0
+        FakeRapidOCR.last_image_shape = None
+        FakeRapidOCR.next_result = None
 
     def tearDown(self):
         ocr_mod.RapidOCR = self._orig_rapidocr
         OCREngine._instance = self._orig_instance
+        FakeRapidOCR.next_result = None
 
     def _img(self):
         return np.zeros((10, 10, 3), np.uint8)
@@ -60,6 +69,28 @@ class TestOCREngine(unittest.TestCase):
         self.assertTrue(engine.check_text_exists(self._img(), 'Claim'))
         self.assertFalse(engine.check_text_exists(self._img(), 'gold'))
         self.assertFalse(engine.check_text_exists(None, 'Gift'))
+
+    def test_oob_scan_area_returns_empty_without_calling_ocr(self):
+        engine = OCREngine()
+        small = np.zeros((90, 160, 3), np.uint8)
+        self.assertEqual(engine.extract_texts(small, scan_area=(300, 1400, 500, 1500)), [])
+        self.assertIsNone(engine.get_text_position(small, '跳過', scan_area=(300, 1400, 500, 1500)))
+        self.assertEqual(FakeRapidOCR.instances, 0)
+
+    def test_get_text_position_handles_numpy_polygon_and_scan_area(self):
+        # RapidOCR 3.x returns result.boxes as a (N, 4, 2) numpy ndarray.
+        poly_boxes = np.array([
+            [[10.0, 20.0], [50.0, 20.0], [50.0, 40.0], [10.0, 40.0]],
+            [[60.0, 70.0], [110.0, 72.0], [108.0, 95.0], [58.0, 93.0]],
+        ], dtype=np.float32)
+        FakeRapidOCR.next_result = FakeResult(('其他', '跳過'), boxes=poly_boxes)
+
+        engine = OCREngine()
+        img = np.zeros((400, 300, 3), np.uint8)
+        bbox = engine.get_text_position(img, '跳過', scan_area=(100, 50, 260, 200))
+        self.assertEqual(FakeRapidOCR.last_image_shape, (150, 160, 3))
+        # Polygon bounds [58, 70, 110, 95] + offset (100, 50)
+        self.assertEqual(bbox, [158, 120, 210, 145])
 
 
 class FakeSharedOCR:
