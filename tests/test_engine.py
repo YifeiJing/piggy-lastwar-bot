@@ -2494,8 +2494,8 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         e.squad_states[3] = TeamState.IDLE
         self.assertEqual(e._eligible_rally_check(), (True, {1, 3, 4}))
 
-        # DW/ZB only: needs Squad 1 IDLE
-        e.set_rally_preference([{'name': 'ZB', 'enabled': True, 'level': 70, 'whitelist': []}])
+        # DW only: strictly needs configured Squad 1 IDLE
+        e.set_rally_preference([{'name': 'DW', 'enabled': True, 'level': [210, 220], 'squads': [1], 'whitelist': []}])
         e.squad_states = {1: TeamState.RALLYING, 2: TeamState.IDLE, 3: TeamState.IDLE, 4: TeamState.IDLE}
         e.team_state = TeamState.RALLYING
         self.assertEqual(e._eligible_rally_check(), (False, {2, 3, 4}))
@@ -2503,6 +2503,16 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         e.squad_states[1] = TeamState.IDLE
         e.team_state = TeamState.IDLE
         self.assertEqual(e._eligible_rally_check(), (True, {1, 2, 3, 4}))
+
+        # ZB only: Lv. <= 60 allows ANY idle squad -> eligible when {2, 3, 4} idle, False only when all 4 busy
+        e.set_rally_preference([{'name': 'ZB', 'enabled': True, 'level': 70, 'squads': [1], 'whitelist': []}])
+        e.squad_states = {1: TeamState.RALLYING, 2: TeamState.IDLE, 3: TeamState.IDLE, 4: TeamState.IDLE}
+        e.team_state = TeamState.RALLYING
+        self.assertEqual(e._eligible_rally_check(), (True, {2, 3, 4}))
+
+        e.squad_states = {1: TeamState.RALLYING, 2: TeamState.GATHERING, 3: TeamState.GATHERING, 4: TeamState.MOVING}
+        e.team_state = TeamState.RALLYING
+        self.assertEqual(e._eligible_rally_check(), (False, set()))
 
         # Both DE & ZB enabled with Squad 1 busy and Squad 2 idle -> eligible with {2, 4}
         e.set_rally_preference([
@@ -2702,11 +2712,17 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         self.assertIn('Squad 3 (ZB/Gather):', sq_txt)
         self.assertIn('Squad 4 (DW/DE):', sq_txt)
 
-        # format_tasks() renders S... suffixes
+        # format_tasks() renders S... suffixes (with / ≤60:any on ZB when < 4 squads configured)
         tasks_txt = e.format_tasks()
         self.assertIn('DE (Lv 30-30, S2/4)', tasks_txt)
         self.assertIn('DW (Lv 210-220, S1/4)', tasks_txt)
-        self.assertIn('ZB (Lv 70, S3)', tasks_txt)
+        self.assertIn('ZB (Lv 70, S3 / ≤60:any)', tasks_txt)
+
+        # When ZB already configures all 4 squads, / ≤60:any is omitted
+        self.assertTrue(e.set_rally_squads('ZB', [1, 2, 3, 4]))
+        tasks_all4 = e.format_tasks()
+        self.assertIn('ZB (Lv 70, S1/2/3/4)', tasks_all4)
+        self.assertNotIn('≤60:any', tasks_all4)
 
         # _eligible_rally_check() respects custom squads (DW=[1,4] only)
         e.set_rally_preference([{'name': 'DW', 'enabled': True, 'level': [210, 220], 'squads': [1, 4], 'whitelist': []}])

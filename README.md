@@ -11,7 +11,7 @@ Modular, multi-account automation bot for **Last War: Survival** on Windows Andr
 - `tasks/`: `BaseTask` (`base_task.py`) and game workflows (`daily_tasks.py`).
 - `tools/`: Capture, detection, driver, perf, and annotation utilities (`capture_tool.py`, `detect_dig.py`, `driver_test.py`, `perf_test.py`, `photo_annotator.py`).
 - `assets/`: Template images for UI detection (900×1600 portrait).
-- `tests/`: 227 fully mocked unit tests across 10 test modules.
+- `tests/`: 228 fully mocked unit tests across 10 test modules.
 - `config.example.py` → `config.py`: Local configuration template (`config.py` is gitignored).
 - `ARCHITECTURE.md`: Deep-dive technical & contract reference.
 
@@ -78,7 +78,7 @@ TELEGRAM_CHAT_ACCESS = {
 ## Core Features
 - **Single-Screenshot Priority Cycle**: Captures one frame per cycle and dispatches the highest-priority match:
   1. **`dig`** (priority #1, no failure cooldown): YOLO Excavator/Drone detection, **squadless camping** (stays to collect treasure even when no squad is free), `check_and_tap` or `pre_tap` (**2.0s OCR-compensated lead + 4.0s fast human-like burst** at ~15 taps/sec — 20–30ms hold, 25–55ms gap, `jitter=8` — with zero-overhead `DIG_RESULT_SCAN_AREA` reward-popup early-stop), plus **`gift_available.png` rescue fallback** before giving up or closing result screens.
-  2. **`lucky_gift`**, 3. **`rally`** (per-type stats breakdown for DE/DW/ZB; configurable per-rally `squads` — defaults `DE: [2, 3]`, `DW: [1]`, `ZB: [1]`, changeable at runtime via `/setde|setdw|setzb squads <...>` — aborting safely if all configured squads are busy; `[min, max]` level ranges for **DE** and **DW**; `/enable de|dw|zb` — or enabling via `/setde`/`/setdw`/`/setzb` while `rally` is off — enables that sub-task with saved settings, activates `rally`, disables `gather`, and recalls all gathering squads; direct `/enable rally` is disabled; `/disable rally` and `/enable gather` turn off `rally` and all `DE`/`DW`/`ZB` sub-tasks while keeping saved levels & whitelists), 4. **`congratulations`**, 5. **`help`**, 6. **`gather`** (lowest priority).
+  2. **`lucky_gift`**, 3. **`rally`** (per-type stats breakdown for DE/DW/ZB; configurable per-rally `squads` — defaults `DE: [2, 3]`, `DW: [1]`, `ZB: [1]`, changeable at runtime via `/setde|setdw|setzb squads <...>`, plus **ZB Lv. ≤ 60 any-squad rule** allowing any idle squad 1–4 and clicking `send_out_btn.png` directly without Dispatch squad switching while strictly enforcing configured squads for ZB > 60 — aborting safely if all eligible squads are busy; `[min, max]` level ranges for **DE** and **DW**; `/enable de|dw|zb` — or enabling via `/setde`/`/setdw`/`/setzb` while `rally` is off — enables that sub-task with saved settings, activates `rally`, disables `gather`, and recalls all gathering squads; direct `/enable rally` is disabled; `/disable rally` and `/enable gather` turn off `rally` and all `DE`/`DW`/`ZB` sub-tasks while keeping saved levels & whitelists), 4. **`congratulations`**, 5. **`help`**, 6. **`gather`** (lowest priority).
   - **Squad 1–4 Live Status & Avatar Tracking**: Automatically learns leader portraits on first `/start` (and on demand via `/learnsquads`), dynamically computes each squad's role label (`DW`/`ZB`/`DE`/`Gather`/`Reserve`) from configured rally & gather squads, classifies live sidebar states (`GATHERING`/`DIGGING`/`RALLYING`/`MOVING`/`BUSY` + remaining timer) via `/squads`, and renders a 4-squad preview strip.
 - **Automatic Gold Gathering (`gather_preference`)**:
   - Uses Squads 2–4 (Squad 1 reserved) across configured Gold Mine levels (e.g. `10→9→8→7`) with black-zone confirmation and other-commander march-conflict cancel/retry handling.
@@ -115,7 +115,7 @@ sqlite3 logs/activity.db "SELECT * FROM activity ORDER BY id DESC LIMIT 10;"
 ```
 
 ## Tests & Architecture
-Run the full unit test suite (227 mocked tests — no emulator or network required):
+Run the full unit test suite (228 mocked tests — no emulator or network required):
 ```powershell
 .\venv\Scripts\python.exe -m unittest discover -s tests -v
 ```

@@ -769,6 +769,8 @@ DEFAULT_RALLY_SQUADS = {
     'ZB': (1,),
 }
 DE_RALLY_SQUADS = DEFAULT_RALLY_SQUADS['DE']
+ZB_ANY_SQUAD_MAX_LEVEL = 60
+ALL_SQUAD_IDS = (1, 2, 3, 4)
 
 
 def parse_rally_squads(pref, rally_name=None):
@@ -808,6 +810,22 @@ def parse_rally_squads(pref, rally_name=None):
             cleaned.append(val)
 
     return tuple(cleaned) if cleaned else default
+
+
+def get_zb_allowed_squads(pref, monster_level: int):
+    """Return allowed squads for a Zombie Boss rally of monster_level.
+
+    For 0 < level <= ZB_ANY_SQUAD_MAX_LEVEL (60), any idle squad (1..4) may
+    join, prioritizing configured squads first. For level > 60, strictly enforce
+    configured ZB squads (default (1,))."""
+    base = parse_rally_squads(pref, 'ZB')
+    try:
+        lv = int(monster_level)
+    except (TypeError, ValueError):
+        return base
+    if 0 < lv <= ZB_ANY_SQUAD_MAX_LEVEL:
+        return tuple(dict.fromkeys(base + ALL_SQUAD_IDS))
+    return base
 
 
 def parse_rally_level_range(pref):
@@ -1048,7 +1066,7 @@ class JoinRallyTask(BaseTask):
                 elif m_type is MonsterType.ZB:
                     for pref in prefs:
                         if pref.get('name') == 'ZB' and pref.get('enabled'):
-                            allowed_squads = parse_rally_squads(pref, 'ZB')
+                            allowed_squads = get_zb_allowed_squads(pref, m_level)
                             if available_squads is not None and not any(s in available_squads for s in allowed_squads):
                                 continue
                             for name in (pref.get('whitelist') or []):
@@ -1087,7 +1105,11 @@ class JoinRallyTask(BaseTask):
                 )
                 self.driver.tap(join_pos[0], join_pos[1])
 
-                if target_squads != (1,):
+                direct_send = (
+                    (monster[0] is MonsterType.ZB and monster[1] <= ZB_ANY_SQUAD_MAX_LEVEL)
+                    or target_squads == (1,)
+                )
+                if not direct_send:
                     disp = self._wait_for_send_out_screen(timeout=5.0)
                     if disp is None:
                         print(f"[Rally] Timed out waiting for send_out_btn.png after tapping {join_pos}")
@@ -1144,7 +1166,11 @@ class JoinRallyTask(BaseTask):
                     return False
 
                 if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=5):
-                    self.dispatched_squad = 1
+                    if monster[0] is MonsterType.ZB and monster[1] <= ZB_ANY_SQUAD_MAX_LEVEL:
+                        idle_candidates = [s for s in ALL_SQUAD_IDS if available_squads and s in available_squads]
+                        self.dispatched_squad = min(idle_candidates) if idle_candidates else 1
+                    else:
+                        self.dispatched_squad = 1
                     self.last_joined_type = monster[0]
                     self.last_join_info = f'{monster[0].value} Lv.{monster[1]}'
                     print(f"[Rally] Joined rally: {monster[0].value} Lv.{monster[1]}, lead={monster[3]!r}")

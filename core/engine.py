@@ -30,6 +30,7 @@ from tasks.daily_tasks import (
     MondayGatherTask,
     RecallGatheringSquadTask,
     SendChatFlowerTask,
+    ZB_ANY_SQUAD_MAX_LEVEL,
     JoinRallyTask,
     CongratulationsTask,
     build_squad_preview_image,
@@ -1051,9 +1052,12 @@ class BotEngine:
                     levels = []
                     for pref in rally_snapshot:
                         if pref.get('enabled', False):
+                            pname = str(pref.get('name', '')).strip().upper()
                             lv_str = self._format_rally_level(pref)
                             sq_tuple = parse_rally_squads(pref)
                             sq_str = 'S' + '/'.join(str(s) for s in sq_tuple)
+                            if pname == 'ZB' and len(set(sq_tuple)) < len(self.SQUAD_IDS):
+                                sq_str += f' / ≤{ZB_ANY_SQUAD_MAX_LEVEL}:any'
                             wl = pref.get('whitelist')
                             wl_desc = f"whitelist: {','.join(wl)}" if wl else ''
                             levels.append(f"{pref.get('name')} ({lv_str}, {sq_str}) {wl_desc}".strip())
@@ -1400,6 +1404,12 @@ class BotEngine:
 
         for pref in rally_prefs:
             if not pref.get('enabled', False):
+                continue
+            pname = str(pref.get('name', '')).strip().upper()
+            if pname == 'ZB':
+                # ZB Lv. <= 60 allows any idle squad (1-4), and level is only known on the War page.
+                if idle_squads:
+                    return (True, idle_squads)
                 continue
             allowed = parse_rally_squads(pref)
             if any(s in idle_squads for s in allowed):
