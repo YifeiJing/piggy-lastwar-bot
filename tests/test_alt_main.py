@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Unit tests for merged config.ACCOUNTS ('mode': 'alt'), main.py filtering,
 alt_main.py, and isolated logs_alt/ + dumps_alt/ paths."""
+from datetime import datetime
 import logging
 import os
 import sys
@@ -246,13 +247,22 @@ class TestAltCycleAndFinally(unittest.TestCase):
 
         class FakeGatherTask:
             def __init__(self, driver, gather_squads=None, gather_levels=None, on_avatar_learned=None, kill_event=None):
-                captured_gather_kwargs['gather_squads'] = gather_squads
+                captured_gather_kwargs['gather_squads'] = list(gather_squads)
                 captured_gather_kwargs['gather_levels'] = gather_levels
                 captured_gather_kwargs['on_avatar_learned'] = on_avatar_learned
-                self.last_gather_info = 'Squad 2 -> Gold Lv.9'
+                self.gather_squads = list(gather_squads)
+                self.dispatched_squad = None
+                self.last_gather_info = None
+                self._calls = 0
 
             def run(self):
+                self._calls += 1
+                if self._calls > 1:
+                    self.dispatched_squad = None
+                    return False
                 call_log.append('gather')
+                self.dispatched_squad = 2
+                self.last_gather_info = 'Squad 2 -> Gold Lv.9'
                 avatar = np.arange(58 * 40 * 3, dtype=np.uint8).reshape((40, 58, 3))
                 captured_gather_kwargs['on_avatar_learned'](2, avatar)
                 return True
@@ -260,6 +270,7 @@ class TestAltCycleAndFinally(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _make_merged_cfg(tmp)
             paths = alt_main.resolve_alt_paths(cfg)
+            cfg.ACCOUNTS[1]['dispatch_settle_delay'] = 0.0
             driver = _FakeDriver(call_log)
             matcher = _FakeMatcher({'base_btn.png': (111, 222)})
             logger = ActivityLogger(db_path=paths['log_db'], user_id='alt_test')
@@ -374,6 +385,7 @@ class TestAltCycleAndFinally(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2]
             cfg.ACCOUNTS[1].pop('post_base_delay', None)
             cfg.ACCOUNTS[1].pop('post_mine_delay', None)
             driver = _FakeDriver(call_log)
@@ -436,6 +448,7 @@ class TestAltCycleAndFinally(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2]
             cfg.ACCOUNTS[1]['gold_mine_pos'] = (400, 500)
             driver = _FakeDriver(call_log)
             matcher = _FakeMatcher({'base_btn.png': (10, 20)})
@@ -450,6 +463,253 @@ class TestAltCycleAndFinally(unittest.TestCase):
 
         self.assertEqual(driver.launched_packages, ['com.fun.lastwar.gp'])
         self.assertIn(('close_app', 'com.fun.lastwar.gp'), call_log)
+
+    def test_cycle_dispatches_all_idle_configured_squads_and_shrinks_available_squads(self):
+        seen_available = []
+        seen_gather_squads = []
+        sleeps = []
+
+        class FakeLaunchTask:
+            def __init__(self, driver, launch_timeout=90.0, kill_event=None):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class MultiGatherTask:
+            def __init__(self, driver, gather_squads=None, gather_levels=None, on_avatar_learned=None, kill_event=None):
+                self.gather_squads = list(gather_squads)
+                self.dispatched_squad = None
+                self.last_gather_info = None
+
+            def run(self, available_squads=None):
+                seen_available.append(list(available_squads))
+                seen_gather_squads.append(list(self.gather_squads))
+                sid = available_squads[0]
+                self.dispatched_squad = sid
+                self.last_gather_info = f'Squad {sid} -> Gold Lv.10'
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [1, 2, 3, 4]
+            paths = alt_main.resolve_alt_paths(cfg)
+            driver = _FakeDriver([])
+            matcher = _FakeMatcher({'base_btn.png': (100, 200)})
+            logger = ActivityLogger(db_path=paths['log_db'], user_id='alt_test')
+            try:
+                with mock.patch.object(
+                    alt_main,
+                    '_interruptible_sleep',
+                    side_effect=lambda sec, stop_event=None, sleep_fn=None: sleeps.append(sec) or False,
+                ):
+                    ok = alt_main.run_cycle(
+                        driver=driver,
+                        cfg=cfg,
+                        activity_logger=logger,
+                        matcher=matcher,
+                        launch_task_cls=FakeLaunchTask,
+                        gather_task_cls=MultiGatherTask,
+                    )
+                self.assertTrue(ok)
+                self.assertEqual(
+                    seen_available,
+                    [[1, 2, 3, 4], [2, 3, 4], [3, 4], [4]],
+                )
+                self.assertEqual(seen_gather_squads, seen_available)
+                self.assertEqual(sleeps, [1.0, 1.0, 1.0])
+                records = [r for r in logger.fetch_all() if r['event'] == 'gather']
+                self.assertEqual(
+                    [r['info'] for r in records],
+                    [
+                        'Squad 1 -> Gold Lv.10',
+                        'Squad 2 -> Gold Lv.10',
+                        'Squad 3 -> Gold Lv.10',
+                        'Squad 4 -> Gold Lv.10',
+                    ],
+                )
+            finally:
+                logger.close()
+
+    def test_cycle_stops_gather_early_on_false_and_skips_empty_squads(self):
+        class FakeLaunchTask:
+            def __init__(self, driver, launch_timeout=90.0, kill_event=None):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        seen_calls = []
+
+        class PartialGatherTask:
+            def __init__(self, driver, gather_squads=None, **kwargs):
+                self.gather_squads = list(gather_squads)
+                self.dispatched_squad = None
+                self.last_gather_info = None
+
+            def run(self, available_squads=None):
+                seen_calls.append(list(available_squads))
+                if len(seen_calls) <= 2:
+                    sid = available_squads[0]
+                    self.dispatched_squad = sid
+                    self.last_gather_info = f'Squad {sid} -> Gold Lv.9'
+                    return True
+                self.dispatched_squad = None
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Part 1: Stops early when run() returns False after 2 squads
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [1, 2, 3, 4]
+            cfg.ACCOUNTS[1]['dispatch_settle_delay'] = 0.0
+            paths = alt_main.resolve_alt_paths(cfg)
+            driver = _FakeDriver([])
+            matcher = _FakeMatcher({'base_btn.png': (100, 200)})
+            logger = ActivityLogger(db_path=paths['log_db'], user_id='alt_test')
+            try:
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    activity_logger=logger,
+                    matcher=matcher,
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=PartialGatherTask,
+                )
+                self.assertTrue(ok)
+                self.assertEqual(seen_calls, [[1, 2, 3, 4], [2, 3, 4], [3, 4]])
+                self.assertEqual(
+                    [r['info'] for r in logger.fetch_all()],
+                    ['Squad 1 -> Gold Lv.9', 'Squad 2 -> Gold Lv.9'],
+                )
+                self.assertEqual(driver.taps, [(100, 200), (512, 678)])
+                self.assertEqual(driver.closed_packages, ['com.fun.lastwar.gp'])
+            finally:
+                logger.close()
+
+            # Part 2: Empty squads list skips GatherGoldTask completely
+            seen_calls.clear()
+            cfg2 = _make_merged_cfg(tmp)
+            cfg2.ACCOUNTS[1]['gather_preference']['squads'] = []
+            driver2 = _FakeDriver([])
+
+            class NeverCalledGatherTask:
+                def __init__(self, *args, **kwargs):
+                    raise AssertionError('GatherGoldTask should not be instantiated when squads is empty')
+
+            ok2 = alt_main.run_cycle(
+                driver=driver2,
+                cfg=cfg2,
+                matcher=matcher,
+                launch_task_cls=FakeLaunchTask,
+                gather_task_cls=NeverCalledGatherTask,
+            )
+            self.assertTrue(ok2)
+            self.assertEqual(driver2.taps, [(100, 200), (512, 678)])
+            self.assertEqual(driver2.closed_packages, ['com.fun.lastwar.gp'])
+
+    def test_cycle_pause_sat_window_and_legacy_fallback(self):
+        class FakeLaunchTask:
+            def __init__(self, driver, launch_timeout=90.0, kill_event=None):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        gather_calls = []
+
+        class TrackingGatherTask:
+            def __init__(self, driver, **kwargs):
+                self.dispatched_squad = None
+                self.last_gather_info = None
+
+            def run(self, available_squads=None):
+                gather_calls.append(list(available_squads))
+                self.dispatched_squad = available_squads[0]
+                return True
+
+        sat_1059 = datetime(2026, 12, 19, 10, 59)  # Saturday 10:59
+        sat_1100 = datetime(2026, 12, 19, 11, 0)   # Saturday 11:00
+        sat_1200 = datetime(2026, 12, 19, 12, 0)   # Saturday 12:00
+        sun_1059 = datetime(2026, 12, 20, 10, 59)  # Sunday 10:59
+        sun_1100 = datetime(2026, 12, 20, 11, 0)   # Sunday 11:00
+
+        with tempfile.TemporaryDirectory() as tmp:
+            matcher = _FakeMatcher({'base_btn.png': (100, 200)})
+
+            # 1. pause_sat=True at Sat 11:00 and Sun 10:59 -> skips gather, still taps base/mine & closes
+            for dt in (sat_1100, sun_1059):
+                gather_calls.clear()
+                cfg = _make_merged_cfg(tmp)
+                cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2]
+                cfg.ACCOUNTS[1]['gather_preference']['pause_sat'] = True
+                driver = _FakeDriver([])
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=matcher,
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=TrackingGatherTask,
+                    now_fn=lambda d=dt: d,
+                )
+                self.assertTrue(ok)
+                self.assertEqual(gather_calls, [], f"Expected gather skipped at {dt}")
+                self.assertEqual(driver.taps, [(100, 200), (512, 678)])
+                self.assertEqual(driver.closed_packages, ['com.fun.lastwar.gp'])
+
+            # 2. pause_sat=True at Sat 10:59 and Sun 11:00 -> runs gather normally
+            for dt in (sat_1059, sun_1100):
+                gather_calls.clear()
+                cfg = _make_merged_cfg(tmp)
+                cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2]
+                cfg.ACCOUNTS[1]['gather_preference']['pause_sat'] = True
+                driver = _FakeDriver([])
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=matcher,
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=TrackingGatherTask,
+                    now_fn=lambda d=dt: d,
+                )
+                self.assertTrue(ok)
+                self.assertEqual(gather_calls, [[2]], f"Expected gather to run at {dt}")
+
+            # 3. pause_sat=False at Sat 12:00 -> runs gather normally (and overrides legacy pause_gather_sat)
+            gather_calls.clear()
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2]
+            cfg.ACCOUNTS[1]['gather_preference']['pause_sat'] = False
+            cfg.ACCOUNTS[1]['pause_gather_sat'] = True
+            driver = _FakeDriver([])
+            ok = alt_main.run_cycle(
+                driver=driver,
+                cfg=cfg,
+                matcher=matcher,
+                launch_task_cls=FakeLaunchTask,
+                gather_task_cls=TrackingGatherTask,
+                now_fn=lambda: sat_1200,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(gather_calls, [[2]])
+
+            # 4. Legacy pause_gather_sat=True used when pause_sat omitted from gather_preference
+            gather_calls.clear()
+            cfg2 = _make_merged_cfg(tmp)
+            cfg2.ACCOUNTS[1]['gather_preference'].pop('pause_sat', None)
+            cfg2.ACCOUNTS[1]['pause_gather_sat'] = True
+            driver2 = _FakeDriver([])
+            ok2 = alt_main.run_cycle(
+                driver=driver2,
+                cfg=cfg2,
+                matcher=matcher,
+                launch_task_cls=FakeLaunchTask,
+                gather_task_cls=TrackingGatherTask,
+                now_fn=lambda: sat_1200,
+            )
+            self.assertTrue(ok2)
+            self.assertEqual(gather_calls, [])
+            self.assertEqual(driver2.taps, [(100, 200), (512, 678)])
+            self.assertEqual(driver2.closed_packages, ['com.fun.lastwar.gp'])
 
     def test_finally_always_closes_app_when_gather_raises(self):
         call_log = []

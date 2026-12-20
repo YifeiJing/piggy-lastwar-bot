@@ -16,6 +16,7 @@ while all runtime outputs remain strictly separated from main.py:
   - dumps_alt/ & dumps_alt/captures/
 """
 from datetime import datetime
+import inspect
 import os
 import signal
 import sys
@@ -46,6 +47,7 @@ DEFAULT_ALT_INTERVAL_HOURS = 5.0
 DEFAULT_ALT_LAUNCH_TIMEOUT = 90.0
 DEFAULT_ALT_POST_BASE_DELAY = 5.0
 DEFAULT_ALT_POST_MINE_DELAY = 3.0
+DEFAULT_ALT_DISPATCH_SETTLE_DELAY = 1.0
 ALT_LOG_FILENAME = 'alt_bot.log'
 SQUAD_TEMPLATE_MIN_STD = 25.0
 
@@ -274,8 +276,9 @@ def _tap_base_and_gold_mine(
     if base_pos is not None:
         print(f"[*] [alt] Tapping base_btn at {base_pos}...")
         driver.tap(base_pos[0], base_pos[1])
-        if _interruptible_sleep(post_base_delay, stop_event):
-            raise TaskKilled('alt cycle stopped after tapping base_btn')
+        if post_base_delay > 0:
+            if _interruptible_sleep(post_base_delay, stop_event):
+                raise TaskKilled('alt cycle stopped after tapping base_btn')
     elif world_pos is not None:
         print('[*] [alt] Already in Base view (world_btn visible).')
     else:
@@ -361,22 +364,34 @@ def run_cycle(
         ):
             return False
 
-        # Step 2: Run existing gather functionality with alt gather_preference.
+        # Step 2: Run existing gather functionality for all idle configured squads.
         gp = acc.get('gather_preference') or {}
         gather_squads = list(gp.get('squads', [2, 3]))
         gather_levels = list(gp.get('levels', [10, 9, 8, 7]))
-        pause_sat = bool(gp.get('pause_sat', False))
+        if 'pause_sat' in gp:
+            pause_sat = bool(gp['pause_sat'])
+        elif 'pause_gather_sat' in acc:
+            pause_sat = bool(acc['pause_gather_sat'])
+        else:
+            pause_sat = False
+        dispatch_settle_delay = float(
+            acc.get('dispatch_settle_delay', DEFAULT_ALT_DISPATCH_SETTLE_DELAY)
+        )
 
-        if pause_sat and _is_saturday_gather_pause(now_fn() if now_fn else None):
+        if not gather_squads:
+            print('[*] [alt] No gather squads configured — skipping GatherGoldTask.')
+        elif pause_sat and _is_saturday_gather_pause(now_fn() if now_fn else None):
             print('[*] [alt] Saturday gather pause active — skipping GatherGoldTask.')
         else:
             def _on_avatar(sid, tmpl):
                 _save_alt_squad_template(alt_log_dir, uid, sid, tmpl)
 
+            remaining_squads = list(gather_squads)
+            dispatched_squads = []
             try:
                 gather_task = gather_task_cls(
                     driver,
-                    gather_squads=gather_squads,
+                    gather_squads=list(remaining_squads),
                     gather_levels=gather_levels,
                     on_avatar_learned=_on_avatar,
                     kill_event=stop_event,
@@ -384,15 +399,54 @@ def run_cycle(
             except TypeError:
                 gather_task = gather_task_cls(
                     driver,
-                    gather_squads=gather_squads,
+                    gather_squads=list(remaining_squads),
                     gather_levels=gather_levels,
                 )
-            gather_ok = bool(gather_task.run())
-            if gather_ok:
+
+            try:
+                sig = inspect.signature(gather_task.run)
+                supports_available = (
+                    'available_squads' in sig.parameters
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                )
+            except (TypeError, ValueError):
+                supports_available = False
+
+            for _ in range(len(gather_squads)):
+                if not remaining_squads or (stop_event is not None and stop_event.is_set()):
+                    break
+                if hasattr(gather_task, 'gather_squads'):
+                    gather_task.gather_squads = list(remaining_squads)
+                if supports_available:
+                    gather_ok = bool(gather_task.run(available_squads=list(remaining_squads)))
+                else:
+                    gather_ok = bool(gather_task.run())
+                if not gather_ok:
+                    break
+
+                dispatched = getattr(gather_task, 'dispatched_squad', None)
+                if dispatched in remaining_squads:
+                    remaining_squads.remove(dispatched)
+                    dispatched_squads.append(dispatched)
+                else:
+                    removed = remaining_squads.pop(0)
+                    dispatched_squads.append(dispatched if dispatched is not None else removed)
+
                 info = getattr(gather_task, 'last_gather_info', None)
                 print(f"[*] [alt] Gather completed: {info or 'dispatched'}")
                 if activity_logger is not None:
                     activity_logger.log_gather(info)
+
+                if remaining_squads and dispatch_settle_delay > 0:
+                    if _interruptible_sleep(dispatch_settle_delay, stop_event):
+                        raise TaskKilled('alt cycle stopped between gather dispatches')
+
+            if dispatched_squads:
+                squad_list = ', '.join(f'S{s}' for s in dispatched_squads)
+                print(
+                    f"[*] [alt] Gather summary: dispatched {len(dispatched_squads)} "
+                    f"squad(s) ({squad_list})."
+                )
             else:
                 print('[*] [alt] Gather did not dispatch a squad (busy or none available).')
 
