@@ -1221,8 +1221,8 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
         engines = self._make_stub_engines()
         ctrl = TelegramController(engines, {'acc_a': FakeDriver(), 'acc_b': FakeDriver()})
 
-        # help_text mentions /reboot
-        self.assertIn('/reboot', ctrl.help_text(100))
+        # help_text mentions /reboot [start|alt]
+        self.assertIn('/reboot [start|alt]', ctrl.help_text(100))
 
         async def _verify():
             # 1. IAM guard (C6): both 0-account chat 300 AND restricted single-account chat 200 are denied (admin-only)
@@ -1236,10 +1236,10 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
                 self.assertFalse(ev.is_set())
 
             # 2. Invalid args -> usage reply, no shutdown
-            for bad_args in (['foo'], ['start', 'extra']):
+            for bad_args in (['foo'], ['start', 'extra'], ['alt', 'extra']):
                 msg_bad = FakeMessage()
                 await ctrl._dispatch('/reboot', bad_args, msg_bad, 100)
-                self.assertTrue(any('Usage: /reboot [start]' in r for r in msg_bad.replies), msg_bad.replies)
+                self.assertTrue(any('Usage: /reboot [start|alt]' in r for r in msg_bad.replies), msg_bad.replies)
                 self.assertEqual(ctrl.exit_code, 0)
                 self.assertFalse(ev.is_set())
 
@@ -1263,6 +1263,73 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
                 self.assertEqual(tg_mod.EXIT_REBOOT_START, 43)
                 self.assertTrue(ev2.is_set(), f'arg={arg}')
                 self.assertTrue(any('auto-start (-s)' in r for r in msg_start.replies), msg_start.replies)
+
+        asyncio.run(_verify())
+
+    def test_reboot_alt_supervised_unsupervised_iam_and_main_reboot_notice(self):
+        import tempfile
+        from unittest import mock
+
+        engines = self._make_stub_engines()
+        ctrl = TelegramController(engines, {'acc_a': FakeDriver(), 'acc_b': FakeDriver()})
+
+        async def _verify():
+            with tempfile.TemporaryDirectory() as tmp:
+                trigger_path = os.path.join(tmp, 'logs_alt', '.reboot_alt')
+                with mock.patch.object(tg_mod, 'BASE_DIR', tmp):
+                    # 1. Non-admin denied even when supervised
+                    with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}, clear=False):
+                        for non_admin_cid in (200, 300):
+                            ev = asyncio.Event()
+                            ctrl._stop_event = ev
+                            msg_denied = FakeMessage()
+                            await ctrl._dispatch('/reboot', ['alt'], msg_denied, non_admin_cid)
+                            self.assertEqual(msg_denied.replies, ['⛔ Admin access required for /reboot.'])
+                            self.assertFalse(os.path.exists(trigger_path))
+                            self.assertEqual(ctrl.exit_code, 0)
+                            self.assertFalse(ev.is_set())
+
+                    # 2. Admin when NOT supervised -> warning, no trigger file, no shutdown
+                    with mock.patch.dict(os.environ, {}, clear=False) as env_dict:
+                        env_dict.pop('BOT_SUPERVISED', None)
+                        ev = asyncio.Event()
+                        ctrl._stop_event = ev
+                        msg_unsup = FakeMessage()
+                        await ctrl._dispatch('/reboot', ['alt'], msg_unsup, 100)
+                        self.assertTrue(
+                            any('supervisor.py' in r for r in msg_unsup.replies),
+                            msg_unsup.replies,
+                        )
+                        self.assertFalse(os.path.exists(trigger_path))
+                        self.assertEqual(ctrl.exit_code, 0)
+                        self.assertFalse(ev.is_set())
+
+                    # 3. Admin when supervised -> creates logs_alt/.reboot_alt, does NOT stop main.py
+                    with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}, clear=False):
+                        for arg in ('alt', 'ALT', 'Alt'):
+                            if os.path.exists(trigger_path):
+                                os.remove(trigger_path)
+                            ev = asyncio.Event()
+                            ctrl._stop_event = ev
+                            ctrl.exit_code = 0
+                            msg_ok = FakeMessage()
+                            await ctrl._dispatch('/reboot', [arg], msg_ok, 100)
+                            self.assertTrue(os.path.isfile(trigger_path), f'arg={arg}')
+                            self.assertEqual(ctrl.exit_code, 0)
+                            self.assertFalse(ev.is_set())
+                            self.assertTrue(
+                                any('alt_main.py' in r for r in msg_ok.replies),
+                                msg_ok.replies,
+                            )
+
+                        # 4. Supervised /reboot and /reboot start mention 10-minute alt restart
+                        ev_m = asyncio.Event()
+                        ctrl._stop_event = ev_m
+                        msg_main = FakeMessage()
+                        await ctrl._dispatch('/reboot', [], msg_main, 100)
+                        self.assertEqual(ctrl.exit_code, tg_mod.EXIT_REBOOT)
+                        self.assertTrue(ev_m.is_set())
+                        self.assertTrue(any('10 min' in r for r in msg_main.replies), msg_main.replies)
 
         asyncio.run(_verify())
 

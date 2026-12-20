@@ -75,6 +75,7 @@ class TestSupervisor(unittest.TestCase):
         self.assertTrue(imported.isdisjoint(forbidden_heavy), f'Heavy imports found: {imported & forbidden_heavy}')
 
     def test_parse_args_defaults_and_flags(self):
+        self.assertEqual(supervisor.ALT_REBOOT_DELAY_SECONDS, 600.0)
         defaults = supervisor.parse_args([])
         self.assertFalse(defaults.start)
         self.assertFalse(defaults.no_crash_restart)
@@ -83,6 +84,7 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(defaults.min_backoff, 5.0)
         self.assertEqual(defaults.max_backoff, 60.0)
         self.assertEqual(defaults.stable_seconds, 60.0)
+        self.assertEqual(defaults.alt_reboot_delay, 600.0)
 
         short = supervisor.parse_args(['-s', '--no-alt'])
         self.assertTrue(short.start)
@@ -96,6 +98,7 @@ class TestSupervisor(unittest.TestCase):
             '--min-backoff', '2.5',
             '--max-backoff', '30',
             '--stable-seconds', '120',
+            '--alt-reboot-delay', '45',
         ])
         self.assertTrue(custom.start)
         self.assertTrue(custom.no_crash_restart)
@@ -104,6 +107,7 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(custom.min_backoff, 2.5)
         self.assertEqual(custom.max_backoff, 30.0)
         self.assertEqual(custom.stable_seconds, 120.0)
+        self.assertEqual(custom.alt_reboot_delay, 45.0)
 
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
@@ -404,9 +408,9 @@ class TestSupervisor(unittest.TestCase):
 
         now = [0.0]
         # main:
-        #   run 1: runs 0..30s -> exits 42 (reboot paused, settles 1s -> relaunches at 31s)
-        #   run 2: runs 31..40s -> exits 0 (stops permanently; alt still running!)
-        main_schedule = [(30.0, supervisor.EXIT_REBOOT), (9.0, 0)]
+        #   run 1: runs 0..30s -> crashes 1 (backoff 5s -> relaunches at 35s with -s preserved)
+        #   run 2: runs 35..40s -> exits 0 (stops permanently; alt still running!)
+        main_schedule = [(30.0, 1), (5.0, 0)]
         # alt:
         #   run 1: runs 0..5s -> crashes 42 (42 is NOT reboot for alt! backoff 5s -> relaunches at 10s)
         #   run 2: runs 10..15s -> crashes 43 (43 is NOT reboot for alt! backoff 10s -> relaunches at 25s)
@@ -434,16 +438,18 @@ class TestSupervisor(unittest.TestCase):
 
         buf = io.StringIO()
         args = supervisor.parse_args(['-s', '--min-backoff', '5', '--max-backoff', '60', '--stable-seconds', '60'])
-        with contextlib.redirect_stdout(buf):
-            rc = supervisor.run_supervisor(
-                args,
-                spawn_fn=fake_spawn,
-                sleep_fn=fake_sleep,
-                clock_fn=fake_clock,
-                exists_fn=lambda p: p in (alt_script, config_path),
-                has_alt_fn=lambda _: True,
-                poll_interval=1.0,
-            )
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.redirect_stdout(buf):
+                rc = supervisor.run_supervisor(
+                    args,
+                    spawn_fn=fake_spawn,
+                    sleep_fn=fake_sleep,
+                    clock_fn=fake_clock,
+                    exists_fn=lambda p: p in (alt_script, config_path),
+                    has_alt_fn=lambda _: True,
+                    poll_interval=1.0,
+                    alt_reboot_flag_path=os.path.join(tmp, '.reboot_alt'),
+                )
 
         self.assertEqual(rc, 0)
         self.assertEqual(main_schedule, [])
@@ -454,7 +460,7 @@ class TestSupervisor(unittest.TestCase):
 
         self.assertEqual(len(main_launches), 2)
         self.assertEqual(main_launches[0], ([sys.executable, main_script, '-s'], 0.0))
-        self.assertEqual(main_launches[1], ([sys.executable, main_script], 31.0))
+        self.assertEqual(main_launches[1], ([sys.executable, main_script, '-s'], 35.0))
 
         self.assertEqual(len(alt_launches), 3)
         self.assertEqual(alt_launches[0], ([sys.executable, alt_script], 0.0))
@@ -465,6 +471,212 @@ class TestSupervisor(unittest.TestCase):
         self.assertIn('[main]', output)
         self.assertIn('[alt]', output)
         self.assertNotIn('[alt] Reboot', output)
+
+    def test_linked_reboot_42_and_43_stop_alt_and_relaunch_600s_after_main(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        main_script = os.path.join(repo_root, 'main.py')
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        now = [0.0]
+        # main:
+        #   run 1: 0..10s -> exits 42 (paused relaunch at 11s; alt stopped at 10s, scheduled for 611s)
+        #   run 2: 11..20s -> exits 43 (-s relaunch at 21s; alt rescheduled for 21 + 600 = 621s)
+        #   run 3: 21..700s -> exits 0
+        main_schedule = [(10.0, supervisor.EXIT_REBOOT), (9.0, supervisor.EXIT_REBOOT_START), (679.0, 0)]
+        # alt:
+        #   run 1: long-running -> terminated cleanly at t=10s by linked reboot 42
+        #   run 2: relaunches at t=621s -> exits 0 at t=630s
+        alt_schedule = [(9999.0, 0), (9.0, 0)]
+
+        launches = []
+        alt_procs = []
+
+        def fake_spawn(cmd, cwd, env):
+            script = os.path.basename(cmd[1])
+            launches.append((script, list(cmd), now[0]))
+            dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+            proc = _FakeProc(script, now[0] + dur, code, lambda: now[0])
+            if script == 'alt_main.py':
+                alt_procs.append(proc)
+            return proc
+
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.redirect_stdout(buf):
+                rc = supervisor.run_supervisor(
+                    supervisor.parse_args(['-s']),
+                    spawn_fn=fake_spawn,
+                    sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+                    clock_fn=lambda: now[0],
+                    exists_fn=lambda p: p in (alt_script, config_path),
+                    has_alt_fn=lambda _: True,
+                    poll_interval=1.0,
+                    alt_reboot_flag_path=os.path.join(tmp, '.reboot_alt'),
+                )
+
+        self.assertEqual(rc, 0)
+        main_launches = [(cmd, t) for s, cmd, t in launches if s == 'main.py']
+        alt_launches = [(cmd, t) for s, cmd, t in launches if s == 'alt_main.py']
+
+        self.assertEqual(main_launches, [
+            ([sys.executable, main_script, '-s'], 0.0),
+            ([sys.executable, main_script], 11.0),
+            ([sys.executable, main_script, '-s'], 21.0),
+        ])
+        self.assertEqual(alt_launches, [
+            ([sys.executable, alt_script], 0.0),
+            ([sys.executable, alt_script], 621.0),
+        ])
+        self.assertTrue(alt_procs[0].terminated)
+        self.assertFalse(alt_procs[0].killed)
+        self.assertIn('[alt] Linked reboot with main — relaunching in 600s after main starts.', buf.getvalue())
+
+    def test_reboot_alt_flag_restarts_alt_immediately_and_cancels_600s_timer(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        main_script = os.path.join(repo_root, 'main.py')
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        now = [0.0]
+        # main:
+        #   run 1: 0..10s -> exits 42 (relaunch at 11s; schedules alt for 611s)
+        #   run 2: 11..40s -> exits 0
+        main_schedule = [(10.0, supervisor.EXIT_REBOOT), (29.0, 0)]
+        # alt:
+        #   run 1: 0.. -> terminated at t=5s by .reboot_alt (relaunches at 6s)
+        #   run 2: 6.. -> terminated at t=10s by linked reboot 42 (scheduled for 611s)
+        #   run 3: 21..30s -> launched early at t=21s when .reboot_alt cancels 600s timer -> exits 0 at t=30s
+        alt_schedule = [(9999.0, 0), (9999.0, 0), (9.0, 0)]
+
+        launches = []
+        main_procs = []
+        alt_procs = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            created_at_5 = [False]
+            created_at_20 = [False]
+
+            def fake_sleep(dt):
+                now[0] += dt
+                if now[0] >= 5.0 and not created_at_5[0]:
+                    created_at_5[0] = True
+                    with open(flag_path, 'w', encoding='utf-8') as f:
+                        f.write('1')
+                if now[0] >= 20.0 and not created_at_20[0]:
+                    created_at_20[0] = True
+                    with open(flag_path, 'w', encoding='utf-8') as f:
+                        f.write('1')
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, list(cmd), now[0]))
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                proc = _FakeProc(script, now[0] + dur, code, lambda: now[0])
+                (main_procs if script == 'main.py' else alt_procs).append(proc)
+                return proc
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['-s']),
+                spawn_fn=fake_spawn,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: now[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_flag_path=flag_path,
+            )
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(flag_path))
+
+        main_launches = [(cmd, t) for s, cmd, t in launches if s == 'main.py']
+        alt_launches = [(cmd, t) for s, cmd, t in launches if s == 'alt_main.py']
+        self.assertEqual(main_launches, [
+            ([sys.executable, main_script, '-s'], 0.0),
+            ([sys.executable, main_script], 11.0),
+        ])
+        self.assertEqual(alt_launches, [
+            ([sys.executable, alt_script], 0.0),
+            ([sys.executable, alt_script], 6.0),
+            ([sys.executable, alt_script], 21.0),
+        ])
+        # main was never terminated by .reboot_alt
+        self.assertFalse(main_procs[0].terminated)
+        self.assertFalse(main_procs[1].terminated)
+        # alt run 1 was cleanly stopped at t=5s by .reboot_alt; run 2 at t=10s by linked reboot
+        self.assertTrue(alt_procs[0].terminated)
+        self.assertTrue(alt_procs[1].terminated)
+
+    def test_stale_reboot_alt_flag_cleaned_at_startup_and_ignored_without_alt(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        # 1. Stale flag present before startup -> removed immediately without restarting alt
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            with open(flag_path, 'w', encoding='utf-8') as f:
+                f.write('stale')
+
+            now = [0.0]
+            launches = []
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append(script)
+                return _FakeProc(script, now[0] + 2.0, 0, lambda: now[0])
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args([]),
+                spawn_fn=fake_spawn,
+                sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+                clock_fn=lambda: now[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_flag_path=flag_path,
+            )
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(flag_path))
+            self.assertEqual(launches.count('main.py'), 1)
+            self.assertEqual(launches.count('alt_main.py'), 1)
+
+        # 2. Trigger appears while --no-alt is set -> removed and ignored, main untouched
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            now = [0.0]
+            launches = []
+            created = [False]
+
+            def fake_sleep(dt):
+                now[0] += dt
+                if now[0] >= 1.0 and not created[0]:
+                    created[0] = True
+                    with open(flag_path, 'w', encoding='utf-8') as f:
+                        f.write('1')
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append(script)
+                return _FakeProc(script, now[0] + 4.0, 0, lambda: now[0])
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['--no-alt']),
+                spawn_fn=fake_spawn,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: now[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_flag_path=flag_path,
+            )
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(flag_path))
+            self.assertEqual(launches, ['main.py'])
 
     def test_dual_child_alt_exits_zero_while_main_continues(self):
         repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))

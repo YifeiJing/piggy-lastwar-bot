@@ -16,6 +16,11 @@ from core.logger import read_recent_logs, save_capture
 from vision.annotate import annotate_coordinates
 
 try:
+    from config import BASE_DIR
+except ImportError:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+try:
     from config import TELEGRAM_CHAT_ACCESS
 except ImportError:
     TELEGRAM_CHAT_ACCESS = {}
@@ -28,6 +33,18 @@ DEFAULT_LOGS_LINES = 30
 MAX_LOGS_LINES = 100
 EXIT_REBOOT = 42
 EXIT_REBOOT_START = 43
+
+
+def _reboot_alt_trigger_path() -> str:
+    return os.path.join(BASE_DIR, 'logs_alt', '.reboot_alt')
+
+
+def _write_reboot_alt_trigger(path: str) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('reboot\n')
 
 
 def _encode_jpeg(img, quality: int = 80):
@@ -478,7 +495,7 @@ class TelegramController:
             '/recover [off|safe|full] — recovery mode (safe = press_back/reconnect only, never kicks phone; full = also restarts app up to 3/hr, still hard-stops on logout)\n'
             '/setgather [monday|satpause|squads|levels] ... — view or configure all gold gathering options\n'
             '/monday_gather [on|off] — shortcut for /setgather monday (Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall)\n'
-            '/reboot [start] — restart main.py (paused, or auto-start with start/-s)\n'
+            '/reboot [start|alt] — restart main.py (paused, or auto-start with start/-s; supervised mode also restarts alt_main.py 10m later), or restart alt_main.py independently (alt)\n'
             + user_cmds +
             '/help — this text'
         )
@@ -931,6 +948,22 @@ class TelegramController:
             if self._get_accessible_users(chat_id) is not None:
                 await msg.reply_text('⛔ Admin access required for /reboot.')
                 return
+            if len(args) == 1 and args[0].lower() == 'alt':
+                if os.environ.get('BOT_SUPERVISED') != '1':
+                    await msg.reply_text(
+                        '⚠️ /reboot alt requires running under supervisor.py (BOT_SUPERVISED=1).'
+                    )
+                    return
+                trigger_path = _reboot_alt_trigger_path()
+                try:
+                    await asyncio.to_thread(_write_reboot_alt_trigger, trigger_path)
+                except Exception as e:
+                    await msg.reply_text(f'❌ Failed to request alt_main.py restart: {e}')
+                    return
+                await msg.reply_text(
+                    '🔄 Alt bot restart requested (alt_main.py will restart without stopping main.py).'
+                )
+                return
             if not args:
                 code = EXIT_REBOOT
                 label = 'paused'
@@ -939,13 +972,19 @@ class TelegramController:
                 label = 'auto-start (-s)'
             else:
                 await msg.reply_text(
-                    'Usage: /reboot [start]\n'
+                    'Usage: /reboot [start|alt]\n'
                     '  /reboot       — restart main.py (paused)\n'
-                    '  /reboot start — restart main.py -s (auto-start)'
+                    '  /reboot start — restart main.py -s (auto-start)\n'
+                    '  /reboot alt   — restart alt_main.py independently (supervised only)'
                 )
                 return
             self.exit_code = code
-            await msg.reply_text(f'🔄 Rebooting main.py ({label})...')
+            extra = (
+                ' (alt_main.py will also restart 10 min after main.py starts.)'
+                if os.environ.get('BOT_SUPERVISED') == '1'
+                else ''
+            )
+            await msg.reply_text(f'🔄 Rebooting main.py ({label})...{extra}')
             with self._loop_lock:
                 ev = self._stop_event
             if ev is not None:

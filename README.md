@@ -80,7 +80,7 @@ TELEGRAM_CHAT_ACCESS = {
      ```powershell
      python main.py -s
      ```
-   - **Supervised 24/7 mode (recommended)**: runs `main.py` (and `alt_main.py` concurrently whenever `alt_main.py` exists and `config.py` contains at least one `'mode': 'alt'` entry in `ACCOUNTS`) under `supervisor.py` with `BOT_SUPERVISED=1`, enabling clean Telegram `/reboot` (paused) and `/reboot start` (`-s`) restarts for `main.py` plus independent crash auto-recovery with exponential backoff for each child (`--min-backoff`, `--max-backoff`, `--stable-seconds`, `--no-crash-restart`, `--no-alt`, `--alt-only`).
+   - **Supervised 24/7 mode (recommended)**: runs `main.py` (and `alt_main.py` concurrently whenever `alt_main.py` exists and `config.py` contains at least one `'mode': 'alt'` entry in `ACCOUNTS`) under `supervisor.py` with `BOT_SUPERVISED=1`, enabling clean Telegram `/reboot` (paused; linked `alt_main.py` restart `600s` after `main.py` starts), `/reboot start` (`-s` + `600s` linked `alt` restart), and `/reboot alt` (immediate `alt_main.py` restart via `logs_alt/.reboot_alt` without touching `main.py`), plus independent crash auto-recovery with exponential backoff for each child (`--min-backoff`, `--max-backoff`, `--stable-seconds`, `--no-crash-restart`, `--no-alt`, `--alt-only`, `--alt-reboot-delay`).
      ```powershell
      python supervisor.py -s
      ```
@@ -120,7 +120,7 @@ TELEGRAM_CHAT_ACCESS = {
 
 | Category | Commands |
 | :--- | :--- |
-| **Lifecycle & Reboot** | `/start`, `/stop`, `/pause`, `/resume` (auto-navigates to World Map), `/kill` (abort active task), `/reboot [start]` (admin-only; restart `main.py` paused or with `-s`) |
+| **Lifecycle & Reboot** | `/start`, `/stop`, `/pause`, `/resume` (auto-navigates to World Map), `/kill` (abort active task), `/reboot [start\|alt]` (admin-only; restart `main.py` paused/`-s` + schedule `alt_main.py` 10 min later, or `alt` to restart `alt_main.py` immediately via `logs_alt/.reboot_alt` without touching `main.py`) |
 | **Status, Diagnostics & Logs** | `/status` (state + stats + settings + screenshot), `/report` (stats + settings text), `/stats` (today 11:00–10:59 & total counters, auto-rollover at 11:00 AM), `/resetstats [today]` / `/clearstats [today]` (reset all or today only), `/screenshot` (100px grid), `/capture [prefix]`, `/ocr [text]`, `/history [n]` (1–20), `/record <id>`, `/logs [n]` (admin-only; 1–100, default 30) |
 | **Tasks & Preferences** | `/tasks` (sub-task-aware `❌` when all sub-tasks are off), `/enable <dig\|help\|lucky_gift\|congratulations\|gather\|de\|dw\|zb>` (`de`/`dw`/`zb` uses saved settings, disables `gather` & recalls gathering squads; direct `/enable rally` is disabled; enabling `gather` disables `rally` & all sub-tasks), `/disable <task>` (`rally` disables all DE/DW/ZB sub-tasks; `de`/`dw`/`zb` disables individually), `/run <help\|dig\|lucky_gift\|launch\|flower\|rally\|congratulations\|gather\|learn_squads>`, `/setdig <check_and_tap\|pre_tap>`, `/setde <enabled> <min,max> \| squads <2,3>`, `/setdw <enabled> <min,max> \| squads <1>`, `/setzb <enabled> <level> \| squads <1> \| any <60>`, `/setzbwhitelist <on\|off\|add\|remove> <name>`, `/recover [off\|safe\|full]`, `/setgather [monday\|satpause\|squads\|levels] ...`, `/monday_gather [on\|off]` |
 | **Squad Avatars** | `/squads` (Squad 1–4 live states + avatar strip), `/learnsquads` (re-capture portraits without dispatching) |

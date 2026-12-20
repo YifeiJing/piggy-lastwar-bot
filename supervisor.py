@@ -3,8 +3,11 @@
 
 Runs main.py (and optionally alt_main.py concurrently) with BOT_SUPERVISED=1:
   main.py:
-    - Exit code 42 (EXIT_REBOOT):       relaunch main.py (paused)
-    - Exit code 43 (EXIT_REBOOT_START): relaunch main.py -s (auto-start)
+    - Exit code 42 (EXIT_REBOOT):       relaunch main.py (paused); if alt is
+                                        supervised, cleanly stop alt and relaunch
+                                        it 600s after main.py starts
+    - Exit code 43 (EXIT_REBOOT_START): relaunch main.py -s (auto-start); same
+                                        600s linked reboot for alt
     - Exit code 0:                      clean shutdown (do not restart main.py)
     - Any other non-zero exit code:     crash recovery with exponential backoff
                                         (unless --no-crash-restart is passed)
@@ -12,6 +15,8 @@ Runs main.py (and optionally alt_main.py concurrently) with BOT_SUPERVISED=1:
     - Exit code 0:                      clean shutdown (do not restart alt_main.py)
     - Any non-zero exit code:           crash recovery with independent exponential
                                         backoff (42/43 are treated as normal crashes)
+    - logs_alt/.reboot_alt trigger:     cleanly stop alt_main.py and relaunch
+                                        immediately without touching main.py
 
 The supervisor stays running while either child is still meant to run, and
 terminates all running children cleanly on KeyboardInterrupt.
@@ -28,6 +33,7 @@ import time
 EXIT_REBOOT = 42
 EXIT_REBOOT_START = 43
 REBOOT_SETTLE_SECONDS = 1.0
+ALT_REBOOT_DELAY_SECONDS = 600.0
 POLL_INTERVAL_SECONDS = 0.25
 CLEAN_EXIT_TIMEOUT = 10.0
 TERMINATE_TIMEOUT = 5.0
@@ -81,6 +87,12 @@ def parse_args(argv=None) -> argparse.Namespace:
         '--alt-only',
         action='store_true',
         help='Supervise only alt_main.py (do not launch main.py).',
+    )
+    parser.add_argument(
+        '--alt-reboot-delay',
+        type=float,
+        default=ALT_REBOOT_DELAY_SECONDS,
+        help=f'Seconds after main.py /reboot before alt_main.py relaunches (default: {ALT_REBOOT_DELAY_SECONDS:.0f}).',
     )
     return parser.parse_args(argv)
 
@@ -160,6 +172,42 @@ def _has_alt_accounts(config_path: str) -> bool:
         return False
 
 
+def _terminate_and_kill(children, clock_fn=time.monotonic) -> None:
+    targets = [c for c in children if c.proc is not None]
+    if not targets:
+        return
+
+    for child in targets:
+        try:
+            child.proc.terminate()
+        except Exception:
+            pass
+
+    term_deadline = clock_fn() + TERMINATE_TIMEOUT
+    for child in targets:
+        remaining = max(0.0, term_deadline - clock_fn())
+        try:
+            child.proc.wait(timeout=remaining)
+            child.proc = None
+        except subprocess.TimeoutExpired:
+            _log(f"[{child.name}] Child still running — killing...")
+        except KeyboardInterrupt:
+            _log(f"[{child.name}] Interrupted during terminate wait — killing...")
+        except Exception:
+            pass
+
+    for child in targets:
+        if child.proc is None:
+            continue
+        try:
+            child.proc.kill()
+            child.proc.wait(timeout=KILL_TIMEOUT)
+        except Exception:
+            pass
+        finally:
+            child.proc = None
+
+
 def _terminate_children(children, clock_fn=time.monotonic) -> None:
     running = [c for c in children if c.proc is not None]
     if not running:
@@ -179,39 +227,32 @@ def _terminate_children(children, clock_fn=time.monotonic) -> None:
         except Exception:
             pass
 
-    survivors = [c for c in running if c.proc is not None]
-    if not survivors:
+    _terminate_and_kill(running, clock_fn=clock_fn)
+
+
+def _stop_child(child: _ChildState, clock_fn=time.monotonic) -> None:
+    """Cleanly terminate a single running child without treating it as KeyboardInterrupt."""
+    if child.proc is None:
         return
+    _log(f"[{child.name}] Stopping {os.path.basename(child.script_path)}...")
+    _terminate_and_kill([child], clock_fn=clock_fn)
 
-    for child in survivors:
-        try:
-            child.proc.terminate()
-        except Exception:
-            pass
 
-    term_deadline = clock_fn() + TERMINATE_TIMEOUT
-    for child in survivors:
-        remaining = max(0.0, term_deadline - clock_fn())
-        try:
-            child.proc.wait(timeout=remaining)
-            child.proc = None
-        except subprocess.TimeoutExpired:
-            _log(f"[{child.name}] Child still running — killing...")
-        except KeyboardInterrupt:
-            _log(f"[{child.name}] Interrupted during terminate wait — killing...")
-        except Exception:
-            pass
-
-    for child in survivors:
-        if child.proc is None:
-            continue
-        try:
-            child.proc.kill()
-            child.proc.wait(timeout=KILL_TIMEOUT)
-        except Exception:
-            pass
-        finally:
-            child.proc = None
+def _consume_reboot_flag(flag_path: str) -> bool:
+    """Return True and remove flag_path if it exists on disk."""
+    try:
+        if not os.path.isfile(flag_path):
+            return False
+    except OSError:
+        return False
+    try:
+        os.remove(flag_path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        _log(f"[alt] Failed to remove reboot trigger {flag_path}: {exc}")
+        return False
+    return True
 
 
 def run_supervisor(
@@ -223,6 +264,8 @@ def run_supervisor(
     exists_fn=os.path.isfile,
     has_alt_fn=None,
     poll_interval: float = POLL_INTERVAL_SECONDS,
+    alt_reboot_delay: float = None,
+    alt_reboot_flag_path: str = None,
 ) -> int:
     if spawn_fn is None:
         if runner is not None:
@@ -237,11 +280,16 @@ def run_supervisor(
     main_script = os.path.join(repo_root, 'main.py')
     alt_script = os.path.join(repo_root, 'alt_main.py')
     config_path = os.path.join(repo_root, 'config.py')
+    flag_path = alt_reboot_flag_path or os.path.join(repo_root, 'logs_alt', '.reboot_alt')
 
     min_backoff = max(0.0, float(args.min_backoff))
     max_backoff = max(min_backoff, float(args.max_backoff))
     stable_seconds = max(0.0, float(args.stable_seconds))
     poll_step = max(0.01, float(poll_interval))
+    if alt_reboot_delay is None:
+        alt_delay = max(0.0, float(getattr(args, 'alt_reboot_delay', ALT_REBOOT_DELAY_SECONDS)))
+    else:
+        alt_delay = max(0.0, float(alt_reboot_delay))
 
     alt_script_exists = bool(exists_fn(alt_script))
     if has_alt_fn is not None:
@@ -292,6 +340,10 @@ def run_supervisor(
         else:
             _log("[alt] Skipping alt supervision (alt_main.py missing or no 'mode': 'alt' account in config.py).")
 
+    alt_child = next((c for c in children if c.name == 'alt'), None)
+    if _consume_reboot_flag(flag_path):
+        _log('[alt] Removed stale .reboot_alt trigger file at startup.')
+
     final_rc = 0
     prev_after_sleep = None
 
@@ -303,6 +355,17 @@ def run_supervisor(
                 for child in children:
                     if child.active and child.proc is None and child.wait_remaining > 0.0:
                         child.wait_remaining = max(0.0, child.wait_remaining - work_dt)
+
+            # 0. Check for independent /reboot alt trigger file
+            if _consume_reboot_flag(flag_path):
+                if alt_child is not None:
+                    _log('[alt] Reboot trigger detected (.reboot_alt) — restarting alt_main.py without touching main.')
+                    _stop_child(alt_child, clock_fn=clock_fn)
+                    alt_child.active = True
+                    alt_child.backoff = min_backoff
+                    alt_child.wait_remaining = REBOOT_SETTLE_SECONDS
+                else:
+                    _log('[alt] Reboot trigger detected (.reboot_alt), but alt_main.py is not supervised — ignoring.')
 
             # 1. Launch any active child whose backoff/settle timer has elapsed
             for child in children:
@@ -336,24 +399,26 @@ def run_supervisor(
                     child.active = False
                     continue
 
-                if child.handles_reboot_codes and rc == EXIT_REBOOT:
+                if child.handles_reboot_codes and rc in (EXIT_REBOOT, EXIT_REBOOT_START):
+                    is_auto = (rc == EXIT_REBOOT_START)
+                    label = 'Reboot with auto-start' if is_auto else 'Reboot'
+                    target = '-s' if is_auto else 'paused'
                     _log(
-                        f"[{child.name}] Reboot requested (code={rc}, uptime={uptime:.1f}s) — "
-                        f"relaunching paused in {REBOOT_SETTLE_SECONDS:.1f}s."
+                        f"[{child.name}] {label} requested (code={rc}, uptime={uptime:.1f}s) — "
+                        f"relaunching {target} in {REBOOT_SETTLE_SECONDS:.1f}s."
                     )
-                    child.auto_start = False
+                    child.auto_start = is_auto
                     child.backoff = min_backoff
                     child.wait_remaining = REBOOT_SETTLE_SECONDS
-                    continue
-
-                if child.handles_reboot_codes and rc == EXIT_REBOOT_START:
-                    _log(
-                        f"[{child.name}] Reboot with auto-start requested (code={rc}, uptime={uptime:.1f}s) — "
-                        f"relaunching -s in {REBOOT_SETTLE_SECONDS:.1f}s."
-                    )
-                    child.auto_start = True
-                    child.backoff = min_backoff
-                    child.wait_remaining = REBOOT_SETTLE_SECONDS
+                    if alt_child is not None:
+                        _stop_child(alt_child, clock_fn=clock_fn)
+                        alt_child.active = True
+                        alt_child.backoff = min_backoff
+                        alt_child.wait_remaining = REBOOT_SETTLE_SECONDS + alt_delay
+                        _log(
+                            f"[alt] Linked reboot with main — relaunching in "
+                            f"{alt_delay:.0f}s after main starts."
+                        )
                     continue
 
                 if args.no_crash_restart:
@@ -396,7 +461,7 @@ def run_supervisor(
 
             waiting = [c for c in children if c.active and c.proc is None]
             running = [c for c in children if c.active and c.proc is not None]
-            if running:
+            if running or alt_child is not None:
                 candidates = [poll_step] + [c.wait_remaining for c in waiting]
                 wait_sec = min(candidates)
             else:
