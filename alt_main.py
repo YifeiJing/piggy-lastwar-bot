@@ -45,6 +45,7 @@ DEFAULT_ALT_DRIVER = 'mumu'
 DEFAULT_ALT_GAME_PACKAGE = 'com.fun.lastwar.gp'
 DEFAULT_ALT_INTERVAL_HOURS = 5.0
 DEFAULT_ALT_LAUNCH_TIMEOUT = 90.0
+DEFAULT_ALT_POST_LAUNCH_DELAY = 3.0
 DEFAULT_ALT_POST_BASE_DELAY = 5.0
 DEFAULT_ALT_POST_MINE_DELAY = 3.0
 DEFAULT_ALT_DISPATCH_SETTLE_DELAY = 1.0
@@ -86,6 +87,7 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
     acc.setdefault('game_package', DEFAULT_ALT_GAME_PACKAGE)
     acc.setdefault('interval_hours', DEFAULT_ALT_INTERVAL_HOURS)
     acc.setdefault('launch_timeout', DEFAULT_ALT_LAUNCH_TIMEOUT)
+    acc.setdefault('post_launch_delay', DEFAULT_ALT_POST_LAUNCH_DELAY)
     acc.setdefault('post_base_delay', DEFAULT_ALT_POST_BASE_DELAY)
     acc.setdefault('post_mine_delay', DEFAULT_ALT_POST_MINE_DELAY)
     if acc.get('gold_mine_pos') is None and acc.get('gold_mine_fallback_pos') is not None:
@@ -363,6 +365,11 @@ def run_cycle(
             activity_logger=activity_logger,
         ):
             return False
+
+        post_launch_delay = float(acc.get('post_launch_delay', DEFAULT_ALT_POST_LAUNCH_DELAY))
+        if post_launch_delay > 0:
+            if _interruptible_sleep(post_launch_delay, stop_event):
+                raise TaskKilled('alt cycle stopped during post-launch settle')
 
         # Step 2: Run existing gather functionality for all idle configured squads.
         gp = acc.get('gather_preference') or {}

@@ -2120,8 +2120,17 @@ class GatherGoldTask(BaseTask):
             self.driver.tap(search_pos[0], search_pos[1])
             navigated = True
             if self._poll_template(confirm_path, timeout=4.0, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is None:
-                print("[Gather] Search popup did not open")
-                return False
+                print("[Gather] Search popup did not open on attempt 1 — retrying...")
+                self._close_dispatch_to_world()
+                self.return_to_home()
+                search_pos = self._ensure_world_map()
+                if search_pos is None:
+                    print("[Gather] Search popup did not open")
+                    return False
+                self.driver.tap(search_pos[0], search_pos[1])
+                if self._poll_template(confirm_path, timeout=4.0, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is None:
+                    print("[Gather] Search popup did not open")
+                    return False
 
             self._select_gather_gold_card()
 

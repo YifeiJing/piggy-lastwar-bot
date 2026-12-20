@@ -3350,6 +3350,65 @@ class TestReviewFixesTasks(unittest.TestCase):
         self.assertIs(got3, f3)
         self.assertGreaterEqual(len(sleeps3), 2)
 
+    def test_gather_gold_search_popup_retry_succeeds_and_double_failure_returns_false(self):
+        # (a) Search popup misses on attempt 1 -> dismiss/re-ensure -> succeeds on attempt 2
+        frame = np.full((1600, 900, 3), 50, dtype=np.uint8)
+        drv_ok = FakeDriver(screen=frame)
+        task_ok = dt_mod.GatherGoldTask(drv_ok, gather_squads=[2], gather_levels=[10])
+        task_ok._sleep = lambda _s: None
+
+        events = []
+        ensure_calls = [(45, 1245), (50, 1250)]
+        poll_calls = [0]
+
+        task_ok._ensure_world_map = lambda: (events.append('ensure'), ensure_calls.pop(0))[1]
+        task_ok._close_dispatch_to_world = lambda: events.append('close_dispatch')
+        task_ok.return_to_home = lambda: (events.append('return_home'), True)[1]
+        task_ok._select_gather_gold_card = lambda: events.append('select_gold')
+        task_ok._open_mine_dispatch_for_level = lambda lv: (events.append(('open_mine', lv)), None)[1]
+        task_ok._cleanup_gather_ui = lambda: events.append('cleanup_ui')
+
+        def poll_retry(path, timeout=4.0, threshold=0.78, scan_area=None, interval=0.3):
+            poll_calls[0] += 1
+            events.append(('poll', poll_calls[0]))
+            return None if poll_calls[0] == 1 else (449, 1495)
+
+        task_ok._poll_template = poll_retry
+        res_ok = task_ok.run()
+        self.assertFalse(res_ok)  # levels loop returned None in stub, so False after opening popup
+        self.assertIn('close_dispatch', events)
+        self.assertIn('return_home', events)
+        self.assertIn('select_gold', events)
+        self.assertEqual(drv_ok.taps[:2], [(45, 1245), (50, 1250)])
+
+        # (b1) Both attempt 1 and attempt 2 miss confirm_path -> returns False
+        drv_fail = FakeDriver(screen=frame)
+        task_fail = dt_mod.GatherGoldTask(drv_fail, gather_squads=[2], gather_levels=[10])
+        task_fail._sleep = lambda _s: None
+        task_fail._ensure_world_map = lambda: (45, 1245)
+        task_fail._close_dispatch_to_world = lambda: None
+        task_fail.return_to_home = lambda: True
+        task_fail._cleanup_gather_ui = lambda: None
+        task_fail._poll_template = lambda *a, **kw: None
+        task_fail._select_gather_gold_card = lambda: (_ for _ in ()).throw(
+            AssertionError('Should not select gold card when popup failed twice')
+        )
+        self.assertFalse(task_fail.run())
+        self.assertEqual(drv_fail.taps, [(45, 1245), (45, 1245)])
+
+        # (b2) Re-ensure world map returns None on retry -> returns False without 2nd tap
+        drv_none = FakeDriver(screen=frame)
+        task_none = dt_mod.GatherGoldTask(drv_none, gather_squads=[2], gather_levels=[10])
+        task_none._sleep = lambda _s: None
+        seq_ensure = [(45, 1245), None]
+        task_none._ensure_world_map = lambda: seq_ensure.pop(0)
+        task_none._close_dispatch_to_world = lambda: None
+        task_none.return_to_home = lambda: True
+        task_none._cleanup_gather_ui = lambda: None
+        task_none._poll_template = lambda *a, **kw: None
+        self.assertFalse(task_none.run())
+        self.assertEqual(drv_none.taps, [(45, 1245)])
+
 
 if __name__ == '__main__':
     unittest.main()

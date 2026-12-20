@@ -89,6 +89,7 @@ def _make_merged_cfg(tmp_dir, accounts=None, **overrides):
                 'game_package': 'com.fun.lastwar.gp',
                 'interval_hours': 5,
                 'launch_timeout': 5.0,
+                'post_launch_delay': 0.0,
                 'post_base_delay': 0.0,
                 'post_mine_delay': 0.0,
                 'gold_mine_pos': (512, 678),
@@ -133,6 +134,7 @@ class TestMergedConfigAndFiltering(unittest.TestCase):
             self.assertEqual(alts[0]['interval_hours'], 5.0)
             self.assertEqual(alts[0]['driver'], 'mumu')
             self.assertEqual(alts[0]['game_package'], 'com.fun.lastwar.gp')
+            self.assertEqual(alts[0]['post_launch_delay'], 3.0)
             self.assertEqual(alts[0]['post_base_delay'], 5.0)
             self.assertEqual(alts[0]['post_mine_delay'], 3.0)
             self.assertIsNone(alts[0]['gold_mine_pos'])
@@ -418,6 +420,81 @@ class TestAltCycleAndFinally(unittest.TestCase):
                     ('close_app', 'com.fun.lastwar.gp'),
                 ],
             )
+
+    def test_cycle_uses_default_3s_post_launch_delay_and_interruptible_abort(self):
+        call_log = []
+
+        class FakeLaunchTask:
+            def __init__(self, driver, launch_timeout=90.0, kill_event=None):
+                self.just_launched = True
+
+            def run(self, screen=None, allow_launch=True):
+                call_log.append('launch')
+                return True
+
+        class FakeGatherTask:
+            def __init__(self, driver, **kwargs):
+                pass
+
+            def run(self):
+                call_log.append('gather')
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2]
+            cfg.ACCOUNTS[1].pop('post_launch_delay', None)
+            driver = _FakeDriver(call_log)
+            matcher = _FakeMatcher({'base_btn.png': (100, 200)})
+            sleeps = []
+
+            def fake_sleep(sec, stop_event=None, sleep_fn=None):
+                sleeps.append(sec)
+                call_log.append(('sleep', sec))
+                return False
+
+            with mock.patch.object(alt_main, '_interruptible_sleep', side_effect=fake_sleep):
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=matcher,
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=FakeGatherTask,
+                )
+            self.assertTrue(ok)
+            self.assertEqual(sleeps, [3.0])
+            ordered = [x for x in call_log if x != 'screenshot']
+            self.assertEqual(
+                ordered,
+                [
+                    'launch',
+                    ('sleep', 3.0),
+                    'gather',
+                    ('tap', 100, 200),
+                    ('tap', 512, 678),
+                    ('close_app', 'com.fun.lastwar.gp'),
+                ],
+            )
+
+            # Interrupted during post_launch_delay -> skips gather/base/mine and still closes app
+            stop_ev = threading.Event()
+            drv2 = _FakeDriver([])
+            with mock.patch.object(
+                alt_main,
+                '_interruptible_sleep',
+                side_effect=lambda sec, stop_event=None, sleep_fn=None: True,
+            ):
+                ok2 = alt_main.run_cycle(
+                    driver=drv2,
+                    cfg=cfg,
+                    stop_event=stop_ev,
+                    matcher=matcher,
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=FakeGatherTask,
+                )
+            self.assertFalse(ok2)
+            self.assertEqual(drv2.taps, [])
+            self.assertEqual(drv2.closed_packages, ['com.fun.lastwar.gp'])
 
     def test_cycle_fallback_direct_launch_app_when_launcher_icon_missing(self):
         call_log = []
