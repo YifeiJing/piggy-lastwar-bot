@@ -3247,11 +3247,11 @@ class TestReviewFixesTasks(unittest.TestCase):
         f2 = np.full((1600, 900, 3), 20, dtype=np.uint8)
         f3 = np.full((1600, 900, 3), 30, dtype=np.uint8)
 
-        # 1. Delayed slide-in: frame 1 has only send_out_btn (no badges), frame 2 has squad_idle_zz -> returns frame 2
+        # 1. Delayed slide-in: frame 1 has only send_out_btn (no badges), frame 2 has squad_idle_zz -> waits 0.3s and returns post-animation frame 3
         now = [100.0]
-        frames = [f1, f2]
+        frames = [f1, f2, f3]
         drv1 = FakeDriver()
-        drv1.screenshot = lambda: frames.pop(0) if frames else f2
+        drv1.screenshot = lambda: frames.pop(0) if frames else f3
         g1 = dt_mod.GatherGoldTask(drv1, gather_squads=[2], gather_levels=[10])
         sleeps1 = []
         g1._sleep = lambda sec: (sleeps1.append(sec), now.__setitem__(0, now[0] + sec))
@@ -3261,26 +3261,27 @@ class TestReviewFixesTasks(unittest.TestCase):
                 name = os.path.basename(path)
                 if name == 'send_out_btn.png':
                     return (450, 1520)
-                if name == 'squad_idle_zz.png' and scr is f2 and scan_area in (dt_mod.DISPATCH_BADGES_AREA, (276, 1388, 338, 1452)):
+                if name == 'squad_idle_zz.png' and (scr is f2 or scr is f3) and scan_area in (dt_mod.DISPATCH_BADGES_AREA, (276, 1388, 338, 1452)):
                     return (295, 1410)
                 return None
 
         g1.matcher = DelayedBadgeMatcher()
         with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
             got1 = g1._wait_for_dispatch_screen(timeout=4.0, badge_settle_timeout=0.8)
-        self.assertIs(got1, f2)
-        self.assertEqual(sleeps1, [0.15])
+        self.assertIs(got1, f3)
+        self.assertEqual(sleeps1, [0.15, 0.3])
 
-        # 2. Immediate return: badges already present on frame 1 -> 0 settle sleeps
+        # 2. Immediate badges on frame 1 with badge_settle_timeout=0.8 -> sleeps 0.3s and returns post-animation fresh frame
+        frames2 = [f2, f3]
         drv2 = FakeDriver()
-        drv2.screenshot = lambda: f2
+        drv2.screenshot = lambda: frames2.pop(0) if frames2 else f3
         g2 = dt_mod.GatherGoldTask(drv2, gather_squads=[2], gather_levels=[10])
         sleeps2 = []
         g2._sleep = sleeps2.append
         g2.matcher = DelayedBadgeMatcher()
         got2 = g2._wait_for_dispatch_screen(timeout=4.0, badge_settle_timeout=0.8)
-        self.assertIs(got2, f2)
-        self.assertEqual(sleeps2, [])
+        self.assertIs(got2, f3)
+        self.assertEqual(sleeps2, [0.3])
 
         # 3. Fallback: badges never appear within badge_settle_timeout -> returns latest non-None frame
         now3 = [200.0]
@@ -3408,6 +3409,65 @@ class TestReviewFixesTasks(unittest.TestCase):
         task_none._poll_template = lambda *a, **kw: None
         self.assertFalse(task_none.run())
         self.assertEqual(drv_none.taps, [(45, 1245)])
+
+    def test_gather_gold_outer_badge_animation_recheck_and_all_busy_no_retry(self):
+        frame_mid = np.full((1600, 900, 3), 41, dtype=np.uint8)
+        frame_settled = np.full((1600, 900, 3), 42, dtype=np.uint8)
+        s1_roi = (90, 1388, 152, 1452)
+        s2_roi = (276, 1388, 338, 1452)
+        s3_roi = (462, 1388, 524, 1452)
+        s4_roi = (647, 1388, 709, 1452)
+
+        # (b) Frame 1 has S1-S3 busy and S4=(False, False) mid-animation -> sleeps 0.4s -> fresh frame has S4 idle -> dispatches S4
+        drv = FakeDriver(screen=frame_settled)
+        task = dt_mod.GatherGoldTask(drv, gather_squads=[1, 2, 3, 4], gather_levels=[10])
+        sleeps = []
+        task._sleep = sleeps.append
+        task._ensure_world_map = lambda: (65, 1245)
+        task._poll_template = lambda *a, **kw: (450, 1270)
+        task._select_gather_gold_card = lambda: None
+        task._open_mine_dispatch_for_level = lambda lv: frame_mid
+        task._dismiss_march_conflict = lambda: False
+        task._cleanup_gather_ui = lambda: None
+        task.wait_and_click = lambda *a, **kw: (drv.tap(450, 1520), True)[1]
+
+        class OuterAnimMatcher:
+            def find_template(self, scr, path, threshold=0.78, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'squad_busy_arrow.png' and scan_area in (s1_roi, s2_roi, s3_roi):
+                    return (scan_area[0] + 10, 1410)
+                if scr is frame_settled and name == 'squad_idle_zz.png' and scan_area == s4_roi:
+                    return (660, 1410)
+                return None
+
+        task.matcher = OuterAnimMatcher()
+        self.assertTrue(task.run())
+        self.assertEqual(task.dispatched_squad, 4)
+        self.assertIn(0.4, sleeps)
+        self.assertEqual(drv.screenshots, 2)  # 1 re-check screenshot + 1 avatar screenshot after tap
+
+        # (c) All configured squads already report busy=True -> NO 0.4s re-check sleep or extra screenshot
+        drv_busy = FakeDriver(screen=frame_mid)
+        task_busy = dt_mod.GatherGoldTask(drv_busy, gather_squads=[1, 2, 3, 4], gather_levels=[10])
+        sleeps_busy = []
+        task_busy._sleep = sleeps_busy.append
+        task_busy._ensure_world_map = lambda: (65, 1245)
+        task_busy._poll_template = lambda *a, **kw: (450, 1270)
+        task_busy._select_gather_gold_card = lambda: None
+        task_busy._open_mine_dispatch_for_level = lambda lv: frame_mid
+        task_busy._cleanup_gather_ui = lambda: None
+
+        class AllBusyRoiMatcher:
+            def find_template(self, scr, path, threshold=0.78, scan_area=None):
+                if os.path.basename(path) == 'squad_busy_arrow.png' and scan_area in (s1_roi, s2_roi, s3_roi, s4_roi):
+                    return (scan_area[0] + 10, 1410)
+                return None
+
+        task_busy.matcher = AllBusyRoiMatcher()
+        self.assertFalse(task_busy.run())
+        self.assertIsNone(task_busy.dispatched_squad)
+        self.assertEqual(sleeps_busy, [])
+        self.assertEqual(drv_busy.screenshots, 0)
 
 
 if __name__ == '__main__':

@@ -1932,12 +1932,21 @@ class GatherGoldTask(BaseTask):
         cancel_path = os.path.join(ASSETS_DIR, 'gather_conflict_cancel_btn.png')
         confirmed_black_zone = False
         deadline = time.monotonic() + timeout
+
+        def _settle_after_badges(frame):
+            if badge_settle_timeout and float(badge_settle_timeout) > 0:
+                self._sleep(0.3)
+                fresh = self.driver.screenshot()
+                if fresh is not None:
+                    return fresh
+            return frame
+
         while True:
             self._raise_if_killed()
             disp = self.driver.screenshot()
             if self._is_dispatch_screen(disp):
                 if self._has_dispatch_badges(disp):
-                    return disp
+                    return _settle_after_badges(disp)
                 settle_deadline = min(deadline, time.monotonic() + max(0.0, float(badge_settle_timeout)))
                 latest = disp
                 while True:
@@ -1950,7 +1959,7 @@ class GatherGoldTask(BaseTask):
                     if fresh is not None:
                         latest = fresh
                         if self._has_dispatch_badges(fresh):
-                            return fresh
+                            return _settle_after_badges(fresh)
             if disp is not None:
                 cancel_pos = self.matcher.find_template(
                     disp, cancel_path, threshold=0.80, scan_area=GATHER_CONFLICT_CANCEL_AREA
@@ -2098,6 +2107,25 @@ class GatherGoldTask(BaseTask):
         except Exception as e:
             print(f"[-] Avatar learned callback error for Squad {squad_id}: {e}")
 
+    def _scan_dispatch_badges(self, disp, idle_path: str, busy_path: str):
+        """Scan configured gather_squads on `disp`; return (selected_squad, badge_diag)."""
+        selected_squad = None
+        badge_diag = {}
+        for squad_id in self.gather_squads:
+            self._raise_if_killed()
+            slot = DISPATCH_SQUAD_SLOTS.get(squad_id)
+            if slot is None:
+                continue
+            sx1, cx = slot
+            badge_roi = (sx1 - 6, 1388, sx1 + 56, 1452)
+            is_idle = self.matcher.find_template(disp, idle_path, threshold=0.78, scan_area=badge_roi) is not None
+            is_busy = self.matcher.find_template(disp, busy_path, threshold=0.78, scan_area=badge_roi) is not None
+            badge_diag[squad_id] = (is_idle, is_busy)
+            if is_idle and not is_busy:
+                selected_squad = (squad_id, cx)
+                break
+        return selected_squad, badge_diag
+
     def run(self, trigger_pos=None) -> bool:
         self._raise_if_killed()
         self.last_gather_info = None
@@ -2141,21 +2169,17 @@ class GatherGoldTask(BaseTask):
                     if disp is None:
                         break
 
-                    selected_squad = None
-                    badge_diag = {}
-                    for squad_id in self.gather_squads:
-                        self._raise_if_killed()
-                        slot = DISPATCH_SQUAD_SLOTS.get(squad_id)
-                        if slot is None:
-                            continue
-                        sx1, cx = slot
-                        badge_roi = (sx1 - 6, 1388, sx1 + 56, 1452)
-                        is_idle = self.matcher.find_template(disp, idle_path, threshold=0.78, scan_area=badge_roi) is not None
-                        is_busy = self.matcher.find_template(disp, busy_path, threshold=0.78, scan_area=badge_roi) is not None
-                        badge_diag[squad_id] = (is_idle, is_busy)
-                        if is_idle and not is_busy:
-                            selected_squad = (squad_id, cx)
-                            break
+                    selected_squad, badge_diag = self._scan_dispatch_badges(disp, idle_path, busy_path)
+
+                    if selected_squad is None and any(
+                        not idle and not busy for idle, busy in badge_diag.values()
+                    ):
+                        self._sleep(0.4)
+                        fresh_disp = self.driver.screenshot()
+                        if fresh_disp is not None:
+                            selected_squad, badge_diag = self._scan_dispatch_badges(
+                                fresh_disp, idle_path, busy_path
+                            )
 
                     if selected_squad is None:
                         diag_str = ', '.join(
