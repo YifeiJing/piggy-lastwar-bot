@@ -18,6 +18,7 @@ while all runtime outputs remain strictly separated from main.py:
 import argparse
 from datetime import datetime
 import inspect
+import json
 import os
 import signal
 import sys
@@ -25,6 +26,7 @@ import threading
 import time
 import traceback
 from typing import Callable, List, Optional, Tuple
+import urllib.request
 
 import cv2
 
@@ -521,6 +523,7 @@ def _handle_base_relocated(
     ocr_engine,
     stop_event: Optional[threading.Event],
     stuck_task_cls=ExitStuckStateTask,
+    share_outcome: Optional[dict] = None,
 ) -> bool:
     """Dismiss 'base relocated' popup and optionally share new coords in private chat."""
     print('[!] [alt] Base relocated popup detected — confirming relocation...')
@@ -560,7 +563,7 @@ def _handle_base_relocated(
                     raise TaskKilled('alt cycle stopped clearing post-relocation popup')
 
         if str(acc.get('relocate_notify_target') or '').strip():
-            _share_location_via_chat(
+            shared = _share_location_via_chat(
                 driver=driver,
                 acc=acc,
                 assets_dir=assets_dir,
@@ -569,6 +572,8 @@ def _handle_base_relocated(
                 stop_event=stop_event,
                 stuck_task_cls=stuck_task_cls,
             )
+            if share_outcome is not None:
+                share_outcome['location_shared'] = bool(shared)
         else:
             _return_to_world_map(
                 driver, assets_dir, matcher, stop_event, stuck_task_cls=stuck_task_cls
@@ -645,6 +650,154 @@ def _tap_base_and_gold_mine(
     return False
 
 
+def _resolve_telegram_report_chats(cfg, user_id: str) -> List[int]:
+    """Return deduplicated Telegram chat IDs permitted to receive reports for user_id.
+
+    Mirrors telegram_controller.py IAM rules:
+      - TELEGRAM_CHAT_ACCESS[chat_id] == 'admin' -> all accounts
+      - user_id in TELEGRAM_CHAT_ACCESS[chat_id] -> granted account
+      - TELEGRAM_ALLOWED_CHATS entries not present in TELEGRAM_CHAT_ACCESS -> 'admin'
+    """
+    chats: List[int] = []
+    seen = set()
+    chat_access = getattr(cfg, 'TELEGRAM_CHAT_ACCESS', None) or {}
+    allowed_chats = getattr(cfg, 'TELEGRAM_ALLOWED_CHATS', None) or []
+
+    def _add_chat(raw_cid):
+        try:
+            cid = int(raw_cid)
+        except (TypeError, ValueError):
+            return
+        if cid not in seen:
+            seen.add(cid)
+            chats.append(cid)
+
+    for raw_cid, access in chat_access.items():
+        if access == 'admin' or (
+            isinstance(access, (list, tuple, set, frozenset)) and user_id in access
+        ):
+            _add_chat(raw_cid)
+
+    normalized_access_keys = set()
+    for raw_cid in chat_access:
+        try:
+            normalized_access_keys.add(int(raw_cid))
+        except (TypeError, ValueError):
+            normalized_access_keys.add(raw_cid)
+
+    for raw_cid in allowed_chats:
+        try:
+            cid_key = int(raw_cid)
+        except (TypeError, ValueError):
+            cid_key = raw_cid
+        if raw_cid not in chat_access and cid_key not in normalized_access_keys:
+            _add_chat(raw_cid)
+
+    return chats
+
+
+def send_telegram_report(
+    text: str,
+    cfg=config,
+    user_id: str = 'alt1',
+    urlopen_fn: Optional[Callable] = None,
+) -> int:
+    """Send an outbound-only Telegram Bot API message without polling.
+
+    Returns the number of chats successfully notified. Errors are logged and
+    never propagated so the alt loop cannot crash.
+    """
+    token = str(getattr(cfg, 'TELEGRAM_BOT_TOKEN', '') or '').strip()
+    if not token:
+        return 0
+
+    chats = _resolve_telegram_report_chats(cfg, user_id)
+    if not chats:
+        return 0
+
+    opener = urlopen_fn or urllib.request.urlopen
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    sent = 0
+    for cid in chats:
+        payload = json.dumps({'chat_id': cid, 'text': text}).encode('utf-8')
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        try:
+            resp = opener(req, timeout=10)
+            if hasattr(resp, '__enter__') and hasattr(resp, '__exit__'):
+                with resp:
+                    pass
+            sent += 1
+        except Exception as e:
+            print(f"[-] [alt] Failed to send Telegram report to chat {cid}: {e}")
+    return sent
+
+
+def format_cycle_report(summary: dict) -> str:
+    """Format a concise multi-line Telegram cycle report from structured summary data."""
+    uid = summary.get('user_id') or 'alt'
+    sim = summary.get('simulator_index', '?')
+    outcome = summary.get('outcome', 'unknown')
+    status_map = {
+        'success': 'Completed',
+        'skipped': 'Skipped',
+        'error': 'Failed',
+    }
+    status_label = status_map.get(outcome, str(outcome))
+
+    lines = [
+        f"[AltBot: {uid} (sim {sim})] Cycle {status_label}",
+        f"Launch / Home: {'OK' if summary.get('launch_ok') else 'Failed / Skipped'}",
+    ]
+
+    target = str(summary.get('relocate_target') or '').strip()
+    if summary.get('relocated'):
+        if summary.get('location_shared'):
+            detail = f"shared -> {target}" if target else 'shared'
+        else:
+            detail = 'returned to map'
+        lines.append(f"Relocation: Detected ({detail})")
+    elif summary.get('forced_share'):
+        if summary.get('location_shared'):
+            detail = f"Sent -> {target}" if target else 'Sent'
+        else:
+            detail = 'Failed'
+        lines.append(f"Location Share: {detail}")
+
+    dispatched = summary.get('gather_dispatched') or []
+    if dispatched:
+        lines.append(f"Gather ({len(dispatched)}): {'; '.join(str(x) for x in dispatched)}")
+    else:
+        gather_status = summary.get('gather_status') or 'none'
+        lines.append(f"Gather: {gather_status}")
+
+    if summary.get('base_gold_mine_tapped'):
+        pos = summary.get('gold_mine_pos')
+        if isinstance(pos, (tuple, list)) and len(pos) == 2:
+            lines.append(f"Base Gold Mine: Tapped ({int(pos[0])}, {int(pos[1])})")
+        else:
+            lines.append('Base Gold Mine: Tapped')
+    else:
+        lines.append('Base Gold Mine: Skipped')
+
+    lines.append(f"App Closed: {'Yes' if summary.get('app_closed') else 'No'}")
+
+    err = str(summary.get('error_msg') or '').strip()
+    if err:
+        lines.append(f"Error: {err}")
+
+    dur = summary.get('duration_s')
+    interval_h = summary.get('interval_hours')
+    dur_str = f"{float(dur):.1f}s" if dur is not None else '?'
+    next_str = f"{float(interval_h):g}h" if interval_h is not None else '?'
+    lines.append(f"Duration: {dur_str} | Next: {next_str}")
+    return '\n'.join(lines)
+
+
 def run_cycle(
     driver,
     cfg=config,
@@ -658,6 +811,7 @@ def run_cycle(
     stuck_task_cls=ExitStuckStateTask,
     now_fn: Optional[Callable[[], datetime]] = None,
     force_share_location: bool = False,
+    report_fn: Optional[Callable[[str], object]] = None,
 ) -> bool:
     """Execute one alt-account cycle inside try/finally so the game is always closed."""
     if account is not None:
@@ -675,180 +829,251 @@ def run_cycle(
     tm = matcher or TemplateMatcher()
     ocr = ocr_engine or OCREngine.shared()
 
+    t0 = time.monotonic()
+    summary = {
+        'user_id': uid,
+        'simulator_index': acc.get('simulator_index', DEFAULT_ALT_SIMULATOR_INDEX),
+        'outcome': 'skipped',
+        'launch_ok': False,
+        'relocated': False,
+        'forced_share': False,
+        'location_shared': False,
+        'relocate_target': str(acc.get('relocate_notify_target') or '').strip(),
+        'gather_dispatched': [],
+        'gather_status': '',
+        'base_gold_mine_tapped': False,
+        'gold_mine_pos': acc.get('gold_mine_pos') or acc.get('gold_mine_fallback_pos'),
+        'app_closed': False,
+        'error_msg': '',
+        'interval_hours': float(acc.get('interval_hours', DEFAULT_ALT_INTERVAL_HOURS)),
+        'duration_s': 0.0,
+    }
+    was_killed = False
+    cycle_ok = False
+
     print(f"[*] [alt] Starting cycle for {uid} (pkg={game_package})...")
     try:
-        if stop_event is not None and stop_event.is_set():
-            return False
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                was_killed = True
+                break
 
-        screen = driver.screenshot()
-        if screen is None and hasattr(driver, 'reconnect'):
-            print('[*] [alt] Screenshot failed — attempting driver.reconnect()...')
-            try:
-                driver.reconnect()
-            except Exception as e:
-                print(f"[-] [alt] driver.reconnect() error: {e}")
             screen = driver.screenshot()
+            if screen is None and hasattr(driver, 'reconnect'):
+                print('[*] [alt] Screenshot failed — attempting driver.reconnect()...')
+                try:
+                    driver.reconnect()
+                except Exception as e:
+                    print(f"[-] [alt] driver.reconnect() error: {e}")
+                screen = driver.screenshot()
 
-        if screen is None:
-            print('[-] [alt] Screenshot unavailable — skipping cycle.')
-            return False
+            if screen is None:
+                print('[-] [alt] Screenshot unavailable — skipping cycle.')
+                summary['outcome'] = 'skipped'
+                summary['error_msg'] = 'Screenshot unavailable'
+                break
 
-        if _is_logout_screen(tm, screen, assets_dir):
-            print('[!] [alt] Logout notification detected — skipping cycle without tapping.')
-            return False
+            if _is_logout_screen(tm, screen, assets_dir):
+                print('[!] [alt] Logout notification detected — skipping cycle without tapping.')
+                summary['outcome'] = 'skipped'
+                summary['error_msg'] = 'Logout notification detected'
+                break
 
-        if not _launch_and_wait_ready(
-            driver=driver,
-            screen=screen,
-            game_package=game_package,
-            launch_timeout=launch_timeout,
-            assets_dir=assets_dir,
-            matcher=tm,
-            stop_event=stop_event,
-            launch_task_cls=launch_task_cls,
-            activity_logger=activity_logger,
-        ):
-            return False
-
-        post_launch_delay = float(acc.get('post_launch_delay', DEFAULT_ALT_POST_LAUNCH_DELAY))
-        if post_launch_delay > 0:
-            if _interruptible_sleep(post_launch_delay, stop_event):
-                raise TaskKilled('alt cycle stopped during post-launch settle')
-
-        # Handle "base relocated" popup on startup if present (zero OCR overhead otherwise).
-        reloc_screen = driver.screenshot()
-        if _is_base_relocated_popup(tm, reloc_screen, assets_dir):
-            _handle_base_relocated(
+            if not _launch_and_wait_ready(
                 driver=driver,
-                acc=acc,
+                screen=screen,
+                game_package=game_package,
+                launch_timeout=launch_timeout,
                 assets_dir=assets_dir,
                 matcher=tm,
-                ocr_engine=ocr,
                 stop_event=stop_event,
-                stuck_task_cls=stuck_task_cls,
-            )
-        elif force_share_location:
-            print('[*] [alt] Forced location share (--share-location) — sharing base coordinates...')
-            _share_location_via_chat(
-                driver=driver,
-                acc=acc,
-                assets_dir=assets_dir,
-                matcher=tm,
-                ocr_engine=ocr,
-                stop_event=stop_event,
-                stuck_task_cls=stuck_task_cls,
-            )
+                launch_task_cls=launch_task_cls,
+                activity_logger=activity_logger,
+            ):
+                summary['outcome'] = 'error'
+                summary['error_msg'] = 'Game launch or home screen timeout'
+                break
 
-        # Step 2: Run existing gather functionality for all idle configured squads.
-        gp = acc.get('gather_preference') or {}
-        gather_squads = list(gp.get('squads', [2, 3]))
-        gather_levels = list(gp.get('levels', [10, 9, 8, 7]))
-        if 'pause_sat' in gp:
-            pause_sat = bool(gp['pause_sat'])
-        elif 'pause_gather_sat' in acc:
-            pause_sat = bool(acc['pause_gather_sat'])
-        else:
-            pause_sat = False
-        dispatch_settle_delay = float(
-            acc.get('dispatch_settle_delay', DEFAULT_ALT_DISPATCH_SETTLE_DELAY)
-        )
+            summary['launch_ok'] = True
 
-        if not gather_squads:
-            print('[*] [alt] No gather squads configured — skipping GatherGoldTask.')
-        elif pause_sat and _is_saturday_gather_pause(now_fn() if now_fn else None):
-            print('[*] [alt] Saturday gather pause active — skipping GatherGoldTask.')
-        else:
-            def _on_avatar(sid, tmpl):
-                _save_alt_squad_template(alt_log_dir, uid, sid, tmpl)
+            post_launch_delay = float(acc.get('post_launch_delay', DEFAULT_ALT_POST_LAUNCH_DELAY))
+            if post_launch_delay > 0:
+                if _interruptible_sleep(post_launch_delay, stop_event):
+                    raise TaskKilled('alt cycle stopped during post-launch settle')
 
-            remaining_squads = list(gather_squads)
-            dispatched_squads = []
-            try:
-                gather_task = gather_task_cls(
-                    driver,
-                    gather_squads=list(remaining_squads),
-                    gather_levels=gather_levels,
-                    on_avatar_learned=_on_avatar,
-                    kill_event=stop_event,
+            # Handle "base relocated" popup on startup if present (zero OCR overhead otherwise).
+            reloc_screen = driver.screenshot()
+            if _is_base_relocated_popup(tm, reloc_screen, assets_dir):
+                summary['relocated'] = True
+                share_outcome = {}
+                _handle_base_relocated(
+                    driver=driver,
+                    acc=acc,
+                    assets_dir=assets_dir,
+                    matcher=tm,
+                    ocr_engine=ocr,
+                    stop_event=stop_event,
+                    stuck_task_cls=stuck_task_cls,
+                    share_outcome=share_outcome,
                 )
-            except TypeError:
-                gather_task = gather_task_cls(
-                    driver,
-                    gather_squads=list(remaining_squads),
-                    gather_levels=gather_levels,
+                summary['location_shared'] = bool(share_outcome.get('location_shared', False))
+            elif force_share_location:
+                summary['forced_share'] = True
+                print('[*] [alt] Forced location share (--share-location) — sharing base coordinates...')
+                summary['location_shared'] = bool(
+                    _share_location_via_chat(
+                        driver=driver,
+                        acc=acc,
+                        assets_dir=assets_dir,
+                        matcher=tm,
+                        ocr_engine=ocr,
+                        stop_event=stop_event,
+                        stuck_task_cls=stuck_task_cls,
+                    )
                 )
 
-            try:
-                sig = inspect.signature(gather_task.run)
-                supports_available = (
-                    'available_squads' in sig.parameters
-                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-                )
-            except (TypeError, ValueError):
-                supports_available = False
-
-            for _ in range(len(gather_squads)):
-                if not remaining_squads or (stop_event is not None and stop_event.is_set()):
-                    break
-                if hasattr(gather_task, 'gather_squads'):
-                    gather_task.gather_squads = list(remaining_squads)
-                if supports_available:
-                    gather_ok = bool(gather_task.run(available_squads=list(remaining_squads)))
-                else:
-                    gather_ok = bool(gather_task.run())
-                if not gather_ok:
-                    break
-
-                dispatched = getattr(gather_task, 'dispatched_squad', None)
-                if dispatched in remaining_squads:
-                    remaining_squads.remove(dispatched)
-                    dispatched_squads.append(dispatched)
-                else:
-                    removed = remaining_squads.pop(0)
-                    dispatched_squads.append(dispatched if dispatched is not None else removed)
-
-                info = getattr(gather_task, 'last_gather_info', None)
-                print(f"[*] [alt] Gather completed: {info or 'dispatched'}")
-                if activity_logger is not None:
-                    activity_logger.log_gather(info)
-
-                if remaining_squads and dispatch_settle_delay > 0:
-                    if _interruptible_sleep(dispatch_settle_delay, stop_event):
-                        raise TaskKilled('alt cycle stopped between gather dispatches')
-
-            if dispatched_squads:
-                squad_list = ', '.join(f'S{s}' for s in dispatched_squads)
-                print(
-                    f"[*] [alt] Gather summary: dispatched {len(dispatched_squads)} "
-                    f"squad(s) ({squad_list})."
-                )
+            # Step 2: Run existing gather functionality for all idle configured squads.
+            gp = acc.get('gather_preference') or {}
+            gather_squads = list(gp.get('squads', [2, 3]))
+            gather_levels = list(gp.get('levels', [10, 9, 8, 7]))
+            if 'pause_sat' in gp:
+                pause_sat = bool(gp['pause_sat'])
+            elif 'pause_gather_sat' in acc:
+                pause_sat = bool(acc['pause_gather_sat'])
             else:
-                print('[*] [alt] Gather did not dispatch a squad (busy or none available).')
+                pause_sat = False
+            dispatch_settle_delay = float(
+                acc.get('dispatch_settle_delay', DEFAULT_ALT_DISPATCH_SETTLE_DELAY)
+            )
 
-        # Steps 3 & 4: Tap base_btn -> tap gold mine icon.
-        _tap_base_and_gold_mine(
-            driver=driver,
-            acc=acc,
-            assets_dir=assets_dir,
-            matcher=tm,
-            stop_event=stop_event,
-            stuck_task_cls=stuck_task_cls,
-        )
-        return True
+            if not gather_squads:
+                print('[*] [alt] No gather squads configured — skipping GatherGoldTask.')
+                summary['gather_status'] = 'no squads configured'
+            elif pause_sat and _is_saturday_gather_pause(now_fn() if now_fn else None):
+                print('[*] [alt] Saturday gather pause active — skipping GatherGoldTask.')
+                summary['gather_status'] = 'Saturday pause'
+            else:
+                def _on_avatar(sid, tmpl):
+                    _save_alt_squad_template(alt_log_dir, uid, sid, tmpl)
+
+                remaining_squads = list(gather_squads)
+                dispatched_squads = []
+                gather_items = []
+                try:
+                    gather_task = gather_task_cls(
+                        driver,
+                        gather_squads=list(remaining_squads),
+                        gather_levels=gather_levels,
+                        on_avatar_learned=_on_avatar,
+                        kill_event=stop_event,
+                    )
+                except TypeError:
+                    gather_task = gather_task_cls(
+                        driver,
+                        gather_squads=list(remaining_squads),
+                        gather_levels=gather_levels,
+                    )
+
+                try:
+                    sig = inspect.signature(gather_task.run)
+                    supports_available = (
+                        'available_squads' in sig.parameters
+                        or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        )
+                    )
+                except (TypeError, ValueError):
+                    supports_available = False
+
+                for _ in range(len(gather_squads)):
+                    if not remaining_squads or (stop_event is not None and stop_event.is_set()):
+                        break
+                    if hasattr(gather_task, 'gather_squads'):
+                        gather_task.gather_squads = list(remaining_squads)
+                    if supports_available:
+                        gather_ok = bool(gather_task.run(available_squads=list(remaining_squads)))
+                    else:
+                        gather_ok = bool(gather_task.run())
+                    if not gather_ok:
+                        break
+
+                    dispatched = getattr(gather_task, 'dispatched_squad', None)
+                    if dispatched in remaining_squads:
+                        remaining_squads.remove(dispatched)
+                        dispatched_squads.append(dispatched)
+                        squad_id = dispatched
+                    else:
+                        removed = remaining_squads.pop(0)
+                        squad_id = dispatched if dispatched is not None else removed
+                        dispatched_squads.append(squad_id)
+
+                    info = getattr(gather_task, 'last_gather_info', None)
+                    print(f"[*] [alt] Gather completed: {info or 'dispatched'}")
+                    gather_items.append(str(info) if info else f"S{squad_id} dispatched")
+                    if activity_logger is not None:
+                        activity_logger.log_gather(info)
+
+                    if remaining_squads and dispatch_settle_delay > 0:
+                        if _interruptible_sleep(dispatch_settle_delay, stop_event):
+                            raise TaskKilled('alt cycle stopped between gather dispatches')
+
+                if dispatched_squads:
+                    summary['gather_dispatched'] = gather_items
+                    squad_list = ', '.join(f'S{s}' for s in dispatched_squads)
+                    print(
+                        f"[*] [alt] Gather summary: dispatched {len(dispatched_squads)} "
+                        f"squad(s) ({squad_list})."
+                    )
+                else:
+                    summary['gather_status'] = 'all busy / none dispatched'
+                    print('[*] [alt] Gather did not dispatch a squad (busy or none available).')
+
+            # Steps 3 & 4: Tap base_btn -> tap gold mine icon.
+            summary['base_gold_mine_tapped'] = bool(
+                _tap_base_and_gold_mine(
+                    driver=driver,
+                    acc=acc,
+                    assets_dir=assets_dir,
+                    matcher=tm,
+                    stop_event=stop_event,
+                    stuck_task_cls=stuck_task_cls,
+                )
+            )
+            summary['outcome'] = 'success'
+            cycle_ok = True
+            break
     except TaskKilled:
+        was_killed = True
         print('[*] [alt] Cycle interrupted by stop signal.')
-        return False
+        cycle_ok = False
     except Exception as e:
+        summary['outcome'] = 'error'
+        summary['error_msg'] = str(e)
         print(f"[-] [alt] Cycle failed with error: {e}")
         print(traceback.format_exc())
-        return False
+        cycle_ok = False
     finally:
         if driver is not None and hasattr(driver, 'close_app') and game_package:
             try:
                 closed = driver.close_app(game_package)
+                summary['app_closed'] = bool(closed)
                 print(f"[*] [alt] Closed {game_package} (ok={closed})")
             except Exception as e:
                 print(f"[-] [alt] Failed to close {game_package}: {e}")
+
+    summary['duration_s'] = max(0.0, time.monotonic() - t0)
+    if not was_killed:
+        try:
+            report_text = format_cycle_report(summary)
+            if report_fn is not None:
+                report_fn(report_text)
+            else:
+                send_telegram_report(report_text, cfg=cfg, user_id=uid)
+        except Exception as e:
+            print(f"[-] [alt] Cycle report delivery failed: {e}")
+
+    return cycle_ok
 
 
 def run_loop(

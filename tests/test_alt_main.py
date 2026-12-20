@@ -2,6 +2,7 @@
 """Unit tests for merged config.ACCOUNTS ('mode': 'alt'), main.py filtering,
 alt_main.py, and isolated logs_alt/ + dumps_alt/ paths."""
 from datetime import datetime
+import json
 import logging
 import os
 import sys
@@ -16,6 +17,7 @@ import numpy as np
 
 import alt_main
 import config as main_config
+from core.cancel import TaskKilled
 import main as main_mod
 from core.logger import ActivityLogger, read_recent_logs, setup_file_logging
 
@@ -1307,6 +1309,224 @@ class TestAltLoopAndLogging(unittest.TestCase):
             )
         self.assertEqual(rc_main, 0)
         self.assertTrue(loop_mock.call_args.kwargs['force_share_first_cycle'])
+
+
+class TestAltTelegramReporting(unittest.TestCase):
+    def test_resolve_telegram_report_chats_matches_iam_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(
+                tmp,
+                TELEGRAM_CHAT_ACCESS={
+                    101: 'admin',
+                    202: ['alt_test', 'other'],
+                    303: ['other_only'],
+                },
+                TELEGRAM_ALLOWED_CHATS=[404, 303, 202, 101],
+            )
+            chats = alt_main._resolve_telegram_report_chats(cfg, 'alt_test')
+            self.assertEqual(chats, [101, 202, 404])
+            self.assertEqual(
+                alt_main._resolve_telegram_report_chats(cfg, 'other_only'),
+                [101, 303, 404],
+            )
+
+    def test_send_telegram_report_skips_when_token_or_chats_missing(self):
+        called = []
+
+        def fake_urlopen(req, timeout=None):
+            called.append(req)
+            return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_no_token = _make_merged_cfg(tmp, TELEGRAM_BOT_TOKEN='', TELEGRAM_ALLOWED_CHATS=[111])
+            self.assertEqual(
+                alt_main.send_telegram_report('hello', cfg=cfg_no_token, user_id='alt_test', urlopen_fn=fake_urlopen),
+                0,
+            )
+
+            cfg_no_chats = _make_merged_cfg(
+                tmp,
+                TELEGRAM_BOT_TOKEN='123:ABC',
+                TELEGRAM_CHAT_ACCESS={999: ['other']},
+                TELEGRAM_ALLOWED_CHATS=[999],
+            )
+            self.assertEqual(
+                alt_main.send_telegram_report('hello', cfg=cfg_no_chats, user_id='alt_test', urlopen_fn=fake_urlopen),
+                0,
+            )
+        self.assertEqual(called, [])
+
+    def test_send_telegram_report_posts_json_and_swallows_network_errors(self):
+        requests_seen = []
+
+        class _DummyResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            requests_seen.append((req.full_url, req.get_method(), req.get_header('Content-type'), req.data, timeout))
+            body = json.loads(req.data.decode('utf-8'))
+            if body['chat_id'] == 101:
+                raise OSError('simulated network timeout')
+            return _DummyResp()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(
+                tmp,
+                TELEGRAM_BOT_TOKEN='999:SECRET',
+                TELEGRAM_CHAT_ACCESS={101: 'admin', 202: ['alt_test']},
+                TELEGRAM_ALLOWED_CHATS=[],
+            )
+            sent = alt_main.send_telegram_report(
+                'cycle finished', cfg=cfg, user_id='alt_test', urlopen_fn=fake_urlopen
+            )
+
+        self.assertEqual(sent, 1)
+        self.assertEqual(len(requests_seen), 2)
+        self.assertEqual(requests_seen[0][0], 'https://api.telegram.org/bot999:SECRET/sendMessage')
+        self.assertEqual(requests_seen[0][1], 'POST')
+        self.assertEqual(requests_seen[0][2], 'application/json')
+        self.assertEqual(requests_seen[0][4], 10)
+        self.assertEqual(
+            json.loads(requests_seen[0][3].decode('utf-8')),
+            {'chat_id': 101, 'text': 'cycle finished'},
+        )
+        self.assertEqual(
+            json.loads(requests_seen[1][3].decode('utf-8')),
+            {'chat_id': 202, 'text': 'cycle finished'},
+        )
+
+    def test_run_cycle_sends_report_after_close_on_success_and_error_and_skips_on_kill(self):
+        call_log = []
+        reports = []
+
+        class FakeLaunchTask:
+            def __init__(self, driver, launch_timeout=90.0, kill_event=None):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                call_log.append('launch_home')
+                return True
+
+        class FakeGatherTask:
+            def __init__(self, driver, gather_squads=None, gather_levels=None, **kwargs):
+                self.gather_squads = list(gather_squads or [])
+                self.dispatched_squad = None
+                self.last_gather_info = None
+
+            def run(self, available_squads=None):
+                if available_squads and 2 in available_squads:
+                    self.dispatched_squad = 2
+                    self.last_gather_info = 'S2 Lv9 (300, 400)'
+                    call_log.append('gather')
+                    return True
+                return False
+
+        def record_report(text):
+            call_log.append('report')
+            reports.append(text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            driver = _FakeDriver(call_log)
+            ok = alt_main.run_cycle(
+                driver=driver,
+                cfg=cfg,
+                matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                launch_task_cls=FakeLaunchTask,
+                gather_task_cls=FakeGatherTask,
+                report_fn=record_report,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(reports), 1)
+        self.assertLess(
+            call_log.index(('close_app', 'com.fun.lastwar.gp')),
+            call_log.index('report'),
+        )
+        self.assertIn('[AltBot: alt_test (sim 2)] Cycle Completed', reports[0])
+        self.assertIn('Launch / Home: OK', reports[0])
+        self.assertIn('Gather (1): S2 Lv9 (300, 400)', reports[0])
+        self.assertIn('Base Gold Mine: Tapped (512, 678)', reports[0])
+        self.assertIn('App Closed: Yes', reports[0])
+        self.assertIn('Next: 5h', reports[0])
+
+        # Error case: report still sent after close_app
+        err_reports = []
+        err_log = []
+
+        class ExplodingGatherTask:
+            def __init__(self, driver, **kwargs):
+                pass
+
+            def run(self, **kwargs):
+                raise RuntimeError('gather exploded')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            driver = _FakeDriver(err_log)
+            ok_err = alt_main.run_cycle(
+                driver=driver,
+                cfg=cfg,
+                matcher=_FakeMatcher({}),
+                launch_task_cls=FakeLaunchTask,
+                gather_task_cls=ExplodingGatherTask,
+                report_fn=lambda msg: (err_log.append('report'), err_reports.append(msg)),
+            )
+        self.assertFalse(ok_err)
+        self.assertEqual(len(err_reports), 1)
+        self.assertLess(
+            err_log.index(('close_app', 'com.fun.lastwar.gp')),
+            err_log.index('report'),
+        )
+        self.assertIn('[AltBot: alt_test (sim 2)] Cycle Failed', err_reports[0])
+        self.assertIn('App Closed: Yes', err_reports[0])
+        self.assertIn('Error: gather exploded', err_reports[0])
+
+        # TaskKilled case: report is skipped
+        kill_reports = []
+
+        class KilledGatherTask:
+            def __init__(self, driver, **kwargs):
+                pass
+
+            def run(self, **kwargs):
+                raise TaskKilled('stop requested')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            driver = _FakeDriver([])
+            ok_kill = alt_main.run_cycle(
+                driver=driver,
+                cfg=cfg,
+                matcher=_FakeMatcher({}),
+                launch_task_cls=FakeLaunchTask,
+                gather_task_cls=KilledGatherTask,
+                report_fn=kill_reports.append,
+            )
+        self.assertFalse(ok_kill)
+        self.assertEqual(driver.closed_packages, ['com.fun.lastwar.gp'])
+        self.assertEqual(kill_reports, [])
+
+        # Report delivery error must not crash run_cycle
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            driver = _FakeDriver([])
+
+            def failing_report(msg):
+                raise RuntimeError('telegram down')
+
+            ok_report_err = alt_main.run_cycle(
+                driver=driver,
+                cfg=cfg,
+                matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                launch_task_cls=FakeLaunchTask,
+                gather_task_cls=FakeGatherTask,
+                report_fn=failing_report,
+            )
+        self.assertTrue(ok_report_err)
 
 
 if __name__ == '__main__':
