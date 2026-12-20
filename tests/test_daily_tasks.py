@@ -3469,6 +3469,45 @@ class TestReviewFixesTasks(unittest.TestCase):
         self.assertEqual(sleeps_busy, [])
         self.assertEqual(drv_busy.screenshots, 0)
 
+    def test_cleanup_gather_ui_presses_back_on_unrecognized_dispatch_overlay(self):
+        """When all squads are busy and send_out_btn is not matched on Dispatch screen,
+        _cleanup_gather_ui should press_back() until base_btn/world_btn/search_btn appears."""
+        f_dispatch = np.full((1600, 900, 3), 30, dtype=np.uint8)
+        f_world = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        frames = [f_dispatch, f_world]
+
+        class CleanupDriver(FakeDriver):
+            def __init__(self):
+                super().__init__(screen=f_dispatch)
+                self.back_presses = 0
+
+            def screenshot(self):
+                self.screenshots += 1
+                return frames.pop(0) if frames else f_world
+
+            def press_back(self):
+                self.back_presses += 1
+
+        drv = CleanupDriver()
+        task = dt_mod.GatherGoldTask(drv, gather_squads=[1, 2, 3, 4], gather_levels=[10])
+        return_home_calls = []
+        task.return_to_home = lambda: return_home_calls.append(True) or True
+
+        class UnrecognizedOverlayMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                name = os.path.basename(path)
+                if scr is f_world and name == 'base_btn.png':
+                    return (802, 1530)
+                return None
+
+        from unittest.mock import patch
+        task.matcher = UnrecognizedOverlayMatcher()
+        with patch('tasks.daily_tasks.time.sleep', return_value=None):
+            task._cleanup_gather_ui()
+
+        self.assertEqual(drv.back_presses, 1)
+        self.assertEqual(return_home_calls, [])
+
 
 if __name__ == '__main__':
     unittest.main()

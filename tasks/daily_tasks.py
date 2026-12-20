@@ -1775,6 +1775,8 @@ class GatherGoldTask(BaseTask):
         """Best-effort close of Conflict/Search/Mine/Dispatch overlays, then unwind home."""
         try:
             search_btn_path = os.path.join(ASSETS_DIR, 'search_btn.png')
+            base_btn_path = os.path.join(ASSETS_DIR, 'base_btn.png')
+            world_btn_path = os.path.join(ASSETS_DIR, 'world_btn.png')
             conflict_cancel_path = os.path.join(ASSETS_DIR, 'gather_conflict_cancel_btn.png')
             overlay_checks = (
                 (os.path.join(ASSETS_DIR, 'send_out_btn.png'), 0.80, None),
@@ -1785,9 +1787,13 @@ class GatherGoldTask(BaseTask):
                 screen = self.driver.screenshot()
                 if screen is None:
                     break
-                if self.matcher.find_template(
-                    screen, search_btn_path, threshold=0.80, scan_area=SEARCH_BTN_AREA
-                ) is not None:
+                if (
+                    self.matcher.find_template(
+                        screen, search_btn_path, threshold=0.80, scan_area=SEARCH_BTN_AREA
+                    ) is not None
+                    or self.matcher.find_template(screen, base_btn_path, threshold=0.82) is not None
+                    or self.matcher.find_template(screen, world_btn_path, threshold=0.82) is not None
+                ):
                     return
                 conflict_pos = self.matcher.find_template(
                     screen, conflict_cancel_path, threshold=0.80, scan_area=GATHER_CONFLICT_CANCEL_AREA
@@ -1805,7 +1811,14 @@ class GatherGoldTask(BaseTask):
                         time.sleep(0.3)
                         closed_any = True
                         break
-                if not closed_any:
+                if closed_any:
+                    continue
+                if hasattr(self.driver, 'press_back'):
+                    # Fallback for unrecognized gather overlays (e.g. Dispatch screen
+                    # when all squads are busy and send_out_btn is disabled/dimmed).
+                    self.driver.press_back()
+                    time.sleep(0.4)
+                else:
                     break
         except Exception:
             pass

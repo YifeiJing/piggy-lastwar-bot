@@ -1126,6 +1126,61 @@ class TestAltCycleAndFinally(unittest.TestCase):
             self.assertFalse(ok)
             self.assertEqual(driver.closed_packages, ['com.fun.lastwar.gp'])
 
+    def test_tap_base_and_gold_mine_presses_back_to_unwind_unrecognized_overlay(self):
+        """When base_btn/world_btn are occluded and ExitStuckStateTask returns False,
+        _tap_base_and_gold_mine falls back to press_back() before giving up."""
+        call_log = []
+        f_overlay = np.full((1600, 900, 3), 10, dtype=np.uint8)
+        f_world = np.full((1600, 900, 3), 20, dtype=np.uint8)
+
+        class BackDriver(_FakeDriver):
+            def __init__(self, log, screens):
+                super().__init__(log)
+                self._screens = list(screens)
+
+            def screenshot(self):
+                self.call_log.append('screenshot')
+                return self._screens.pop(0) if self._screens else f_world
+
+            def press_back(self):
+                self.call_log.append('press_back')
+
+        class NoopStuckTask:
+            def __init__(self, driver, kill_event=None):
+                pass
+
+            def run(self, screen=None):
+                call_log.append('stuck_noop')
+                return False
+
+        class ScriptedMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                if screen is f_world and name == 'base_btn.png':
+                    return (802, 1530)
+                return None
+
+        driver = BackDriver(call_log, screens=[f_overlay, f_world])
+        acc = {
+            'post_base_delay': 0.0,
+            'post_mine_delay': 0.0,
+            'gold_mine_pos': (115, 456),
+        }
+        with mock.patch.object(alt_main, '_interruptible_sleep', return_value=False):
+            ok = alt_main._tap_base_and_gold_mine(
+                driver=driver,
+                acc=acc,
+                assets_dir=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'assets'),
+                matcher=ScriptedMatcher(),
+                stop_event=None,
+                stuck_task_cls=NoopStuckTask,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(
+            [x for x in call_log if x != 'screenshot'],
+            ['stuck_noop', 'press_back', ('tap', 802, 1530), ('tap', 115, 456)],
+        )
+
 
 class TestAltLoopAndLogging(unittest.TestCase):
     def setUp(self):

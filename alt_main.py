@@ -609,17 +609,28 @@ def _tap_base_and_gold_mine(
     base_pos = matcher.find_template(screen, base_btn_path, threshold=0.82)
     world_pos = matcher.find_template(screen, world_btn_path, threshold=0.82)
 
-    if base_pos is None and world_pos is None:
+    for _ in range(3):
+        if base_pos is not None or world_pos is not None:
+            break
         try:
             stuck_task = stuck_task_cls(driver, kill_event=stop_event)
         except TypeError:
             stuck_task = stuck_task_cls(driver)
         if stuck_task.run(screen=screen):
-            _interruptible_sleep(0.5, stop_event)
-            screen = driver.screenshot()
-            if screen is not None:
-                base_pos = matcher.find_template(screen, base_btn_path, threshold=0.82)
-                world_pos = matcher.find_template(screen, world_btn_path, threshold=0.82)
+            if _interruptible_sleep(0.5, stop_event):
+                raise TaskKilled('alt cycle stopped clearing popup before base_btn')
+        elif hasattr(driver, 'press_back'):
+            print('[*] [alt] base_btn/world_btn not visible — pressing back to unwind overlay...')
+            driver.press_back()
+            if _interruptible_sleep(0.5, stop_event):
+                raise TaskKilled('alt cycle stopped pressing back before base_btn')
+        else:
+            break
+        screen = driver.screenshot()
+        if screen is None:
+            break
+        base_pos = matcher.find_template(screen, base_btn_path, threshold=0.82)
+        world_pos = matcher.find_template(screen, world_btn_path, threshold=0.82)
 
     if base_pos is not None:
         print(f"[*] [alt] Tapping base_btn at {base_pos}...")
