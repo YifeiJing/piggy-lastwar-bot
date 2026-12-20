@@ -60,11 +60,39 @@ ACCOUNTS = [
     #     'simulator_index': 1,
     #     'enabled_tasks': ['help', 'lucky_gift'],
     # },
+    # ---- Optional ALT account entry (handled by alt_main.py; ignored by main.py) ----
+    # Default 'mode' when omitted is 'main'. Entries with 'mode': 'alt' run as a
+    # separate periodic loop via alt_main.py using logs_alt/ and dumps_alt/.
+    # {
+    #     'user_id': 'alt1',
+    #     'mode': 'alt',                     # 'main' (default) or 'alt'
+    #     'driver': 'mumu',                  # 'mumu' or 'adb'
+    #     # 'device_id': '172.29.160.1:5555',  # Required when driver == 'adb'
+    #     'simulator_index': 2,              # MuMu instance index (default 2)
+    #     'game_package': 'com.fun.lastwar.gp',
+    #     'interval_hours': 5,               # Run one cycle every 5 hours (first cycle immediately)
+    #     'gather_preference': {
+    #         'squads': [2, 3],              # Squads 2..4 (Squad 1 reserved)
+    #         'levels': [10, 9, 8, 7],       # Gold Mine levels 1..10
+    #         'pause_sat': False,            # Set True to auto-pause gather Sat 11:00 -> Sun 11:00
+    #     },
+    #     # Optional alt timings & base gold mine icon settings:
+    #     # 'launch_timeout': 90.0,
+    #     # 'post_base_delay': 1.5,
+    #     # 'post_mine_delay': 1.0,
+    #     # 'gold_mine_icon_template': 'assets/gold_mine_icon.png',
+    #     # 'gold_mine_icon_threshold': 0.80,
+    #     # 'gold_mine_icon_scan_area': None,      # Optional (x1, y1, x2, y2) on 900x1600
+    #     # 'gold_mine_fallback_pos': (x, y),      # Optional fallback tap if template absent
+    # },
 ]
 MUMU_SIMULATOR_FOLDER = 'E:\\mumu\\MuMuPlayer\\nx_main'
-# Legacy alias used by capture_tool.py; derived from the first account.
-# Empty when the first account drives MuMu over IPC instead of adb.
-DEVICE_ID = ACCOUNTS[0].get('device_id', '') if ACCOUNTS else ''
+# Legacy alias used by capture_tool.py; derived from the first main account.
+# Empty when the first main account drives MuMu over IPC instead of adb.
+DEVICE_ID = next(
+    (a.get('device_id', '') for a in ACCOUNTS if str(a.get('mode', 'main')).lower() != 'alt'),
+    '',
+)
 
 SCREEN_WIDTH = 900
 SCREEN_HEIGHT = 1600

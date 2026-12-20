@@ -4,15 +4,16 @@ Modular, multi-account automation bot for **Last War: Survival** on Windows Andr
 
 ## Structure
 - `main.py`: Multi-account entry point (`--start` / `-s`, startup cleanup, OCR warmup, clean driver/logger shutdown, and `/reboot` exit-code / standalone self-respawn handling).
-- `supervisor.py`: Stdlib-only process supervisor (`BOT_SUPERVISED=1`) supporting Telegram `/reboot [start]` and automatic crash recovery with exponential backoff.
+- `alt_main.py`: Lightweight alt-account scheduled bot (emulator index `2`, 5-hour cycle, no Telegram required).
+- `supervisor.py`: Stdlib-only dual-child process supervisor (`BOT_SUPERVISED=1`) managing `main.py` (Telegram `/reboot [start]`) and `alt_main.py` concurrently with independent crash recovery backoffs.
 - `telegram_controller.py`: Async PTB v21 Telegram remote controller with per-chat IAM (`TELEGRAM_CHAT_ACCESS`), `/setuser` routing, and non-blocking `asyncio.to_thread` I/O.
 - `core/`: Emulator drivers (`mumu_driver.py`, `adb_driver.py`), auto-cycle engine (`engine.py`), per-engine cancellation (`cancel.py`), and rotating file logging + SQLite activity logger + 30-day retention cleanup (`logger.py`).
 - `vision/`: Template matching (`matcher.py`), lazy RapidOCR 3.x wrapper (`ocr.py`), ONNX YOLO dig detector (`detector.py`), and coordinate grid overlay (`annotate.py`).
 - `tasks/`: `BaseTask` (`base_task.py`) and game workflows (`daily_tasks.py`).
 - `tools/`: Capture, detection, driver, perf, and annotation utilities (`capture_tool.py`, `detect_dig.py`, `driver_test.py`, `perf_test.py`, `photo_annotator.py`).
 - `assets/`: Template images for UI detection (900×1600 portrait).
-- `tests/`: 269 fully mocked unit tests across 10 test modules.
-- `config.example.py` → `config.py`: Local configuration template (`config.py` is gitignored).
+- `tests/`: Fully mocked unit test suite across `tests/` (no emulator or network required).
+- `config.example.py` → `config.py`: Local configuration template for both main (`'mode': 'main'`, default) and alt (`'mode': 'alt'`) accounts (`config.py` is gitignored).
 - `ARCHITECTURE.md`: Deep-dive technical & contract reference.
 
 ## Drivers & Account Configuration
@@ -44,6 +45,15 @@ ACCOUNTS = [
             {'name': 'ZB', 'enabled': True,  'level': 70,         'squads': [1],    'whitelist': []},
         ],
     },
+    # {
+    #     'user_id': 'alt1',
+    #     'mode': 'alt',                 # Handled by alt_main.py (ignored by main.py)
+    #     'driver': 'mumu',
+    #     'simulator_index': 2,
+    #     'game_package': 'com.fun.lastwar.gp',
+    #     'interval_hours': 5,
+    #     'gather_preference': {'squads': [2, 3], 'levels': [10, 9, 8, 7], 'pause_sat': False},
+    # },
 ]
 
 MUMU_SIMULATOR_FOLDER = 'E:\\mumu\\MuMuPlayer\\nx_main'
@@ -69,11 +79,24 @@ TELEGRAM_CHAT_ACCESS = {
      ```powershell
      python main.py -s
      ```
-   - **Supervised 24/7 mode (recommended)**: runs `main.py` under `supervisor.py` with `BOT_SUPERVISED=1`, enabling clean Telegram `/reboot` (paused) and `/reboot start` (`-s`) restarts plus crash auto-recovery with exponential backoff (`--min-backoff`, `--max-backoff`, `--stable-seconds`, `--no-crash-restart`).
+   - **Supervised 24/7 mode (recommended)**: runs `main.py` (and `alt_main.py` concurrently whenever `alt_main.py` exists and `config.py` contains at least one `'mode': 'alt'` entry in `ACCOUNTS`) under `supervisor.py` with `BOT_SUPERVISED=1`, enabling clean Telegram `/reboot` (paused) and `/reboot start` (`-s`) restarts for `main.py` plus independent crash auto-recovery with exponential backoff for each child (`--min-backoff`, `--max-backoff`, `--stable-seconds`, `--no-crash-restart`, `--no-alt`, `--alt-only`).
      ```powershell
      python supervisor.py -s
      ```
+     Use `--no-alt` to supervise only `main.py`, or `--alt-only` to supervise only `alt_main.py`.
    - **Headless mode**: if `TELEGRAM_BOT_TOKEN` is empty, `main.py` starts all engines automatically without Telegram.
+
+## Alt Account Bot (`alt_main.py`)
+`alt_main.py` runs a minimal scheduled loop for alt accounts configured in `config.py` (`'mode': 'alt'`, ignored by `main.py`), without Telegram and with runtime storage completely isolated from `main.py`:
+
+1. In `config.py` (copied from `config.example.py`), add an entry in `ACCOUNTS` with `'mode': 'alt'`, `'user_id'`, `'driver'` (`'mumu'` or `'adb'`), `'simulator_index': 2` (or `'device_id'` for ADB), `'game_package': 'com.fun.lastwar.gp'`, `'interval_hours': 5`, and `'gather_preference': {'squads': [2, 3], 'levels': [10, 9, 8, 7], 'pause_sat': False}` (optional keys: `'launch_timeout'`, `'post_base_delay'`, `'post_mine_delay'`, `'gold_mine_icon_template'`, `'gold_mine_icon_threshold'`, `'gold_mine_icon_scan_area'`, `'gold_mine_fallback_pos'`).
+2. Capture `assets/gold_mine_icon.png` (for the base gold mine tap) or set `'gold_mine_fallback_pos': (x, y)` on the alt account entry in `config.py`.
+3. Launch standalone with `python alt_main.py`, or automatically alongside `main.py` via `python supervisor.py -s`.
+
+- **Schedule & Lifecycle**: Runs one cycle immediately on startup and repeats every `interval_hours` (default `5` hours) with interruptible sleep (`Ctrl+C` / `SIGTERM` exits with code `0`; exits `0` immediately if no `'mode': 'alt'` accounts are configured; fatal init errors exit `1`; per-cycle errors are logged without crashing the loop).
+- **Per-Cycle Flow** (wrapped in `try/finally` so the game app is always closed):
+  `launch game` (`GameLaunchTask`, default `launch_timeout = 90.0`) → `gather` (`GatherGoldTask` with `gather_preference`) → tap `assets/base_btn.png` (`post_base_delay = 1.5`) → tap base gold mine icon (`gold_mine_icon_template` / `gold_mine_fallback_pos`, `post_mine_delay = 1.0`) → `close game` (`driver.close_app()`).
+- **Full Isolation**: Shares only read-only emulator/display globals (`MUMU_SIMULATOR_FOLDER`, `SCREEN_WIDTH`, `SCREEN_HEIGHT`, `ASSETS_DIR`, `BASE_DIR`) from `config.py`, while isolating all runtime files in `logs_alt/` (`alt_bot.log`, `activity.db`, `squad_<user_id>_<sid>.png`) and `dumps_alt/` (`dumps_alt/captures/`).
 
 ## Core Features
 - **Single-Screenshot Priority Cycle**: Captures one frame per cycle and dispatches the highest-priority match:
@@ -105,8 +128,8 @@ TELEGRAM_CHAT_ACCESS = {
 | **Multi-Account & Help** | `/users`, `/setuser <user_id>`, `/help` |
 
 ## Logging, Storage & Automatic Retention
-- **Rotating Bot Log (`logs/bot.log`)**: All stdout/stderr and driver logs are teed to `logs/bot.log` (`5 MB × 5` backups, ~30 MB cap) and viewable remotely via `/logs [n]`.
-- **Activity Database & Captures**: Completed tasks are recorded in `logs/activity.db` (SQLite WAL, scoped by `user_id`), and reward screenshots are stored in `dig_captures/`.
+- **Rotating Bot Logs (`logs/bot.log`, `logs_alt/alt_bot.log`)**: Main bot stdout/stderr and driver logs tee to `logs/bot.log` (`5 MB × 5` backups, ~30 MB cap) and are viewable remotely via `/logs [n]`. The alt bot tees separately to `logs_alt/alt_bot.log`.
+- **Activity Databases & Captures**: Main bot tasks are recorded in `logs/activity.db` (SQLite WAL, scoped by `user_id`), with reward screenshots in `dig_captures/` and dumps in `dumps/`. The alt bot uses separate `logs_alt/activity.db`, `logs_alt/squad_<user_id>_<sid>.png`, and `dumps_alt/` (`dumps_alt/captures/`).
 - **Automatic 30-Day Retention**: On startup (`main.py`) and every 24 hours (`BotEngine`), old records in `logs/activity.db` and files older than 30 days in `dig_captures/` and `dumps/` are automatically pruned (dotfiles, subdirectories, and symlinks are preserved).
 
 Example SQLite query:
@@ -115,7 +138,7 @@ sqlite3 logs/activity.db "SELECT * FROM activity ORDER BY id DESC LIMIT 10;"
 ```
 
 ## Tests & Architecture
-Run the full unit test suite (269 mocked tests — no emulator or network required):
+Run the full unit test suite (fully mocked — no emulator or network required):
 ```powershell
 .\venv\Scripts\python.exe -m unittest discover -s tests -v
 ```

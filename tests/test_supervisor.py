@@ -1,11 +1,58 @@
 # -*- coding: utf-8 -*-
-"""Deterministic unit tests for the stdlib-only process supervisor (no subprocesses/sleep)."""
+"""Deterministic unit tests for the stdlib-only dual-child process supervisor."""
 import ast
+import contextlib
+import io
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 
 import supervisor
+
+
+class _FakeProc:
+    """Deterministic Popen stand-in driven by simulated clock and exit schedule."""
+
+    def __init__(self, script_name, finish_at, exit_code, clock_fn,
+                 wait_outcomes=None):
+        self.script_name = script_name
+        self.finish_at = finish_at
+        self.exit_code = exit_code
+        self.clock_fn = clock_fn
+        self.wait_outcomes = list(wait_outcomes or [])
+        self.terminated = False
+        self.killed = False
+        self.wait_calls = []
+
+    def poll(self):
+        if self.killed:
+            return -9
+        if self.terminated:
+            return -15
+        if self.finish_at is not None and self.clock_fn() >= self.finish_at:
+            return self.exit_code
+        return None
+
+    def wait(self, timeout=None):
+        self.wait_calls.append(timeout)
+        if self.wait_outcomes:
+            outcome = self.wait_outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+        if self.killed:
+            return -9
+        if self.terminated:
+            return -15
+        return 0 if self.exit_code is None else self.exit_code
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.killed = True
 
 
 class TestSupervisor(unittest.TestCase):
@@ -22,8 +69,8 @@ class TestSupervisor(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported.add(node.module.split('.')[0])
 
-        allowed_stdlib = {'argparse', 'datetime', 'os', 'subprocess', 'sys', 'time'}
-        forbidden_heavy = {'cv2', 'numpy', 'rapidocr', 'telegram', 'main', 'telegram_controller'}
+        allowed_stdlib = {'argparse', 'datetime', 'importlib', 'os', 'subprocess', 'sys', 'time'}
+        forbidden_heavy = {'cv2', 'numpy', 'rapidocr', 'telegram', 'main', 'alt_main', 'telegram_controller'}
         self.assertTrue(imported.issubset(allowed_stdlib), f'Unexpected imports: {imported - allowed_stdlib}')
         self.assertTrue(imported.isdisjoint(forbidden_heavy), f'Heavy imports found: {imported & forbidden_heavy}')
 
@@ -31,25 +78,36 @@ class TestSupervisor(unittest.TestCase):
         defaults = supervisor.parse_args([])
         self.assertFalse(defaults.start)
         self.assertFalse(defaults.no_crash_restart)
+        self.assertFalse(defaults.no_alt)
+        self.assertFalse(defaults.alt_only)
         self.assertEqual(defaults.min_backoff, 5.0)
         self.assertEqual(defaults.max_backoff, 60.0)
         self.assertEqual(defaults.stable_seconds, 60.0)
 
-        short = supervisor.parse_args(['-s'])
+        short = supervisor.parse_args(['-s', '--no-alt'])
         self.assertTrue(short.start)
+        self.assertTrue(short.no_alt)
+        self.assertFalse(short.alt_only)
 
         custom = supervisor.parse_args([
             '--start',
             '--no-crash-restart',
+            '--alt-only',
             '--min-backoff', '2.5',
             '--max-backoff', '30',
             '--stable-seconds', '120',
         ])
         self.assertTrue(custom.start)
         self.assertTrue(custom.no_crash_restart)
+        self.assertFalse(custom.no_alt)
+        self.assertTrue(custom.alt_only)
         self.assertEqual(custom.min_backoff, 2.5)
         self.assertEqual(custom.max_backoff, 30.0)
         self.assertEqual(custom.stable_seconds, 120.0)
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                supervisor.parse_args(['--no-alt', '--alt-only'])
 
     def test_exit_zero_stops_cleanly_and_sets_bot_supervised_env(self):
         repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
@@ -69,6 +127,7 @@ class TestSupervisor(unittest.TestCase):
                 runner=fake_runner,
                 sleep_fn=sleeps.append,
                 clock_fn=lambda: 100.0,
+                exists_fn=lambda _: False,
             )
 
             self.assertEqual(rc, 0)
@@ -81,8 +140,6 @@ class TestSupervisor(unittest.TestCase):
             self.assertEqual(env.get('BOT_SUPERVISED'), '1')
 
     def test_reboot_42_and_43_toggle_mode_settle_sleep_and_reset_backoff(self):
-        # Sequence: crash (backoff 5->10), explicit 43 (-s + reset backoff),
-        # explicit 42 (paused + reset backoff), crash (should use min_backoff=5.0 again), exit 0.
         outcomes = [1, supervisor.EXIT_REBOOT_START, supervisor.EXIT_REBOOT, 1, 0]
         cmds = []
         sleeps = []
@@ -94,23 +151,24 @@ class TestSupervisor(unittest.TestCase):
         def fake_runner(cmd, cwd, env):
             self.assertEqual(env.get('BOT_SUPERVISED'), '1')
             cmds.append(list(cmd))
-            now[0] += 5.0  # short uptime (< stable_seconds)
+            now[0] += 5.0
             return outcomes.pop(0)
 
         args = supervisor.parse_args(['--min-backoff', '5', '--max-backoff', '60', '--stable-seconds', '60'])
-        rc = supervisor.run_supervisor(args, runner=fake_runner, sleep_fn=sleeps.append, clock_fn=fake_clock)
+        rc = supervisor.run_supervisor(
+            args,
+            runner=fake_runner,
+            sleep_fn=sleeps.append,
+            clock_fn=fake_clock,
+            exists_fn=lambda _: False,
+        )
 
         self.assertEqual(rc, 0)
         self.assertEqual(len(cmds), 5)
-        # 1st launch: paused -> crash -> sleeps 5.0
         self.assertNotIn('-s', cmds[0])
-        # 2nd launch: still paused -> returns 43 -> sleeps 1.0 (settle) & flips to -s + resets backoff
         self.assertNotIn('-s', cmds[1])
-        # 3rd launch: auto-start (-s) -> returns 42 -> sleeps 1.0 (settle) & flips to paused + resets backoff
         self.assertIn('-s', cmds[2])
-        # 4th launch: paused -> crash -> sleeps 5.0 (proves backoff was reset)
         self.assertNotIn('-s', cmds[3])
-        # 5th launch: paused -> returns 0
         self.assertNotIn('-s', cmds[4])
         self.assertEqual(
             sleeps,
@@ -118,14 +176,13 @@ class TestSupervisor(unittest.TestCase):
         )
 
     def test_crash_exponential_backoff_cap_preserves_mode_and_resets_after_stable_run(self):
-        # (exit_code, simulated_uptime_seconds)
         runs = [
-            (1, 10.0),   # crash 1 -> delay 5.0, next backoff 10.0
-            (1, 10.0),   # crash 2 -> delay 10.0, next backoff 15.0 (capped)
-            (1, 10.0),   # crash 3 -> delay 15.0 (capped)
-            (1, 10.0),   # crash 4 -> delay 15.0 (stays capped)
-            (2, 65.0),   # stable run (>= 60s) then crash -> resets to min_backoff 5.0
-            (0, 10.0),   # clean exit
+            (1, 10.0),
+            (1, 10.0),
+            (1, 10.0),
+            (1, 10.0),
+            (2, 65.0),
+            (0, 10.0),
         ]
         cmds = []
         sleeps = []
@@ -146,11 +203,16 @@ class TestSupervisor(unittest.TestCase):
             '--max-backoff', '15',
             '--stable-seconds', '60',
         ])
-        rc = supervisor.run_supervisor(args, runner=fake_runner, sleep_fn=sleeps.append, clock_fn=fake_clock)
+        rc = supervisor.run_supervisor(
+            args,
+            runner=fake_runner,
+            sleep_fn=sleeps.append,
+            clock_fn=fake_clock,
+            exists_fn=lambda _: False,
+        )
 
         self.assertEqual(rc, 0)
         self.assertEqual(sleeps, [5.0, 10.0, 15.0, 15.0, 5.0])
-        # Every single relaunch preserved -s
         self.assertEqual(len(cmds), 6)
         self.assertTrue(all('-s' in c for c in cmds), cmds)
 
@@ -169,6 +231,7 @@ class TestSupervisor(unittest.TestCase):
             runner=fake_runner,
             sleep_fn=sleeps.append,
             clock_fn=lambda: 10.0,
+            exists_fn=lambda _: False,
         )
 
         self.assertEqual(rc, 7)
@@ -184,7 +247,12 @@ class TestSupervisor(unittest.TestCase):
 
         args = supervisor.parse_args([])
         self.assertEqual(
-            supervisor.run_supervisor(args, runner=interrupting_runner, sleep_fn=lambda _: None),
+            supervisor.run_supervisor(
+                args,
+                runner=interrupting_runner,
+                sleep_fn=lambda _: None,
+                exists_fn=lambda _: False,
+            ),
             0,
         )
 
@@ -196,9 +264,318 @@ class TestSupervisor(unittest.TestCase):
                 args,
                 runner=lambda cmd, cwd, env: supervisor.EXIT_REBOOT,
                 sleep_fn=interrupting_sleep,
+                exists_fn=lambda _: False,
             ),
             0,
         )
+
+    def test_has_alt_accounts_inspects_config_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_alt = os.path.join(tmp, 'cfg_alt.py')
+            with open(cfg_alt, 'w', encoding='utf-8') as f:
+                f.write("ACCOUNTS = [{'user_id': 'p1'}, {'user_id': 'alt1', 'mode': 'alt'}]\n")
+            self.assertTrue(supervisor._has_alt_accounts(cfg_alt))
+
+            cfg_main_only = os.path.join(tmp, 'cfg_main.py')
+            with open(cfg_main_only, 'w', encoding='utf-8') as f:
+                f.write("ACCOUNTS = [{'user_id': 'p1', 'mode': 'main'}, {'user_id': 'p2'}]\n")
+            self.assertFalse(supervisor._has_alt_accounts(cfg_main_only))
+
+            cfg_empty = os.path.join(tmp, 'cfg_empty.py')
+            with open(cfg_empty, 'w', encoding='utf-8') as f:
+                f.write("ACCOUNTS = []\n")
+            self.assertFalse(supervisor._has_alt_accounts(cfg_empty))
+
+            cfg_broken = os.path.join(tmp, 'cfg_broken.py')
+            with open(cfg_broken, 'w', encoding='utf-8') as f:
+                f.write("1 / 0\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(supervisor._has_alt_accounts(cfg_broken))
+
+            cfg_syntax = os.path.join(tmp, 'cfg_syntax.py')
+            with open(cfg_syntax, 'w', encoding='utf-8') as f:
+                f.write("ACCOUNTS = [\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(supervisor._has_alt_accounts(cfg_syntax))
+
+            self.assertFalse(supervisor._has_alt_accounts(os.path.join(tmp, 'missing.py')))
+
+    def test_alt_requires_alt_main_and_alt_mode_in_config_and_respects_no_alt(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_main = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        # Missing alt_main.py even if config.py has mode=='alt' -> only main launches
+        launched = []
+        supervisor.run_supervisor(
+            supervisor.parse_args([]),
+            runner=lambda cmd, cwd, env: (launched.append(os.path.basename(cmd[1])) or 0),
+            sleep_fn=lambda _: None,
+            clock_fn=lambda: 0.0,
+            exists_fn=lambda p: p == config_path,
+            has_alt_fn=lambda _: True,
+        )
+        self.assertEqual(launched, ['main.py'])
+
+        # alt_main.py exists, but config.py has no mode=='alt' -> only main launches
+        launched.clear()
+        supervisor.run_supervisor(
+            supervisor.parse_args([]),
+            runner=lambda cmd, cwd, env: (launched.append(os.path.basename(cmd[1])) or 0),
+            sleep_fn=lambda _: None,
+            clock_fn=lambda: 0.0,
+            exists_fn=lambda p: p in (alt_main, config_path),
+            has_alt_fn=lambda _: False,
+        )
+        self.assertEqual(launched, ['main.py'])
+
+        # alt_main.py exists, but config.py missing -> only main launches
+        launched.clear()
+        supervisor.run_supervisor(
+            supervisor.parse_args([]),
+            runner=lambda cmd, cwd, env: (launched.append(os.path.basename(cmd[1])) or 0),
+            sleep_fn=lambda _: None,
+            clock_fn=lambda: 0.0,
+            exists_fn=lambda p: p == alt_main,
+        )
+        self.assertEqual(launched, ['main.py'])
+
+        # Both exist with mode=='alt', but --no-alt -> only main launches
+        launched.clear()
+        supervisor.run_supervisor(
+            supervisor.parse_args(['--no-alt']),
+            runner=lambda cmd, cwd, env: (launched.append(os.path.basename(cmd[1])) or 0),
+            sleep_fn=lambda _: None,
+            clock_fn=lambda: 0.0,
+            exists_fn=lambda p: p in (alt_main, config_path),
+            has_alt_fn=lambda _: True,
+        )
+        self.assertEqual(launched, ['main.py'])
+
+    def test_alt_only_launches_only_alt_or_fails_if_missing(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_main = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        # Missing alt_main or no mode=='alt' -> returns 1 without launching anything
+        launched = []
+        rc = supervisor.run_supervisor(
+            supervisor.parse_args(['--alt-only']),
+            runner=lambda cmd, cwd, env: (launched.append(cmd) or 0),
+            sleep_fn=lambda _: None,
+            clock_fn=lambda: 0.0,
+            exists_fn=lambda _: False,
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(launched, [])
+
+        rc = supervisor.run_supervisor(
+            supervisor.parse_args(['--alt-only']),
+            runner=lambda cmd, cwd, env: (launched.append(cmd) or 0),
+            sleep_fn=lambda _: None,
+            clock_fn=lambda: 0.0,
+            exists_fn=lambda p: p in (alt_main, config_path),
+            has_alt_fn=lambda _: False,
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(launched, [])
+
+        # Both ready -> launches only alt_main.py (no -s even if -s passed)
+        rc = supervisor.run_supervisor(
+            supervisor.parse_args(['-s', '--alt-only']),
+            runner=lambda cmd, cwd, env: (launched.append((list(cmd), cwd, env.get('BOT_SUPERVISED'))) or 0),
+            sleep_fn=lambda _: None,
+            clock_fn=lambda: 0.0,
+            exists_fn=lambda p: p in (alt_main, config_path),
+            has_alt_fn=lambda _: True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(launched), 1)
+        cmd, cwd, supervised = launched[0]
+        self.assertEqual(cmd, [sys.executable, alt_main])
+        self.assertEqual(cwd, repo_root)
+        self.assertEqual(supervised, '1')
+
+    def test_dual_child_concurrent_independent_lifecycles_and_logging(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        main_script = os.path.join(repo_root, 'main.py')
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        now = [0.0]
+        # main:
+        #   run 1: runs 0..30s -> exits 42 (reboot paused, settles 1s -> relaunches at 31s)
+        #   run 2: runs 31..40s -> exits 0 (stops permanently; alt still running!)
+        main_schedule = [(30.0, supervisor.EXIT_REBOOT), (9.0, 0)]
+        # alt:
+        #   run 1: runs 0..5s -> crashes 42 (42 is NOT reboot for alt! backoff 5s -> relaunches at 10s)
+        #   run 2: runs 10..15s -> crashes 43 (43 is NOT reboot for alt! backoff 10s -> relaunches at 25s)
+        #   run 3: runs 25..45s -> exits 0 (stops at t=45s, AFTER main already exited at t=40s)
+        alt_schedule = [(5.0, 42), (5.0, 43), (20.0, 0)]
+
+        launches = []
+
+        def fake_clock():
+            return now[0]
+
+        def fake_sleep(dt):
+            now[0] += dt
+
+        def fake_spawn(cmd, cwd, env):
+            self.assertEqual(cwd, repo_root)
+            self.assertEqual(env.get('BOT_SUPERVISED'), '1')
+            script = os.path.basename(cmd[1])
+            launches.append((script, list(cmd), now[0]))
+            if script == 'main.py':
+                dur, code = main_schedule.pop(0)
+            else:
+                dur, code = alt_schedule.pop(0)
+            return _FakeProc(script, now[0] + dur, code, fake_clock)
+
+        buf = io.StringIO()
+        args = supervisor.parse_args(['-s', '--min-backoff', '5', '--max-backoff', '60', '--stable-seconds', '60'])
+        with contextlib.redirect_stdout(buf):
+            rc = supervisor.run_supervisor(
+                args,
+                spawn_fn=fake_spawn,
+                sleep_fn=fake_sleep,
+                clock_fn=fake_clock,
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(main_schedule, [])
+        self.assertEqual(alt_schedule, [])
+
+        main_launches = [(cmd, t) for s, cmd, t in launches if s == 'main.py']
+        alt_launches = [(cmd, t) for s, cmd, t in launches if s == 'alt_main.py']
+
+        self.assertEqual(len(main_launches), 2)
+        self.assertEqual(main_launches[0], ([sys.executable, main_script, '-s'], 0.0))
+        self.assertEqual(main_launches[1], ([sys.executable, main_script], 31.0))
+
+        self.assertEqual(len(alt_launches), 3)
+        self.assertEqual(alt_launches[0], ([sys.executable, alt_script], 0.0))
+        self.assertEqual(alt_launches[1], ([sys.executable, alt_script], 10.0))
+        self.assertEqual(alt_launches[2], ([sys.executable, alt_script], 25.0))
+
+        output = buf.getvalue()
+        self.assertIn('[main]', output)
+        self.assertIn('[alt]', output)
+        self.assertNotIn('[alt] Reboot', output)
+
+    def test_dual_child_alt_exits_zero_while_main_continues(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        now = [0.0]
+        main_schedule = [(10.0, 0)]
+        alt_schedule = [(2.0, 0)]
+        launches = []
+
+        def fake_spawn(cmd, cwd, env):
+            script = os.path.basename(cmd[1])
+            launches.append(script)
+            dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+            return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+        rc = supervisor.run_supervisor(
+            supervisor.parse_args([]),
+            spawn_fn=fake_spawn,
+            sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+            clock_fn=lambda: now[0],
+            exists_fn=lambda p: p in (alt_script, config_path),
+            has_alt_fn=lambda _: True,
+            poll_interval=1.0,
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(launches.count('main.py'), 1)
+        self.assertEqual(launches.count('alt_main.py'), 1)
+        self.assertGreaterEqual(now[0], 10.0)
+
+    def test_dual_child_no_crash_restart_keeps_other_child_running(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        now = [0.0]
+        main_schedule = [(6.0, 0)]
+        alt_schedule = [(2.0, 3)]
+        launches = []
+
+        def fake_spawn(cmd, cwd, env):
+            script = os.path.basename(cmd[1])
+            launches.append(script)
+            dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+            return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+        rc = supervisor.run_supervisor(
+            supervisor.parse_args(['--no-crash-restart']),
+            spawn_fn=fake_spawn,
+            sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+            clock_fn=lambda: now[0],
+            exists_fn=lambda p: p in (alt_script, config_path),
+            has_alt_fn=lambda _: True,
+            poll_interval=1.0,
+        )
+
+        self.assertEqual(rc, 3)
+        self.assertEqual(launches.count('main.py'), 1)
+        self.assertEqual(launches.count('alt_main.py'), 1)
+        self.assertGreaterEqual(now[0], 6.0)
+
+    def test_dual_child_keyboard_interrupt_terminates_both_children(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        now = [0.0]
+        procs = {}
+
+        def fake_spawn(cmd, cwd, env):
+            script = os.path.basename(cmd[1])
+            if script == 'main.py':
+                # main exits cleanly on wait
+                proc = _FakeProc(script, None, 0, lambda: now[0], wait_outcomes=[0])
+            else:
+                # alt ignores wait timeout -> terminate() -> still ignores -> kill()
+                proc = _FakeProc(
+                    script,
+                    None,
+                    None,
+                    lambda: now[0],
+                    wait_outcomes=[
+                        subprocess.TimeoutExpired('alt_main.py', 10),
+                        subprocess.TimeoutExpired('alt_main.py', 5),
+                        -9,
+                    ],
+                )
+            procs[script] = proc
+            return proc
+
+        def interrupting_sleep(_dt):
+            raise KeyboardInterrupt()
+
+        rc = supervisor.run_supervisor(
+            supervisor.parse_args([]),
+            spawn_fn=fake_spawn,
+            sleep_fn=interrupting_sleep,
+            clock_fn=lambda: now[0],
+            exists_fn=lambda p: p in (alt_script, config_path),
+            has_alt_fn=lambda _: True,
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertIn('main.py', procs)
+        self.assertIn('alt_main.py', procs)
+        self.assertFalse(procs['main.py'].terminated)
+        self.assertFalse(procs['main.py'].killed)
+        self.assertTrue(procs['alt_main.py'].terminated)
+        self.assertTrue(procs['alt_main.py'].killed)
 
 
 if __name__ == '__main__':

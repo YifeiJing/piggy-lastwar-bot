@@ -98,6 +98,14 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def filter_main_accounts(accounts) -> list:
+    """Return only accounts handled by main.py (omitting entries with mode == 'alt')."""
+    return [
+        acc for acc in (accounts or ())
+        if isinstance(acc, dict) and str(acc.get('mode', 'main')).strip().lower() != 'alt'
+    ]
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
     setup_file_logging()
@@ -117,7 +125,7 @@ def main(argv=None) -> int:
     drivers = {}
     ocr_warmed = False
 
-    for acc in ACCOUNTS:
+    for acc in filter_main_accounts(ACCOUNTS):
         uid = acc.get('user_id', '<unknown>')
         drv = None
         try:

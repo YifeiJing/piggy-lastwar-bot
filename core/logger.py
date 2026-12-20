@@ -15,7 +15,12 @@ from typing import Optional
 
 import cv2
 
-from config import DIG_CAPTURE_DIR, LOG_DIR
+try:
+    from config import DIG_CAPTURE_DIR, LOG_DIR
+except ImportError:
+    _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    LOG_DIR = os.path.join(_BASE_DIR, 'logs')
+    DIG_CAPTURE_DIR = os.path.join(_BASE_DIR, 'dig_captures')
 try:
     from config import DUMP_DIR
 except ImportError:
@@ -95,14 +100,20 @@ class _TeeStream:
 
 
 def setup_file_logging(
-    log_path: str = BOT_LOG_PATH,
+    log_path: Optional[str] = None,
     max_bytes: int = 5 * 1024 * 1024,
     backup_count: int = 5,
+    log_dir: Optional[str] = None,
+    filename: Optional[str] = None,
 ) -> str:
     """Configure rotating file logging and idempotently tee stdout/stderr to it."""
-    log_dir = os.path.dirname(log_path)
-    if log_dir:
-        os.makedirs(log_dir, exist_ok=True)
+    if log_path is None:
+        resolved_dir = log_dir if log_dir is not None else os.path.dirname(BOT_LOG_PATH)
+        resolved_name = filename if filename is not None else os.path.basename(BOT_LOG_PATH)
+        log_path = os.path.join(resolved_dir, resolved_name) if resolved_dir else resolved_name
+    target_dir = os.path.dirname(log_path)
+    if target_dir:
+        os.makedirs(target_dir, exist_ok=True)
 
     with _LOGGING_SETUP_LOCK:
         handler = logging.handlers.RotatingFileHandler(

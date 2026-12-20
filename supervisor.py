@@ -1,17 +1,25 @@
 # -*- coding: utf-8 -*-
 """Lightweight process supervisor for piggy-lastwar-bot.
 
-Runs main.py as a child process with BOT_SUPERVISED=1, handling:
-  - Exit code 42 (EXIT_REBOOT):       relaunch main.py (paused)
-  - Exit code 43 (EXIT_REBOOT_START): relaunch main.py -s (auto-start)
-  - Exit code 0:                      clean shutdown (supervisor exits 0)
-  - Any other non-zero exit code:     crash recovery with exponential backoff
-                                      (unless --no-crash-restart is passed)
+Runs main.py (and optionally alt_main.py concurrently) with BOT_SUPERVISED=1:
+  main.py:
+    - Exit code 42 (EXIT_REBOOT):       relaunch main.py (paused)
+    - Exit code 43 (EXIT_REBOOT_START): relaunch main.py -s (auto-start)
+    - Exit code 0:                      clean shutdown (do not restart main.py)
+    - Any other non-zero exit code:     crash recovery with exponential backoff
+                                        (unless --no-crash-restart is passed)
+  alt_main.py (started when alt_main.py exists and config.py has a 'mode': 'alt' account, unless --no-alt):
+    - Exit code 0:                      clean shutdown (do not restart alt_main.py)
+    - Any non-zero exit code:           crash recovery with independent exponential
+                                        backoff (42/43 are treated as normal crashes)
 
+The supervisor stays running while either child is still meant to run, and
+terminates all running children cleanly on KeyboardInterrupt.
 Stdlib-only by design so the supervisor stays tiny and resilient.
 """
 import argparse
 from datetime import datetime
+import importlib.util
 import os
 import subprocess
 import sys
@@ -20,6 +28,10 @@ import time
 EXIT_REBOOT = 42
 EXIT_REBOOT_START = 43
 REBOOT_SETTLE_SECONDS = 1.0
+POLL_INTERVAL_SECONDS = 0.25
+CLEAN_EXIT_TIMEOUT = 10.0
+TERMINATE_TIMEOUT = 5.0
+KILL_TIMEOUT = 2.0
 
 
 def _log(msg: str) -> None:
@@ -29,7 +41,7 @@ def _log(msg: str) -> None:
 
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description='Process supervisor for Last War bot (supports Telegram /reboot and crash recovery).'
+        description='Process supervisor for Last War bot (supports Telegram /reboot, alt bot, and crash recovery).'
     )
     parser.add_argument(
         '-s', '--start',
@@ -39,7 +51,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         '--no-crash-restart',
         action='store_true',
-        help='Do not automatically restart on unexpected non-zero exit codes (explicit /reboot 42/43 still restarts).',
+        help='Do not automatically restart on unexpected non-zero exit codes (explicit /reboot 42/43 on main still restarts).',
     )
     parser.add_argument(
         '--min-backoff',
@@ -59,33 +71,147 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=60.0,
         help='Child uptime in seconds required to reset crash backoff to --min-backoff (default: 60.0).',
     )
+    alt_group = parser.add_mutually_exclusive_group()
+    alt_group.add_argument(
+        '--no-alt',
+        action='store_true',
+        help="Do not supervise alt_main.py even when alt_main.py and a 'mode': 'alt' account in config.py exist.",
+    )
+    alt_group.add_argument(
+        '--alt-only',
+        action='store_true',
+        help='Supervise only alt_main.py (do not launch main.py).',
+    )
     return parser.parse_args(argv)
 
 
-def _default_runner(cmd, cwd, env) -> int:
-    proc = subprocess.Popen(cmd, cwd=cwd, env=env)
+class _RunnerProcess:
+    """Adapts a synchronous runner(cmd, cwd, env) -> int to the Popen poll/wait interface."""
+
+    def __init__(self, runner, cmd, cwd, env):
+        self._rc = int(runner(cmd, cwd, env))
+
+    def poll(self):
+        return self._rc
+
+    def wait(self, timeout=None):
+        return self._rc
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        pass
+
+
+class _ChildState:
+    """Independent supervision state for a single managed child process."""
+
+    def __init__(
+        self,
+        name: str,
+        script_path: str,
+        handles_reboot_codes: bool,
+        auto_start: bool,
+        backoff: float,
+    ) -> None:
+        self.name = name
+        self.script_path = script_path
+        self.handles_reboot_codes = handles_reboot_codes
+        self.auto_start = auto_start
+        self.backoff = backoff
+        self.active = True
+        self.proc = None
+        self.started_at = 0.0
+        self.wait_remaining = 0.0
+
+    def build_cmd(self):
+        cmd = [sys.executable, self.script_path]
+        if self.handles_reboot_codes and self.auto_start:
+            cmd.append('-s')
+        return cmd
+
+    def launch_label(self) -> str:
+        script_name = os.path.basename(self.script_path)
+        if self.handles_reboot_codes:
+            mode_label = 'auto-start (-s)' if self.auto_start else 'paused'
+            return f"{script_name} ({mode_label})"
+        return script_name
+
+
+def _default_spawn(cmd, cwd, env):
+    return subprocess.Popen(cmd, cwd=cwd, env=env)
+
+
+def _has_alt_accounts(config_path: str) -> bool:
+    """Safely inspect config.py for any ACCOUNTS entry with mode == 'alt'."""
     try:
-        return int(proc.wait())
-    except KeyboardInterrupt:
-        _log('KeyboardInterrupt received — waiting for child to exit cleanly...')
+        spec = importlib.util.spec_from_file_location('_supervisor_config', config_path)
+        if spec is None or spec.loader is None:
+            return False
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        accounts = getattr(mod, 'ACCOUNTS', None)
+        if not isinstance(accounts, (list, tuple)):
+            return False
+        return any(isinstance(acc, dict) and acc.get('mode') == 'alt' for acc in accounts)
+    except Exception as exc:
+        _log(f"[alt] Could not inspect config.py ({exc}) — skipping alt supervision.")
+        return False
+
+
+def _terminate_children(children, clock_fn=time.monotonic) -> None:
+    running = [c for c in children if c.proc is not None]
+    if not running:
+        return
+
+    _log('KeyboardInterrupt received — waiting for running child processes to exit cleanly...')
+    deadline = clock_fn() + CLEAN_EXIT_TIMEOUT
+    for child in running:
+        remaining = max(0.0, deadline - clock_fn())
         try:
-            proc.wait(timeout=10)
+            child.proc.wait(timeout=remaining)
+            child.proc = None
         except subprocess.TimeoutExpired:
-            _log('Child did not exit in 10s — terminating...')
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                _log('Child still running — killing...')
-                proc.kill()
-                proc.wait(timeout=2)
+            _log(f"[{child.name}] Child did not exit in {CLEAN_EXIT_TIMEOUT:.0f}s — terminating...")
+        except KeyboardInterrupt:
+            _log(f"[{child.name}] Interrupted while waiting — terminating...")
         except Exception:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                pass
-        return 0
+            pass
+
+    survivors = [c for c in running if c.proc is not None]
+    if not survivors:
+        return
+
+    for child in survivors:
+        try:
+            child.proc.terminate()
+        except Exception:
+            pass
+
+    term_deadline = clock_fn() + TERMINATE_TIMEOUT
+    for child in survivors:
+        remaining = max(0.0, term_deadline - clock_fn())
+        try:
+            child.proc.wait(timeout=remaining)
+            child.proc = None
+        except subprocess.TimeoutExpired:
+            _log(f"[{child.name}] Child still running — killing...")
+        except KeyboardInterrupt:
+            _log(f"[{child.name}] Interrupted during terminate wait — killing...")
+        except Exception:
+            pass
+
+    for child in survivors:
+        if child.proc is None:
+            continue
+        try:
+            child.proc.kill()
+            child.proc.wait(timeout=KILL_TIMEOUT)
+        except Exception:
+            pass
+        finally:
+            child.proc = None
 
 
 def run_supervisor(
@@ -93,80 +219,201 @@ def run_supervisor(
     runner=None,
     sleep_fn=time.sleep,
     clock_fn=time.monotonic,
+    spawn_fn=None,
+    exists_fn=os.path.isfile,
+    has_alt_fn=None,
+    poll_interval: float = POLL_INTERVAL_SECONDS,
 ) -> int:
-    run_child = runner or _default_runner
+    if spawn_fn is None:
+        if runner is not None:
+            def spawn_child(cmd, cwd, env):
+                return _RunnerProcess(runner, cmd, cwd, env)
+        else:
+            spawn_child = _default_spawn
+    else:
+        spawn_child = spawn_fn
+
     repo_root = os.path.dirname(os.path.abspath(__file__))
     main_script = os.path.join(repo_root, 'main.py')
+    alt_script = os.path.join(repo_root, 'alt_main.py')
+    config_path = os.path.join(repo_root, 'config.py')
 
-    auto_start = bool(args.start)
     min_backoff = max(0.0, float(args.min_backoff))
     max_backoff = max(min_backoff, float(args.max_backoff))
     stable_seconds = max(0.0, float(args.stable_seconds))
-    backoff = min_backoff
+    poll_step = max(0.01, float(poll_interval))
 
-    while True:
-        cmd = [sys.executable, main_script]
-        if auto_start:
-            cmd.append('-s')
-        env = os.environ.copy()
-        env['BOT_SUPERVISED'] = '1'
+    alt_script_exists = bool(exists_fn(alt_script))
+    if has_alt_fn is not None:
+        alt_configured = bool(has_alt_fn(config_path))
+    else:
+        alt_configured = bool(exists_fn(config_path)) and _has_alt_accounts(config_path)
+    alt_ready = alt_script_exists and alt_configured
 
-        mode_label = 'auto-start (-s)' if auto_start else 'paused'
-        _log(f"Launching main.py ({mode_label}): {' '.join(cmd)}")
+    no_alt = bool(getattr(args, 'no_alt', False))
+    alt_only = bool(getattr(args, 'alt_only', False))
 
-        started_at = clock_fn()
-        try:
-            rc = int(run_child(cmd, repo_root, env))
-        except KeyboardInterrupt:
-            _log('Interrupted — exiting supervisor cleanly.')
-            return 0
-        uptime = max(0.0, clock_fn() - started_at)
-
-        if rc == 0:
-            _log(f"main.py exited cleanly (code=0, uptime={uptime:.1f}s) — supervisor stopping.")
-            return 0
-
-        if rc == EXIT_REBOOT:
-            _log(f"Reboot requested (code={rc}, uptime={uptime:.1f}s) — relaunching paused in {REBOOT_SETTLE_SECONDS:.1f}s.")
-            auto_start = False
-            backoff = min_backoff
-            try:
-                sleep_fn(REBOOT_SETTLE_SECONDS)
-            except KeyboardInterrupt:
-                _log('Interrupted during reboot settle — exiting cleanly.')
-                return 0
-            continue
-
-        if rc == EXIT_REBOOT_START:
-            _log(f"Reboot with auto-start requested (code={rc}, uptime={uptime:.1f}s) — relaunching -s in {REBOOT_SETTLE_SECONDS:.1f}s.")
-            auto_start = True
-            backoff = min_backoff
-            try:
-                sleep_fn(REBOOT_SETTLE_SECONDS)
-            except KeyboardInterrupt:
-                _log('Interrupted during reboot settle — exiting cleanly.')
-                return 0
-            continue
-
-        # Unexpected non-zero exit code
-        if args.no_crash_restart:
-            _log(f"main.py crashed (code={rc}, uptime={uptime:.1f}s) — --no-crash-restart set; exiting {rc}.")
-            return rc
-
-        if uptime >= stable_seconds:
-            backoff = min_backoff
-
-        delay = backoff
-        _log(
-            f"main.py crashed (code={rc}, uptime={uptime:.1f}s) — "
-            f"restarting ({mode_label}) in {delay:.1f}s."
+    children = []
+    if alt_only:
+        if not alt_ready:
+            _log("[alt] --alt-only requested, but alt_main.py or a 'mode': 'alt' account in config.py was not found — exiting 1.")
+            return 1
+        children.append(
+            _ChildState(
+                name='alt',
+                script_path=alt_script,
+                handles_reboot_codes=False,
+                auto_start=False,
+                backoff=min_backoff,
+            )
         )
-        backoff = min(backoff * 2.0, max_backoff)
-        try:
-            sleep_fn(delay)
-        except KeyboardInterrupt:
-            _log('Interrupted during crash backoff — exiting cleanly.')
-            return 0
+    else:
+        children.append(
+            _ChildState(
+                name='main',
+                script_path=main_script,
+                handles_reboot_codes=True,
+                auto_start=bool(args.start),
+                backoff=min_backoff,
+            )
+        )
+        if no_alt:
+            _log('[alt] Alt supervision disabled (--no-alt).')
+        elif alt_ready:
+            children.append(
+                _ChildState(
+                    name='alt',
+                    script_path=alt_script,
+                    handles_reboot_codes=False,
+                    auto_start=False,
+                    backoff=min_backoff,
+                )
+            )
+        else:
+            _log("[alt] Skipping alt supervision (alt_main.py missing or no 'mode': 'alt' account in config.py).")
+
+    final_rc = 0
+    prev_after_sleep = None
+
+    try:
+        while True:
+            now = clock_fn()
+            if prev_after_sleep is not None:
+                work_dt = max(0.0, now - prev_after_sleep)
+                for child in children:
+                    if child.active and child.proc is None and child.wait_remaining > 0.0:
+                        child.wait_remaining = max(0.0, child.wait_remaining - work_dt)
+
+            # 1. Launch any active child whose backoff/settle timer has elapsed
+            for child in children:
+                if not (child.active and child.proc is None and child.wait_remaining <= 0.0):
+                    continue
+                cmd = child.build_cmd()
+                env = os.environ.copy()
+                env['BOT_SUPERVISED'] = '1'
+                _log(f"[{child.name}] Launching {child.launch_label()}: {' '.join(cmd)}")
+                child.started_at = clock_fn()
+                child.proc = spawn_child(cmd, repo_root, env)
+
+            # 2. Poll running children and handle exits independently
+            for child in children:
+                if not (child.active and child.proc is not None):
+                    continue
+                rc = child.proc.poll()
+                if rc is None:
+                    continue
+
+                rc = int(rc)
+                child.proc = None
+                uptime = max(0.0, clock_fn() - child.started_at)
+                script_name = os.path.basename(child.script_path)
+
+                if rc == 0:
+                    _log(
+                        f"[{child.name}] {script_name} exited cleanly "
+                        f"(code=0, uptime={uptime:.1f}s) — not restarting."
+                    )
+                    child.active = False
+                    continue
+
+                if child.handles_reboot_codes and rc == EXIT_REBOOT:
+                    _log(
+                        f"[{child.name}] Reboot requested (code={rc}, uptime={uptime:.1f}s) — "
+                        f"relaunching paused in {REBOOT_SETTLE_SECONDS:.1f}s."
+                    )
+                    child.auto_start = False
+                    child.backoff = min_backoff
+                    child.wait_remaining = REBOOT_SETTLE_SECONDS
+                    continue
+
+                if child.handles_reboot_codes and rc == EXIT_REBOOT_START:
+                    _log(
+                        f"[{child.name}] Reboot with auto-start requested (code={rc}, uptime={uptime:.1f}s) — "
+                        f"relaunching -s in {REBOOT_SETTLE_SECONDS:.1f}s."
+                    )
+                    child.auto_start = True
+                    child.backoff = min_backoff
+                    child.wait_remaining = REBOOT_SETTLE_SECONDS
+                    continue
+
+                if args.no_crash_restart:
+                    _log(
+                        f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
+                        f"--no-crash-restart set; stopping {child.name}."
+                    )
+                    child.active = False
+                    if final_rc == 0 or child.name == 'main':
+                        final_rc = rc
+                    continue
+
+                if uptime >= stable_seconds:
+                    child.backoff = min_backoff
+
+                delay = child.backoff
+                if child.handles_reboot_codes:
+                    mode_label = 'auto-start (-s)' if child.auto_start else 'paused'
+                    _log(
+                        f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
+                        f"restarting ({mode_label}) in {delay:.1f}s."
+                    )
+                else:
+                    _log(
+                        f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
+                        f"restarting in {delay:.1f}s."
+                    )
+                child.backoff = min(child.backoff * 2.0, max_backoff)
+                child.wait_remaining = delay
+
+            # 3. Stop supervisor once all children are done
+            if not any(c.active for c in children):
+                _log(f"All supervised children stopped — supervisor exiting (code={final_rc}).")
+                return final_rc
+
+            # 4. If any child is ready for immediate relaunch (e.g. 0s backoff), skip sleep
+            if any(c.active and c.proc is None and c.wait_remaining <= 0.0 for c in children):
+                prev_after_sleep = clock_fn()
+                continue
+
+            waiting = [c for c in children if c.active and c.proc is None]
+            running = [c for c in children if c.active and c.proc is not None]
+            if running:
+                candidates = [poll_step] + [c.wait_remaining for c in waiting]
+                wait_sec = min(candidates)
+            else:
+                wait_sec = min(c.wait_remaining for c in waiting)
+
+            before = clock_fn()
+            sleep_fn(wait_sec)
+            after = clock_fn()
+            sleep_dt = max(wait_sec, max(0.0, after - before))
+            for child in waiting:
+                child.wait_remaining = max(0.0, child.wait_remaining - sleep_dt)
+            prev_after_sleep = after
+
+    except KeyboardInterrupt:
+        _terminate_children(children, clock_fn=clock_fn)
+        _log('Interrupted — exiting supervisor cleanly.')
+        return 0
 
 
 if __name__ == '__main__':

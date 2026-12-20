@@ -8,8 +8,10 @@ venv/
 
 # Runtime data
 logs/
+logs_alt/
 dig_captures/
 dumps/
+dumps_alt/
 *.db
 .claude/settings.local.json
 runs/
