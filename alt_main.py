@@ -1252,16 +1252,21 @@ def update_schedule_file(
     new_run_timestamps: List[float],
     now_epoch_fn: Callable[[], float] = time.time,
     merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
+    replace_existing: bool = False,
 ) -> List[float]:
     """Record all future squad run timestamps into logs_alt/.next_run atomically.
 
     Every distinct future timestamp is preserved in `scheduled_runs` in ascending
     order; `run_at` / `delay_seconds` reflect the next supervisor launch slot
-    after applying the 15-minute merge window.
+    after applying the anchor-based merge window.
+
+    When `replace_existing=True` (after a live sidebar timer scan succeeded),
+    stale timestamps from previous cycles that no longer match the current
+    in-game squads (e.g. after manual recalls/re-dispatches) are discarded.
     """
     now = float(now_epoch_fn())
     abs_path = os.path.abspath(path)
-    existing = load_scheduled_runs(abs_path)
+    existing = [] if replace_existing else load_scheduled_runs(abs_path)
     merged = merge_scheduled_runs(
         existing,
         new_run_timestamps,
@@ -1738,6 +1743,7 @@ def run_cycle(
                 summary['min_remaining_seconds'] = min_xi
                 summary['next_delay_seconds'] = next_delay_s
                 summary['scheduled_delays'] = squad_delays
+                summary['timers_scanned'] = True
                 if xi_list and min_xi is not None:
                     timers_fmt = ', '.join(format_duration_human(x) for x in xi_list)
                     print(
@@ -1792,6 +1798,7 @@ def run_cycle(
         schedule_out['scheduled_delays'] = list(
             summary.get('scheduled_delays') or [summary['next_delay_seconds']]
         )
+        schedule_out['timers_scanned'] = bool(summary.get('timers_scanned', False))
         schedule_out['gather_remaining_seconds'] = list(summary['gather_remaining_seconds'])
         schedule_out['min_remaining_seconds'] = summary['min_remaining_seconds']
     if not was_killed:
@@ -1871,6 +1878,7 @@ def run_loop(
             now = clock_fn() + virtual_elapsed
             ran_any = False
             cycle_new_run_timestamps: List[float] = []
+            cycle_scanned_flags: List[bool] = []
             for idx, (acc, drv, act_log) in enumerate(entries):
                 if stop_ev.is_set():
                     break
@@ -1915,6 +1923,7 @@ def run_loop(
                     per_squad_delays = [cycle_delay]
                 now_ep = float(now_epoch_fn())
                 cycle_new_run_timestamps.extend(now_ep + d for d in per_squad_delays)
+                cycle_scanned_flags.append(bool(cycle_schedule.get('timers_scanned', False)))
                 next_due[idx] = (clock_fn() + virtual_elapsed) + cycle_delay
 
                 if not is_supervised and max_cycles is not None and cycles >= max_cycles:
@@ -1940,11 +1949,13 @@ def run_loop(
                     if merge_minutes_vals
                     else SCHEDULE_MERGE_GAP_SECONDS
                 )
+                replace_stale = bool(cycle_scanned_flags) and all(cycle_scanned_flags)
                 merged_runs = update_schedule_file(
                     paths['next_run_path'],
                     cycle_new_run_timestamps,
                     now_epoch_fn=lambda: now_ep,
                     merge_gap_seconds=merge_gap_s,
+                    replace_existing=replace_stale,
                 )
                 chosen_run_at = (
                     select_next_run_timestamp(merged_runs, merge_gap_seconds=merge_gap_s)

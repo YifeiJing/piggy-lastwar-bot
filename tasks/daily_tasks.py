@@ -1681,21 +1681,80 @@ DISPATCH_SQUAD_SLOTS = {
 DISPATCH_HERO_SLOT_XS = (195, 305, 415, 525, 635)
 
 
-def extract_hero_leader_template(disp_screen):
-    """Extract the first occupied hero face (std >= 25.0) from Dispatch screen
-    [718:766, x0:x0+70] and resize to 58x40 (0.84x) for World Map sidebar matching."""
+DISPATCH_BOTTOM_PORTRAIT_Y1 = 1355
+DISPATCH_BOTTOM_PORTRAIT_Y2 = 1485
+DISPATCH_BOTTOM_PORTRAIT_WIDTH = 160
+DISPATCH_HERO_FACE_SCALES = (0.85, 1.0, 1.15, 1.3)
+DISPATCH_HERO_BOTTOM_MATCH_MIN = 0.45
+
+
+def extract_hero_leader_template(disp_screen, squad_id=None):
+    """Extract the squad's representative hero face from the Dispatch screen
+    [718:766, x0:x0+70] and resize to 58x40 (0.84x) for World Map sidebar matching.
+
+    When multiple hero slots are occupied and ``squad_id`` is provided, compares
+    each occupied hero's inner face crop against that squad's bottom tab portrait
+    (DISPATCH_SQUAD_SLOTS[squad_id]) and picks the best-matching hero — handling
+    formations where the displayed leader is not in hero slot 1. Falls back to
+    the first occupied hero slot when ``squad_id`` is None, only one slot is
+    occupied, or no slot meets DISPATCH_HERO_BOTTOM_MATCH_MIN.
+    """
     if disp_screen is None or not hasattr(disp_screen, 'shape') or len(disp_screen.shape) < 2:
         return None
     h, w = disp_screen.shape[:2]
     if h < 766 or w < 265:
         return None
+
+    occupied = []
     for x0 in DISPATCH_HERO_SLOT_XS:
         if x0 + 70 > w:
             continue
         crop = disp_screen[718:766, x0:x0 + 70]
         if crop.size > 0 and float(crop.std()) >= 25.0:
-            return cv2.resize(crop, (58, 40), interpolation=cv2.INTER_AREA).copy()
-    return None
+            occupied.append((x0, crop))
+
+    if not occupied:
+        return None
+
+    chosen_crop = occupied[0][1]
+    if (
+        len(occupied) > 1
+        and squad_id in DISPATCH_SQUAD_SLOTS
+        and h >= DISPATCH_BOTTOM_PORTRAIT_Y2
+    ):
+        sx1, _ = DISPATCH_SQUAD_SLOTS[squad_id]
+        bx1 = max(0, sx1)
+        bx2 = min(w, sx1 + DISPATCH_BOTTOM_PORTRAIT_WIDTH)
+        bottom_roi = disp_screen[DISPATCH_BOTTOM_PORTRAIT_Y1:DISPATCH_BOTTOM_PORTRAIT_Y2, bx1:bx2]
+        if bottom_roi.size > 0 and float(bottom_roi.std()) >= 15.0:
+            best_score = -1.0
+            best_crop = None
+            for x0, crop in occupied:
+                fx1 = min(w, x0 + 18)
+                fx2 = min(w, x0 + 74)
+                if fx2 - fx1 < 16:
+                    continue
+                face = disp_screen[715:768, fx1:fx2]
+                if face.size == 0 or float(face.std()) < 15.0:
+                    continue
+                slot_best = -1.0
+                for scale in DISPATCH_HERO_FACE_SCALES:
+                    tw = max(8, int(face.shape[1] * scale))
+                    th = max(8, int(face.shape[0] * scale))
+                    if tw >= bottom_roi.shape[1] or th >= bottom_roi.shape[0]:
+                        continue
+                    scaled = cv2.resize(face, (tw, th), interpolation=cv2.INTER_AREA)
+                    res = cv2.matchTemplate(bottom_roi, scaled, cv2.TM_CCOEFF_NORMED)
+                    _, val, _, _ = cv2.minMaxLoc(res)
+                    if np.isfinite(val) and val > slot_best:
+                        slot_best = float(val)
+                if slot_best > best_score:
+                    best_score = slot_best
+                    best_crop = crop
+            if best_crop is not None and best_score >= DISPATCH_HERO_BOTTOM_MATCH_MIN:
+                chosen_crop = best_crop
+
+    return cv2.resize(chosen_crop, (58, 40), interpolation=cv2.INTER_AREA).copy()
 
 
 def build_squad_preview_image(templates: dict, states: dict, squad_ids=(1, 2, 3, 4)):
@@ -2237,7 +2296,9 @@ class GatherGoldTask(BaseTask):
                     self.driver.tap(cx, 1445, jitter=2, sleep_time=0.2)
                     self._sleep(0.4)
                     disp_after = self.driver.screenshot()
-                    self._notify_avatar_learned(squad_id, extract_hero_leader_template(disp_after))
+                    self._notify_avatar_learned(
+                        squad_id, extract_hero_leader_template(disp_after, squad_id=squad_id)
+                    )
 
                     if not self.wait_and_click(send_out_path, timeout=3):
                         print(f"[Gather] Failed to tap send_out_btn for Squad {squad_id}")
@@ -2395,7 +2456,7 @@ class LearnSquadsTask(GatherGoldTask):
                 after = self.driver.screenshot()
                 if not self._is_dispatch_screen(after):
                     continue
-                tmpl = extract_hero_leader_template(after)
+                tmpl = extract_hero_leader_template(after, squad_id=sid)
                 if tmpl is None:
                     continue
 
@@ -2548,7 +2609,8 @@ class MondayGatherTask(GatherGoldTask):
                     self._sleep(0.4)
                     disp_after = self.driver.screenshot()
                     self._notify_avatar_learned(
-                        self.target_squad, extract_hero_leader_template(disp_after)
+                        self.target_squad,
+                        extract_hero_leader_template(disp_after, squad_id=self.target_squad),
                     )
                     if disp_after is None:
                         print(f"[MondayGather] Screenshot failed on Dispatch for Squad {self.target_squad}")

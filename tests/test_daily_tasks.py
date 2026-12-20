@@ -3615,6 +3615,53 @@ class TestReviewFixesTasks(unittest.TestCase):
         self.assertEqual(drv.back_presses, 1)
         self.assertEqual(return_home_calls, [])
 
+    def test_extract_hero_leader_template_matches_bottom_squad_tab_for_non_slot1_leader(self):
+        """When multiple hero slots are occupied and squad_id is given,
+        extract_hero_leader_template should pick the hero slot matching that
+        squad's bottom tab portrait (even when not in slot 1), and fall back to
+        slot 1 when squad_id is None or no match is found."""
+        import cv2
+
+        rng = np.random.RandomState(42)
+        disp = np.full((1600, 900, 3), 20, dtype=np.uint8)
+
+        # Populate all 5 hero slots with distinct high-contrast patterns
+        slot_faces = {}
+        for idx, x0 in enumerate(dt_mod.DISPATCH_HERO_SLOT_XS):
+            patch = rng.randint(0, 256, (53, 74, 3), dtype=np.uint8)
+            disp[715:768, x0:x0 + 74] = patch
+            slot_faces[idx] = disp[718:766, x0:x0 + 70].copy()
+
+        # Place Slot 4's inner face (scaled 1.15x) into Squad 3's bottom tab portrait ROI
+        x0_slot4 = dt_mod.DISPATCH_HERO_SLOT_XS[3]
+        inner_face_slot4 = disp[715:768, x0_slot4 + 18:x0_slot4 + 74]
+        scaled = cv2.resize(
+            inner_face_slot4,
+            (int(inner_face_slot4.shape[1] * 1.15), int(inner_face_slot4.shape[0] * 1.15)),
+            interpolation=cv2.INTER_AREA,
+        )
+        sx1, _ = dt_mod.DISPATCH_SQUAD_SLOTS[3]
+        by = dt_mod.DISPATCH_BOTTOM_PORTRAIT_Y1 + 20
+        bx = sx1 + 45
+        disp[by:by + scaled.shape[0], bx:bx + scaled.shape[1]] = scaled
+
+        expected_slot1 = cv2.resize(slot_faces[0], (58, 40), interpolation=cv2.INTER_AREA)
+        expected_slot4 = cv2.resize(slot_faces[3], (58, 40), interpolation=cv2.INTER_AREA)
+
+        # With squad_id=3 -> matches bottom Squad 3 portrait -> picks Slot 4!
+        tmpl_s3 = dt_mod.extract_hero_leader_template(disp, squad_id=3)
+        self.assertIsNotNone(tmpl_s3)
+        self.assertEqual(tmpl_s3.shape, (40, 58, 3))
+        self.assertTrue(np.array_equal(tmpl_s3, expected_slot4))
+
+        # Without squad_id -> backward-compatible fallback to Slot 1
+        tmpl_default = dt_mod.extract_hero_leader_template(disp)
+        self.assertTrue(np.array_equal(tmpl_default, expected_slot1))
+
+        # With squad_id=2 (bottom tab empty/flat) -> falls back to Slot 1
+        tmpl_s2 = dt_mod.extract_hero_leader_template(disp, squad_id=2)
+        self.assertTrue(np.array_equal(tmpl_s2, expected_slot1))
+
 
 if __name__ == '__main__':
     unittest.main()

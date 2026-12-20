@@ -1754,20 +1754,32 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             self.assertEqual(data1['run_at'], 1900.0)
             self.assertAlmostEqual(data1['delay_seconds'], 900.0)
 
-            # Next run at t=1905: 1300 & 1900 expired; new 8220 is recorded alongside 8166
+            # Next run at t=1905: if timers were NOT scanned (e.g. launch failed),
+            # existing future slots are preserved and merged with fallback.
             q2 = alt_main.update_schedule_file(
                 sched_path,
                 [8220.0, 15000.0],
                 now_epoch_fn=lambda: 1905.0,
+                replace_existing=False,
             )
             self.assertEqual(q2, [8166.0, 8220.0, 11872.0, 15000.0])
+
+            # When a live sidebar scan succeeds (replace_existing=True), stale slots from
+            # manual recalls/changes (like 8166 and 11872) are deleted and replaced cleanly.
+            q2_live = alt_main.update_schedule_file(
+                sched_path,
+                [8220.0, 15000.0],
+                now_epoch_fn=lambda: 1905.0,
+                replace_existing=True,
+            )
+            self.assertEqual(q2_live, [8220.0, 15000.0])
 
             # 5. Restarting alt_main prunes expired entries while keeping future ones
             removed, remaining = alt_main.prune_expired_schedule_file(
                 sched_path,
                 now_epoch_fn=lambda: 12000.0,
             )
-            self.assertEqual(removed, 3)
+            self.assertEqual(removed, 1)
             self.assertEqual(remaining, [15000.0])
             with open(sched_path, 'r', encoding='utf-8') as f:
                 data3 = json.load(f)
