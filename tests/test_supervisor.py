@@ -384,21 +384,62 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(launched, [])
 
-        # Both ready -> launches only alt_main.py (no -s even if -s passed)
+        # Both ready -> launches only alt_main.py immediately (no -s even if -s passed, no 600s delay)
+        now = [0.0]
         rc = supervisor.run_supervisor(
             supervisor.parse_args(['-s', '--alt-only']),
-            runner=lambda cmd, cwd, env: (launched.append((list(cmd), cwd, env.get('BOT_SUPERVISED'))) or 0),
-            sleep_fn=lambda _: None,
-            clock_fn=lambda: 0.0,
+            spawn_fn=lambda cmd, cwd, env: (
+                launched.append((list(cmd), cwd, env.get('BOT_SUPERVISED'), now[0]))
+                or _FakeProc('alt_main.py', now[0] + 1.0, 0, lambda: now[0])
+            ),
+            sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+            clock_fn=lambda: now[0],
             exists_fn=lambda p: p in (alt_main, config_path),
             has_alt_fn=lambda _: True,
         )
         self.assertEqual(rc, 0)
         self.assertEqual(len(launched), 1)
-        cmd, cwd, supervised = launched[0]
+        cmd, cwd, supervised, started_at = launched[0]
         self.assertEqual(cmd, [sys.executable, alt_main])
         self.assertEqual(cwd, repo_root)
         self.assertEqual(supervised, '1')
+        self.assertEqual(started_at, 0.0)
+
+    def test_initial_startup_delays_alt_600s_after_main(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        main_script = os.path.join(repo_root, 'main.py')
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        now = [0.0]
+        launches = []
+
+        def fake_spawn(cmd, cwd, env):
+            script = os.path.basename(cmd[1])
+            launches.append((script, list(cmd), now[0]))
+            dur = 700.0 if script == 'main.py' else 10.0
+            return _FakeProc(script, now[0] + dur, 0, lambda: now[0])
+
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.redirect_stdout(buf):
+                rc = supervisor.run_supervisor(
+                    supervisor.parse_args(['-s']),
+                    spawn_fn=fake_spawn,
+                    sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+                    clock_fn=lambda: now[0],
+                    exists_fn=lambda p: p in (alt_script, config_path),
+                    has_alt_fn=lambda _: True,
+                    poll_interval=1.0,
+                    alt_reboot_flag_path=os.path.join(tmp, '.reboot_alt'),
+                )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(launches, [
+            ('main.py', [sys.executable, main_script, '-s'], 0.0),
+            ('alt_main.py', [sys.executable, alt_script], 600.0),
+        ])
+        self.assertIn('[alt] Delaying initial alt_main.py launch by 600s after main starts.', buf.getvalue())
 
     def test_dual_child_concurrent_independent_lifecycles_and_logging(self):
         repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
@@ -448,6 +489,7 @@ class TestSupervisor(unittest.TestCase):
                     exists_fn=lambda p: p in (alt_script, config_path),
                     has_alt_fn=lambda _: True,
                     poll_interval=1.0,
+                    alt_reboot_delay=0.0,
                     alt_reboot_flag_path=os.path.join(tmp, '.reboot_alt'),
                 )
 
@@ -480,13 +522,13 @@ class TestSupervisor(unittest.TestCase):
 
         now = [0.0]
         # main:
-        #   run 1: 0..10s -> exits 42 (paused relaunch at 11s; alt stopped at 10s, scheduled for 611s)
-        #   run 2: 11..20s -> exits 43 (-s relaunch at 21s; alt rescheduled for 21 + 600 = 621s)
-        #   run 3: 21..700s -> exits 0
-        main_schedule = [(10.0, supervisor.EXIT_REBOOT), (9.0, supervisor.EXIT_REBOOT_START), (679.0, 0)]
+        #   run 1: 0..610s -> exits 42 (alt started at 600s, stopped at 610s, scheduled for 1211s)
+        #   run 2: 611..620s -> exits 43 (-s relaunch at 621s; alt rescheduled for 621 + 600 = 1221s)
+        #   run 3: 621..1300s -> exits 0
+        main_schedule = [(610.0, supervisor.EXIT_REBOOT), (9.0, supervisor.EXIT_REBOOT_START), (679.0, 0)]
         # alt:
-        #   run 1: long-running -> terminated cleanly at t=10s by linked reboot 42
-        #   run 2: relaunches at t=621s -> exits 0 at t=630s
+        #   run 1: starts at t=600s -> terminated cleanly at t=610s by linked reboot 42
+        #   run 2: relaunches at t=1221s -> exits 0 at t=1230s
         alt_schedule = [(9999.0, 0), (9.0, 0)]
 
         launches = []
@@ -521,12 +563,12 @@ class TestSupervisor(unittest.TestCase):
 
         self.assertEqual(main_launches, [
             ([sys.executable, main_script, '-s'], 0.0),
-            ([sys.executable, main_script], 11.0),
-            ([sys.executable, main_script, '-s'], 21.0),
+            ([sys.executable, main_script], 611.0),
+            ([sys.executable, main_script, '-s'], 621.0),
         ])
         self.assertEqual(alt_launches, [
-            ([sys.executable, alt_script], 0.0),
-            ([sys.executable, alt_script], 621.0),
+            ([sys.executable, alt_script], 600.0),
+            ([sys.executable, alt_script], 1221.0),
         ])
         self.assertTrue(alt_procs[0].terminated)
         self.assertFalse(alt_procs[0].killed)
@@ -544,10 +586,10 @@ class TestSupervisor(unittest.TestCase):
         #   run 2: 11..40s -> exits 0
         main_schedule = [(10.0, supervisor.EXIT_REBOOT), (29.0, 0)]
         # alt:
-        #   run 1: 0.. -> terminated at t=5s by .reboot_alt (relaunches at 6s)
-        #   run 2: 6.. -> terminated at t=10s by linked reboot 42 (scheduled for 611s)
-        #   run 3: 21..30s -> launched early at t=21s when .reboot_alt cancels 600s timer -> exits 0 at t=30s
-        alt_schedule = [(9999.0, 0), (9999.0, 0), (9.0, 0)]
+        #   (initial 600s delay is cancelled at t=5s by .reboot_alt -> launches at t=6s!)
+        #   run 1: 6.. -> terminated at t=10s by linked reboot 42 (scheduled for 611s)
+        #   run 2: 21..30s -> launched early at t=21s when .reboot_alt cancels linked 600s timer -> exits 0 at t=30s
+        alt_schedule = [(9999.0, 0), (9.0, 0)]
 
         launches = []
         main_procs = []
@@ -598,16 +640,14 @@ class TestSupervisor(unittest.TestCase):
             ([sys.executable, main_script], 11.0),
         ])
         self.assertEqual(alt_launches, [
-            ([sys.executable, alt_script], 0.0),
             ([sys.executable, alt_script], 6.0),
             ([sys.executable, alt_script], 21.0),
         ])
         # main was never terminated by .reboot_alt
         self.assertFalse(main_procs[0].terminated)
         self.assertFalse(main_procs[1].terminated)
-        # alt run 1 was cleanly stopped at t=5s by .reboot_alt; run 2 at t=10s by linked reboot
+        # alt run 1 (launched after .reboot_alt cancelled initial 600s wait) was stopped at t=10s by linked reboot
         self.assertTrue(alt_procs[0].terminated)
-        self.assertTrue(alt_procs[1].terminated)
 
     def test_stale_reboot_alt_flag_cleaned_at_startup_and_ignored_without_alt(self):
         repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
@@ -636,6 +676,7 @@ class TestSupervisor(unittest.TestCase):
                 exists_fn=lambda p: p in (alt_script, config_path),
                 has_alt_fn=lambda _: True,
                 poll_interval=1.0,
+                alt_reboot_delay=0.0,
                 alt_reboot_flag_path=flag_path,
             )
 
@@ -702,6 +743,7 @@ class TestSupervisor(unittest.TestCase):
             exists_fn=lambda p: p in (alt_script, config_path),
             has_alt_fn=lambda _: True,
             poll_interval=1.0,
+            alt_reboot_delay=0.0,
         )
 
         self.assertEqual(rc, 0)
@@ -733,6 +775,7 @@ class TestSupervisor(unittest.TestCase):
             exists_fn=lambda p: p in (alt_script, config_path),
             has_alt_fn=lambda _: True,
             poll_interval=1.0,
+            alt_reboot_delay=0.0,
         )
 
         self.assertEqual(rc, 3)
@@ -779,6 +822,7 @@ class TestSupervisor(unittest.TestCase):
             clock_fn=lambda: now[0],
             exists_fn=lambda p: p in (alt_script, config_path),
             has_alt_fn=lambda _: True,
+            alt_reboot_delay=0.0,
         )
 
         self.assertEqual(rc, 0)

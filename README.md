@@ -53,7 +53,7 @@ ACCOUNTS = [
     #     'game_package': 'com.fun.lastwar.gp',
     #     'interval_hours': 5,
     #     'gather_preference': {'squads': [2, 3], 'levels': [10, 9, 8, 7], 'pause_sat': False},
-    #     'gold_mine_pos': (115, 530),   # Direct tap coordinate for Base gold mine
+    #     'gold_mine_pos': (115, 456),   # Direct tap coordinate for Base gold mine
     # },
 ]
 
@@ -80,7 +80,7 @@ TELEGRAM_CHAT_ACCESS = {
      ```powershell
      python main.py -s
      ```
-   - **Supervised 24/7 mode (recommended)**: runs `main.py` (and `alt_main.py` concurrently whenever `alt_main.py` exists and `config.py` contains at least one `'mode': 'alt'` entry in `ACCOUNTS`) under `supervisor.py` with `BOT_SUPERVISED=1`, enabling clean Telegram `/reboot` (paused; linked `alt_main.py` restart `600s` after `main.py` starts), `/reboot start` (`-s` + `600s` linked `alt` restart), and `/reboot alt` (immediate `alt_main.py` restart via `logs_alt/.reboot_alt` without touching `main.py`), plus independent crash auto-recovery with exponential backoff for each child (`--min-backoff`, `--max-backoff`, `--stable-seconds`, `--no-crash-restart`, `--no-alt`, `--alt-only`, `--alt-reboot-delay`).
+   - **Supervised 24/7 mode (recommended)**: runs `main.py` (and `alt_main.py` concurrently whenever `alt_main.py` exists and `config.py` contains at least one `'mode': 'alt'` entry in `ACCOUNTS`) under `supervisor.py` with `BOT_SUPERVISED=1`. When starting alongside `main.py` (or on `/reboot` / `/reboot start`), `alt_main.py` is delayed `600s` (10 min) after `main.py` starts (configurable via `--alt-reboot-delay`, bypassed by `--alt-only` or `/reboot alt`), while `/reboot alt` restarts `alt_main.py` immediately via `logs_alt/.reboot_alt` without touching `main.py`, and both children recover from crashes with independent exponential backoffs (`--min-backoff`, `--max-backoff`, `--stable-seconds`, `--no-crash-restart`, `--no-alt`, `--alt-only`, `--alt-reboot-delay`).
      ```powershell
      python supervisor.py -s
      ```
@@ -90,7 +90,7 @@ TELEGRAM_CHAT_ACCESS = {
 ## Alt Account Bot (`alt_main.py`)
 `alt_main.py` runs a minimal scheduled loop for alt accounts configured in `config.py` (`'mode': 'alt'`, ignored by `main.py`), without Telegram and with runtime storage completely isolated from `main.py`:
 
-1. In `config.py` (copied from `config.example.py`), add an entry in `ACCOUNTS` with `'mode': 'alt'`, `'user_id'`, `'driver'` (`'mumu'` or `'adb'`), `'simulator_index': 2` (or `'device_id'` for ADB), `'game_package': 'com.fun.lastwar.gp'`, `'interval_hours': 5`, `'gather_preference': {'squads': [2, 3], 'levels': [10, 9, 8, 7], 'pause_sat': False}`, and `'gold_mine_pos': (115, 530)` (optional keys: `'launch_timeout'`, `'post_base_delay'`, `'post_mine_delay'`).
+1. In `config.py` (copied from `config.example.py`), add an entry in `ACCOUNTS` with `'mode': 'alt'`, `'user_id'`, `'driver'` (`'mumu'` or `'adb'`), `'simulator_index': 2` (or `'device_id'` for ADB), `'game_package': 'com.fun.lastwar.gp'`, `'interval_hours': 5`, `'gather_preference': {'squads': [2, 3], 'levels': [10, 9, 8, 7], 'pause_sat': False}`, and `'gold_mine_pos': (115, 456)` (optional keys: `'launch_timeout'`, `'post_base_delay'`, `'post_mine_delay'`).
 2. Launch standalone with `python alt_main.py`, or automatically alongside `main.py` via `python supervisor.py -s`.
 
 - **Schedule & Lifecycle**: Runs one cycle immediately on startup and repeats every `interval_hours` (default `5` hours) with interruptible sleep (`Ctrl+C` / `SIGTERM` exits with code `0`; exits `0` immediately if no `'mode': 'alt'` accounts are configured; fatal init errors exit `1`; per-cycle errors are logged without crashing the loop).

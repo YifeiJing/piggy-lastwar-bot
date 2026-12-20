@@ -76,7 +76,7 @@ ACCOUNTS = [
     #         'levels': [10, 9, 8, 7],       # Gold Mine levels 1..10
     #         'pause_sat': False,            # Set True to auto-pause gather Sat 11:00 -> Sun 11:00
     #     },
-    #     'gold_mine_pos': (115, 530),       # Base-view Gold Mine coordinate (900x1600)
+    #     'gold_mine_pos': (115, 456),       # Base-view Gold Mine coordinate (900x1600)
     #     # Optional alt timings:
     #     # 'launch_timeout': 90.0,
     #     # 'post_base_delay': 5.0,

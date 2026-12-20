@@ -846,9 +846,9 @@ class TestDigTaskRegressions(unittest.TestCase):
         from unittest import mock
 
         for ocr_text, ocr_delay, expected_pre_sleep in (
-            ('00:04', 0.8, 1.2),  # 4.0 - 2.0 - 0.8 = 1.2s
-            ('00:04', 2.5, 0.0),  # elapsed (2.5) >= seconds - lead (2.0) -> immediate
-            ('00:02', 0.1, 0.0),  # seconds (2) <= lead (2.0) -> immediate
+            ('00:04', 0.8, 1.7),  # 4.0 - 1.5 - 0.8 = 1.7s
+            ('00:04', 2.5, 0.0),  # elapsed (2.5) >= seconds - lead (1.5) -> immediate
+            ('00:01', 0.1, 0.0),  # seconds (1) <= lead (1.5) -> immediate
         ):
             now = [1000.0]
             events = []
@@ -880,19 +880,20 @@ class TestDigTaskRegressions(unittest.TestCase):
                 ok = task.wait_and_collect_gift(timeout=30.0)
 
             self.assertTrue(ok, (ocr_text, ocr_delay))
-            self.assertTrue(any('4.0s' in n and 'lead 2.0s' in n for n in notices), notices)
+            self.assertTrue(any('4.0s' in n and 'lead 1.5s' in n for n in notices), notices)
+            first_tap_idx = next(i for i, e in enumerate(events) if e[0] == 'tap')
+            pre_sleeps = [e[1] for e in events[:first_tap_idx] if e[0] == 'sleep']
             if expected_pre_sleep > 0:
-                self.assertEqual(events[0][0], 'sleep')
-                self.assertAlmostEqual(events[0][1], expected_pre_sleep, places=5)
-                self.assertEqual(events[1][0], 'tap')
+                self.assertGreater(len(pre_sleeps), 0)
+                self.assertAlmostEqual(sum(pre_sleeps), expected_pre_sleep, places=5)
             else:
                 # Must start tapping immediately with zero pre-sleep
-                self.assertEqual(events[0][0], 'tap', f'Unexpected pre-sleep for {(ocr_text, ocr_delay)}: {events[:2]}')
+                self.assertEqual(first_tap_idx, 0, f'Unexpected pre-sleep for {(ocr_text, ocr_delay)}: {events[:2]}')
 
     def test_pre_tap_burst_taps_with_human_cadence_and_stops_on_kill(self):
         from unittest import mock
 
-        # 1. MuMu-like driver accepting hold_time: verifies 20-30ms hold_time + 25-55ms gaps
+        # 1. MuMu-like driver accepting hold_time: verifies 35-45ms hold_time + 25-55ms gaps
         now = [500.0]
         tap_calls = []
         burst_sleeps = []
@@ -917,9 +918,9 @@ class TestDigTaskRegressions(unittest.TestCase):
             ok = task.wait_and_collect_gift(timeout=30.0, pre_tap_lead=2.0, pre_tap_duration=4.0)
 
         self.assertTrue(ok)
-        self.assertGreaterEqual(len(tap_calls), 40)
+        self.assertGreaterEqual(len(tap_calls), 35)
         self.assertTrue(
-            all((x, y, j, st) == (445, 730, 8, 0) and 0.02 <= ht <= 0.03 for x, y, j, st, ht in tap_calls),
+            all((x, y, j, st) == (445, 730, 8, 0) and 0.035 <= ht <= 0.045 for x, y, j, st, ht in tap_calls),
             tap_calls[:5],
         )
         self.assertTrue(all(0.0 < s <= 0.055 for s in burst_sleeps), burst_sleeps)
@@ -1019,9 +1020,9 @@ class TestDigTaskRegressions(unittest.TestCase):
 
         task._sleep = fake_sleep
 
-        # Pin random.uniform: hold_time=0.025, gap=0.040
+        # Pin random.uniform: hold_time=0.040, gap=0.040
         def fake_uniform(a, b):
-            return 0.025 if (a, b) == (0.02, 0.03) else 0.040
+            return 0.040 if (a, b) == (0.035, 0.045) else 0.040
 
         with (
             mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]),
@@ -1030,13 +1031,15 @@ class TestDigTaskRegressions(unittest.TestCase):
             ok = task.wait_and_collect_gift(timeout=30.0, pre_tap_lead=2.0, pre_tap_duration=4.0)
 
         self.assertTrue(ok)
-        tap_start = 1002.0  # after 2.0s pre-sleep
+        tap_start = 1002.0  # after 2.0s pre-wait polling
         check_after = tap_start + 1.5  # 1003.5
-        # 1. Zero screenshots taken before check_result_after
-        self.assertEqual(len(shot_times), 3)
-        self.assertTrue(all(ts >= check_after for ts in shot_times), shot_times)
-        # 2. Every result check used the tight DIG_RESULT_SCAN_AREA ROI
-        self.assertTrue(all(a == dt_mod.DIG_RESULT_SCAN_AREA for a in checked_areas), checked_areas)
+        # 1. Zero result-popup screenshots taken during the burst before check_result_after
+        burst_shots = [ts for ts in shot_times if ts >= tap_start]
+        self.assertEqual(len(burst_shots), 3)
+        self.assertTrue(all(ts >= check_after for ts in burst_shots), burst_shots)
+        # 2. Every result check during the burst used the tight DIG_RESULT_SCAN_AREA ROI
+        result_checked_areas = [a for a in checked_areas if a == dt_mod.DIG_RESULT_SCAN_AREA]
+        self.assertGreaterEqual(len(result_checked_areas), 3)
         # 3. Check latency (0.012s) was subtracted from gap (0.040s) -> sleep after non-matching checks is ~0.028s
         post_check_sleeps = [sec for t_before, sec in sleep_records if t_before >= check_after]
         self.assertEqual(len(post_check_sleeps), 2)
@@ -1044,7 +1047,7 @@ class TestDigTaskRegressions(unittest.TestCase):
             self.assertAlmostEqual(s, 0.028, places=5)
         # 4. Burst stopped immediately on 3rd check — well before tap_start + 4.0s, with zero taps after popup
         self.assertLess(now[0], tap_start + 2.5)
-        self.assertLess(tap_times[-1], shot_times[-1])
+        self.assertLess(tap_times[-1], burst_shots[-1])
 
     def test_pre_tap_mocked_get_counter_seconds_falls_back_to_zero_elapsed(self):
         from unittest import mock
@@ -1073,8 +1076,9 @@ class TestDigTaskRegressions(unittest.TestCase):
 
         self.assertTrue(ok)
         self.assertIsNone(task._last_counter_snap_ts)
-        # Fallback elapsed=0.0 -> wait_before_tap = 4 - 2.0 = 2.0s
-        self.assertAlmostEqual(sleeps[0], 2.0, places=5)
+        # Fallback elapsed=0.0 -> wait_before_tap = 4 - 1.5 = 2.5s (polled in 50ms slices)
+        self.assertGreater(len(sleeps), 1)
+        self.assertAlmostEqual(now[0] - 2000.0, 2.5 + 1.0, delta=0.55)
 
     def test_determine_result_rescues_gift_available_before_closing_and_succeeds(self):
         from unittest import mock
@@ -1153,7 +1157,13 @@ class TestDigTaskRegressions(unittest.TestCase):
 
         task._sleep = fake_sleep
 
-        with mock.patch('tasks.base_task.time.monotonic', side_effect=lambda: now[0]):
+        img_notices = []
+        task._image_notifier = lambda text, img: img_notices.append((text, img))
+
+        with (
+            mock.patch('tasks.base_task.time.monotonic', side_effect=lambda: now[0]),
+            mock.patch.object(dt_mod, 'save_capture', return_value='dig_fail_test.jpg') as mock_save,
+        ):
             ok = task.determine_result()
 
         self.assertFalse(ok)
@@ -1161,6 +1171,88 @@ class TestDigTaskRegressions(unittest.TestCase):
         self.assertEqual(driver.taps, [])
         self.assertEqual(driver.back_presses, 0)
         self.assertIn('[Dig Task] Gift collect failed', notices)
+        mock_save.assert_called_once()
+        self.assertEqual(mock_save.call_args[0][1], 'dig_fail')
+        self.assertEqual(len(img_notices), 1)
+
+    def test_pre_tap_re_verifies_suspicious_ocr_drop_before_bursting(self):
+        from unittest import mock
+
+        now = [1000.0]
+        # Simulates 22s -> glitchy '1' -> re-verify returns 18s -> later 5s -> burst
+        readings = iter([22, 1, 18, 5])
+        taps = []
+
+        class TapDriver(FakeDriver):
+            def tap(self, x, y, jitter=3, hold_time=0.05, sleep_time=0.5):
+                taps.append((now[0], x, y))
+                now[0] += hold_time
+                return True
+
+        task = self._make_dig(driver=TapDriver(), strategy='pre_tap')
+
+        def fake_counter(max_wait=60.0):
+            task._last_counter_snap_ts = now[0]
+            now[0] += 0.25
+            return next(readings)
+
+        def fake_sleep(sec):
+            now[0] += sec
+
+        task.get_counter_seconds = fake_counter
+        task._sleep = fake_sleep
+
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            ok = task.wait_and_collect_gift(timeout=60.0, pre_tap_lead=1.5, pre_tap_duration=1.0)
+
+        self.assertTrue(ok)
+        # First tap must happen AFTER the 18s wait_step + 5s pre-wait, NOT immediately after the glitchy '1'
+        self.assertGreater(len(taps), 0)
+        self.assertGreater(taps[0][0], 1008.0)
+
+    def test_pre_tap_polls_gift_available_during_wait_and_taps_immediately_when_accelerated(self):
+        from unittest import mock
+
+        now = [1000.0]
+        taps = []
+        poll_calls = [0]
+
+        class AccelDriver(FakeDriver):
+            def screenshot(self):
+                now[0] += 0.01
+                return np.zeros((1600, 900, 3), dtype=np.uint8)
+
+            def tap(self, x, y, jitter=3, hold_time=0.05, sleep_time=0.5):
+                taps.append((now[0], x, y))
+                now[0] += hold_time
+                return True
+
+        class EarlyGiftMatcher:
+            def find_template(self, img, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'gift_available.png':
+                    poll_calls[0] += 1
+                    # Gift appears early on the 3rd poll (~0.15s into a 3.5s wait)
+                    if poll_calls[0] >= 3:
+                        return (442, 718)
+                if name == 'dig_result_normal.png':
+                    # Immediately stop after first tap
+                    return (450, 490)
+                return None
+
+        task = self._make_dig(driver=AccelDriver(), strategy='pre_tap')
+        task.matcher = EarlyGiftMatcher()
+        task.get_counter_seconds = lambda max_wait=60.0: 5
+        task._sleep = lambda sec: now.__setitem__(0, now[0] + sec)
+
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            ok = task.wait_and_collect_gift(timeout=30.0, pre_tap_lead=1.5, pre_tap_duration=4.0)
+
+        self.assertTrue(ok)
+        self.assertEqual(len(taps), 1)
+        # Tapped the detected gift position well before the 3.5s pre-wait would have ended
+        self.assertEqual((taps[0][1], taps[0][2]), (442, 718))
+        self.assertLess(taps[0][0], 1001.0)
 
     def test_pre_tap_rescues_gift_available_when_get_counter_seconds_returns_minus_one(self):
         driver = FakeDriver()

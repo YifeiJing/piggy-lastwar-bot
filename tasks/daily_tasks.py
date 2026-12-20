@@ -748,7 +748,7 @@ class DigTask(BaseTask):
     def _fast_tap(self, x: int, y: int, jitter: int = 8):
         try:
             return self.driver.tap(
-                x, y, jitter=jitter, sleep_time=0, hold_time=random.uniform(0.02, 0.03)
+                x, y, jitter=jitter, sleep_time=0, hold_time=random.uniform(0.035, 0.045)
             )
         except TypeError:
             return self.driver.tap(x, y, jitter=jitter, sleep_time=0)
@@ -756,15 +756,18 @@ class DigTask(BaseTask):
     def wait_and_collect_gift(
         self,
         timeout: float = 300.0,
-        pre_tap_lead: float = 2.0,
+        pre_tap_lead: float = 1.5,
         pre_tap_duration: float = 4.0,
     ) -> bool:
         self._raise_if_killed()
         self._notify("[Dig Task] Waiting for gift to be available")
         gift_scan_area = (370, 600, 510, 770)
+        gift_path = os.path.join(ASSETS_DIR, 'gift_available.png')
         deadline = time.monotonic() + timeout
 
         if self.dig_strategy == 'pre_tap':
+            prev_seconds = None
+            prev_snap_ts = None
             while True:
                 self._raise_if_killed()
                 remaining = deadline - time.monotonic()
@@ -781,23 +784,82 @@ class DigTask(BaseTask):
                         return True
                     return False
 
+                snap_ts = getattr(self, '_last_counter_snap_ts', None)
+                now_read = snap_ts if snap_ts is not None else time.monotonic()
+
+                # Guard against single-frame OCR misreads (e.g. '18' read as '1' after '22')
+                if (
+                    0 < seconds <= 5
+                    and prev_seconds is not None
+                    and prev_snap_ts is not None
+                ):
+                    dt = max(0.0, now_read - prev_snap_ts)
+                    if prev_seconds - seconds > max(10.0, dt * 2.5 + 4.0):
+                        print(
+                            f"[Dig Task] Suspicious OCR countdown drop "
+                            f"({prev_seconds}s -> {seconds}s in {dt:.1f}s) — re-verifying"
+                        )
+                        confirm_remaining = deadline - time.monotonic()
+                        if confirm_remaining > 0:
+                            self._last_counter_snap_ts = None
+                            confirm = self.get_counter_seconds(
+                                max_wait=min(3.0, confirm_remaining)
+                            )
+                            if confirm != -1:
+                                seconds = confirm
+                                snap_ts = getattr(self, '_last_counter_snap_ts', None)
+                                now_read = snap_ts if snap_ts is not None else time.monotonic()
+
                 if seconds <= 5:
-                    snap_ts = getattr(self, '_last_counter_snap_ts', None)
                     elapsed = max(0.0, time.monotonic() - snap_ts) if snap_ts is not None else 0.0
                     wait_before_tap = max(0.0, (seconds - pre_tap_lead) - elapsed)
                     self._notify(
                         f"[!] Pre-tapping for {pre_tap_duration:.1f}s "
                         f"(lead {pre_tap_lead:.1f}s before gift is ready)."
                     )
+                    gift_early_pos = None
+                    wait_start = time.monotonic()
                     if wait_before_tap > 0:
-                        self._sleep(wait_before_tap)
-                    time_to_zero = max(0.0, seconds - elapsed - wait_before_tap)
+                        wait_end = wait_start + wait_before_tap
+                        while True:
+                            self._raise_if_killed()
+                            now_wait = time.monotonic()
+                            rem_wait = wait_end - now_wait
+                            if rem_wait <= 0:
+                                break
+                            t_poll = now_wait
+                            poll_img = self.driver.screenshot()
+                            if poll_img is not None:
+                                pos = self.matcher.find_template(
+                                    poll_img, gift_path, scan_area=gift_scan_area
+                                )
+                                if pos is not None:
+                                    gift_early_pos = pos
+                                    print(
+                                        f"[Dig Task] gift_available appeared early during pre-tap wait "
+                                        f"at {pos} ({rem_wait:.2f}s ahead)"
+                                    )
+                                    break
+                            poll_sleep = min(0.05, rem_wait) - (time.monotonic() - t_poll)
+                            if poll_sleep > 0:
+                                self._sleep(poll_sleep)
+                    actual_waited = max(0.0, time.monotonic() - wait_start)
+                    time_to_zero = (
+                        0.0
+                        if gift_early_pos is not None
+                        else max(0.0, seconds - elapsed - actual_waited)
+                    )
+                    tap_x, tap_y = gift_early_pos if gift_early_pos is not None else (445, 730)
                     tap_start = time.monotonic()
                     tap_end = tap_start + pre_tap_duration
                     check_result_after = tap_start + max(0.0, time_to_zero - 0.5)
+                    tap_count = 0
+                    check_count = 0
+                    early_stop = False
                     while True:
                         self._raise_if_killed()
-                        self._fast_tap(445, 730, jitter=8)
+                        self._fast_tap(tap_x, tap_y, jitter=8)
+                        tap_count += 1
                         now_tap = time.monotonic()
                         left = tap_end - now_tap
                         if left <= 0:
@@ -806,15 +868,23 @@ class DigTask(BaseTask):
                         if now_tap >= check_result_after:
                             t_chk = time.monotonic()
                             chk_img = self.driver.screenshot()
+                            check_count += 1
                             if self._has_dig_result(chk_img, scan_area=DIG_RESULT_SCAN_AREA):
+                                early_stop = True
                                 print("[Dig Task] Reward popup detected during pre-tap — stopping burst early")
                                 break
                             gap = max(0.0, gap - (time.monotonic() - t_chk))
                         if gap > 0:
                             self._sleep(gap)
+                    print(
+                        f"[Dig Task] pre_tap burst finished: taps={tap_count}, "
+                        f"checks={check_count}, duration={time.monotonic() - tap_start:.2f}s, "
+                        f"early_stop={early_stop}"
+                    )
                     return True
 
-                snap_ts = getattr(self, '_last_counter_snap_ts', None)
+                prev_seconds = seconds
+                prev_snap_ts = now_read
                 elapsed = max(0.0, time.monotonic() - snap_ts) if snap_ts is not None else 0.0
                 effective_seconds = max(0.0, seconds - elapsed)
                 wait_step = min(4.0, max(0.5, effective_seconds - 5.0), remaining)
@@ -871,6 +941,9 @@ class DigTask(BaseTask):
             self._sleep(0.3)
         else:
             self._notify('[Dig Task] Gift collect failed')
+            if img is not None:
+                save_capture(img, 'dig_fail', self.capture_dump_dir)
+                self._image_notify('[Dig Task] Gift collect failed screen', img)
             self.last_capture_id = None
 
         img = self.driver.screenshot()

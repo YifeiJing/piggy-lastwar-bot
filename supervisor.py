@@ -12,6 +12,8 @@ Runs main.py (and optionally alt_main.py concurrently) with BOT_SUPERVISED=1:
     - Any other non-zero exit code:     crash recovery with exponential backoff
                                         (unless --no-crash-restart is passed)
   alt_main.py (started when alt_main.py exists and config.py has a 'mode': 'alt' account, unless --no-alt):
+    - Initial launch alongside main.py waits ALT_REBOOT_DELAY_SECONDS (600s) after
+      main starts (bypassed by --alt-only or logs_alt/.reboot_alt)
     - Exit code 0:                      clean shutdown (do not restart alt_main.py)
     - Any non-zero exit code:           crash recovery with independent exponential
                                         backoff (42/43 are treated as normal crashes)
@@ -328,15 +330,17 @@ def run_supervisor(
         if no_alt:
             _log('[alt] Alt supervision disabled (--no-alt).')
         elif alt_ready:
-            children.append(
-                _ChildState(
-                    name='alt',
-                    script_path=alt_script,
-                    handles_reboot_codes=False,
-                    auto_start=False,
-                    backoff=min_backoff,
-                )
+            alt_entry = _ChildState(
+                name='alt',
+                script_path=alt_script,
+                handles_reboot_codes=False,
+                auto_start=False,
+                backoff=min_backoff,
             )
+            alt_entry.wait_remaining = alt_delay
+            if alt_delay > 0.0:
+                _log(f"[alt] Delaying initial alt_main.py launch by {alt_delay:.0f}s after main starts.")
+            children.append(alt_entry)
         else:
             _log("[alt] Skipping alt supervision (alt_main.py missing or no 'mode': 'alt' account in config.py).")
 
