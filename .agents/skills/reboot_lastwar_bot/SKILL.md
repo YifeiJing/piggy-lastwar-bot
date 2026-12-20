@@ -1,0 +1,60 @@
+---
+name: reboot_lastwar_bot
+description: >-
+  Restart the piggy-lastwar-bot process supervisor (supervisor.py -s) cleanly on Windows,
+  stopping any existing supervisor/main/alt_main processes across sessions, launching a new
+  persistent daemon, and verifying startup logs. Use when the user invokes /reboot_lastwar_bot
+  or asks to restart the Last War bot supervisor.
+---
+
+# Reboot Last War Bot (`supervisor.py -s`)
+
+Cleanly restart `supervisor.py -s` (which supervises `main.py -s` and, when configured, `alt_main.py`) in this workspace.
+
+## Prerequisites & Notes
+
+- Shell is **Windows PowerShell 5.1**: use `;` (not `&&`) to chain commands.
+- Reuse `.\reboot_lastwar_bot.ps1 -StopOnly` for process cleanup, but **do NOT** use `-Background` inside a non-daemon `run_command` call — on Windows, non-daemon `run_command` exits reap child processes via Job Objects. Always launch `supervisor.py -s` with `run_command(..., IsDaemon=true)`.
+- Never stage, commit, or push files as part of this skill.
+
+## Steps
+
+### 1. Stop any supervisor daemon owned by this conversation
+
+1. Call `manage_task` with `Action: "list"`.
+2. If any running task is executing `supervisor.py`, stop it with `manage_task(Action="kill", TaskId=...)`.
+
+### 2. Stop any remaining bot processes across all sessions/terminals
+
+Run the workspace script with `-StopOnly` (stops `supervisor.py` first, then any leftover `main.py` / `alt_main.py`, and verifies zero leftovers):
+
+```powershell
+.\reboot_lastwar_bot.ps1 -StopOnly
+```
+
+### 3. Start `supervisor.py -s` as a daemon
+
+Invoke `run_command` with `IsDaemon: true` and `WaitMsBeforeAsync: 6000`:
+
+```powershell
+.\venv\Scripts\python.exe supervisor.py -s
+```
+
+### 4. Verify processes and startup logs
+
+Run a verification check to confirm child processes are alive and inspect the latest UTF-8 log lines:
+
+```powershell
+Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -match '(^|[\s"\\/])(supervisor|main|alt_main)\.py($|[\s"])' } | Select-Object ProcessId, CommandLine | Format-Table -AutoSize -Wrap
+Write-Output "--- logs/bot.log ---"
+if (Test-Path logs\bot.log) { Get-Content logs\bot.log -Tail 12 -Encoding UTF8 }
+Write-Output "--- logs_alt/alt_bot.log ---"
+if (Test-Path logs_alt\alt_bot.log) { Get-Content logs_alt\alt_bot.log -Tail 12 -Encoding UTF8 }
+```
+
+### 5. Report to the user
+
+Summarize concisely:
+- Whether old processes were cleanly stopped with no leftovers.
+- That `supervisor.py -s` is running as a background daemon, with `main.py -s` (and `alt_main.py` if configured) active.
+- Key startup status observed in `logs/bot.log` (and `logs_alt/alt_bot.log` if present), highlighting any connection or startup errors immediately.

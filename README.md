@@ -6,6 +6,7 @@ Modular, multi-account automation bot for **Last War: Survival** on Windows Andr
 - `main.py`: Multi-account entry point (`--start` / `-s`, startup cleanup, OCR warmup, clean driver/logger shutdown, and `/reboot` exit-code / standalone self-respawn handling).
 - `alt_main.py`: Lightweight alt-account scheduled bot (emulator index `2`, 5-hour cycle, no Telegram required).
 - `supervisor.py`: Stdlib-only dual-child process supervisor (`BOT_SUPERVISED=1`) managing `main.py` (Telegram `/reboot [start]`) and `alt_main.py` concurrently with independent crash recovery backoffs.
+- `reboot_lastwar_bot.ps1`: Windows PowerShell helper to cleanly stop any running `supervisor.py` / `main.py` / `alt_main.py` processes and restart `supervisor.py -s` (foreground, detached `-Background`, `-StopOnly`, or `-NoAutoStart`).
 - `telegram_controller.py`: Async PTB v21 Telegram remote controller with per-chat IAM (`TELEGRAM_CHAT_ACCESS`), `/setuser` routing, and non-blocking `asyncio.to_thread` I/O.
 - `core/`: Emulator drivers (`mumu_driver.py`, `adb_driver.py`), auto-cycle engine (`engine.py`), per-engine cancellation (`cancel.py`), and rotating file logging + SQLite activity logger + 30-day retention cleanup (`logger.py`).
 - `vision/`: Template matching (`matcher.py`), lazy RapidOCR 3.x wrapper (`ocr.py`), ONNX YOLO dig detector (`detector.py`), and coordinate grid overlay (`annotate.py`).
@@ -86,6 +87,14 @@ TELEGRAM_CHAT_ACCESS = {
      python supervisor.py -s
      ```
      Use `--no-alt` to supervise only `main.py`, or `--alt-only` to supervise only `alt_main.py`.
+   - **Windows PowerShell one-command restart (`reboot_lastwar_bot.ps1`)**: cleanly stops any existing `supervisor.py` / `main.py` / `alt_main.py` processes across sessions/terminals and restarts `.\venv\Scripts\python.exe supervisor.py -s`:
+     ```powershell
+     .\reboot_lastwar_bot.ps1              # Stop old processes & run in foreground (Ctrl+C to stop)
+     .\reboot_lastwar_bot.ps1 -Background  # Stop old processes & launch in a detached minimized window (alias: -Bg)
+     .\reboot_lastwar_bot.ps1 -StopOnly    # Stop all running bot processes without restarting
+     .\reboot_lastwar_bot.ps1 -NoAutoStart # Restart supervisor.py without -s (paused startup)
+     ```
+     In Antigravity, you can also invoke the project slash command `/reboot_lastwar_bot` (defined in `.agents/skills/reboot_lastwar_bot/SKILL.md`).
    - **Headless mode**: if `TELEGRAM_BOT_TOKEN` is empty, `main.py` starts all engines automatically without Telegram.
 
 ## Alt Account Bot (`alt_main.py`)
