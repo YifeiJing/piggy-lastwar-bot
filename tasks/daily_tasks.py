@@ -1158,8 +1158,23 @@ class JoinRallyTask(BaseTask):
     def _has_enabled_preference(self) -> bool:
         return any(pref.get('enabled') for pref in (self._rally_preference or []))
 
-    def _wait_for_send_out_screen(self, timeout: float = 5.0):
-        """Poll until send_out_btn.png appears on the Dispatch screen (without tapping)."""
+    def _has_dispatch_badges(self, screen) -> bool:
+        if screen is None:
+            return False
+        return (
+            self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'squad_idle_zz.png'),
+                threshold=0.78, scan_area=DISPATCH_BADGES_AREA,
+            ) is not None
+            or self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'squad_busy_arrow.png'),
+                threshold=0.78, scan_area=DISPATCH_BADGES_AREA,
+            ) is not None
+        )
+
+    def _wait_for_send_out_screen(self, timeout: float = 5.0, badge_settle_timeout: float = 0.8):
+        """Poll until send_out_btn.png appears on the Dispatch screen (without tapping),
+        waiting briefly for the bottom squad-badge bar to finish sliding in."""
         send_out_path = os.path.join(ASSETS_DIR, 'send_out_btn.png')
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
@@ -1167,7 +1182,21 @@ class JoinRallyTask(BaseTask):
             screen = self.driver.screenshot()
             if screen is not None:
                 if self.matcher.find_template(screen, send_out_path, threshold=0.82) is not None:
-                    return screen
+                    if self._has_dispatch_badges(screen):
+                        return screen
+                    settle_deadline = min(deadline, time.monotonic() + max(0.0, float(badge_settle_timeout)))
+                    latest = screen
+                    while True:
+                        self._raise_if_killed()
+                        remaining_settle = settle_deadline - time.monotonic()
+                        if remaining_settle <= 0:
+                            return latest
+                        self._sleep(min(0.15, remaining_settle))
+                        fresh = self.driver.screenshot()
+                        if fresh is not None:
+                            latest = fresh
+                            if self._has_dispatch_badges(fresh):
+                                return fresh
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
@@ -1560,7 +1589,7 @@ GATHER_CONFLICT_CANCEL_POS = (296, 1103)
 GATHER_CONFLICT_CONFIRM_POS = (602, 1103)
 GATHER_MODAL_TEXT_AREA = (60, 560, 840, 860)
 GATHER_BLACK_ZONE_KEYWORDS = ('黑色區域', '黑色区域', '繼續前往採集', '继续前往采集')
-DISPATCH_BADGES_AREA = (80, 1390, 820, 1450)
+DISPATCH_BADGES_AREA = (80, 1385, 820, 1455)
 DISPATCH_TIME_OCR_AREA = (180, 1040, 760, 1290)
 SQUAD_RECALL_X_RANGE = (245, 325)
 SQUAD_RECALL_FALLBACK_X = 285
@@ -1804,16 +1833,29 @@ class GatherGoldTask(BaseTask):
                 self.driver.tap(btn_pos[0], btn_pos[1], jitter=2, sleep_time=0.15)
         return target_lv
 
+    def _has_dispatch_badges(self, screen) -> bool:
+        if screen is None:
+            return False
+        return (
+            self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'squad_idle_zz.png'),
+                threshold=0.78, scan_area=DISPATCH_BADGES_AREA,
+            ) is not None
+            or self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'squad_busy_arrow.png'),
+                threshold=0.78, scan_area=DISPATCH_BADGES_AREA,
+            ) is not None
+        )
+
     def _is_dispatch_screen(self, screen) -> bool:
         if screen is None:
             return False
         return (
             self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'send_out_btn.png'), threshold=0.80) is not None
-            or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'squad_idle_zz.png'), threshold=0.78, scan_area=DISPATCH_BADGES_AREA) is not None
-            or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'squad_busy_arrow.png'), threshold=0.78, scan_area=DISPATCH_BADGES_AREA) is not None
+            or self._has_dispatch_badges(screen)
         )
 
-    def _wait_for_dispatch_screen(self, timeout: float = 4.0):
+    def _wait_for_dispatch_screen(self, timeout: float = 4.0, badge_settle_timeout: float = 0.8):
         cancel_path = os.path.join(ASSETS_DIR, 'gather_conflict_cancel_btn.png')
         confirmed_black_zone = False
         deadline = time.monotonic() + timeout
@@ -1821,7 +1863,21 @@ class GatherGoldTask(BaseTask):
             self._raise_if_killed()
             disp = self.driver.screenshot()
             if self._is_dispatch_screen(disp):
-                return disp
+                if self._has_dispatch_badges(disp):
+                    return disp
+                settle_deadline = min(deadline, time.monotonic() + max(0.0, float(badge_settle_timeout)))
+                latest = disp
+                while True:
+                    self._raise_if_killed()
+                    remaining_settle = settle_deadline - time.monotonic()
+                    if remaining_settle <= 0:
+                        return latest
+                    self._sleep(min(0.15, remaining_settle))
+                    fresh = self.driver.screenshot()
+                    if fresh is not None:
+                        latest = fresh
+                        if self._has_dispatch_badges(fresh):
+                            return fresh
             if disp is not None:
                 cancel_pos = self.matcher.find_template(
                     disp, cancel_path, threshold=0.80, scan_area=GATHER_CONFLICT_CANCEL_AREA
@@ -2004,21 +2060,27 @@ class GatherGoldTask(BaseTask):
                         break
 
                     selected_squad = None
+                    badge_diag = {}
                     for squad_id in self.gather_squads:
                         self._raise_if_killed()
                         slot = DISPATCH_SQUAD_SLOTS.get(squad_id)
                         if slot is None:
                             continue
                         sx1, cx = slot
-                        badge_roi = (sx1, 1395, sx1 + 50, 1445)
+                        badge_roi = (sx1 - 6, 1388, sx1 + 56, 1452)
                         is_idle = self.matcher.find_template(disp, idle_path, threshold=0.78, scan_area=badge_roi) is not None
                         is_busy = self.matcher.find_template(disp, busy_path, threshold=0.78, scan_area=badge_roi) is not None
+                        badge_diag[squad_id] = (is_idle, is_busy)
                         if is_idle and not is_busy:
                             selected_squad = (squad_id, cx)
                             break
 
                     if selected_squad is None:
-                        print(f"[Gather] Configured squads {self.gather_squads} are all busy")
+                        diag_str = ', '.join(
+                            f'S{sid}:(idle={idle},busy={busy})'
+                            for sid, (idle, busy) in badge_diag.items()
+                        )
+                        print(f"[Gather] Configured squads {self.gather_squads} are all busy [{diag_str}]")
                         return False
 
                     squad_id, cx = selected_squad
@@ -2171,7 +2233,7 @@ class LearnSquadsTask(GatherGoldTask):
                 if slot is None:
                     continue
                 sx1, cx = slot
-                badge_roi = (sx1, 1395, sx1 + 50, 1445)
+                badge_roi = (sx1 - 6, 1388, sx1 + 56, 1452)
                 is_idle = self.matcher.find_template(disp, idle_path, threshold=0.78, scan_area=badge_roi) is not None
 
                 self.driver.tap(cx, 1445, jitter=2, sleep_time=0.2)

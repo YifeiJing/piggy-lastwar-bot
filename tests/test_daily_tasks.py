@@ -2114,12 +2114,12 @@ class TestGatherGoldAndLearnSquads(unittest.TestCase):
                 if name == 'send_out_btn.png':
                     return (450, 1520) if state['in_dispatch'] else None
                 if name == 'squad_idle_zz.png' and state['in_dispatch']:
-                    # Squad 1 idle, Squad 2 busy, Squad 3 idle
-                    if scan_area in ((96, 1395, 146, 1445), (468, 1395, 518, 1445)):
+                    # Squad 1 idle, Squad 2 busy, Squad 3 idle (widened badge_roi = (sx1-6, 1388, sx1+56, 1452))
+                    if scan_area in ((90, 1388, 152, 1452), (462, 1388, 524, 1452), dt_mod.DISPATCH_BADGES_AREA):
                         return (scan_area[0] + 10, 1410)
                     return None
                 if name == 'squad_busy_arrow.png' and state['in_dispatch']:
-                    if scan_area == (282, 1395, 332, 1445):
+                    if scan_area == (276, 1388, 338, 1452):
                         return (295, 1410)
                     return None
                 return None
@@ -2347,7 +2347,7 @@ class TestGatherGoldAndLearnSquads(unittest.TestCase):
         class ConflictMatcher:
             def find_template(self, screen, path, threshold=0.82, scan_area=None):
                 name = os.path.basename(path)
-                if name == 'squad_idle_zz.png' and scan_area == (282, 1395, 332, 1445):
+                if name == 'squad_idle_zz.png' and scan_area in ((276, 1388, 338, 1452), dt_mod.DISPATCH_BADGES_AREA):
                     return (295, 1410)  # Squad 2 idle
                 if name == 'send_out_btn.png':
                     return (450, 1520)
@@ -3147,6 +3147,116 @@ class TestReviewFixesTasks(unittest.TestCase):
             t_none.matcher = FakeMatcherByTemplate({'go_back_btn.png': (60, 1500)})
             t_none.analyze_rally_info = lambda: [(MonsterType.ZB, 50, True, 'Lead')]
             self.assertFalse(t_none.run(trigger_pos=(800, 1000), available_squads={1}))
+
+    def test_gather_wait_for_dispatch_screen_waits_for_badge_slide_in_immediate_and_fallback(self):
+        from unittest import mock
+
+        f1 = np.full((1600, 900, 3), 10, dtype=np.uint8)
+        f2 = np.full((1600, 900, 3), 20, dtype=np.uint8)
+        f3 = np.full((1600, 900, 3), 30, dtype=np.uint8)
+
+        # 1. Delayed slide-in: frame 1 has only send_out_btn (no badges), frame 2 has squad_idle_zz -> returns frame 2
+        now = [100.0]
+        frames = [f1, f2]
+        drv1 = FakeDriver()
+        drv1.screenshot = lambda: frames.pop(0) if frames else f2
+        g1 = dt_mod.GatherGoldTask(drv1, gather_squads=[2], gather_levels=[10])
+        sleeps1 = []
+        g1._sleep = lambda sec: (sleeps1.append(sec), now.__setitem__(0, now[0] + sec))
+
+        class DelayedBadgeMatcher:
+            def find_template(self, scr, path, threshold=0.78, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'send_out_btn.png':
+                    return (450, 1520)
+                if name == 'squad_idle_zz.png' and scr is f2 and scan_area in (dt_mod.DISPATCH_BADGES_AREA, (276, 1388, 338, 1452)):
+                    return (295, 1410)
+                return None
+
+        g1.matcher = DelayedBadgeMatcher()
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            got1 = g1._wait_for_dispatch_screen(timeout=4.0, badge_settle_timeout=0.8)
+        self.assertIs(got1, f2)
+        self.assertEqual(sleeps1, [0.15])
+
+        # 2. Immediate return: badges already present on frame 1 -> 0 settle sleeps
+        drv2 = FakeDriver()
+        drv2.screenshot = lambda: f2
+        g2 = dt_mod.GatherGoldTask(drv2, gather_squads=[2], gather_levels=[10])
+        sleeps2 = []
+        g2._sleep = sleeps2.append
+        g2.matcher = DelayedBadgeMatcher()
+        got2 = g2._wait_for_dispatch_screen(timeout=4.0, badge_settle_timeout=0.8)
+        self.assertIs(got2, f2)
+        self.assertEqual(sleeps2, [])
+
+        # 3. Fallback: badges never appear within badge_settle_timeout -> returns latest non-None frame
+        now3 = [200.0]
+        seq3 = [f1, f3]
+        drv3 = FakeDriver()
+        drv3.screenshot = lambda: seq3.pop(0) if seq3 else f3
+        g3 = dt_mod.GatherGoldTask(drv3, gather_squads=[2], gather_levels=[10])
+        sleeps3 = []
+        g3._sleep = lambda sec: (sleeps3.append(sec), now3.__setitem__(0, now3[0] + sec))
+        g3.matcher = FakeMatcherByTemplate({'send_out_btn.png': (450, 1520)})
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now3[0]):
+            got3 = g3._wait_for_dispatch_screen(timeout=4.0, badge_settle_timeout=0.4)
+        self.assertIs(got3, f3)
+        self.assertGreaterEqual(len(sleeps3), 2)
+
+    def test_rally_wait_for_send_out_screen_waits_for_badge_slide_in_immediate_and_fallback(self):
+        from unittest import mock
+
+        f1 = np.full((1600, 900, 3), 11, dtype=np.uint8)
+        f2 = np.full((1600, 900, 3), 22, dtype=np.uint8)
+        f3 = np.full((1600, 900, 3), 33, dtype=np.uint8)
+
+        class RallyDelayedMatcher:
+            def find_template(self, scr, path, threshold=0.78, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'send_out_btn.png':
+                    return (450, 1520)
+                if name == 'squad_idle_zz.png' and scr is f2 and scan_area == dt_mod.DISPATCH_BADGES_AREA:
+                    return (295, 1410)
+                return None
+
+        # 1. Delayed slide-in on JoinRallyTask._wait_for_send_out_screen -> returns frame 2
+        now = [300.0]
+        frames = [f1, f2]
+        drv1 = FakeDriver()
+        drv1.screenshot = lambda: frames.pop(0) if frames else f2
+        r1 = JoinRallyTask(drv1, rally_preference=[{'name': 'DE', 'enabled': True, 'level': [15, 30]}])
+        sleeps1 = []
+        r1._sleep = lambda sec: (sleeps1.append(sec), now.__setitem__(0, now[0] + sec))
+        r1.matcher = RallyDelayedMatcher()
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            got1 = r1._wait_for_send_out_screen(timeout=5.0, badge_settle_timeout=0.8)
+        self.assertIs(got1, f2)
+        self.assertEqual(sleeps1, [0.15])
+
+        # 2. Immediate return -> 0 settle sleeps
+        drv2 = FakeDriver()
+        drv2.screenshot = lambda: f2
+        r2 = JoinRallyTask(drv2, rally_preference=[{'name': 'DE', 'enabled': True, 'level': [15, 30]}])
+        sleeps2 = []
+        r2._sleep = sleeps2.append
+        r2.matcher = RallyDelayedMatcher()
+        self.assertIs(r2._wait_for_send_out_screen(timeout=5.0, badge_settle_timeout=0.8), f2)
+        self.assertEqual(sleeps2, [])
+
+        # 3. Fallback when badges never appear -> returns latest non-None frame after badge_settle_timeout
+        now3 = [400.0]
+        seq3 = [f1, f3]
+        drv3 = FakeDriver()
+        drv3.screenshot = lambda: seq3.pop(0) if seq3 else f3
+        r3 = JoinRallyTask(drv3, rally_preference=[{'name': 'DE', 'enabled': True, 'level': [15, 30]}])
+        sleeps3 = []
+        r3._sleep = lambda sec: (sleeps3.append(sec), now3.__setitem__(0, now3[0] + sec))
+        r3.matcher = FakeMatcherByTemplate({'send_out_btn.png': (450, 1520)})
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now3[0]):
+            got3 = r3._wait_for_send_out_screen(timeout=5.0, badge_settle_timeout=0.4)
+        self.assertIs(got3, f3)
+        self.assertGreaterEqual(len(sleeps3), 2)
 
 
 if __name__ == '__main__':
