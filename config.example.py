@@ -77,10 +77,13 @@ ACCOUNTS = [
     #         'pause_sat': False,            # Set True to auto-pause gather Sat 11:00 -> Sun 11:00
     #     },
     #     'gold_mine_pos': (115, 456),       # Base-view Gold Mine coordinate (900x1600)
-    #     # Optional alt timings:
+    #     'relocate_notify_target': '',      # Optional private-chat recipient to share new coords if base relocated
+    #     # Optional alt timings & overrides:
     #     # 'launch_timeout': 90.0,
+    #     # 'post_launch_delay': 3.0,
     #     # 'post_base_delay': 5.0,
     #     # 'post_mine_delay': 3.0,
+    #     # 'base_relocated_confirm_pos': (449, 888),
     # },
 ]
 MUMU_SIMULATOR_FOLDER = 'E:\\mumu\\MuMuPlayer\\nx_main'

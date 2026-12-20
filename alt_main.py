@@ -15,6 +15,7 @@ while all runtime outputs remain strictly separated from main.py:
   - logs_alt/squad_<user_id>_<sid>.png
   - dumps_alt/ & dumps_alt/captures/
 """
+import argparse
 from datetime import datetime
 import inspect
 import os
@@ -23,7 +24,7 @@ import sys
 import threading
 import time
 import traceback
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Tuple
 
 import cv2
 
@@ -38,6 +39,7 @@ from core.logger import (
 )
 from tasks.daily_tasks import ExitStuckStateTask, GameLaunchTask, GatherGoldTask
 from vision.matcher import TemplateMatcher
+from vision.ocr import OCREngine, _box_to_xyxy, _crop_image
 
 
 DEFAULT_ALT_SIMULATOR_INDEX = 2
@@ -49,6 +51,14 @@ DEFAULT_ALT_POST_LAUNCH_DELAY = 3.0
 DEFAULT_ALT_POST_BASE_DELAY = 5.0
 DEFAULT_ALT_POST_MINE_DELAY = 3.0
 DEFAULT_ALT_DISPATCH_SETTLE_DELAY = 1.0
+DEFAULT_BASE_RELOCATED_CONFIRM_POS = (449, 888)
+CHAT_BAR_POS = (400, 1500)
+CHAT_TOP_TAB_AREA = (0, 115, 900, 205)
+CHAT_PRIVATE_LIST_AREA = (150, 300, 880, 1430)
+BASE_RELOCATED_POPUP_TEMPLATE = 'base_relocated_popup.png'
+CHAT_PLUS_BTN_TEMPLATE = 'chat_plus_btn.png'
+CHAT_SHARE_LOCATION_BTN_TEMPLATE = 'chat_share_location_btn.png'
+CHAT_SEND_CONFIRM_BTN_TEMPLATE = 'chat_send_confirm_btn.png'
 ALT_LOG_FILENAME = 'alt_bot.log'
 SQUAD_TEMPLATE_MIN_STD = 25.0
 
@@ -90,6 +100,8 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
     acc.setdefault('post_launch_delay', DEFAULT_ALT_POST_LAUNCH_DELAY)
     acc.setdefault('post_base_delay', DEFAULT_ALT_POST_BASE_DELAY)
     acc.setdefault('post_mine_delay', DEFAULT_ALT_POST_MINE_DELAY)
+    acc.setdefault('relocate_notify_target', '')
+    acc.setdefault('base_relocated_confirm_pos', DEFAULT_BASE_RELOCATED_CONFIRM_POS)
     if acc.get('gold_mine_pos') is None and acc.get('gold_mine_fallback_pos') is not None:
         acc['gold_mine_pos'] = acc['gold_mine_fallback_pos']
     else:
@@ -181,6 +193,15 @@ def _is_logout_screen(matcher: TemplateMatcher, screen, assets_dir: str) -> bool
     return matcher.find_template(screen, logout_path) is not None
 
 
+def _is_base_relocated_popup(matcher: TemplateMatcher, screen, assets_dir: str) -> bool:
+    if screen is None:
+        return False
+    popup_path = os.path.join(assets_dir, BASE_RELOCATED_POPUP_TEMPLATE)
+    if not os.path.isfile(popup_path):
+        return False
+    return matcher.find_template(screen, popup_path, threshold=0.82) is not None
+
+
 def _launch_and_wait_ready(
     driver,
     screen,
@@ -193,12 +214,21 @@ def _launch_and_wait_ready(
     activity_logger=None,
 ) -> bool:
     """Launch Last War (if not already ready) and wait until home/world screen is ready."""
+    if _is_base_relocated_popup(matcher, screen, assets_dir):
+        return True
+
     try:
         launch_task = launch_task_cls(driver, launch_timeout=launch_timeout, kill_event=stop_event)
     except TypeError:
         launch_task = launch_task_cls(driver)
         if hasattr(launch_task, 'set_kill_event'):
             launch_task.set_kill_event(stop_event)
+
+    orig_ready = getattr(launch_task, '_is_game_ready', None)
+    if callable(orig_ready):
+        def _ready_or_relocated(img):
+            return bool(orig_ready(img) or _is_base_relocated_popup(matcher, img, assets_dir))
+        launch_task._is_game_ready = _ready_or_relocated
 
     try:
         launch_ok = bool(launch_task.run(screen=screen, allow_launch=True))
@@ -229,7 +259,11 @@ def _launch_and_wait_ready(
             if _is_logout_screen(matcher, frame, assets_dir):
                 print('[!] [alt] Logout dialog detected during launch — aborting cycle.')
                 return False
-            if hasattr(launch_task, '_is_game_ready') and launch_task._is_game_ready(frame):
+            is_ready = (
+                (hasattr(launch_task, '_is_game_ready') and launch_task._is_game_ready(frame))
+                or _is_base_relocated_popup(matcher, frame, assets_dir)
+            )
+            if is_ready:
                 if activity_logger is not None:
                     activity_logger.log_launch()
                 return True
@@ -239,6 +273,313 @@ def _launch_and_wait_ready(
             return False
         if _interruptible_sleep(min(5.0, remaining), stop_event):
             raise TaskKilled('alt cycle stopped during launch wait')
+
+
+def _poll_template_pos(
+    driver,
+    matcher: TemplateMatcher,
+    template_path: str,
+    timeout: float = 4.0,
+    threshold: float = 0.80,
+    scan_area=None,
+    interval: float = 0.4,
+    stop_event: Optional[threading.Event] = None,
+) -> Optional[Tuple[int, int]]:
+    if not template_path or not os.path.isfile(template_path):
+        return None
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise TaskKilled('alt cycle stopped while polling template')
+        screen = driver.screenshot()
+        if screen is not None:
+            pos = matcher.find_template(
+                screen, template_path, threshold=threshold, scan_area=scan_area
+            )
+            if pos is not None:
+                return pos
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        if _interruptible_sleep(min(interval, remaining), stop_event):
+            raise TaskKilled('alt cycle stopped while polling template')
+
+
+def _find_ocr_target_center(
+    ocr_engine,
+    screen,
+    target_text: str,
+    scan_area=None,
+) -> Optional[Tuple[int, int]]:
+    """Case-insensitive substring OCR search returning center (x, y) in full-image coords."""
+    if screen is None or not target_text or ocr_engine is None:
+        return None
+    needle = str(target_text).strip().lower()
+    if not needle:
+        return None
+
+    run_ocr = getattr(ocr_engine, '_run_ocr', None)
+    if callable(run_ocr):
+        cropped, off_x, off_y = _crop_image(screen, scan_area)
+        if cropped is not None:
+            try:
+                res = run_ocr(cropped)
+            except Exception as exc:
+                print(f"[-] [alt] Relocation OCR failed: {exc}")
+                res = None
+            txts = getattr(res, 'txts', None) if res is not None else None
+            boxes = getattr(res, 'boxes', None) if res is not None else None
+            if txts is not None and boxes is not None:
+                for text, box in zip(txts, boxes):
+                    if needle in str(text).lower():
+                        xyxy = _box_to_xyxy(box, off_x, off_y)
+                        if xyxy is not None:
+                            return ((xyxy[0] + xyxy[2]) // 2, (xyxy[1] + xyxy[3]) // 2)
+                return None
+
+    get_pos = getattr(ocr_engine, 'get_text_position', None)
+    if callable(get_pos):
+        xyxy = get_pos(screen, target_text, scan_area=scan_area)
+        if xyxy is not None and len(xyxy) == 4:
+            return ((int(xyxy[0]) + int(xyxy[2])) // 2, (int(xyxy[1]) + int(xyxy[3])) // 2)
+    return None
+
+
+def _poll_ocr_target_center(
+    driver,
+    ocr_engine,
+    target_text: str,
+    scan_area=None,
+    timeout: float = 4.0,
+    interval: float = 0.4,
+    stop_event: Optional[threading.Event] = None,
+) -> Optional[Tuple[int, int]]:
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise TaskKilled('alt cycle stopped during OCR poll')
+        screen = driver.screenshot()
+        pos = _find_ocr_target_center(ocr_engine, screen, target_text, scan_area=scan_area)
+        if pos is not None:
+            return pos
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        if _interruptible_sleep(min(interval, remaining), stop_event):
+            raise TaskKilled('alt cycle stopped during OCR poll')
+
+
+def _return_to_world_map(
+    driver,
+    assets_dir: str,
+    matcher: TemplateMatcher,
+    stop_event: Optional[threading.Event],
+    stuck_task_cls=ExitStuckStateTask,
+    max_attempts: int = 4,
+) -> bool:
+    """Exit chat/popups back to World Map (tapping world_btn.png if on Base view)."""
+    base_btn_path = os.path.join(assets_dir, 'base_btn.png')
+    world_btn_path = os.path.join(assets_dir, 'world_btn.png')
+    go_back_path = os.path.join(assets_dir, 'go_back_btn.png')
+
+    for _ in range(max_attempts):
+        if stop_event is not None and stop_event.is_set():
+            raise TaskKilled('alt cycle stopped while returning to world map')
+        screen = driver.screenshot()
+        if screen is None:
+            return False
+        if matcher.find_template(screen, base_btn_path, threshold=0.82) is not None:
+            return True
+        world_pos = matcher.find_template(screen, world_btn_path, threshold=0.82)
+        if world_pos is not None:
+            print(f"[*] [alt] Switching from Base to World Map via world_btn at {world_pos}...")
+            driver.tap(world_pos[0], world_pos[1])
+            if _interruptible_sleep(1.2, stop_event):
+                raise TaskKilled('alt cycle stopped switching to world map')
+            return True
+        back_pos = matcher.find_template(screen, go_back_path, threshold=0.80)
+        if back_pos is not None:
+            driver.tap(back_pos[0], back_pos[1])
+            if _interruptible_sleep(0.6, stop_event):
+                raise TaskKilled('alt cycle stopped backing out to world map')
+            continue
+        try:
+            stuck_task = stuck_task_cls(driver, kill_event=stop_event)
+        except TypeError:
+            stuck_task = stuck_task_cls(driver)
+        if stuck_task.run(screen=screen):
+            if _interruptible_sleep(0.5, stop_event):
+                raise TaskKilled('alt cycle stopped clearing popup')
+        elif hasattr(driver, 'press_back'):
+            driver.press_back()
+            if _interruptible_sleep(0.5, stop_event):
+                raise TaskKilled('alt cycle stopped pressing back')
+        else:
+            break
+    return False
+
+
+def _share_location_via_chat(
+    driver,
+    acc: dict,
+    assets_dir: str,
+    matcher: TemplateMatcher,
+    ocr_engine,
+    stop_event: Optional[threading.Event],
+    stuck_task_cls=ExitStuckStateTask,
+) -> bool:
+    """Open private chat with relocate_notify_target, share location, and return to World Map."""
+    target = str(acc.get('relocate_notify_target') or '').strip()
+    if not target:
+        print('[*] [alt] relocate_notify_target not set — skipping private-chat location share.')
+        return False
+
+    try:
+        print(f"[*] [alt] Sharing base coordinates with {target!r} via private chat...")
+        cur = driver.screenshot()
+        tab_pos = _find_ocr_target_center(ocr_engine, cur, '私聊', scan_area=CHAT_TOP_TAB_AREA)
+        if tab_pos is None:
+            driver.tap(CHAT_BAR_POS[0], CHAT_BAR_POS[1])
+            tab_pos = _poll_ocr_target_center(
+                driver, ocr_engine, '私聊', scan_area=CHAT_TOP_TAB_AREA,
+                timeout=6.0, interval=0.4, stop_event=stop_event,
+            )
+        if tab_pos is None:
+            print('[-] [alt] Failed to open chat / locate 私聊 tab — skipping coordinate share.')
+            return False
+
+        driver.tap(tab_pos[0], tab_pos[1])
+        if _interruptible_sleep(0.8, stop_event):
+            raise TaskKilled('alt cycle stopped switching to 私聊 tab')
+
+        target_pos = _poll_ocr_target_center(
+            driver, ocr_engine, target, scan_area=CHAT_PRIVATE_LIST_AREA,
+            timeout=4.0, interval=0.4, stop_event=stop_event,
+        )
+        if target_pos is None:
+            print(f"[-] [alt] Private chat target {target!r} not found — skipping coordinate share.")
+            return False
+
+        driver.tap(target_pos[0], target_pos[1])
+        if _interruptible_sleep(0.8, stop_event):
+            raise TaskKilled('alt cycle stopped opening private chat')
+
+        plus_pos = _poll_template_pos(
+            driver, matcher, os.path.join(assets_dir, CHAT_PLUS_BTN_TEMPLATE),
+            timeout=4.0, threshold=0.80, interval=0.4, stop_event=stop_event,
+        )
+        if plus_pos is None:
+            print('[-] [alt] chat_plus_btn.png not found — skipping coordinate share.')
+            return False
+
+        driver.tap(plus_pos[0], plus_pos[1])
+        if _interruptible_sleep(0.6, stop_event):
+            raise TaskKilled('alt cycle stopped tapping chat_plus_btn')
+
+        share_pos = _poll_template_pos(
+            driver, matcher, os.path.join(assets_dir, CHAT_SHARE_LOCATION_BTN_TEMPLATE),
+            timeout=4.0, threshold=0.80, interval=0.4, stop_event=stop_event,
+        )
+        if share_pos is None:
+            print('[-] [alt] chat_share_location_btn.png not found — skipping coordinate share.')
+            return False
+
+        driver.tap(share_pos[0], share_pos[1])
+        if _interruptible_sleep(0.6, stop_event):
+            raise TaskKilled('alt cycle stopped tapping chat_share_location_btn')
+
+        send_pos = _poll_template_pos(
+            driver, matcher, os.path.join(assets_dir, CHAT_SEND_CONFIRM_BTN_TEMPLATE),
+            timeout=4.0, threshold=0.80, interval=0.4, stop_event=stop_event,
+        )
+        if send_pos is None:
+            print('[-] [alt] chat_send_confirm_btn.png not found — skipping coordinate share.')
+            return False
+
+        driver.tap(send_pos[0], send_pos[1])
+        if _interruptible_sleep(0.8, stop_event):
+            raise TaskKilled('alt cycle stopped tapping chat_send_confirm_btn')
+        print(f"[*] [alt] Shared base coordinates with {target!r}.")
+        return True
+    except TaskKilled:
+        raise
+    except Exception as e:
+        print(f"[-] [alt] Private-chat location share error: {e}")
+        print(traceback.format_exc())
+        return False
+    finally:
+        _return_to_world_map(
+            driver, assets_dir, matcher, stop_event, stuck_task_cls=stuck_task_cls
+        )
+
+
+def _handle_base_relocated(
+    driver,
+    acc: dict,
+    assets_dir: str,
+    matcher: TemplateMatcher,
+    ocr_engine,
+    stop_event: Optional[threading.Event],
+    stuck_task_cls=ExitStuckStateTask,
+) -> bool:
+    """Dismiss 'base relocated' popup and optionally share new coords in private chat."""
+    print('[!] [alt] Base relocated popup detected — confirming relocation...')
+    try:
+        confirm_pos = acc.get('base_relocated_confirm_pos', DEFAULT_BASE_RELOCATED_CONFIRM_POS)
+        if not isinstance(confirm_pos, (tuple, list)) or len(confirm_pos) != 2:
+            confirm_pos = DEFAULT_BASE_RELOCATED_CONFIRM_POS
+        driver.tap(int(confirm_pos[0]), int(confirm_pos[1]))
+        if _interruptible_sleep(2.0, stop_event):
+            raise TaskKilled('alt cycle stopped during base relocation confirm')
+
+        # Dismiss any secondary dialog underneath (e.g. green '我知道了' report).
+        after = driver.screenshot()
+        if after is not None:
+            ack_pos = _find_ocr_target_center(
+                ocr_engine, after, '我知道了', scan_area=(250, 950, 650, 1300)
+            )
+            if ack_pos is not None:
+                print(f"[*] [alt] Dismissing secondary popup ('我知道了') at {ack_pos}...")
+                driver.tap(ack_pos[0], ack_pos[1])
+                if _interruptible_sleep(0.8, stop_event):
+                    raise TaskKilled('alt cycle stopped dismissing secondary relocation popup')
+                after = driver.screenshot()
+
+        base_btn_path = os.path.join(assets_dir, 'base_btn.png')
+        world_btn_path = os.path.join(assets_dir, 'world_btn.png')
+        if after is not None and (
+            matcher.find_template(after, base_btn_path, threshold=0.82) is None
+            and matcher.find_template(after, world_btn_path, threshold=0.82) is None
+        ):
+            try:
+                stuck_task = stuck_task_cls(driver, kill_event=stop_event)
+            except TypeError:
+                stuck_task = stuck_task_cls(driver)
+            if stuck_task.run(screen=after):
+                if _interruptible_sleep(0.5, stop_event):
+                    raise TaskKilled('alt cycle stopped clearing post-relocation popup')
+
+        if str(acc.get('relocate_notify_target') or '').strip():
+            _share_location_via_chat(
+                driver=driver,
+                acc=acc,
+                assets_dir=assets_dir,
+                matcher=matcher,
+                ocr_engine=ocr_engine,
+                stop_event=stop_event,
+                stuck_task_cls=stuck_task_cls,
+            )
+        else:
+            _return_to_world_map(
+                driver, assets_dir, matcher, stop_event, stuck_task_cls=stuck_task_cls
+            )
+        return True
+    except TaskKilled:
+        raise
+    except Exception as e:
+        print(f"[-] [alt] Base relocation handler error: {e}")
+        print(traceback.format_exc())
+        return False
 
 
 def _tap_base_and_gold_mine(
@@ -311,10 +652,12 @@ def run_cycle(
     activity_logger=None,
     stop_event: Optional[threading.Event] = None,
     matcher: Optional[TemplateMatcher] = None,
+    ocr_engine=None,
     launch_task_cls=GameLaunchTask,
     gather_task_cls=GatherGoldTask,
     stuck_task_cls=ExitStuckStateTask,
     now_fn: Optional[Callable[[], datetime]] = None,
+    force_share_location: bool = False,
 ) -> bool:
     """Execute one alt-account cycle inside try/finally so the game is always closed."""
     if account is not None:
@@ -330,6 +673,7 @@ def run_cycle(
     alt_log_dir = paths['log_dir']
     launch_timeout = float(acc.get('launch_timeout', DEFAULT_ALT_LAUNCH_TIMEOUT))
     tm = matcher or TemplateMatcher()
+    ocr = ocr_engine or OCREngine.shared()
 
     print(f"[*] [alt] Starting cycle for {uid} (pkg={game_package})...")
     try:
@@ -370,6 +714,30 @@ def run_cycle(
         if post_launch_delay > 0:
             if _interruptible_sleep(post_launch_delay, stop_event):
                 raise TaskKilled('alt cycle stopped during post-launch settle')
+
+        # Handle "base relocated" popup on startup if present (zero OCR overhead otherwise).
+        reloc_screen = driver.screenshot()
+        if _is_base_relocated_popup(tm, reloc_screen, assets_dir):
+            _handle_base_relocated(
+                driver=driver,
+                acc=acc,
+                assets_dir=assets_dir,
+                matcher=tm,
+                ocr_engine=ocr,
+                stop_event=stop_event,
+                stuck_task_cls=stuck_task_cls,
+            )
+        elif force_share_location:
+            print('[*] [alt] Forced location share (--share-location) — sharing base coordinates...')
+            _share_location_via_chat(
+                driver=driver,
+                acc=acc,
+                assets_dir=assets_dir,
+                matcher=tm,
+                ocr_engine=ocr,
+                stop_event=stop_event,
+                stuck_task_cls=stuck_task_cls,
+            )
 
         # Step 2: Run existing gather functionality for all idle configured squads.
         gp = acc.get('gather_preference') or {}
@@ -493,6 +861,7 @@ def run_loop(
     max_cycles: Optional[int] = None,
     entries: Optional[List[Tuple[dict, object, object]]] = None,
     clock_fn: Callable[[], float] = time.monotonic,
+    force_share_first_cycle: bool = False,
 ) -> int:
     """Run cycles forever per account interval_hours; first cycle runs immediately."""
     stop_ev = stop_event or threading.Event()
@@ -504,7 +873,17 @@ def run_loop(
     if not entries:
         return 0
 
+    try:
+        csig = inspect.signature(cycle_fn)
+        accepts_force_share = (
+            'force_share_location' in csig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
+        )
+    except (TypeError, ValueError):
+        accepts_force_share = False
+
     next_due = [0.0 for _ in entries]
+    shared_once = [False for _ in entries]
     cycles = 0
     virtual_elapsed = 0.0
 
@@ -519,6 +898,13 @@ def run_loop(
                     continue
                 cycles += 1
                 ran_any = True
+                should_force_share = bool(force_share_first_cycle and not shared_once[idx])
+                shared_once[idx] = True
+                extra_kwargs = (
+                    {'force_share_location': should_force_share}
+                    if accepts_force_share
+                    else {}
+                )
                 try:
                     cycle_fn(
                         driver=drv,
@@ -526,6 +912,7 @@ def run_loop(
                         account=acc,
                         activity_logger=act_log,
                         stop_event=stop_ev,
+                        **extra_kwargs,
                     )
                 except Exception as e:
                     print(f"[-] [alt] Unhandled cycle wrapper error ({acc.get('user_id')}): {e}")
@@ -591,7 +978,18 @@ def _restore_signal_handlers(previous):
             pass
 
 
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description='Last War: Survival Alt Bot Loop')
+    parser.add_argument(
+        '--share-location',
+        action='store_true',
+        help='Force sharing base location in private chat on the first cycle.',
+    )
+    return parser.parse_args(argv)
+
+
 def main(
+    argv=None,
     cfg=config,
     driver_builder=build_alt_driver,
     stop_event: Optional[threading.Event] = None,
@@ -599,6 +997,7 @@ def main(
     max_cycles: Optional[int] = None,
 ) -> int:
     """Entry point for alt_main.py. Returns 0 on clean stop (or no alt accounts), 1 on fatal init failure."""
+    args = parse_args([] if argv is None else argv)
     alt_accounts = get_alt_accounts(cfg)
     if not alt_accounts:
         print("[*] [alt] No accounts with mode='alt' found in config.ACCOUNTS — exiting cleanly.")
@@ -662,6 +1061,7 @@ def main(
             stop_event=stop_ev,
             sleep_fn=sleep_fn,
             max_cycles=max_cycles,
+            force_share_first_cycle=bool(args.share_location),
         )
     finally:
         _restore_signal_handlers(prev_handlers)
@@ -679,4 +1079,4 @@ def main(
 
 
 if __name__ == '__main__':
-    sys.exit(main() or 0)
+    sys.exit(main(sys.argv[1:]) or 0)

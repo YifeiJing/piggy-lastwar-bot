@@ -586,10 +586,11 @@ class TestSupervisor(unittest.TestCase):
         #   run 2: 11..40s -> exits 0
         main_schedule = [(10.0, supervisor.EXIT_REBOOT), (29.0, 0)]
         # alt:
-        #   (initial 600s delay is cancelled at t=5s by .reboot_alt -> launches at t=6s!)
+        #   (initial 600s delay is cancelled at t=5s by .reboot_alt -> launches at t=6s with --share-location)
         #   run 1: 6.. -> terminated at t=10s by linked reboot 42 (scheduled for 611s)
-        #   run 2: 21..30s -> launched early at t=21s when .reboot_alt cancels linked 600s timer -> exits 0 at t=30s
-        alt_schedule = [(9999.0, 0), (9.0, 0)]
+        #   run 2: 21..26s -> launched early at t=21s with --share-location when .reboot_alt cancels linked 600s timer -> crashes 1 at t=26s
+        #   run 3: 31..35s -> crash-restarted at t=31s WITHOUT --share-location -> exits 0 at t=35s
+        alt_schedule = [(9999.0, 0), (5.0, 1), (4.0, 0)]
 
         launches = []
         main_procs = []
@@ -640,14 +641,63 @@ class TestSupervisor(unittest.TestCase):
             ([sys.executable, main_script], 11.0),
         ])
         self.assertEqual(alt_launches, [
-            ([sys.executable, alt_script], 6.0),
-            ([sys.executable, alt_script], 21.0),
+            ([sys.executable, alt_script, '--share-location'], 6.0),
+            ([sys.executable, alt_script, '--share-location'], 21.0),
+            ([sys.executable, alt_script], 31.0),
         ])
         # main was never terminated by .reboot_alt
         self.assertFalse(main_procs[0].terminated)
         self.assertFalse(main_procs[1].terminated)
         # alt run 1 (launched after .reboot_alt cancelled initial 600s wait) was stopped at t=10s by linked reboot
         self.assertTrue(alt_procs[0].terminated)
+
+    def test_linked_reboot_clears_pending_share_location_flag(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        now = [0.0]
+        # main exits 42 on the same poll iteration where .reboot_alt was consumed (superseding settle)
+        main_schedule = [(2.0, supervisor.EXIT_REBOOT), (20.0, 0)]
+        alt_schedule = [(2.0, 0)]
+        launches = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            created = [False]
+
+            def fake_sleep(dt):
+                now[0] += dt
+                # Create .reboot_alt right as main hits t=2.0 (same poll tick: step 0 queues --share-location, step 2 main exits 42)
+                if now[0] >= 2.0 and not created[0]:
+                    created[0] = True
+                    with open(flag_path, 'w', encoding='utf-8') as f:
+                        f.write('1')
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, list(cmd), now[0]))
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['-s']),
+                spawn_fn=fake_spawn,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: now[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_delay=5.0,
+                alt_reboot_flag_path=flag_path,
+            )
+
+            self.assertEqual(rc, 0)
+
+        alt_launches = [(cmd, t) for s, cmd, t in launches if s == 'alt_main.py']
+        self.assertEqual(alt_launches, [
+            ([sys.executable, alt_script], 8.0),
+        ])
 
     def test_stale_reboot_alt_flag_cleaned_at_startup_and_ignored_without_alt(self):
         repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))

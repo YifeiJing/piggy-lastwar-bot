@@ -54,6 +54,7 @@ ACCOUNTS = [
     #     'interval_hours': 5,
     #     'gather_preference': {'squads': [2, 3], 'levels': [10, 9, 8, 7], 'pause_sat': False},
     #     'gold_mine_pos': (115, 456),   # Direct tap coordinate for Base gold mine
+    #     'relocate_notify_target': 'Olivia小明',  # Optional private-chat target for base relocation share
     # },
 ]
 
@@ -80,7 +81,7 @@ TELEGRAM_CHAT_ACCESS = {
      ```powershell
      python main.py -s
      ```
-   - **Supervised 24/7 mode (recommended)**: runs `main.py` (and `alt_main.py` concurrently whenever `alt_main.py` exists and `config.py` contains at least one `'mode': 'alt'` entry in `ACCOUNTS`) under `supervisor.py` with `BOT_SUPERVISED=1`. When starting alongside `main.py` (or on `/reboot` / `/reboot start`), `alt_main.py` is delayed `600s` (10 min) after `main.py` starts (configurable via `--alt-reboot-delay`, bypassed by `--alt-only` or `/reboot alt`), while `/reboot alt` restarts `alt_main.py` immediately via `logs_alt/.reboot_alt` without touching `main.py`, and both children recover from crashes with independent exponential backoffs (`--min-backoff`, `--max-backoff`, `--stable-seconds`, `--no-crash-restart`, `--no-alt`, `--alt-only`, `--alt-reboot-delay`).
+   - **Supervised 24/7 mode (recommended)**: runs `main.py` (and `alt_main.py` concurrently whenever `alt_main.py` exists and `config.py` contains at least one `'mode': 'alt'` entry in `ACCOUNTS`) under `supervisor.py` with `BOT_SUPERVISED=1`. When starting alongside `main.py` (or on `/reboot` / `/reboot start`), `alt_main.py` is delayed `600s` (10 min) after `main.py` starts (configurable via `--alt-reboot-delay`, bypassed by `--alt-only` or `/reboot alt`), while `/reboot alt` restarts `alt_main.py --share-location` immediately via `logs_alt/.reboot_alt` (sharing base coordinates on its first cycle even if the base was not relocated) without touching `main.py`, and both children recover from crashes with independent exponential backoffs (`--min-backoff`, `--max-backoff`, `--stable-seconds`, `--no-crash-restart`, `--no-alt`, `--alt-only`, `--alt-reboot-delay`).
      ```powershell
      python supervisor.py -s
      ```
@@ -90,12 +91,12 @@ TELEGRAM_CHAT_ACCESS = {
 ## Alt Account Bot (`alt_main.py`)
 `alt_main.py` runs a minimal scheduled loop for alt accounts configured in `config.py` (`'mode': 'alt'`, ignored by `main.py`), without Telegram and with runtime storage completely isolated from `main.py`:
 
-1. In `config.py` (copied from `config.example.py`), add an entry in `ACCOUNTS` with `'mode': 'alt'`, `'user_id'`, `'driver'` (`'mumu'` or `'adb'`), `'simulator_index': 2` (or `'device_id'` for ADB), `'game_package': 'com.fun.lastwar.gp'`, `'interval_hours': 5`, `'gather_preference': {'squads': [2, 3], 'levels': [10, 9, 8, 7], 'pause_sat': False}`, and `'gold_mine_pos': (115, 456)` (optional keys: `'launch_timeout'`, `'post_base_delay'`, `'post_mine_delay'`).
+1. In `config.py` (copied from `config.example.py`), add an entry in `ACCOUNTS` with `'mode': 'alt'`, `'user_id'`, `'driver'` (`'mumu'` or `'adb'`), `'simulator_index': 2` (or `'device_id'` for ADB), `'game_package': 'com.fun.lastwar.gp'`, `'interval_hours': 5`, `'gather_preference': {'squads': [2, 3], 'levels': [10, 9, 8, 7], 'pause_sat': False}`, `'gold_mine_pos': (115, 456)`, and optionally `'relocate_notify_target': 'Olivia小明'` (optional keys: `'launch_timeout'`, `'post_launch_delay'`, `'post_base_delay'`, `'post_mine_delay'`, `'base_relocated_confirm_pos'`).
 2. Launch standalone with `python alt_main.py`, or automatically alongside `main.py` via `python supervisor.py -s`.
 
 - **Schedule & Lifecycle**: Runs one cycle immediately on startup and repeats every `interval_hours` (default `5` hours) with interruptible sleep (`Ctrl+C` / `SIGTERM` exits with code `0`; exits `0` immediately if no `'mode': 'alt'` accounts are configured; fatal init errors exit `1`; per-cycle errors are logged without crashing the loop).
 - **Per-Cycle Flow** (wrapped in `try/finally` so the game app is always closed):
-  `launch game` (`GameLaunchTask`, default `launch_timeout = 90.0`) → `gather` (`GatherGoldTask` with `gather_preference`) → tap `assets/base_btn.png` (`post_base_delay = 5.0`) → directly tap configured `'gold_mine_pos'` coordinate (`post_mine_delay = 3.0`) → `close game` (`driver.close_app()`).
+  `launch game` (`GameLaunchTask`, default `launch_timeout = 90.0`; also treats `assets/base_relocated_popup.png` as ready) → settle (`post_launch_delay = 3.0`) → optional **base-relocated handler** (if `assets/base_relocated_popup.png` appears: tap `'base_relocated_confirm_pos'` default `(449, 888)` → dismiss secondary `我知道了` dialog if present → if `'relocate_notify_target'` is set: open chat → OCR `私聊` tab → OCR target name → tap `assets/chat_plus_btn.png` → `assets/chat_share_location_btn.png` → `assets/chat_send_confirm_btn.png` → return to World Map) → `gather` (`GatherGoldTask` with `gather_preference`, dispatching all idle configured squads) → tap `assets/base_btn.png` (`post_base_delay = 5.0`) → directly tap configured `'gold_mine_pos'` coordinate (`post_mine_delay = 3.0`) → `close game` (`driver.close_app()`).
 - **Full Isolation**: Shares only read-only emulator/display globals (`MUMU_SIMULATOR_FOLDER`, `SCREEN_WIDTH`, `SCREEN_HEIGHT`, `ASSETS_DIR`, `BASE_DIR`) from `config.py`, while isolating all runtime files in `logs_alt/` (`alt_bot.log`, `activity.db`, `squad_<user_id>_<sid>.png`) and `dumps_alt/` (`dumps_alt/captures/`).
 
 ## Core Features
@@ -120,7 +121,7 @@ TELEGRAM_CHAT_ACCESS = {
 
 | Category | Commands |
 | :--- | :--- |
-| **Lifecycle & Reboot** | `/start`, `/stop`, `/pause`, `/resume` (auto-navigates to World Map), `/kill` (abort active task), `/reboot [start\|alt]` (admin-only; restart `main.py` paused/`-s` + schedule `alt_main.py` 10 min later, or `alt` to restart `alt_main.py` immediately via `logs_alt/.reboot_alt` without touching `main.py`) |
+| **Lifecycle & Reboot** | `/start`, `/stop`, `/pause`, `/resume` (auto-navigates to World Map), `/kill` (abort active task), `/reboot [start\|alt]` (admin-only; restart `main.py` paused/`-s` + schedule `alt_main.py` 10 min later, or `alt` to launch `alt_main.py --share-location` immediately via `logs_alt/.reboot_alt` without touching `main.py`) |
 | **Status, Diagnostics & Logs** | `/status` (state + stats + settings + screenshot), `/report` (stats + settings text), `/stats` (today 11:00–10:59 & total counters, auto-rollover at 11:00 AM), `/resetstats [today]` / `/clearstats [today]` (reset all or today only), `/screenshot` (100px grid), `/capture [prefix]`, `/ocr [text]`, `/history [n]` (1–20), `/record <id>`, `/logs [n]` (admin-only; 1–100, default 30) |
 | **Tasks & Preferences** | `/tasks` (sub-task-aware `❌` when all sub-tasks are off), `/enable <dig\|help\|lucky_gift\|congratulations\|gather\|de\|dw\|zb>` (`de`/`dw`/`zb` uses saved settings, disables `gather` & recalls gathering squads; direct `/enable rally` is disabled; enabling `gather` disables `rally` & all sub-tasks), `/disable <task>` (`rally` disables all DE/DW/ZB sub-tasks; `de`/`dw`/`zb` disables individually), `/run <help\|dig\|lucky_gift\|launch\|flower\|rally\|congratulations\|gather\|learn_squads>`, `/setdig <check_and_tap\|pre_tap>`, `/setde <enabled> <min,max> \| squads <2,3>`, `/setdw <enabled> <min,max> \| squads <1>`, `/setzb <enabled> <level> \| squads <1> \| any <60>`, `/setzbwhitelist <on\|off\|add\|remove> <name>`, `/recover [off\|safe\|full]`, `/setgather [monday\|satpause\|squads\|levels] ...`, `/monday_gather [on\|off]` |
 | **Squad Avatars** | `/squads` (Squad 1–4 live states + avatar strip), `/learnsquads` (re-capture portraits without dispatching) |

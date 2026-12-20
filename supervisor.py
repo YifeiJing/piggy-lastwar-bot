@@ -138,11 +138,14 @@ class _ChildState:
         self.proc = None
         self.started_at = 0.0
         self.wait_remaining = 0.0
+        self.next_launch_args = []
 
     def build_cmd(self):
         cmd = [sys.executable, self.script_path]
         if self.handles_reboot_codes and self.auto_start:
             cmd.append('-s')
+        if self.next_launch_args:
+            cmd.extend(self.next_launch_args)
         return cmd
 
     def launch_label(self) -> str:
@@ -363,11 +366,12 @@ def run_supervisor(
             # 0. Check for independent /reboot alt trigger file
             if _consume_reboot_flag(flag_path):
                 if alt_child is not None:
-                    _log('[alt] Reboot trigger detected (.reboot_alt) — restarting alt_main.py without touching main.')
+                    _log('[alt] Reboot trigger detected (.reboot_alt) — restarting alt_main.py --share-location without touching main.')
                     _stop_child(alt_child, clock_fn=clock_fn)
                     alt_child.active = True
                     alt_child.backoff = min_backoff
                     alt_child.wait_remaining = REBOOT_SETTLE_SECONDS
+                    alt_child.next_launch_args = ['--share-location']
                 else:
                     _log('[alt] Reboot trigger detected (.reboot_alt), but alt_main.py is not supervised — ignoring.')
 
@@ -381,6 +385,7 @@ def run_supervisor(
                 _log(f"[{child.name}] Launching {child.launch_label()}: {' '.join(cmd)}")
                 child.started_at = clock_fn()
                 child.proc = spawn_child(cmd, repo_root, env)
+                child.next_launch_args = []
 
             # 2. Poll running children and handle exits independently
             for child in children:
@@ -419,6 +424,7 @@ def run_supervisor(
                         alt_child.active = True
                         alt_child.backoff = min_backoff
                         alt_child.wait_remaining = REBOOT_SETTLE_SECONDS + alt_delay
+                        alt_child.next_launch_args = []
                         _log(
                             f"[alt] Linked reboot with main — relaunching in "
                             f"{alt_delay:.0f}s after main starts."

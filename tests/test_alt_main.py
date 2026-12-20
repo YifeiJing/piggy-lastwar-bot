@@ -788,6 +788,312 @@ class TestAltCycleAndFinally(unittest.TestCase):
             self.assertEqual(driver2.taps, [(100, 200), (512, 678)])
             self.assertEqual(driver2.closed_packages, ['com.fun.lastwar.gp'])
 
+    def test_cycle_base_relocated_popup_shares_coords_returns_world_and_gathers(self):
+        call_log = []
+        f_reloc = np.full((1600, 900, 3), 10, dtype=np.uint8)
+        f_ack = np.full((1600, 900, 3), 20, dtype=np.uint8)
+        f_base = np.full((1600, 900, 3), 30, dtype=np.uint8)
+        f_chat_world = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        f_chat_list = np.full((1600, 900, 3), 50, dtype=np.uint8)
+        f_chat_dm = np.full((1600, 900, 3), 60, dtype=np.uint8)
+        f_chat_plus = np.full((1600, 900, 3), 70, dtype=np.uint8)
+        f_chat_confirm = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        f_world = np.full((1600, 900, 3), 90, dtype=np.uint8)
+
+        frames = [
+            f_reloc,        # initial screenshot
+            f_reloc,        # reloc check after launch
+            f_ack,          # after tapping confirm -> green 我知道了 dialog
+            f_base,         # after tapping 我知道了 -> base view
+            f_base,         # check if chat already open before tapping chat bar
+            f_chat_world,   # after tapping chat bar -> OCR finds 私聊
+            f_chat_list,    # after tapping 私聊 -> OCR finds Olivia小明
+            f_chat_dm,      # after tapping Olivia小明 -> template finds chat_plus_btn
+            f_chat_plus,    # after tapping chat_plus_btn -> template finds chat_share_location_btn
+            f_chat_confirm, # after tapping chat_share_location_btn -> template finds chat_send_confirm_btn
+            f_chat_dm,      # _return_to_world_map attempt 1 -> go_back_btn
+            f_base,         # _return_to_world_map attempt 2 -> world_btn
+            f_world,        # _tap_base_and_gold_mine -> base_btn
+        ]
+
+        class ScriptedMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                if screen is f_reloc and name == 'base_relocated_popup.png':
+                    return (450, 715)
+                if screen is f_base and name == 'world_btn.png':
+                    return (806, 1529)
+                if screen is f_chat_dm and name == 'chat_plus_btn.png':
+                    return (815, 1484)
+                if screen is f_chat_plus and name == 'chat_share_location_btn.png':
+                    return (144, 1457)
+                if screen is f_chat_confirm and name == 'chat_send_confirm_btn.png':
+                    return (598, 889)
+                if screen is f_chat_dm and name == 'go_back_btn.png':
+                    return (85, 1484)
+                if screen is f_world and name == 'base_btn.png':
+                    return (100, 200)
+                return None
+
+        class ScriptedOCR:
+            def _run_ocr(self, cropped):
+                # Match on whole/cropped frames based on pixel fill value
+                val = int(cropped[0, 0, 0])
+                if val == 20:
+                    # cropped inside scan_area=(250, 950, 650, 1300)
+                    return types.SimpleNamespace(txts=['我知道了'], boxes=[[[116, 191], [273, 191], [273, 243], [116, 243]]])
+                if val == 40:
+                    # cropped inside CHAT_TOP_TAB_AREA (off_y=115)
+                    return types.SimpleNamespace(txts=['私聊'], boxes=[[[698, 17], [800, 17], [800, 78], [698, 78]]])
+                if val == 50:
+                    # cropped inside CHAT_PRIVATE_LIST_AREA (off_x=150, off_y=300)
+                    return types.SimpleNamespace(txts=['(DGET)Olivia小明'], boxes=[[[23, 47], [306, 47], [306, 99], [23, 99]]])
+                return types.SimpleNamespace(txts=[], boxes=[])
+
+        class FakeLaunchTask:
+            def __init__(self, driver, launch_timeout=90.0, kill_event=None):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                call_log.append('launch')
+                return True
+
+        class FakeGatherTask:
+            def __init__(self, driver, **kwargs):
+                self.dispatched_squad = None
+                self.last_gather_info = None
+
+            def run(self, available_squads=None):
+                call_log.append('gather')
+                self.dispatched_squad = available_squads[0]
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2]
+            cfg.ACCOUNTS[1]['relocate_notify_target'] = 'Olivia小明'
+            driver = _FakeDriver(call_log, frames=frames)
+            with mock.patch.object(alt_main, '_interruptible_sleep', return_value=False):
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=ScriptedMatcher(),
+                    ocr_engine=ScriptedOCR(),
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=FakeGatherTask,
+                )
+            self.assertTrue(ok)
+
+        ordered = [x for x in call_log if x != 'screenshot']
+        self.assertEqual(
+            ordered,
+            [
+                ('tap', 449, 888),     # 确定 on base relocated popup
+                ('tap', 444, 1167),    # 我知道了 secondary dialog
+                ('tap', 400, 1500),    # open chat bar
+                ('tap', 749, 162),     # OCR 私聊 tab
+                ('tap', 314, 373),     # OCR Olivia小明
+                ('tap', 815, 1484),    # chat_plus_btn.png
+                ('tap', 144, 1457),    # chat_share_location_btn.png
+                ('tap', 598, 889),     # chat_send_confirm_btn.png
+                ('tap', 85, 1484),     # go_back_btn.png
+                ('tap', 806, 1529),    # world_btn.png -> switch to World Map
+                'gather',              # GatherGoldTask
+                ('tap', 100, 200),     # base_btn.png
+                ('tap', 512, 678),     # gold_mine_pos
+                ('close_app', 'com.fun.lastwar.gp'),
+            ],
+        )
+
+    def test_launch_and_wait_ready_detects_base_relocated_popup_immediately(self):
+        f_launcher = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        f_reloc = np.full((1600, 900, 3), 2, dtype=np.uint8)
+        assets_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'assets')
+
+        class PopupOnlyMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                if screen is f_reloc and os.path.basename(template_path) == 'base_relocated_popup.png':
+                    return (450, 715)
+                return None
+
+        # Case 1: Popup already on initial frame -> immediate True without running launcher
+        drv1 = _FakeDriver([], frames=[f_reloc])
+        ok1 = alt_main._launch_and_wait_ready(
+            driver=drv1,
+            screen=f_reloc,
+            game_package='com.fun.lastwar.gp',
+            launch_timeout=5.0,
+            assets_dir=assets_dir,
+            matcher=PopupOnlyMatcher(),
+            stop_event=None,
+            launch_task_cls=lambda *a, **kw: (_ for _ in ()).throw(AssertionError('Should return ready immediately')),
+        )
+        self.assertTrue(ok1)
+
+        # Case 2: Direct launch_app poll loop sees base_relocated_popup -> breaks out immediately
+        class NotOnLauncherTask:
+            def __init__(self, driver, launch_timeout=5.0, kill_event=None):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return False
+
+            def is_on_launcher(self, img):
+                return False
+
+            def _is_game_ready(self, img):
+                return False  # darkened world_btn didn't match
+
+        drv2 = _FakeDriver([], frames=[f_reloc])
+        ok2 = alt_main._launch_and_wait_ready(
+            driver=drv2,
+            screen=f_launcher,
+            game_package='com.fun.lastwar.gp',
+            launch_timeout=5.0,
+            assets_dir=assets_dir,
+            matcher=PopupOnlyMatcher(),
+            stop_event=None,
+            launch_task_cls=NotOnLauncherTask,
+        )
+        self.assertTrue(ok2)
+        self.assertEqual(drv2.launched_packages, ['com.fun.lastwar.gp'])
+
+    def test_normal_cycle_without_relocated_popup_skips_ocr_and_relocation(self):
+        class FakeLaunchTask:
+            def __init__(self, driver, launch_timeout=90.0, kill_event=None):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class FakeGatherTask:
+            def __init__(self, driver, **kwargs):
+                self.dispatched_squad = None
+
+            def run(self, available_squads=None):
+                return False
+
+        class ForbidOCR:
+            def _run_ocr(self, *a, **kw):
+                raise AssertionError('OCR must not run when base_relocated_popup is absent')
+
+            def get_text_position(self, *a, **kw):
+                raise AssertionError('OCR must not run when base_relocated_popup is absent')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['relocate_notify_target'] = 'Olivia小明'
+            driver = _FakeDriver([])
+            ok = alt_main.run_cycle(
+                driver=driver,
+                cfg=cfg,
+                matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                ocr_engine=ForbidOCR(),
+                launch_task_cls=FakeLaunchTask,
+                gather_task_cls=FakeGatherTask,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(driver.taps, [(100, 200), (512, 678)])
+            self.assertEqual(driver.closed_packages, ['com.fun.lastwar.gp'])
+
+    def test_cycle_force_share_location_without_popup_skips_confirm_and_shares_coords(self):
+        call_log = []
+        f_world = np.full((1600, 900, 3), 90, dtype=np.uint8)
+        f_chat_world = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        f_chat_list = np.full((1600, 900, 3), 50, dtype=np.uint8)
+        f_chat_dm = np.full((1600, 900, 3), 60, dtype=np.uint8)
+        f_chat_plus = np.full((1600, 900, 3), 70, dtype=np.uint8)
+        f_chat_confirm = np.full((1600, 900, 3), 80, dtype=np.uint8)
+
+        frames = [
+            f_world,        # initial screenshot
+            f_world,        # reloc check (absent) -> force_share_location triggers
+            f_world,        # check if chat already open before tapping chat bar
+            f_chat_world,   # after tapping chat bar -> OCR finds 私聊
+            f_chat_list,    # after tapping 私聊 -> OCR finds Olivia小明
+            f_chat_dm,      # after tapping Olivia小明 -> chat_plus_btn
+            f_chat_plus,    # after tapping chat_plus_btn -> chat_share_location_btn
+            f_chat_confirm, # after tapping chat_share_location_btn -> chat_send_confirm_btn
+            f_chat_dm,      # _return_to_world_map -> go_back_btn
+            f_world,        # _return_to_world_map -> base_btn (already World Map)
+            f_world,        # _tap_base_and_gold_mine -> base_btn
+        ]
+
+        class ScriptedMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                if screen is f_chat_dm and name == 'chat_plus_btn.png':
+                    return (815, 1484)
+                if screen is f_chat_plus and name == 'chat_share_location_btn.png':
+                    return (144, 1457)
+                if screen is f_chat_confirm and name == 'chat_send_confirm_btn.png':
+                    return (598, 889)
+                if screen is f_chat_dm and name == 'go_back_btn.png':
+                    return (85, 1484)
+                if screen is f_world and name == 'base_btn.png':
+                    return (100, 200)
+                return None
+
+        class ScriptedOCR:
+            def _run_ocr(self, cropped):
+                val = int(cropped[0, 0, 0])
+                if val == 40:
+                    return types.SimpleNamespace(txts=['私聊'], boxes=[[[698, 17], [800, 17], [800, 78], [698, 78]]])
+                if val == 50:
+                    return types.SimpleNamespace(txts=['(DGET)Olivia小明'], boxes=[[[23, 47], [306, 47], [306, 99], [23, 99]]])
+                return types.SimpleNamespace(txts=[], boxes=[])
+
+        class FakeLaunchTask:
+            def __init__(self, driver, launch_timeout=90.0, kill_event=None):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class FakeGatherTask:
+            def __init__(self, driver, **kwargs):
+                self.dispatched_squad = None
+
+            def run(self, available_squads=None):
+                call_log.append('gather')
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2]
+            cfg.ACCOUNTS[1]['relocate_notify_target'] = 'Olivia小明'
+            driver = _FakeDriver(call_log, frames=frames)
+            with mock.patch.object(alt_main, '_interruptible_sleep', return_value=False):
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=ScriptedMatcher(),
+                    ocr_engine=ScriptedOCR(),
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=FakeGatherTask,
+                    force_share_location=True,
+                )
+            self.assertTrue(ok)
+
+        ordered = [x for x in call_log if x != 'screenshot']
+        self.assertNotIn(('tap', 449, 888), ordered)
+        self.assertEqual(
+            ordered,
+            [
+                ('tap', 400, 1500),
+                ('tap', 749, 162),
+                ('tap', 314, 373),
+                ('tap', 815, 1484),
+                ('tap', 144, 1457),
+                ('tap', 598, 889),
+                ('tap', 85, 1484),
+                'gather',
+                ('tap', 100, 200),
+                ('tap', 512, 678),
+                ('close_app', 'com.fun.lastwar.gp'),
+            ],
+        )
+
     def test_finally_always_closes_app_when_gather_raises(self):
         call_log = []
 
@@ -953,6 +1259,54 @@ class TestAltLoopAndLogging(unittest.TestCase):
         sys.stdout.flush()
         content = read_recent_logs(lines=10, log_path=resolved)
         self.assertIn('alt_logger_param_test', content)
+
+    def test_parse_args_and_run_loop_force_share_only_on_first_cycle(self):
+        self.assertFalse(alt_main.parse_args([]).share_location)
+        self.assertTrue(alt_main.parse_args(['--share-location']).share_location)
+
+        cfg = _make_merged_cfg(self._tmp.name)
+        driver = _FakeDriver([])
+        stop_ev = threading.Event()
+        seen_force = []
+
+        def fake_cycle(
+            driver,
+            cfg,
+            account=None,
+            activity_logger=None,
+            stop_event=None,
+            force_share_location=False,
+        ):
+            seen_force.append(force_share_location)
+            return True
+
+        sleeps = []
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            if len(sleeps) >= 2:
+                stop_ev.set()
+
+        rc = alt_main.run_loop(
+            driver=driver,
+            cfg=cfg,
+            stop_event=stop_ev,
+            sleep_fn=fake_sleep,
+            cycle_fn=fake_cycle,
+            force_share_first_cycle=True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_force, [True, False])
+
+        # Verify main(['--share-location'], ...) forwards force_share_first_cycle=True
+        with mock.patch.object(alt_main, 'run_loop', return_value=0) as loop_mock:
+            rc_main = alt_main.main(
+                ['--share-location'],
+                cfg=cfg,
+                driver_builder=lambda acc, c: _FakeDriver([]),
+            )
+        self.assertEqual(rc_main, 0)
+        self.assertTrue(loop_mock.call_args.kwargs['force_share_first_cycle'])
 
 
 if __name__ == '__main__':
