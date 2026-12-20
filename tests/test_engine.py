@@ -1660,6 +1660,7 @@ class TestSquadTrackingAndGatherScheduling(EngineTestCase):
             user_id='sat_pause_user', enabled_tasks={'help', 'gather'},
             gather_squads=[2, 3], gather_levels=[10, 9, 8, 7],
             pause_gather_sat=True,
+            daily_gather_recall=False, daily_dw_enabled=False,
         )
         e._sleep = lambda _s: None
         msgs = []
@@ -1839,6 +1840,7 @@ class TestMondayGatherScheduling(EngineTestCase):
             drv, cycle_interval=0.1, logger=self.logger,
             user_id='mg_weekly', enabled_tasks={'gather'},
             gather_squads=[2, 3, 4], gather_levels=[10, 9, 8, 7],
+            daily_gather_recall=False, daily_dw_enabled=False,
         )
         e._sleep = lambda _s: None
         msgs = []
@@ -2236,10 +2238,12 @@ class TestMondayGatherScheduling(EngineTestCase):
         self.assertIn('Monday gather: ON (waiting)', status)
         self.assertIn('Sat pause (Sat 11:00–Sun 11:00): ON (active now)', status)
 
+        self.assertIn('Daily 10:55 recall (10:55–11:30): ON', status)
+
         tasks_txt = e.format_tasks()
         lines = tasks_txt.splitlines()
         gather_line = [ln for ln in lines if ' gather ' in ln][0]
-        self.assertIn('Gold Lv.10→8, Squads 2,3,4, monday_gather (waiting), sat_pause [paused Sat 11:00–Sun 11:00]', gather_line)
+        self.assertIn('Gold Lv.10→8, Squads 2,3,4, monday_gather (waiting), sat_pause, daily_recall [paused Sat 11:00–Sun 11:00]', gather_line)
         self.assertFalse(any(ln.strip().startswith(('✅ monday_gather', '❌ monday_gather')) for ln in lines))
 
 
@@ -3492,6 +3496,471 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
             th.join(timeout=5)
         self.assertFalse(th.is_alive())
         self.assertEqual(errors, [])
+
+
+class TestDailyRecallAndAutoDW(EngineTestCase):
+    """Tests for daily 10:55 gather recall (resume at 11:30 or /enable gather)
+    and daily 11:00 auto-DW (disable DW & resume gather after 1 DW join or at 11:30),
+    including Monday-skip when monday_gather is ON."""
+
+    def test_daily_1055_recall_pause_manual_resume_and_1130_auto_resume(self):
+        from datetime import datetime
+        import core.engine as engine_mod
+
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='daily_recall_u', enabled_tasks={'gather'},
+            gather_squads=[2, 3, 4], gather_levels=[10, 9, 8, 7],
+            pause_gather_sat=False,
+            daily_gather_recall=True, daily_dw_enabled=False,
+        )
+        e._sleep = lambda _s: None
+        msgs = []
+        e.set_notifier(msgs.append)
+        e.stop_event.clear()
+        e._update_squad_state = lambda _scr: None
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        class WorldSearchMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                if os.path.basename(path) == 'search_btn.png':
+                    return (65, 1245)
+                return None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        e.matcher = WorldSearchMatcher()
+        e.squad_positions = {1: (58, 360), 2: (58, 440), 3: (58, 520), 4: None}
+        sidebar_by_y = {
+            360: ('行軍中 00:02:00', 120),
+            440: ('採集中 03:00:00', 10800),
+            520: ('採集中 04:00:00', 14400),
+        }
+
+        recalled = []
+
+        class SpyRecall:
+            def __init__(self, driver, squad_id, avatar_pos, screen=None, avatar_template=None, reason='daily 10:55 recall'):
+                self.squad_id = squad_id
+                self.reason = reason
+
+            def set_notifier(self, _cb): pass
+            def set_photo_notifier(self, _cb): pass
+            def set_image_notifier(self, _cb): pass
+            def set_kill_event(self, _ev): pass
+
+            def run(self, trigger_pos=None):
+                recalled.append((self.squad_id, self.reason))
+                return True
+
+        gather_calls = []
+
+        class SpyGather:
+            dispatched_squad = 4
+            last_gather_info = 'Squad 4 -> Gold Lv.10'
+
+            def run(self, trigger_pos=None):
+                gather_calls.append(True)
+                return True
+
+        e._task_instances['gather'] = SpyGather()
+
+        from unittest import mock
+        with (
+            mock.patch.object(engine_mod, 'read_sidebar_status_and_remaining', side_effect=lambda scr, pos, ocr: sidebar_by_y.get(pos[1], ('', None))),
+            mock.patch.object(engine_mod, 'RecallGatheringSquadTask', SpyRecall),
+        ):
+            # Wednesday 10:54 -> outside window, normal gather runs freely
+            clock = {'now': datetime(2026, 12, 23, 10, 54, 0)}
+            e._now_fn = lambda: clock['now']
+            self.assertNotIn('[paused 10:55–11:30]', e.format_tasks())
+            e._cycle_tasks()
+            self.assertEqual(len(gather_calls), 1)
+            self.assertEqual(recalled, [])
+
+            # Wednesday 10:55 -> recalls gathering Squad 2 (skips non-gathering Squad 1), suppresses gather
+            clock['now'] = datetime(2026, 12, 23, 10, 55, 0)
+            e._gather_cooldown_until = 0.0
+            e.squad_states[4] = engine_mod.TeamState.IDLE
+            self.assertIn('[paused 10:55–11:30]', e.format_tasks())
+            self.assertIn('Daily 10:55 recall (10:55–11:30): ON (active now)', e.format_gather_status())
+            e._cycle_tasks()
+            self.assertEqual(recalled, [(2, 'daily 10:55 recall')])
+            self.assertEqual(e.squad_states[2], engine_mod.TeamState.RETURNING)
+            self.assertEqual(len(gather_calls), 1)
+
+            # Next cycle: Squad 2 returning -> recalls Squad 3
+            sidebar_by_y[440] = ('返回 00:01:00', 60)
+            e._cycle_tasks()
+            self.assertEqual(recalled, [(2, 'daily 10:55 recall'), (3, 'daily 10:55 recall')])
+            self.assertEqual(len(gather_calls), 1)
+
+            # Next cycle: all recalled -> one-time notice, still suppresses gather at 11:10
+            sidebar_by_y[520] = ('返回 00:01:00', 60)
+            e._cycle_tasks()
+            self.assertEqual(len([m for m in msgs if 'Daily 10:55 recall: All gathering squads recalled' in m]), 1)
+            self.assertEqual(len(gather_calls), 1)
+
+            clock['now'] = datetime(2026, 12, 23, 11, 10, 0)
+            e._daily_recall_cooldown_until = 0.0
+            e._cycle_tasks()
+            self.assertEqual(len([m for m in msgs if 'Daily 10:55 recall: All gathering squads recalled' in m]), 1)
+            self.assertEqual(len(gather_calls), 1)
+
+            # Wednesday 11:30 -> auto-resumes normal gather with one-time notice
+            clock['now'] = datetime(2026, 12, 23, 11, 30, 0)
+            e._gather_cooldown_until = 0.0
+            e.squad_states[4] = engine_mod.TeamState.IDLE
+            self.assertNotIn('[paused 10:55–11:30]', e.format_tasks())
+            e._cycle_tasks()
+            self.assertEqual(len(gather_calls), 2)
+            self.assertEqual(len([m for m in msgs if '11:30 — daily gather recall window ended' in m]), 1)
+            # No duplicate 11:30 resume notice
+            e._gather_cooldown_until = 0.0
+            e.squad_states[4] = engine_mod.TeamState.IDLE
+            e._cycle_tasks()
+            self.assertEqual(len([m for m in msgs if '11:30 — daily gather recall window ended' in m]), 1)
+
+            # Thursday 10:56 -> manual /enable gather immediately resumes gather before 11:30
+            clock['now'] = datetime(2026, 12, 24, 10, 56, 0)
+            e._daily_recall_cooldown_until = 0.0
+            e._gather_cooldown_until = 0.0
+            e.squad_states[4] = engine_mod.TeamState.IDLE
+            before_thu = len(gather_calls)
+            e._cycle_tasks()
+            self.assertEqual(len(gather_calls), before_thu)  # suppressed
+            e.enable_task('gather')
+            self.assertNotIn('[paused 10:55–11:30]', e.format_tasks())
+            e._cycle_tasks()
+            self.assertEqual(len(gather_calls), before_thu + 1)  # resumed immediately!
+
+    def test_daily_1100_auto_dw_join_once_resumes_gather_immediately(self):
+        from datetime import datetime
+        import core.engine as engine_mod
+        from tasks.daily_tasks import MonsterType
+
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='daily_dw_join', enabled_tasks={'gather'},
+            gather_squads=[2, 3, 4], gather_levels=[10, 9, 8, 7],
+            pause_gather_sat=False,
+            daily_gather_recall=True, daily_dw_enabled=True,
+        )
+        e._rally_preference = [
+            {'name': 'DW', 'enabled': False, 'level': [210, 220], 'squads': [1], 'daily_auto': True, 'whitelist': ['Alice']},
+        ]
+        e._task_instances['rally']._rally_preference = e._rally_preference
+        e._sleep = lambda _s: None
+        msgs = []
+        e.set_notifier(msgs.append)
+        e.stop_event.clear()
+        e._update_squad_state = lambda _scr: None
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        flags = {'rally_icon': False}
+
+        class DwMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'party_notification_btn.png' and flags['rally_icon']:
+                    return (810, 1020)
+                if name == 'search_btn.png':
+                    return (65, 1245)
+                return None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        e.matcher = DwMatcher()
+        e.squad_positions = {1: None, 2: None, 3: None, 4: None}
+
+        rally_calls = []
+        gather_calls = []
+
+        class SpyRally:
+            def __init__(self):
+                self._rally_preference = e._rally_preference
+                self.dispatched_squad = 1
+                self.last_joined_type = None
+                self.last_join_info = None
+
+            def run(self, trigger_pos=None, available_squads=None, returning_squads=None):
+                rally_calls.append(True)
+                self.last_joined_type = MonsterType.DW
+                self.last_join_info = '末日行者 Lv.210'
+                return (MonsterType.DW, 210, 'p', 'Alice')
+
+        class SpyGather:
+            dispatched_squad = 2
+            last_gather_info = 'Squad 2 -> Gold Lv.10'
+
+            def run(self, trigger_pos=None):
+                gather_calls.append(True)
+                return True
+
+        e._task_instances['rally'] = SpyRally()
+        e._task_instances['gather'] = SpyGather()
+
+        # Wednesday 10:55 -> daily recall suppresses gather; DW still off
+        clock = {'now': datetime(2026, 12, 23, 10, 55, 0)}
+        e._now_fn = lambda: clock['now']
+        e._cycle_tasks()
+        self.assertEqual(gather_calls, [])
+        self.assertIn('gather', e.enabled_tasks)
+        self.assertNotIn('rally', e.enabled_tasks)
+
+        # Wednesday 11:00 -> auto-enables DW preserving [210, 220] & whitelist ['Alice']
+        clock['now'] = datetime(2026, 12, 23, 11, 0, 0)
+        e._cycle_tasks()
+        self.assertIn('rally', e.enabled_tasks)
+        self.assertNotIn('gather', e.enabled_tasks)
+        dw_pref = e._rally_preference[0]
+        self.assertTrue(dw_pref['enabled'])
+        self.assertEqual(dw_pref['level'], [210, 220])
+        self.assertEqual(dw_pref['whitelist'], ['Alice'])
+        self.assertIn('[daily 11:00 auto-DW]', e.format_tasks())
+        self.assertIn('Daily 11:00 auto-DW (11:00–11:30): ON (active now)', e.format_dw_status())
+
+        # Wednesday 11:05 -> joins ONE DW rally (Lv.210) -> immediately disables DW & restores gather!
+        clock['now'] = datetime(2026, 12, 23, 11, 5, 0)
+        flags['rally_icon'] = True
+        e._cycle_tasks()
+        self.assertEqual(len(rally_calls), 1)
+        self.assertFalse(e._rally_preference[0]['enabled'])
+        self.assertNotIn('rally', e.enabled_tasks)
+        self.assertIn('gather', e.enabled_tasks)
+        self.assertTrue(any('Daily DW joined' in m and 'resumed gather' in m for m in msgs))
+
+        # Wednesday 11:06 -> normal gather runs IMMEDIATELY (without waiting for 11:30) and DW stays off!
+        clock['now'] = datetime(2026, 12, 23, 11, 6, 0)
+        flags['rally_icon'] = False
+        e.squad_states[2] = engine_mod.TeamState.IDLE
+        e._cycle_tasks()
+        self.assertEqual(len(gather_calls), 1)
+        self.assertNotIn('rally', e.enabled_tasks)
+        self.assertFalse(e._rally_preference[0]['enabled'])
+
+    def test_daily_1100_auto_dw_timeout_at_1130_resumes_gather_no_dup_notice(self):
+        from datetime import datetime
+        import core.engine as engine_mod
+
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='daily_dw_timeout', enabled_tasks={'gather'},
+            gather_squads=[2, 3], gather_levels=[10, 9, 8, 7],
+            pause_gather_sat=False,
+            daily_gather_recall=True, daily_dw_enabled=True,
+        )
+        e._rally_preference = [
+            {'name': 'DW', 'enabled': False, 'level': [210, 220], 'squads': [1], 'daily_auto': True, 'whitelist': []},
+        ]
+        e._task_instances['rally']._rally_preference = e._rally_preference
+        e._sleep = lambda _s: None
+        msgs = []
+        e.set_notifier(msgs.append)
+        e.stop_event.clear()
+        e._update_squad_state = lambda _scr: None
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        class WorldMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                if os.path.basename(path) == 'search_btn.png':
+                    return (65, 1245)
+                return None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        e.matcher = WorldMatcher()
+        e.squad_positions = {1: None, 2: None, 3: None, 4: None}
+
+        gather_calls = []
+
+        class SpyGather:
+            dispatched_squad = 2
+            last_gather_info = 'Squad 2 -> Gold Lv.10'
+
+            def run(self, trigger_pos=None):
+                gather_calls.append(True)
+                return True
+
+        e._task_instances['gather'] = SpyGather()
+
+        # 10:55 recall -> 11:00 auto-DW -> 11:29 still waiting
+        clock = {'now': datetime(2026, 12, 24, 10, 55, 0)}
+        e._now_fn = lambda: clock['now']
+        e._cycle_tasks()
+        clock['now'] = datetime(2026, 12, 24, 11, 0, 0)
+        e._cycle_tasks()
+        self.assertIn('rally', e.enabled_tasks)
+        self.assertTrue(e._rally_preference[0]['enabled'])
+
+        clock['now'] = datetime(2026, 12, 24, 11, 29, 0)
+        e._cycle_tasks()
+        self.assertIn('rally', e.enabled_tasks)
+        self.assertEqual(gather_calls, [])
+
+        # 11:30 -> timeout disables DW, restores gather, runs gather, NO duplicate 11:30 resume notice
+        clock['now'] = datetime(2026, 12, 24, 11, 30, 0)
+        e.squad_states[2] = engine_mod.TeamState.IDLE
+        e._cycle_tasks()
+        self.assertNotIn('rally', e.enabled_tasks)
+        self.assertFalse(e._rally_preference[0]['enabled'])
+        self.assertIn('gather', e.enabled_tasks)
+        self.assertEqual(len(gather_calls), 1)
+        self.assertEqual(len([m for m in msgs if '11:30 reached without joining DW' in m]), 1)
+        self.assertEqual(len([m for m in msgs if 'daily gather recall window ended' in m]), 0)
+
+    def test_monday_gather_on_skips_both_daily_recall_and_daily_dw_on_monday(self):
+        from datetime import datetime
+        import core.engine as engine_mod
+
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='mon_skip_u', enabled_tasks={'gather'},
+            gather_squads=[2, 3, 4], gather_levels=[10, 9, 8, 7],
+            pause_gather_sat=False,
+            daily_gather_recall=True, daily_dw_enabled=True,
+        )
+        e.set_monday_gather(True)
+        e._rally_preference = [
+            {'name': 'DW', 'enabled': False, 'level': [210, 220], 'squads': [1], 'daily_auto': True, 'whitelist': []},
+        ]
+        e._task_instances['rally']._rally_preference = e._rally_preference
+        e._sleep = lambda _s: None
+        e.stop_event.clear()
+        e._update_squad_state = lambda _scr: None
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        class WorldMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                if os.path.basename(path) == 'search_btn.png':
+                    return (65, 1245)
+                return None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        e.matcher = WorldMatcher()
+        e.squad_positions = {1: None, 2: (58, 440), 3: (58, 520), 4: (58, 600)}
+        e.squad_states = {
+            1: engine_mod.TeamState.IDLE,
+            2: engine_mod.TeamState.GATHERING,
+            3: engine_mod.TeamState.GATHERING,
+            4: engine_mod.TeamState.GATHERING,
+        }
+
+        recalled = []
+
+        class SpyRecall:
+            def __init__(self, driver, squad_id, *a, **kw):
+                recalled.append(squad_id)
+
+            def set_notifier(self, _cb): pass
+            def set_photo_notifier(self, _cb): pass
+            def set_image_notifier(self, _cb): pass
+            def set_kill_event(self, _ev): pass
+            def run(self, trigger_pos=None): return True
+
+        from unittest import mock
+        with (
+            mock.patch.object(engine_mod, 'read_sidebar_status_and_remaining', return_value=('採集中 02:00:00', 7200)),
+            mock.patch.object(engine_mod, 'RecallGatheringSquadTask', SpyRecall),
+        ):
+            # Monday 2026-12-21 10:55 -> skipped! Does NOT recall Monday Gather squads
+            clock = {'now': datetime(2026, 12, 21, 10, 55, 0)}
+            e._now_fn = lambda: clock['now']
+            self.assertIn('skipped Mon: monday_gather', e.format_gather_status())
+            self.assertIn('skipped Mon: monday_gather', e.format_dw_status())
+            self.assertNotIn('[paused 10:55–11:30]', e.format_tasks())
+            e._cycle_tasks()
+            self.assertEqual(recalled, [])
+
+            # Monday 2026-12-21 11:05 -> skipped! Does NOT auto-enable DW
+            clock['now'] = datetime(2026, 12, 21, 11, 5, 0)
+            e._cycle_tasks()
+            self.assertNotIn('rally', e.enabled_tasks)
+            self.assertFalse(e._rally_preference[0]['enabled'])
+            self.assertIn('gather', e.enabled_tasks)
+
+            # Turning monday_gather OFF on Monday 11:06 allows daily_dw to trigger
+            e.set_monday_gather(False)
+            clock['now'] = datetime(2026, 12, 21, 11, 6, 0)
+            e._cycle_tasks()
+            self.assertIn('rally', e.enabled_tasks)
+            self.assertTrue(e._rally_preference[0]['enabled'])
+
+    def test_daily_recall_and_daily_dw_config_persistence_manual_override_and_sat_pause(self):
+        from datetime import datetime
+        import core.engine as engine_mod
+        from tasks.daily_tasks import MonsterType
+
+        settings_path = os.path.join(self._tmp.name, 'settings_daily_test.json')
+        orig_accounts = engine_mod.ACCOUNTS
+        try:
+            engine_mod.ACCOUNTS = [{
+                'user_id': 'daily_cfg',
+                'gather_preference': {
+                    'squads': [2, 3, 4],
+                    'levels': [10, 9],
+                    'daily_recall': False,
+                },
+                'rally_preference': [
+                    {'name': 'DW', 'enabled': False, 'level': [210, 220], 'squads': [1], 'daily_auto': False, 'whitelist': []},
+                ],
+            }]
+            e1 = BotEngine(
+                FakeDriver(), cycle_interval=0.1, logger=self.logger,
+                user_id='daily_cfg', settings_path=settings_path,
+            )
+            self.assertFalse(e1.daily_gather_recall)
+            self.assertFalse(e1.daily_dw_enabled)
+
+            # Toggle both ON -> persisted across restart
+            self.assertTrue(e1.set_daily_gather_recall(True))
+            self.assertTrue(e1.set_daily_dw(True))
+            e2 = BotEngine(
+                FakeDriver(), cycle_interval=0.1, logger=self.logger,
+                user_id='daily_cfg', settings_path=settings_path,
+            )
+            self.assertTrue(e2.daily_gather_recall)
+            self.assertTrue(e2.daily_dw_enabled)
+
+            # Manual /enable dw before 11:00 is NOT hijacked/auto-closed after 1 DW join
+            e2._now_fn = lambda: datetime(2026, 12, 23, 10, 50, 0)
+            e2.enable_task('dw')
+            e2._now_fn = lambda: datetime(2026, 12, 23, 11, 1, 0)
+            e2._run_daily_dw_check()
+            self.assertIsNone(e2._daily_dw_active_date)
+            e2._on_rally_joined_for_daily_dw(MonsterType.DW, 'Lv.220')
+            self.assertIn('rally', e2.enabled_tasks)
+            self.assertTrue(e2._rally_preference[0]['enabled'])
+
+            # Saturday 11:00 auto-DW completion restores 'gather' in enabled_tasks while sat_pause still suppresses gather
+            e2.enable_task('gather')
+            e2._daily_dw_triggered_date = None
+            e2._now_fn = lambda: datetime(2026, 12, 19, 11, 0, 0)  # Saturday 11:00
+            e2._run_daily_dw_check()
+            self.assertIn('rally', e2.enabled_tasks)
+            e2._on_rally_joined_for_daily_dw(MonsterType.DW, 'Lv.220')
+            self.assertIn('gather', e2.enabled_tasks)
+            self.assertNotIn('rally', e2.enabled_tasks)
+            self.assertTrue(e2._is_saturday_gather_pause(datetime(2026, 12, 19, 11, 5, 0)))
+        finally:
+            engine_mod.ACCOUNTS = orig_accounts
 
 
 if __name__ == '__main__':

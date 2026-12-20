@@ -254,6 +254,8 @@ class RecordingEngine:
         self.monday_gather_calls = []
         self.monday_gather_enabled = False
         self.pause_sat_calls = []
+        self.daily_recall_calls = []
+        self.daily_dw_calls = []
         self.gather_squads_calls = []
         self.gather_levels_calls = []
         self.queued_tasks = []
@@ -304,6 +306,21 @@ class RecordingEngine:
     def set_pause_gather_sat(self, enabled):
         self.pause_sat_calls.append(bool(enabled))
         return True
+
+    def set_daily_gather_recall(self, enabled):
+        self.daily_recall_calls.append(bool(enabled))
+        return True
+
+    def set_daily_dw(self, enabled):
+        self.daily_dw_calls.append(bool(enabled))
+        return True
+
+    def format_dw_status(self):
+        return (
+            '❌ DW (Doom Walker): disabled\n'
+            'Level: Lv 210-220 | Squads: 1 | Whitelist: none\n'
+            'Daily 11:00 auto-DW (11:00–11:30): ON'
+        )
 
     def set_gather_squads(self, squads):
         self.gather_squads_calls.append(list(squads))
@@ -833,6 +850,17 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self._run(ctrl._dispatch('/setgather', ['satpause', 'on'], FakeMessage(), 100))
         self.assertEqual(self.eng_a.pause_sat_calls[-1], True)
 
+        # dailyrecall on/off (+ daily_recall alias + invalid)
+        msg_dr = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', ['dailyrecall', 'off'], msg_dr, 100))
+        self.assertEqual(self.eng_a.daily_recall_calls[-1], False)
+        self.assertTrue(any('Gather dailyrecall set to off' in r for r in msg_dr.replies))
+        self._run(ctrl._dispatch('/setgather', ['daily_recall', 'on'], FakeMessage(), 100))
+        self.assertEqual(self.eng_a.daily_recall_calls[-1], True)
+        msg_dr_bad = FakeMessage()
+        self._run(ctrl._dispatch('/setgather', ['dailyrecall', 'maybe'], msg_dr_bad, 100))
+        self.assertEqual(msg_dr_bad.replies, ['Usage: /setgather dailyrecall <on|off>'])
+
         # squads valid & invalid (Squad 1 rejected, non-int rejected)
         msg_sq = FakeMessage()
         self._run(ctrl._dispatch('/setgather', ['squads', '2,3,4'], msg_sq, 100))
@@ -865,15 +893,38 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         # Notifier de-dup: wired _notifier suppresses duplicate direct replies on valid mutations
         self.eng_a._notifier = lambda _t: None
         try:
-            for args in (['monday', 'on'], ['satpause', 'off'], ['squads', '2,3'], ['levels', '10,9']):
+            for args in (['monday', 'on'], ['satpause', 'off'], ['dailyrecall', 'off'], ['squads', '2,3'], ['levels', '10,9']):
                 m = FakeMessage()
                 self._run(ctrl._dispatch('/setgather', args, m, 100))
                 self.assertEqual(m.replies, [], f'/setgather {args} emitted duplicate reply: {m.replies}')
         finally:
             self.eng_a._notifier = None
 
-        # Help text documents /setgather
+        # /setdw status (no args) & /setdw daily|auto on|off (+ dedup)
+        msg_dw0 = FakeMessage()
+        self._run(ctrl._dispatch('/setdw', [], msg_dw0, 100))
+        self.assertTrue(any('Daily 11:00 auto-DW' in r and '/setdw daily <on|off>' in r for r in msg_dw0.replies))
+        msg_dw_off = FakeMessage()
+        self._run(ctrl._dispatch('/setdw', ['daily', 'off'], msg_dw_off, 100))
+        self.assertEqual(self.eng_a.daily_dw_calls[-1], False)
+        self.assertTrue(any('Daily 11:00 auto-DW set to off' in r for r in msg_dw_off.replies))
+        self._run(ctrl._dispatch('/setdw', ['auto', 'on'], FakeMessage(), 100))
+        self.assertEqual(self.eng_a.daily_dw_calls[-1], True)
+        msg_dw_bad = FakeMessage()
+        self._run(ctrl._dispatch('/setdw', ['daily', 'bogus'], msg_dw_bad, 100))
+        self.assertEqual(msg_dw_bad.replies, ['Usage: /setdw daily <on|off>'])
+        self.eng_a._notifier = lambda _t: None
+        try:
+            m_dw_dup = FakeMessage()
+            self._run(ctrl._dispatch('/setdw', ['daily', 'on'], m_dw_dup, 100))
+            self.assertEqual(m_dw_dup.replies, [])
+        finally:
+            self.eng_a._notifier = None
+
+        # Help text documents /setgather and /setdw daily
         self.assertIn('/setgather', ctrl.help_text())
+        self.assertIn('dailyrecall', ctrl.help_text())
+        self.assertIn('daily <on|off>', ctrl.help_text())
 
     def test_setde_level_ranges_validation_and_help_text(self):
         de_calls = []
@@ -1565,6 +1616,73 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
         # Driver closed ONLY for joined thread; hung thread's driver skipped to avoid native DLL crash
         self.assertEqual(closed_drivers, ['ok_acc'])
         self.assertEqual(closed_loggers, ['ok_acc', 'hung_acc'])
+
+    def test_learnsquads_alt_trigger_iam_supervised_and_plain_unchanged(self):
+        import tempfile
+        from unittest import mock
+
+        engines = self._make_stub_engines()
+        for eng in engines.values():
+            eng.queued_tasks = []
+            eng.queue_task = lambda name, _e=eng: _e.queued_tasks.append(name)
+        ctrl = TelegramController(engines, {'acc_a': FakeDriver(), 'acc_b': FakeDriver()})
+        self.assertIn('/learnsquads [alt]', ctrl.help_text(100))
+
+        async def _verify():
+            with tempfile.TemporaryDirectory() as tmp:
+                trigger_path = os.path.join(tmp, 'logs_alt', '.learn_squads')
+                with mock.patch.object(tg_mod, 'BASE_DIR', tmp):
+                    # 1. Non-admin denied even when supervised; must not touch main engines
+                    with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}, clear=False):
+                        for non_admin_cid in (200, 300):
+                            msg_denied = FakeMessage()
+                            await ctrl._dispatch('/learnsquads', ['alt'], msg_denied, non_admin_cid)
+                            self.assertEqual(
+                                msg_denied.replies, ['⛔ Admin access required for /learnsquads alt.']
+                            )
+                            self.assertFalse(os.path.exists(trigger_path))
+                            self.assertEqual(engines['acc_a'].queued_tasks, [])
+                            self.assertEqual(engines['acc_b'].queued_tasks, [])
+
+                    # 2. Admin when NOT supervised -> warning, no trigger file
+                    with mock.patch.dict(os.environ, {}, clear=False) as env_dict:
+                        env_dict.pop('BOT_SUPERVISED', None)
+                        msg_unsup = FakeMessage()
+                        await ctrl._dispatch('/learnsquads', ['alt'], msg_unsup, 100)
+                        self.assertTrue(
+                            any('supervisor.py' in r for r in msg_unsup.replies),
+                            msg_unsup.replies,
+                        )
+                        self.assertFalse(os.path.exists(trigger_path))
+                        self.assertEqual(engines['acc_a'].queued_tasks, [])
+
+                    # 3. Admin when supervised -> writes logs_alt/.learn_squads, never queues main engine
+                    with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}, clear=False):
+                        for arg in ('alt', 'ALT', 'Alt'):
+                            if os.path.exists(trigger_path):
+                                os.remove(trigger_path)
+                            msg_ok = FakeMessage()
+                            await ctrl._dispatch('/learnsquads', [arg], msg_ok, 100)
+                            self.assertTrue(os.path.isfile(trigger_path), f'arg={arg}')
+                            self.assertTrue(
+                                any('logs_alt/' in r for r in msg_ok.replies),
+                                msg_ok.replies,
+                            )
+                            self.assertEqual(engines['acc_a'].queued_tasks, [])
+                            self.assertEqual(engines['acc_b'].queued_tasks, [])
+
+                        # 4. Invalid arg shows usage without triggering either bot
+                        msg_bad = FakeMessage()
+                        await ctrl._dispatch('/learnsquads', ['bogus'], msg_bad, 100)
+                        self.assertTrue(any('Usage: /learnsquads [alt]' in r for r in msg_bad.replies))
+                        self.assertEqual(engines['acc_a'].queued_tasks, [])
+
+                        # 5. Plain /learnsquads keeps existing main behavior unchanged
+                        msg_main = FakeMessage()
+                        await ctrl._dispatch('/learnsquads', [], msg_main, 100)
+                        self.assertEqual(engines['acc_a'].queued_tasks, ['learn_squads'])
+
+        asyncio.run(_verify())
 
 
 if __name__ == '__main__':

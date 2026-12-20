@@ -246,6 +246,15 @@ class BotEngine:
     MONDAY_GATHER_RETRY_COOLDOWN = 900.0
     MONDAY_GATHER_WAIT_BUSY_COOLDOWN = 30.0
     TUESDAY_RECALL_DONE_COOLDOWN = 60.0
+    DAILY_RECALL_START_HOUR = 10
+    DAILY_RECALL_START_MINUTE = 55
+    DAILY_RECALL_END_HOUR = 11
+    DAILY_RECALL_END_MINUTE = 30
+    DAILY_RECALL_DONE_COOLDOWN = 60.0
+    DAILY_DW_START_HOUR = 11
+    DAILY_DW_START_MINUTE = 0
+    DAILY_DW_END_HOUR = 11
+    DAILY_DW_END_MINUTE = 30
     SQUAD_IDS = (1, 2, 3, 4)
     SQUAD_SCAN_AREA = (10, 340, 115, 760)
     SQUAD_TEMPLATE_MIN_STD = 25.0
@@ -267,6 +276,8 @@ class BotEngine:
                  frozen_screen_timeout: float = DEFAULT_FROZEN_SCREEN_TIMEOUT,
                  gather_squads=None, gather_levels=None,
                  pause_gather_sat: Optional[bool] = None,
+                 daily_gather_recall: Optional[bool] = None,
+                 daily_dw_enabled: Optional[bool] = None,
                  settings_path: Optional[str] = None):
         self.user_id = user_id
         # JSON file where settings changed at runtime (Telegram) are saved so a
@@ -318,6 +329,16 @@ class BotEngine:
         self._monday_gather_all_done_notified = False
         self._tuesday_recall_done_date: Optional[str] = None
         self._tuesday_recall_cooldown_until = 0.0
+        self._daily_gather_recall = True
+        self._daily_recall_cooldown_until = 0.0
+        self._daily_recall_done_date: Optional[str] = None
+        self._daily_recall_paused_date: Optional[str] = None
+        self._daily_recall_resumed_date: Optional[str] = None
+        self._daily_recall_auto_resumed_date: Optional[str] = None
+        self._daily_dw_enabled = True
+        self._daily_dw_triggered_date: Optional[str] = None
+        self._daily_dw_active_date: Optional[str] = None
+        self._daily_dw_restore_gather = False
         self._consecutive_screenshot_failures = 0
         self._consecutive_errors = 0
         self._consecutive_stuck = 0
@@ -357,6 +378,30 @@ class BotEngine:
             self._pause_gather_sat = bool(matched_acc['pause_gather_sat'])
         else:
             self._pause_gather_sat = True
+
+        if daily_gather_recall is not None:
+            self._daily_gather_recall = bool(daily_gather_recall)
+        elif 'daily_recall' in gp:
+            self._daily_gather_recall = bool(gp['daily_recall'])
+        elif matched_acc and 'daily_gather_recall' in matched_acc:
+            self._daily_gather_recall = bool(matched_acc['daily_gather_recall'])
+        else:
+            self._daily_gather_recall = True
+
+        dw_cfg = next(
+            (p for p in self._rally_preference if str(p.get('name', '')).strip().upper() == 'DW'),
+            None,
+        )
+        if daily_dw_enabled is not None:
+            self._daily_dw_enabled = bool(daily_dw_enabled)
+        elif dw_cfg is not None and 'daily_auto' in dw_cfg:
+            self._daily_dw_enabled = bool(dw_cfg['daily_auto'])
+        elif dw_cfg is not None and 'daily_dw' in dw_cfg:
+            self._daily_dw_enabled = bool(dw_cfg['daily_dw'])
+        elif matched_acc and 'daily_dw' in matched_acc:
+            self._daily_dw_enabled = bool(matched_acc['daily_dw'])
+        else:
+            self._daily_dw_enabled = True
 
         raw_gather_squads = (
             gather_squads
@@ -434,6 +479,8 @@ class BotEngine:
                 'gather_levels': list(self._gather_levels),
                 'monday_gather': bool(self._monday_gather_enabled),
                 'pause_gather_sat': bool(self._pause_gather_sat),
+                'daily_gather_recall': bool(self._daily_gather_recall),
+                'daily_dw_enabled': bool(self._daily_dw_enabled),
             }
 
     def _save_settings(self):
@@ -512,6 +559,12 @@ class BotEngine:
         if isinstance(data.get('pause_gather_sat'), bool):
             self._pause_gather_sat = data['pause_gather_sat']
             applied.append('pause_gather_sat')
+        if isinstance(data.get('daily_gather_recall'), bool):
+            self._daily_gather_recall = data['daily_gather_recall']
+            applied.append('daily_gather_recall')
+        if isinstance(data.get('daily_dw_enabled'), bool):
+            self._daily_dw_enabled = data['daily_dw_enabled']
+            applied.append('daily_dw_enabled')
         if applied:
             print(f"[*] Loaded saved settings from {path}: {', '.join(applied)}")
 
@@ -829,6 +882,9 @@ class BotEngine:
                 target_pref.pop('max_level', None)
             if not bool(enabled) and not any(p.get('enabled', False) for p in self._rally_preference):
                 self.enabled_tasks.discard('rally')
+            # Explicit /setdw takes manual control over any active auto-DW session.
+            self._daily_dw_active_date = None
+            self._daily_dw_restore_gather = False
             if 'rally' in self._task_instances:
                 self._task_instances['rally']._rally_preference = self._rally_preference
         self._notify(f"Rally preference updated: DW - Enabled: {bool(enabled)}, Level: {lv_desc}")
@@ -1156,6 +1212,8 @@ class BotEngine:
             levels = list(self._gather_levels)
             mg_on = self._monday_gather_enabled
             pause_sat = self._pause_gather_sat
+            daily_recall = self._daily_gather_recall
+            daily_resumed = self._daily_recall_resumed_date
         master_icon = '✅' if master_on else '❌'
         lv_str = '→'.join(str(lv) for lv in levels) if levels else 'none'
         sq_str = ','.join(str(s) for s in squads) if squads else 'none'
@@ -1163,12 +1221,125 @@ class BotEngine:
         mg_str = f"ON ({phase})" if mg_on else 'OFF'
         sat_active = pause_sat and self._is_saturday_gather_pause(now)
         sat_str = 'ON (active now)' if sat_active else ('ON' if pause_sat else 'OFF')
+        today_key = now.date().isoformat()
+        if not daily_recall:
+            dr_str = 'OFF'
+        elif mg_on and now.weekday() == 0:
+            dr_str = 'ON (skipped Mon: monday_gather)'
+        elif self._is_daily_recall_window(now) and daily_resumed != today_key:
+            dr_str = 'ON (active now)'
+        else:
+            dr_str = 'ON'
         return (
             f"{master_icon} gather: {'enabled' if master_on else 'disabled'}\n"
             f"Gold levels: {lv_str} | Squads: {sq_str}\n"
             f"Monday gather: {mg_str} (Sun 23:00–Mon 11:00 prep | Tue 10:50–10:59 recall)\n"
-            f"Sat pause (Sat 11:00–Sun 11:00): {sat_str}"
+            f"Sat pause (Sat 11:00–Sun 11:00): {sat_str}\n"
+            f"Daily 10:55 recall (10:55–11:30): {dr_str}"
         )
+
+    @property
+    def daily_gather_recall(self) -> bool:
+        with self._config_lock:
+            return self._daily_gather_recall
+
+    @_persist_settings_after
+    def set_daily_gather_recall(self, enabled: bool) -> bool:
+        with self._config_lock:
+            self._daily_gather_recall = bool(enabled)
+            if not enabled:
+                self._daily_recall_cooldown_until = 0.0
+                self._daily_recall_done_date = None
+                self._daily_recall_paused_date = None
+                self._daily_recall_resumed_date = None
+                self._daily_recall_auto_resumed_date = None
+        if enabled:
+            self._notify(
+                '↩️ Daily 10:55 gather recall enabled '
+                '(recalls all gathering squads at 10:55, resumes at 11:30 or /enable gather; skipped Mon if monday_gather is ON).'
+            )
+        else:
+            self._notify('⛏️ Daily 10:55 gather recall disabled.')
+        return True
+
+    @property
+    def daily_dw_enabled(self) -> bool:
+        with self._config_lock:
+            return self._daily_dw_enabled
+
+    @_persist_settings_after
+    def set_daily_dw(self, enabled: bool) -> bool:
+        with self._config_lock:
+            self._daily_dw_enabled = bool(enabled)
+            for pref in self._rally_preference:
+                if str(pref.get('name', '')).strip().upper() == 'DW':
+                    pref['daily_auto'] = bool(enabled)
+                    break
+            if not enabled:
+                self._daily_dw_active_date = None
+                self._daily_dw_restore_gather = False
+        if enabled:
+            self._notify(
+                '🦖 Daily 11:00 auto-DW enabled '
+                '(enables DW at 11:00, disables & resumes gather after 1 DW join or at 11:30; skipped Mon if monday_gather is ON).'
+            )
+        else:
+            self._notify('⏸️ Daily 11:00 auto-DW disabled.')
+        return True
+
+    def format_dw_status(self) -> str:
+        now = self._now_fn()
+        with self._config_lock:
+            dw_pref = next(
+                (p for p in self._rally_preference if str(p.get('name', '')).strip().upper() == 'DW'),
+                None,
+            )
+            daily_dw = self._daily_dw_enabled
+            mg_on = self._monday_gather_enabled
+            active_date = self._daily_dw_active_date
+            rally_on = 'rally' in self.enabled_tasks
+        dw_on = bool(rally_on and dw_pref and dw_pref.get('enabled', False))
+        icon = '✅' if dw_on else '❌'
+        lv_str = self._format_rally_level(dw_pref) if dw_pref else self._format_rally_level({'level': _DEFAULT_RALLY_LEVELS['DW']})
+        sq_tuple = parse_rally_squads(dw_pref) if dw_pref else tuple(DEFAULT_RALLY_SQUADS['DW'])
+        sq_str = ','.join(str(s) for s in sq_tuple)
+        wl = (dw_pref or {}).get('whitelist') or []
+        wl_str = ', '.join(wl) if wl else 'none'
+        if not daily_dw:
+            auto_str = 'OFF'
+        elif active_date == now.date().isoformat():
+            auto_str = 'ON (active now)'
+        elif mg_on and now.weekday() == 0:
+            auto_str = 'ON (skipped Mon: monday_gather)'
+        else:
+            auto_str = 'ON'
+        return (
+            f"{icon} DW (Doom Walker): {'enabled' if dw_on else 'disabled'}\n"
+            f"Level: {lv_str} | Squads: {sq_str} | Whitelist: {wl_str}\n"
+            f"Daily 11:00 auto-DW (11:00–11:30): {auto_str}"
+        )
+
+    @classmethod
+    def _is_daily_recall_window(cls, now: datetime) -> bool:
+        return (
+            (now.hour == cls.DAILY_RECALL_START_HOUR and now.minute >= cls.DAILY_RECALL_START_MINUTE)
+            or (now.hour == cls.DAILY_RECALL_END_HOUR and now.minute < cls.DAILY_RECALL_END_MINUTE)
+        )
+
+    @classmethod
+    def _is_daily_dw_window(cls, now: datetime) -> bool:
+        return (
+            now.hour == cls.DAILY_DW_START_HOUR
+            and cls.DAILY_DW_START_MINUTE <= now.minute < cls.DAILY_DW_END_MINUTE
+        )
+
+    @staticmethod
+    def _is_dw_monster(monster_type) -> bool:
+        if monster_type is None:
+            return False
+        if hasattr(monster_type, 'name') and str(monster_type.name).upper() == 'DW':
+            return True
+        return str(monster_type).strip().upper() == 'DW'
 
     @property
     def pause_gather_sat(self) -> bool:
@@ -1302,7 +1473,13 @@ class BotEngine:
             gather_levels = list(self._gather_levels)
             mg_enabled = self._monday_gather_enabled
             pause_sat = self._pause_gather_sat
+            daily_recall = self._daily_gather_recall
+            daily_resumed = self._daily_recall_resumed_date
+            daily_dw = self._daily_dw_enabled
+            daily_dw_active = self._daily_dw_active_date
 
+        now_fmt = self._now_fn()
+        today_fmt = now_fmt.date().isoformat()
         lines = []
         for name in sorted(CYCLE_TASKS):
             icon = '✅' if name in enabled_snapshot else '❌'
@@ -1327,10 +1504,14 @@ class BotEngine:
                             levels.append(f"{pref.get('name')} ({lv_str}, {sq_str}) {wl_desc}".strip())
                     if levels:
                         desc = f" - {', '.join(levels)} enabled"
+                    if daily_dw_active == today_fmt:
+                        desc += ' [daily 11:00 auto-DW]'
                 else:
                     icon = '❌'
                     if name in enabled_snapshot:
                         desc = ' - disabled (all sub-tasks off)'
+                    elif daily_dw:
+                        desc = ' - daily_dw (11:00)'
             elif name == 'dig':
                 # print the dig strategy if enabled
                 desc = f" - Strategy: {dig_strategy}"
@@ -1348,13 +1529,22 @@ class BotEngine:
                     sq_str = ','.join(str(s) for s in gather_squads)
                     parts = [f"Gold {lv_str}", f"Squads {sq_str}"]
                     if mg_enabled:
-                        phase, _ = self._get_monday_gather_phase(self._now_fn())
+                        phase, _ = self._get_monday_gather_phase(now_fmt)
                         parts.append(f"monday_gather ({phase})")
                     if pause_sat:
                         parts.append('sat_pause')
+                    if daily_recall:
+                        parts.append('daily_recall')
                     desc = ' - ' + ', '.join(parts)
-                    if pause_sat and self._is_saturday_gather_pause(self._now_fn()):
+                    if pause_sat and self._is_saturday_gather_pause(now_fmt):
                         desc += ' [paused Sat 11:00–Sun 11:00]'
+                    elif (
+                        daily_recall
+                        and not (mg_enabled and now_fmt.weekday() == 0)
+                        and self._is_daily_recall_window(now_fmt)
+                        and daily_resumed != today_fmt
+                    ):
+                        desc += ' [paused 10:55–11:30]'
 
             lines.append(f'{icon} {name} {desc}')
 
@@ -1392,6 +1582,7 @@ class BotEngine:
         self._gather_cooldown_until = 0.0
         self._monday_gather_cooldown_until = 0.0
         self._tuesday_recall_cooldown_until = 0.0
+        self._daily_recall_cooldown_until = 0.0
         self.stop_event.clear()
         self.pause_event.clear()
         self.is_fresh_start = True
@@ -1468,6 +1659,9 @@ class BotEngine:
                     self._rally_preference.append(target_pref)
                 else:
                     target_pref['enabled'] = True
+                if monster == 'DW':
+                    self._daily_dw_active_date = None
+                    self._daily_dw_restore_gather = False
                 if 'rally' in self._task_instances:
                     self._task_instances['rally']._rally_preference = self._rally_preference
                 lv_str = self._format_rally_level(target_pref)
@@ -1491,6 +1685,7 @@ class BotEngine:
             return
 
         if key == 'gather':
+            today_key = self._now_fn().date().isoformat()
             with self._config_lock:
                 rally_was_on = (
                     'rally' in self.enabled_tasks
@@ -1498,6 +1693,10 @@ class BotEngine:
                 )
                 self.enabled_tasks.add('gather')
                 self._disable_all_rally_subtasks_locked()
+                self._daily_recall_resumed_date = today_key
+                self._daily_dw_active_date = None
+                self._daily_dw_restore_gather = False
+                self._gather_cooldown_until = 0.0
             self._pending_recall_gathering = False
             msg = "✅ Cycle task 'gather' enabled."
             if rally_was_on:
@@ -1515,6 +1714,8 @@ class BotEngine:
         if key == 'rally':
             with self._config_lock:
                 self._disable_all_rally_subtasks_locked()
+                self._daily_dw_active_date = None
+                self._daily_dw_restore_gather = False
             self._notify(
                 "⏸️ Cycle task 'rally' disabled "
                 "(all rally sub-tasks DE/DW/ZB turned off; saved levels & whitelists kept)."
@@ -1527,6 +1728,9 @@ class BotEngine:
                 for pref in self._rally_preference:
                     if pref.get('name') == monster:
                         pref['enabled'] = False
+                if monster == 'DW':
+                    self._daily_dw_active_date = None
+                    self._daily_dw_restore_gather = False
                 rally_still_active = any(p.get('enabled', False) for p in self._rally_preference)
                 if not rally_still_active:
                     self.enabled_tasks.discard('rally')
@@ -1882,6 +2086,7 @@ class BotEngine:
                     if joined_type is None and isinstance(result, (tuple, list)) and result:
                         joined_type = result[0]
                     self.stats.record_rally(joined_type)
+                    self._on_rally_joined_for_daily_dw(joined_type, getattr(task, 'last_join_info', None))
                 self._record_task(name, task)
                 self._notify_capture(name, task)
                 if name == 'learn_squads':
@@ -2451,6 +2656,236 @@ class BotEngine:
             self._notify('⏰ Monday Gather Phase 1 ended (Mon 11:00) — normal gathering resumed until Tue 10:50 recall.')
         return (False, False)
 
+    def _run_daily_recall_check(self, screen) -> Tuple[bool, bool]:
+        """Daily 10:55–11:30 gather recall schedule.
+
+        Returns (acted, suppress_gather):
+          - Skips Mondays when monday_gather is enabled so Sun 23:00–Mon 11:00
+            gathering squads are not recalled before Monday 11:00.
+          - During 10:55–11:29 (unless resumed early via /enable gather or
+            auto-DW completion): recalls every gathering squad one per cycle and
+            suppresses normal GatherGoldTask.
+          - At >= 11:30: automatically resumes normal gather (with one-time
+            notice if it had been paused today).
+        """
+        with self._config_lock:
+            enabled = self._daily_gather_recall
+            mg_on = self._monday_gather_enabled
+            resumed_date = self._daily_recall_resumed_date
+
+        if not enabled:
+            return (False, False)
+
+        now = self._now_fn()
+        today_key = now.date().isoformat()
+
+        if mg_on and now.weekday() == 0:
+            return (False, False)
+
+        if self._is_daily_recall_window(now):
+            if resumed_date == today_key:
+                return (False, False)
+
+            self._daily_recall_paused_date = today_key
+            if time.monotonic() < self._daily_recall_cooldown_until:
+                return (False, True)
+
+            on_world_map = (
+                self.matcher.find_template(
+                    screen,
+                    os.path.join(ASSETS_DIR, 'search_btn.png'),
+                    threshold=0.80,
+                    scan_area=(0, 1180, 130, 1310),
+                )
+                is not None
+            )
+            if not on_world_map:
+                return (False, True)
+
+            with self._squad_lock:
+                positions_snap = dict(self.squad_positions)
+            for sid in self.SQUAD_IDS:
+                pos = positions_snap.get(sid)
+                if pos is None:
+                    continue
+                status_txt, _ = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
+                if any(kw in status_txt for kw in GATHERING_STATUS_KEYWORDS):
+                    print(f"[Engine] Daily 10:55 recall: recalling gathering Squad {sid} at {pos}")
+                    self._reset_frozen_watchdog()
+                    with self._config_lock:
+                        avatar_tmpl = self._squad_templates.get(sid)
+                    try:
+                        task = RecallGatheringSquadTask(
+                            self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl,
+                            reason='daily 10:55 recall',
+                        )
+                    except TypeError:
+                        try:
+                            task = RecallGatheringSquadTask(
+                                self.driver, sid, pos, screen=screen, avatar_template=avatar_tmpl
+                            )
+                        except TypeError:
+                            task = RecallGatheringSquadTask(self.driver, sid, pos, screen=screen)
+                    self._wire_task_notifiers(task)
+                    if task.run():
+                        self._consecutive_stuck = 0
+                        with self._squad_lock:
+                            if sid in self.squad_states:
+                                self.squad_states[sid] = TeamState.RETURNING
+                                self.squad_status_details[sid] = ''
+                                self._squad_ocr_checked_at[sid] = time.monotonic()
+                                self._squad_miss_counts[sid] = 0
+                            if sid == 1:
+                                self.team_state = TeamState.RETURNING
+                    self._reset_frozen_watchdog()
+                    return (True, True)
+
+            self._daily_recall_cooldown_until = time.monotonic() + self.DAILY_RECALL_DONE_COOLDOWN
+            if self._daily_recall_done_date != today_key:
+                self._daily_recall_done_date = today_key
+                self._notify(
+                    '↩️ Daily 10:55 recall: All gathering squads recalled '
+                    '(gather paused until 11:30 or /enable gather).'
+                )
+            return (False, True)
+
+        # Outside 10:55–11:29: emit one-time auto-resume notice once 11:30 arrives.
+        if (
+            self._daily_recall_paused_date == today_key
+            and self._daily_recall_resumed_date != today_key
+            and self._daily_recall_auto_resumed_date != today_key
+            and (now.hour > self.DAILY_RECALL_END_HOUR
+                 or (now.hour == self.DAILY_RECALL_END_HOUR and now.minute >= self.DAILY_RECALL_END_MINUTE))
+        ):
+            self._daily_recall_auto_resumed_date = today_key
+            self._notify('⛏️ 11:30 — daily gather recall window ended, auto gather resumed.')
+        return (False, False)
+
+    def _finish_daily_dw(self, reason: str, joined_info: Optional[str] = None):
+        """End the active daily 11:00 auto-DW session and restore gather if applicable."""
+        now = self._now_fn()
+        today_key = now.date().isoformat()
+        with self._config_lock:
+            if self._daily_dw_active_date is None:
+                return
+            restore_gather = bool(self._daily_dw_restore_gather)
+            self._daily_dw_active_date = None
+            self._daily_dw_restore_gather = False
+            for pref in self._rally_preference:
+                if str(pref.get('name', '')).strip().upper() == 'DW':
+                    pref['enabled'] = False
+            other_rally_active = any(p.get('enabled', False) for p in self._rally_preference)
+            resumed_gather = False
+            if not other_rally_active:
+                self.enabled_tasks.discard('rally')
+                if restore_gather:
+                    self.enabled_tasks.add('gather')
+                    self._gather_cooldown_until = 0.0
+                    self._pending_recall_gathering = False
+                    if reason == 'joined':
+                        self._daily_recall_resumed_date = today_key
+                    else:
+                        self._daily_recall_auto_resumed_date = today_key
+                    resumed_gather = True
+            if 'rally' in self._task_instances:
+                self._task_instances['rally']._rally_preference = self._rally_preference
+        self._save_settings()
+        if reason == 'joined':
+            info_str = f" ({joined_info})" if joined_info else ''
+            if resumed_gather:
+                self._notify(f"✅ Daily DW joined{info_str} — disabled DW and resumed gather.")
+            else:
+                self._notify(f"✅ Daily DW joined{info_str} — disabled DW.")
+        else:
+            if resumed_gather:
+                self._notify('⏰ 11:30 reached without joining DW — disabled DW and resumed gather.')
+            else:
+                self._notify('⏰ 11:30 reached without joining DW — disabled DW.')
+
+    def _on_rally_joined_for_daily_dw(self, joined_type, joined_info: Optional[str] = None):
+        """Close the active daily auto-DW session as soon as any DW rally is joined."""
+        if not self._is_dw_monster(joined_type):
+            return
+        with self._config_lock:
+            active = self._daily_dw_active_date is not None
+        if active:
+            self._finish_daily_dw(reason='joined', joined_info=joined_info)
+
+    def _run_daily_dw_check(self):
+        """Daily 11:00–11:30 auto-DW lifecycle check (runs before CYCLE_DETECTORS).
+
+        - Skips Mondays when monday_gather is enabled.
+        - At 11:00–11:29 (once per day): if DW is currently off, enables DW with
+          its saved settings (switching gather -> rally if gather was on).
+        - At >= 11:30 (or next day): if the auto-DW session is still active,
+          disables DW and restores gather.
+        """
+        now = self._now_fn()
+        today_key = now.date().isoformat()
+        with self._config_lock:
+            daily_dw_on = self._daily_dw_enabled
+            mg_on = self._monday_gather_enabled
+            active_date = self._daily_dw_active_date
+            triggered_date = self._daily_dw_triggered_date
+
+        # End active auto-DW session once we leave today's 11:00–11:29 window.
+        if active_date is not None and (active_date != today_key or not self._is_daily_dw_window(now)):
+            self._finish_daily_dw(reason='timeout')
+            return
+
+        if not daily_dw_on:
+            return
+        if mg_on and now.weekday() == 0:
+            return
+        if not self._is_daily_dw_window(now):
+            return
+        if triggered_date == today_key:
+            return
+
+        with self._config_lock:
+            dw_pref = next(
+                (p for p in self._rally_preference if str(p.get('name', '')).strip().upper() == 'DW'),
+                None,
+            )
+            already_manual_dw = bool(
+                'rally' in self.enabled_tasks and dw_pref is not None and dw_pref.get('enabled', False)
+            )
+            if already_manual_dw:
+                self._daily_dw_triggered_date = today_key
+                return
+
+            gather_was_on = 'gather' in self.enabled_tasks
+            if dw_pref is None:
+                dw_pref = {
+                    'name': 'DW',
+                    'enabled': True,
+                    'level': copy.deepcopy(_DEFAULT_RALLY_LEVELS['DW']),
+                    'squads': list(DEFAULT_RALLY_SQUADS['DW']),
+                    'whitelist': [],
+                    'daily_auto': bool(self._daily_dw_enabled),
+                }
+                self._rally_preference.append(dw_pref)
+            else:
+                dw_pref['enabled'] = True
+            if 'rally' in self._task_instances:
+                self._task_instances['rally']._rally_preference = self._rally_preference
+            self.enabled_tasks.add('rally')
+            self.enabled_tasks.discard('gather')
+            self._daily_dw_triggered_date = today_key
+            self._daily_dw_active_date = today_key
+            self._daily_dw_restore_gather = gather_was_on
+            lv_str = self._format_rally_level(dw_pref)
+
+        self._save_settings()
+        if gather_was_on:
+            self.command_queue.put(('recall_gathering', None))
+        suffix = (
+            'Will disable DW and resume gather after 1 DW join or at 11:30.'
+            if gather_was_on else
+            'Will disable DW after 1 DW join or at 11:30.'
+        )
+        self._notify(f"🦖 Daily 11:00 auto-DW enabled ({lv_str}). {suffix}")
+
     def _maybe_cleanup_old_captures(self):
         now_mono = time.monotonic()
         if now_mono - self._last_capture_cleanup_ts < self.CAPTURE_CLEANUP_INTERVAL_SECONDS:
@@ -2647,6 +3082,7 @@ class BotEngine:
                     preview = self.build_squad_preview()
                     if preview is not None:
                         self._image_notify('squads', preview)
+            self._run_daily_dw_check()
             with self._config_lock:
                 enabled_snapshot = set(self.enabled_tasks)
             for name, asset, threshold, scan_area in CYCLE_DETECTORS:
@@ -2704,6 +3140,7 @@ class BotEngine:
                         if joined_type is None and isinstance(task_result, (tuple, list)) and task_result:
                             joined_type = task_result[0]
                         self.stats.record_rally(joined_type)
+                        self._on_rally_joined_for_daily_dw(joined_type, getattr(task, 'last_join_info', None))
                     elif name == 'congratulations':
                         self.stats.record_congratulations()
                     self._record_task(name, task)
@@ -2719,6 +3156,13 @@ class BotEngine:
                 mg_acted, suppress_gather = self._run_monday_gather_check(screen)
                 if mg_acted:
                     return
+
+                # Daily 10:55–11:30 recall all gathering squads (skipped Mon if monday_gather is ON).
+                dr_acted, dr_suppress = self._run_daily_recall_check(screen)
+                if dr_acted:
+                    return
+                if dr_suppress:
+                    suppress_gather = True
 
                 # Kill Event / Enemy Buster protection: pause auto gather Sat 11:00 -> Sun 11:00.
                 now_local = self._now_fn()

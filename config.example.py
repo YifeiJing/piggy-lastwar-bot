@@ -28,6 +28,7 @@ ACCOUNTS = [
             'levels': [10, 9, 8, 7],
             'monday_gather': False,  # Weekly: Sun 23:00-Mon 11:00 prep | Tue 10:50-10:59 recall
             'pause_sat': True,       # Auto-pause gather Sat 11:00 -> Sun 11:00 (Kill Event)
+            'daily_recall': True,    # Daily 10:55 recall all gathering squads (resume 11:30 or /enable gather; skipped Mon if monday_gather on)
         },
         # 'rally_preference' : [
         #     {
@@ -42,6 +43,7 @@ ACCOUNTS = [
         #         'enabled': False,
         #         'level': [210, 220],  # [min_level, max_level]
         #         'squads': [1],      # Squad IDs (1..4) allowed to join DW rallies (IDLE only)
+        #         'daily_auto': True, # Auto-enable DW at 11:00; disable & resume gather after 1 DW join or at 11:30 (skipped Mon if monday_gather on)
         #         'whitelist': []
         #     },
         #     {

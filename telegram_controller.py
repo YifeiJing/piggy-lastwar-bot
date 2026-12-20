@@ -39,12 +39,24 @@ def _reboot_alt_trigger_path() -> str:
     return os.path.join(BASE_DIR, 'logs_alt', '.reboot_alt')
 
 
-def _write_reboot_alt_trigger(path: str) -> None:
+def _learn_squads_alt_trigger_path() -> str:
+    return os.path.join(BASE_DIR, 'logs_alt', '.learn_squads')
+
+
+def _write_trigger_file(path: str, content: str) -> None:
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
     with open(path, 'w', encoding='utf-8') as f:
-        f.write('reboot\n')
+        f.write(content)
+
+
+def _write_reboot_alt_trigger(path: str) -> None:
+    _write_trigger_file(path, 'reboot\n')
+
+
+def _write_learn_squads_alt_trigger(path: str) -> None:
+    _write_trigger_file(path, 'learn_squads\n')
 
 
 def _encode_jpeg(img, quality: int = 80):
@@ -473,7 +485,7 @@ class TelegramController:
             '/kill — abort the running task (dead-loop rescue)\n'
             '/tasks — show enabled cycle tasks (dig, lucky_gift, rally, congratulations, help, gather)\n'
             '/squads — show Squad 1-4 live state + tracked leader avatar preview\n'
-            '/learnsquads — re-capture Squad 1-4 leader avatars from Dispatch screen\n'
+            '/learnsquads [alt] — re-capture Squad 1-4 leader avatars from Dispatch screen (main, or alt_main.py via logs_alt/.learn_squads when supervised)\n'
             '/enable <task> — enable a cycle task (dig, help, lucky_gift, congratulations, gather) or rally sub-task (de, dw, zb — uses saved settings, disables gather & recalls gathering squads; direct /enable rally is disabled; enabling gather disables rally & all rally sub-tasks)\n'
             '/disable <task> — disable a cycle task (rally disables all DE/DW/ZB sub-tasks) or rally sub-task (de, dw, zb)\n'
             '/stop — stop the auto loop\n'
@@ -488,12 +500,12 @@ class TelegramController:
             '/back — Android back button\n'
             '/resetstats [today] (or /clearstats) — reset stats counters (all, or today only)\n'
             '/setde <enabled> <min,max> | squads <2,3> — set Doom Elite preference (default Squads 2/3, e.g. /setde yes 15,30)\n'
-            '/setdw <enabled> <min,max> | squads <1> — set Doom Walker preference (e.g. /setdw yes 210,220)\n'
+            '/setdw <enabled> <min,max> | squads <1> | daily <on|off> — view or configure Doom Walker preference & daily 11:00 auto-DW (e.g. /setdw yes 210,220)\n'
             '/setzb <enabled> <level> | squads <1> | any <60> — set Zombie Boss preference\n'
             '/setzbwhitelist <on|off|add|remove> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
             '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
             '/recover [off|safe|full] — recovery mode (safe = press_back/reconnect only, never kicks phone; full = also restarts app up to 3/hr, still hard-stops on logout)\n'
-            '/setgather [monday|satpause|squads|levels] ... — view or configure all gold gathering options\n'
+            '/setgather [monday|satpause|dailyrecall|squads|levels] ... — view or configure all gold gathering options\n'
             '/monday_gather [on|off] — shortcut for /setgather monday (Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall)\n'
             '/reboot [start|alt] — restart main.py (paused, or auto-start with start/-s; supervised mode also restarts alt_main.py 10m later), or restart alt_main.py independently (alt)\n'
             + user_cmds +
@@ -728,14 +740,30 @@ class TelegramController:
                     await msg.reply_text(f'❌ Invalid squads. Usage: {cmd} squads <1..4, e.g. {example}>')
             elif not getattr(engine, '_notifier', None):
                 await msg.reply_text(f'✅ {label} squads set to {squads}')
+        elif cmd == '/setdw' and args and args[0].lower() in ('daily', 'auto'):
+            daily_usage = 'Usage: /setdw daily <on|off>'
+            if len(args) < 2:
+                await msg.reply_text(daily_usage)
+                return
+            val = _parse_bool_arg(args[1])
+            if val is None:
+                await msg.reply_text(daily_usage)
+                return
+            engine.set_daily_dw(val)
+            if not getattr(engine, '_notifier', None):
+                await msg.reply_text(f"✅ Daily 11:00 auto-DW set to {'on' if val else 'off'}.")
         elif cmd in ('/setde', '/setdw'):
             is_de = (cmd == '/setde')
             label = 'Doom Elite' if is_de else 'Doom Walker'
             usage = (
                 'Usage: /setde <enabled> <min,max>\nExample: /setde yes 15,30'
                 if is_de else
-                'Usage: /setdw <enabled> <min,max>\nExample: /setdw yes 210,220'
+                'Usage: /setdw <enabled> <min,max>\nExample: /setdw yes 210,220\n'
+                'Also: /setdw squads <1> | /setdw daily <on|off>'
             )
+            if not is_de and not args and hasattr(engine, 'format_dw_status'):
+                await msg.reply_text(f'{engine.format_dw_status()}\n{usage}')
+                return
             if len(args) < 2:
                 await msg.reply_text(usage)
                 return
@@ -854,6 +882,33 @@ class TelegramController:
                         caption='👥 Tracked Squad 1-4 Leader Avatars',
                     )
         elif cmd == '/learnsquads':
+            if args:
+                if len(args) == 1 and args[0].lower() == 'alt':
+                    if self._get_accessible_users(chat_id) is not None:
+                        await msg.reply_text('⛔ Admin access required for /learnsquads alt.')
+                        return
+                    if os.environ.get('BOT_SUPERVISED') != '1':
+                        await msg.reply_text(
+                            '⚠️ /learnsquads alt requires running under supervisor.py (BOT_SUPERVISED=1).'
+                        )
+                        return
+                    trigger_path = _learn_squads_alt_trigger_path()
+                    try:
+                        await asyncio.to_thread(_write_learn_squads_alt_trigger, trigger_path)
+                    except Exception as e:
+                        await msg.reply_text(f'❌ Failed to request alt squad learning: {e}')
+                        return
+                    await msg.reply_text(
+                        '🔍 Alt squad avatar learning requested (alt_main.py will restart with '
+                        '--learn-squads and save portraits to logs_alt/).'
+                    )
+                    return
+                await msg.reply_text(
+                    'Usage: /learnsquads [alt]\n'
+                    '  /learnsquads     — capture Squad 1-4 avatars for main.py\n'
+                    '  /learnsquads alt — trigger one-shot avatar learning for alt_main.py (admin, supervised only)'
+                )
+                return
             if hasattr(engine, 'queue_task'):
                 engine.queue_task('learn_squads')
             else:
@@ -867,6 +922,7 @@ class TelegramController:
                 'Usage:\n'
                 '/setgather monday <on|off>\n'
                 '/setgather satpause <on|off>\n'
+                '/setgather dailyrecall <on|off>\n'
                 '/setgather squads <2,3,4>\n'
                 '/setgather levels <10,9,8,7>'
             )
@@ -890,6 +946,14 @@ class TelegramController:
                 engine.set_pause_gather_sat(val)
                 if not getattr(engine, '_notifier', None):
                     await msg.reply_text(f"✅ Gather satpause set to {'on' if val else 'off'}.")
+            elif sub in ('dailyrecall', 'daily_recall'):
+                if len(args) < 2 or args[1].lower() not in ('on', 'off'):
+                    await msg.reply_text('Usage: /setgather dailyrecall <on|off>')
+                    return
+                val = args[1].lower() == 'on'
+                engine.set_daily_gather_recall(val)
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f"✅ Gather dailyrecall set to {'on' if val else 'off'}.")
             elif sub == 'squads':
                 if len(args) < 2:
                     await msg.reply_text('Usage: /setgather squads <2,3,4>')
