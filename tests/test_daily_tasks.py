@@ -2217,6 +2217,7 @@ class TestGatherGoldAndLearnSquads(unittest.TestCase):
                 return None
 
         ocr_calls = []
+        tab_ocr_calls = []
 
         class GatherOCR:
             def extract_texts(self, screen, scan_area=None):
@@ -2224,6 +2225,12 @@ class TestGatherGoldAndLearnSquads(unittest.TestCase):
                 if scan_area == dt_mod.SEARCH_LEVEL_OCR_AREA:
                     return ['Lv.10']
                 return []
+
+            def get_text_position(self, screen, target_text, scan_area=None):
+                tab_ocr_calls.append((target_text, scan_area))
+                if target_text == '採集' and scan_area == dt_mod.SEARCH_GATHER_TAB_OCR_AREA:
+                    return [410, 762, 490, 802]  # center = (450, 782)
+                return None
 
         task.matcher = GatherMatcher()
         task.ocr_engine = GatherOCR()
@@ -2241,7 +2248,8 @@ class TestGatherGoldAndLearnSquads(unittest.TestCase):
         self.assertEqual(task.last_gather_info, 'Squad 3 -> Gold Lv.8')
         # Level OCR runs ONLY ONCE (Lv.10 initial read); Lv.9 & Lv.8 step via direct '-' taps
         self.assertEqual(ocr_calls, [dt_mod.SEARCH_LEVEL_OCR_AREA])
-        self.assertIn(dt_mod.SEARCH_GATHER_TAB_POS, driver.taps)
+        self.assertIn(('採集', dt_mod.SEARCH_GATHER_TAB_OCR_AREA), tab_ocr_calls)
+        self.assertIn((450, 782), driver.taps)
         self.assertIn(dt_mod.SEARCH_GOLD_CARD_POS, driver.taps)
         self.assertEqual(driver.taps.count(dt_mod.SEARCH_MINUS_POS), 2)
         self.assertEqual(driver.taps.count(dt_mod.SEARCH_CONFIRM_POS), 3)
@@ -2325,6 +2333,7 @@ class TestGatherGoldAndLearnSquads(unittest.TestCase):
         task._cleanup_gather_ui = lambda: cleanup_calls.append(True)
 
         ocr_calls = []
+        tab_ocr_calls = []
 
         class SingleLevelOCR:
             def extract_texts(self, screen, scan_area=None):
@@ -2333,8 +2342,11 @@ class TestGatherGoldAndLearnSquads(unittest.TestCase):
                     return ['Lv.7']
                 raise AssertionError(f'Unexpected OCR area: {scan_area}')
 
-            def get_text_position(self, *a, **kw):
-                raise AssertionError('Unexpected get_text_position in LearnSquadsTask')
+            def get_text_position(self, screen, target_text, scan_area=None):
+                tab_ocr_calls.append((target_text, scan_area))
+                if target_text == '採集' and scan_area == dt_mod.SEARCH_GATHER_TAB_OCR_AREA:
+                    return [410, 762, 490, 802]  # center = (450, 782)
+                return None
 
             def check_text_exists(self, *a, **kw):
                 raise AssertionError('Unexpected check_text_exists in LearnSquadsTask')
@@ -2378,11 +2390,12 @@ class TestGatherGoldAndLearnSquads(unittest.TestCase):
 
         res = task.run()
         self.assertEqual(ocr_calls, [dt_mod.SEARCH_LEVEL_OCR_AREA])  # 1-shot level OCR only
+        self.assertIn(('採集', dt_mod.SEARCH_GATHER_TAB_OCR_AREA), tab_ocr_calls)
         self.assertEqual(set(res.keys()), {1, 2, 3, 4})
         for sid in (1, 2, 3, 4):
             self.assertEqual(res[sid].shape, (40, 58, 3))
         self.assertEqual(learned_cb, [1, 2, 3, 4])
-        self.assertIn(dt_mod.SEARCH_GATHER_TAB_POS, driver.taps)  # 採集 tab
+        self.assertIn((450, 782), driver.taps)  # 採集 tab via OCR
         self.assertIn(dt_mod.SEARCH_FARM_CARD_POS, driver.taps)   # 農田 card
         self.assertEqual(driver.taps.count(dt_mod.SEARCH_PLUS_POS), 3)  # Lv.7 -> Lv.10 (+3)
         self.assertIn(dt_mod.SEARCH_MINUS_POS, driver.taps)       # stepped down 1 level
@@ -2785,15 +2798,68 @@ class TestMondayGatherTask(unittest.TestCase):
                 return None
 
         t1.matcher = LiveShiftMatcher()
-        t1.ocr_engine = type(
-            'NoOCR', (),
-            {'extract_texts': lambda self, *a, **kw: (_ for _ in ()).throw(AssertionError('Zero OCR expected'))},
-        )()
+        t1.ocr_engine = FakeOCR(texts=['採集中 01:23:45'])
         self.assertTrue(t1.run())
         self.assertEqual(drv1.screenshots, 1)  # 1 fresh pre-tap shot, 0 post-tap shots
         self.assertEqual(seen_areas, [(245, 373, 325, 448)])
         self.assertEqual(drv1.taps, [(285, 403)])  # tapped live shifted row, NOT stale y=502
         self.assertEqual(notified1, ['↩️ Recalled gathering Squad 3'])
+
+        # 1b. Live squad matched recall button, but OCR shows non-gathering (e.g. marching/rallying) -> MUST NOT tap!
+        drv1b = FakeDriver(screen=fresh_shifted)
+        notified1b = []
+        t1b = dt_mod.RecallGatheringSquadTask(
+            drv1b, squad_id=3, avatar_pos=(58, 502), avatar_template=avatar_tmpl
+        )
+        t1b.set_notifier(notified1b.append)
+        t1b._sleep = lambda _s: None
+        t1b.matcher = LiveShiftMatcher()
+        t1b.ocr_engine = FakeOCR(texts=['行軍中 00:01:20'])
+        self.assertFalse(t1b.run())
+        self.assertEqual(drv1b.taps, [])
+        self.assertEqual(notified1b, [])
+
+        # 1c. Gathering with remaining time < 10 minutes (00:09:59) -> skip recall without tapping
+        drv1c = FakeDriver(screen=fresh_shifted)
+        notified1c = []
+        t1c = dt_mod.RecallGatheringSquadTask(
+            drv1c, squad_id=3, avatar_pos=(58, 502), avatar_template=avatar_tmpl
+        )
+        t1c.set_notifier(notified1c.append)
+        t1c._sleep = lambda _s: None
+        t1c.matcher = LiveShiftMatcher()
+        t1c.ocr_engine = FakeOCR(texts=['採集中 00:09:59'])
+        self.assertFalse(t1c.run())
+        self.assertEqual(drv1c.taps, [])
+        self.assertEqual(notified1c, [])
+
+        # 1d. Gathering with remaining time == 10 minutes (00:10:00) -> recall proceeds
+        drv1d = FakeDriver(screen=fresh_shifted)
+        notified1d = []
+        t1d = dt_mod.RecallGatheringSquadTask(
+            drv1d, squad_id=3, avatar_pos=(58, 502), avatar_template=avatar_tmpl
+        )
+        t1d.set_notifier(notified1d.append)
+        t1d._sleep = lambda _s: None
+        t1d.matcher = LiveShiftMatcher()
+        t1d.ocr_engine = FakeOCR(texts=['採集中 00:10:00'])
+        self.assertTrue(t1d.run())
+        self.assertEqual(drv1d.taps, [(285, 403)])
+        self.assertEqual(notified1d, ['↩️ Recalled gathering Squad 3'])
+
+        # 1e. Gathering with unreadable timer (None) -> recall still proceeds
+        drv1e = FakeDriver(screen=fresh_shifted)
+        notified1e = []
+        t1e = dt_mod.RecallGatheringSquadTask(
+            drv1e, squad_id=3, avatar_pos=(58, 502), avatar_template=avatar_tmpl
+        )
+        t1e.set_notifier(notified1e.append)
+        t1e._sleep = lambda _s: None
+        t1e.matcher = LiveShiftMatcher()
+        t1e.ocr_engine = FakeOCR(texts=['採集中'])
+        self.assertTrue(t1e.run())
+        self.assertEqual(drv1e.taps, [(285, 403)])
+        self.assertEqual(notified1e, ['↩️ Recalled gathering Squad 3'])
 
         # 2. Disappeared squad (already returned) -> returns False with 0 taps & 0 notifications
         empty_frame = np.full((1600, 900, 3), 30, dtype=np.uint8)
@@ -2843,6 +2909,47 @@ class TestMondayGatherTask(unittest.TestCase):
         t5.ocr_engine = gathering_ocr
         self.assertTrue(t5.run())
         self.assertEqual(notified5, ['↩️ Recalled gathering Squad 4'])
+
+    def test_gather_tab_uses_ocr_shifted_pos_simplified_and_aborts_on_miss(self):
+        frame = np.full((1600, 900, 3), 40, dtype=np.uint8)
+
+        # 1. Shifted '採集' tab (e.g. extra event tab shifts it left to x=310)
+        drv1 = FakeDriver(screen=frame)
+        t1 = dt_mod.GatherGoldTask(drv1)
+        t1._sleep = lambda _s: None
+        t1.ocr_engine = type(
+            'ShiftedOCR', (),
+            {
+                'get_text_position': lambda self, img, kw, scan_area=None: (
+                    [270, 760, 350, 804] if kw == '採集' and scan_area == dt_mod.SEARCH_GATHER_TAB_OCR_AREA else None
+                ),
+            },
+        )()
+        self.assertTrue(t1._select_gather_gold_card())
+        self.assertEqual(drv1.taps, [(310, 782), dt_mod.SEARCH_GOLD_CARD_POS])
+
+        # 2. Simplified Chinese '采集' tab
+        drv2 = FakeDriver(screen=frame)
+        t2 = dt_mod.LearnSquadsTask(drv2)
+        t2._sleep = lambda _s: None
+        t2.ocr_engine = type(
+            'SimplifiedOCR', (),
+            {
+                'get_text_position': lambda self, img, kw, scan_area=None: (
+                    [510, 764, 590, 800] if kw == '采集' and scan_area == dt_mod.SEARCH_GATHER_TAB_OCR_AREA else None
+                ),
+            },
+        )()
+        self.assertTrue(t2._select_gather_farm_card())
+        self.assertEqual(drv2.taps, [(550, 782), dt_mod.SEARCH_FARM_CARD_POS])
+
+        # 3. OCR cannot find Gather tab -> returns False, never blind-taps tab or mine card
+        drv3 = FakeDriver(screen=frame)
+        t3 = dt_mod.GatherGoldTask(drv3)
+        t3._sleep = lambda _s: None
+        t3.ocr_engine = type('MissOCR', (), {'get_text_position': lambda self, *a, **kw: None})()
+        self.assertFalse(t3._select_gather_gold_card())
+        self.assertEqual(drv3.taps, [])
 
 
 class TestGoToChatTask(unittest.TestCase):

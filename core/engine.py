@@ -30,6 +30,7 @@ from tasks.daily_tasks import (
     LearnSquadsTask,
     LuckyGiftTask,
     MondayGatherTask,
+    RECALL_MIN_REMAINING_SECONDS,
     RecallGatheringSquadTask,
     SendChatFlowerTask,
     ZB_ANY_SQUAD_MAX_LEVEL,
@@ -2608,8 +2609,14 @@ class BotEngine:
                 pos = positions_snap.get(sid)
                 if pos is None:
                     continue
-                status_txt, _ = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
+                status_txt, rem_sec = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
                 if any(kw in status_txt for kw in GATHERING_STATUS_KEYWORDS):
+                    if rem_sec is not None and rem_sec < RECALL_MIN_REMAINING_SECONDS:
+                        print(
+                            f"[Engine] Tuesday recall: Squad {sid} remaining {rem_sec}s "
+                            f"(< {RECALL_MIN_REMAINING_SECONDS}s) — skipping recall"
+                        )
+                        continue
                     print(f"[Engine] Tuesday recall: recalling gathering Squad {sid} at {pos}")
                     self._reset_frozen_watchdog()
                     with self._config_lock:
@@ -2708,8 +2715,14 @@ class BotEngine:
                 pos = positions_snap.get(sid)
                 if pos is None:
                     continue
-                status_txt, _ = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
+                status_txt, rem_sec = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
                 if any(kw in status_txt for kw in GATHERING_STATUS_KEYWORDS):
+                    if rem_sec is not None and rem_sec < RECALL_MIN_REMAINING_SECONDS:
+                        print(
+                            f"[Engine] Daily 10:55 recall: Squad {sid} remaining {rem_sec}s "
+                            f"(< {RECALL_MIN_REMAINING_SECONDS}s) — skipping recall"
+                        )
+                        continue
                     print(f"[Engine] Daily 10:55 recall: recalling gathering Squad {sid} at {pos}")
                     self._reset_frozen_watchdog()
                     with self._config_lock:

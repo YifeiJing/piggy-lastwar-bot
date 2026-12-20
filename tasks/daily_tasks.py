@@ -1651,6 +1651,8 @@ SEARCH_BTN_AREA = (0, 1180, 130, 1310)
 SEARCH_CONFIRM_AREA = (280, 1420, 620, 1580)
 SEARCH_CONFIRM_POS = (449, 1495)
 SEARCH_GATHER_TAB_POS = (450, 782)
+SEARCH_GATHER_TAB_OCR_AREA = (0, 720, 900, 860)
+SEARCH_GATHER_TAB_KEYWORDS = ('採集', '采集')
 SEARCH_FARM_CARD_POS = (450, 985)
 SEARCH_GOLD_CARD_POS = (731, 985)
 SEARCH_LEVEL_OCR_AREA = (350, 1300, 550, 1350)
@@ -1668,6 +1670,7 @@ SQUAD_RECALL_X_RANGE = (245, 325)
 SQUAD_RECALL_FALLBACK_X = 285
 SQUAD_RECALL_AVATAR_AREA = (10, 340, 115, 760)
 GATHERING_STATUS_KEYWORDS = ('採集中', '采集中')
+RECALL_MIN_REMAINING_SECONDS = 600  # Skip recalling if remaining gather time < 10 minutes
 # squad_id -> (badge_x1, card_center_x) on Dispatch bottom bar (y center = 1445)
 DISPATCH_SQUAD_SLOTS = {
     1: (96, 171),
@@ -1855,12 +1858,34 @@ class GatherGoldTask(BaseTask):
         self.driver.tap(world_pos[0], world_pos[1])
         return self._poll_template(search_btn_path, timeout=4.0, threshold=0.80, scan_area=SEARCH_BTN_AREA, interval=0.4)
 
-    def _select_gather_gold_card(self):
-        """Directly tap the Gather tab and Gold Mine card inside the Search popup."""
-        self.driver.tap(SEARCH_GATHER_TAB_POS[0], SEARCH_GATHER_TAB_POS[1], jitter=2, sleep_time=0.2)
+    def _tap_gather_tab(self, attempts: int = 2) -> bool:
+        """Locate and tap the Gather ('採集'/'采集') tab in the Search popup via OCR."""
+        for attempt in range(max(1, int(attempts))):
+            self._raise_if_killed()
+            screen = self.driver.screenshot()
+            if screen is not None:
+                for kw in SEARCH_GATHER_TAB_KEYWORDS:
+                    box = self.ocr_engine.get_text_position(
+                        screen, kw, scan_area=SEARCH_GATHER_TAB_OCR_AREA
+                    )
+                    if box is not None and len(box) == 4:
+                        cx = int((box[0] + box[2]) // 2)
+                        cy = int((box[1] + box[3]) // 2)
+                        self.driver.tap(cx, cy, jitter=2, sleep_time=0.2)
+                        return True
+            if attempt + 1 < attempts:
+                self._sleep(0.3)
+        print("[-] [Gather] Could not locate Gather tab via OCR — skipping tap")
+        return False
+
+    def _select_gather_gold_card(self) -> bool:
+        """Locate the Gather tab via OCR, then tap the Gold Mine card inside the Search popup."""
+        if not self._tap_gather_tab():
+            return False
         self._sleep(0.2)
         self.driver.tap(SEARCH_GOLD_CARD_POS[0], SEARCH_GOLD_CARD_POS[1], jitter=2, sleep_time=0.2)
         self._sleep(0.2)
+        return True
 
     def _open_search_popup(self) -> bool:
         confirm_path = os.path.join(ASSETS_DIR, 'search_confirm_btn.png')
@@ -1874,7 +1899,8 @@ class GatherGoldTask(BaseTask):
         self.driver.tap(search_pos[0], search_pos[1])
         if self._poll_template(confirm_path, timeout=4.0, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is None:
             return False
-        self._select_gather_gold_card()
+        if self._select_gather_gold_card() is False:
+            return False
         return True
 
     def _adjust_search_level(self, target_lv: int, current_lv=None):
@@ -2175,7 +2201,8 @@ class GatherGoldTask(BaseTask):
                     print("[Gather] Search popup did not open")
                     return False
 
-            self._select_gather_gold_card()
+            if self._select_gather_gold_card() is False:
+                return False
 
             for target_lv in self.gather_levels:
                 for attempt in range(max_conflicts_per_level):
@@ -2260,12 +2287,14 @@ class LearnSquadsTask(GatherGoldTask):
             kill_event=kill_event,
         )
 
-    def _select_gather_farm_card(self):
-        """Directly tap the Gather tab and Farm (農田) card inside the Search popup."""
-        self.driver.tap(SEARCH_GATHER_TAB_POS[0], SEARCH_GATHER_TAB_POS[1], jitter=2, sleep_time=0.2)
+    def _select_gather_farm_card(self) -> bool:
+        """Locate the Gather tab via OCR, then tap the Farm (農田) card inside the Search popup."""
+        if not self._tap_gather_tab():
+            return False
         self._sleep(0.2)
         self.driver.tap(SEARCH_FARM_CARD_POS[0], SEARCH_FARM_CARD_POS[1], jitter=2, sleep_time=0.2)
         self._sleep(0.2)
+        return True
 
     def _open_farm_dispatch(self):
         """OCR current Farm slider level once to set Lv.10 (fallback +9 on OCR miss),
@@ -2292,7 +2321,8 @@ class LearnSquadsTask(GatherGoldTask):
                     self.driver.tap(search_pos[0], search_pos[1])
                     if self._poll_template(confirm_path, timeout=4.0, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is None:
                         return None
-                    self._select_gather_farm_card()
+                    if self._select_gather_farm_card() is False:
+                        return None
                 self.driver.tap(SEARCH_MINUS_POS[0], SEARCH_MINUS_POS[1], jitter=2, sleep_time=0.15)
 
             self.driver.tap(SEARCH_CONFIRM_POS[0], SEARCH_CONFIRM_POS[1], jitter=2, sleep_time=0.3)
@@ -2341,7 +2371,8 @@ class LearnSquadsTask(GatherGoldTask):
                 print("[LearnSquads] Search popup did not open")
                 return learned
 
-            self._select_gather_farm_card()
+            if self._select_gather_farm_card() is False:
+                return learned
             disp = self._open_farm_dispatch()
             if disp is None:
                 print("[LearnSquads] Could not open Dispatch screen")
@@ -2502,7 +2533,8 @@ class MondayGatherTask(GatherGoldTask):
                 print("[MondayGather] Search popup did not open")
                 return False
 
-            self._select_gather_gold_card()
+            if self._select_gather_gold_card() is False:
+                return False
 
             for target_lv in self.gather_levels:
                 for attempt in range(max_conflicts_per_level):
@@ -2591,6 +2623,7 @@ class RecallGatheringSquadTask(BaseTask):
         avatar_template=None,
         kill_event=None,
         reason: str = '',
+        min_remaining_seconds: int = RECALL_MIN_REMAINING_SECONDS,
     ):
         super().__init__(driver, kill_event=kill_event)
         self.squad_id = int(squad_id)
@@ -2598,6 +2631,7 @@ class RecallGatheringSquadTask(BaseTask):
         self._initial_screen = screen
         self._avatar_template = avatar_template
         self.reason = (reason or '').strip()
+        self.min_remaining_seconds = max(0, int(min_remaining_seconds or 0))
 
     def run(self, trigger_pos=None) -> bool:
         self._raise_if_killed()
@@ -2621,6 +2655,25 @@ class RecallGatheringSquadTask(BaseTask):
                 return False
             avatar_center = (int(self.avatar_pos[0]), int(self.avatar_pos[1]))
 
+        # Always confirm via OCR that this squad is currently gathering before tapping recall
+        status_txt, rem_sec = read_sidebar_status_and_remaining(img, avatar_center, self.ocr_engine)
+        if not any(kw in status_txt for kw in GATHERING_STATUS_KEYWORDS):
+            print(
+                f"[Recall] Squad {self.squad_id} sidebar status={status_txt!r} "
+                "is not gathering — skipping recall tap"
+            )
+            return False
+        if (
+            self.min_remaining_seconds > 0
+            and rem_sec is not None
+            and rem_sec < self.min_remaining_seconds
+        ):
+            print(
+                f"[Recall] Squad {self.squad_id} remaining time {rem_sec}s "
+                f"(< {self.min_remaining_seconds}s) — skipping recall tap"
+            )
+            return False
+
         _, cy = avatar_center
         h = img.shape[0]
         recall_area = (
@@ -2635,17 +2688,7 @@ class RecallGatheringSquadTask(BaseTask):
             threshold=0.80,
             scan_area=recall_area,
         )
-        if recall_pos is None:
-            status_txt, _ = read_sidebar_status_and_remaining(img, avatar_center, self.ocr_engine)
-            if not any(kw in status_txt for kw in GATHERING_STATUS_KEYWORDS):
-                print(
-                    f"[Recall] Squad {self.squad_id} recall button not found and status={status_txt!r} "
-                    "is not gathering — skipping fallback tap"
-                )
-                return False
-            tap_pos = (SQUAD_RECALL_FALLBACK_X, cy)
-        else:
-            tap_pos = recall_pos
+        tap_pos = recall_pos if recall_pos is not None else (SQUAD_RECALL_FALLBACK_X, cy)
         print(f"[Recall] Tapping recall for Squad {self.squad_id} at {tap_pos} (matched={recall_pos is not None})")
         self.driver.tap(tap_pos[0], tap_pos[1], jitter=2, sleep_time=0.3)
         msg = (
