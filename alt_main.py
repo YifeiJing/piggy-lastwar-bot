@@ -5,7 +5,7 @@ Every interval_hours (default 5h, first cycle immediately at startup):
   1. Launch Last War and wait until the game home screen is ready.
   2. Run GatherGoldTask using the account's gather_preference.
   3. Tap base_btn.png to enter Base view.
-  4. Tap the base gold mine icon (template or fallback coordinate).
+  4. Tap the configured base gold mine coordinate (gold_mine_pos).
   5. Close the Last War app (guaranteed via try/finally).
 
 Configuration lives in config.py (ACCOUNTS entries with 'mode': 'alt'),
@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 import traceback
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional
 
 import cv2
 
@@ -46,7 +46,6 @@ DEFAULT_ALT_INTERVAL_HOURS = 5.0
 DEFAULT_ALT_LAUNCH_TIMEOUT = 90.0
 DEFAULT_ALT_POST_BASE_DELAY = 1.5
 DEFAULT_ALT_POST_MINE_DELAY = 1.0
-DEFAULT_GOLD_MINE_THRESHOLD = 0.80
 ALT_LOG_FILENAME = 'alt_bot.log'
 SQUAD_TEMPLATE_MIN_STD = 25.0
 
@@ -74,17 +73,8 @@ def resolve_alt_paths(cfg=config) -> dict:
     }
 
 
-def _resolve_template_path(raw_path: Optional[str], base_dir: str, assets_dir: str) -> str:
-    if not raw_path:
-        return os.path.join(assets_dir, 'gold_mine_icon.png')
-    if os.path.isabs(raw_path):
-        return raw_path
-    return os.path.join(base_dir, raw_path)
-
-
 def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
     """Normalize a single alt account dict from config.ACCOUNTS with defaults."""
-    paths = resolve_alt_paths(cfg)
     acc = dict(raw_acc) if isinstance(raw_acc, dict) else {}
     acc.setdefault('user_id', 'alt1')
     acc['mode'] = 'alt'
@@ -96,15 +86,10 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
     acc.setdefault('launch_timeout', DEFAULT_ALT_LAUNCH_TIMEOUT)
     acc.setdefault('post_base_delay', DEFAULT_ALT_POST_BASE_DELAY)
     acc.setdefault('post_mine_delay', DEFAULT_ALT_POST_MINE_DELAY)
-    acc['gold_mine_icon_template'] = _resolve_template_path(
-        acc.get('gold_mine_icon_template'),
-        paths['base_dir'],
-        paths['assets_dir'],
-    )
-    if acc.get('gold_mine_icon_threshold') is None:
-        acc['gold_mine_icon_threshold'] = DEFAULT_GOLD_MINE_THRESHOLD
-    acc.setdefault('gold_mine_icon_scan_area', None)
-    acc.setdefault('gold_mine_fallback_pos', None)
+    if acc.get('gold_mine_pos') is None and acc.get('gold_mine_fallback_pos') is not None:
+        acc['gold_mine_pos'] = acc['gold_mine_fallback_pos']
+    else:
+        acc.setdefault('gold_mine_pos', None)
     gp = acc.get('gather_preference')
     if not isinstance(gp, dict):
         acc['gather_preference'] = {
@@ -252,34 +237,6 @@ def _launch_and_wait_ready(
             raise TaskKilled('alt cycle stopped during launch wait')
 
 
-def _poll_template(
-    driver,
-    matcher: TemplateMatcher,
-    template_path: str,
-    timeout: float,
-    threshold: float = 0.80,
-    scan_area=None,
-    interval: float = 0.4,
-    stop_event: Optional[threading.Event] = None,
-) -> Optional[Tuple[int, int]]:
-    deadline = time.monotonic() + max(0.0, float(timeout))
-    while True:
-        if stop_event is not None and stop_event.is_set():
-            raise TaskKilled('alt cycle stopped while polling template')
-        screen = driver.screenshot()
-        if screen is not None:
-            pos = matcher.find_template(
-                screen, template_path, threshold=threshold, scan_area=scan_area
-            )
-            if pos is not None:
-                return pos
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        if _interruptible_sleep(min(interval, remaining), stop_event):
-            raise TaskKilled('alt cycle stopped while polling template')
-
-
 def _tap_base_and_gold_mine(
     driver,
     acc: dict,
@@ -288,7 +245,7 @@ def _tap_base_and_gold_mine(
     stop_event: Optional[threading.Event],
     stuck_task_cls=ExitStuckStateTask,
 ) -> bool:
-    """Tap base_btn.png to open Base view, then tap the base gold mine icon."""
+    """Tap base_btn.png to open Base view, then tap the configured gold_mine_pos."""
     base_btn_path = os.path.join(assets_dir, 'base_btn.png')
     world_btn_path = os.path.join(assets_dir, 'world_btn.png')
     post_base_delay = float(acc.get('post_base_delay', DEFAULT_ALT_POST_BASE_DELAY))
@@ -325,49 +282,21 @@ def _tap_base_and_gold_mine(
         print('[-] [alt] Neither base_btn nor world_btn found — skipping gold mine tap.')
         return False
 
-    mine_template = acc.get('gold_mine_icon_template')
-    mine_threshold = float(acc.get('gold_mine_icon_threshold', DEFAULT_GOLD_MINE_THRESHOLD))
-    mine_scan_area = acc.get('gold_mine_icon_scan_area')
-    mine_fallback = acc.get('gold_mine_fallback_pos')
+    mine_pos = acc.get('gold_mine_pos')
+    if mine_pos is None:
+        mine_pos = acc.get('gold_mine_fallback_pos')
 
-    tapped_mine = False
-    if mine_template and os.path.isfile(mine_template):
-        mine_pos = _poll_template(
-            driver,
-            matcher,
-            mine_template,
-            timeout=3.0,
-            threshold=mine_threshold,
-            scan_area=mine_scan_area,
-            interval=0.4,
-            stop_event=stop_event,
-        )
-        if mine_pos is not None:
-            print(f"[*] [alt] Tapping gold mine icon at {mine_pos}...")
-            driver.tap(mine_pos[0], mine_pos[1])
-            tapped_mine = True
-        else:
-            print(f"[!] [alt] Gold mine template {mine_template!r} did not match in Base view.")
-    else:
-        print(f"[!] [alt] Gold mine template not found on disk: {mine_template!r}")
+    if isinstance(mine_pos, (tuple, list)) and len(mine_pos) == 2:
+        fx, fy = int(mine_pos[0]), int(mine_pos[1])
+        print(f"[*] [alt] Tapping gold mine at ({fx}, {fy})...")
+        driver.tap(fx, fy)
+        if post_mine_delay > 0:
+            if _interruptible_sleep(post_mine_delay, stop_event):
+                raise TaskKilled('alt cycle stopped after tapping gold mine')
+        return True
 
-    if not tapped_mine:
-        if isinstance(mine_fallback, (tuple, list)) and len(mine_fallback) == 2:
-            fx, fy = int(mine_fallback[0]), int(mine_fallback[1])
-            print(f"[*] [alt] Tapping gold mine fallback coordinate ({fx}, {fy})...")
-            driver.tap(fx, fy)
-            tapped_mine = True
-        else:
-            print(
-                '[!] [alt] No gold_mine_fallback_pos configured — '
-                'capture assets/gold_mine_icon.png or set gold_mine_fallback_pos in config.py.'
-            )
-
-    if tapped_mine and post_mine_delay > 0:
-        if _interruptible_sleep(post_mine_delay, stop_event):
-            raise TaskKilled('alt cycle stopped after tapping gold mine icon')
-
-    return tapped_mine
+    print("[!] [alt] No gold_mine_pos configured — set 'gold_mine_pos': (x, y) in config.py.")
+    return False
 
 
 def run_cycle(

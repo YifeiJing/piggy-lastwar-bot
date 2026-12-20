@@ -90,10 +90,7 @@ def _make_merged_cfg(tmp_dir, accounts=None, **overrides):
                 'launch_timeout': 5.0,
                 'post_base_delay': 0.0,
                 'post_mine_delay': 0.0,
-                'gold_mine_icon_template': os.path.join(tmp_dir, 'missing_gold_mine_icon.png'),
-                'gold_mine_icon_threshold': 0.80,
-                'gold_mine_icon_scan_area': None,
-                'gold_mine_fallback_pos': (512, 678),
+                'gold_mine_pos': (512, 678),
                 'gather_preference': {
                     'squads': [2, 4],
                     'levels': [9, 8],
@@ -135,9 +132,7 @@ class TestMergedConfigAndFiltering(unittest.TestCase):
             self.assertEqual(alts[0]['interval_hours'], 5.0)
             self.assertEqual(alts[0]['driver'], 'mumu')
             self.assertEqual(alts[0]['game_package'], 'com.fun.lastwar.gp')
-            self.assertTrue(
-                alts[0]['gold_mine_icon_template'].endswith(os.path.join('assets', 'gold_mine_icon.png'))
-            )
+            self.assertIsNone(alts[0]['gold_mine_pos'])
 
     def test_alt_paths_strictly_isolated_from_main_config(self):
         paths = alt_main.resolve_alt_paths(main_config)
@@ -301,7 +296,7 @@ class TestAltCycleAndFinally(unittest.TestCase):
             ],
         )
 
-    def test_cycle_uses_gold_mine_template_when_present_and_matched(self):
+    def test_cycle_direct_gold_mine_pos_and_missing_warning(self):
         call_log = []
 
         class FakeLaunchTask:
@@ -321,18 +316,13 @@ class TestAltCycleAndFinally(unittest.TestCase):
                 return False
 
         with tempfile.TemporaryDirectory() as tmp:
-            mine_tmpl = os.path.join(tmp, 'gold_mine_icon.png')
-            with open(mine_tmpl, 'wb') as f:
-                f.write(b'fake-png')
+            # 1. Legacy alias gold_mine_fallback_pos still works when gold_mine_pos omitted
             cfg = _make_merged_cfg(tmp)
-            cfg.ACCOUNTS[1]['gold_mine_icon_template'] = mine_tmpl
-            cfg.ACCOUNTS[1]['gold_mine_fallback_pos'] = (999, 999)
+            cfg.ACCOUNTS[1].pop('gold_mine_pos', None)
+            cfg.ACCOUNTS[1]['gold_mine_fallback_pos'] = (115, 530)
 
             driver = _FakeDriver(call_log)
-            matcher = _FakeMatcher({
-                'base_btn.png': (100, 200),
-                'gold_mine_icon.png': (333, 444),
-            })
+            matcher = _FakeMatcher({'base_btn.png': (100, 200)})
             ok = alt_main.run_cycle(
                 driver=driver,
                 cfg=cfg,
@@ -341,9 +331,27 @@ class TestAltCycleAndFinally(unittest.TestCase):
                 gather_task_cls=FakeGatherTask,
             )
             self.assertTrue(ok)
+            self.assertEqual(driver.taps, [(100, 200), (115, 530)])
+            self.assertEqual(driver.closed_packages, ['com.fun.lastwar.gp'])
 
-        self.assertEqual(driver.taps, [(100, 200), (333, 444)])
-        self.assertEqual(driver.closed_packages, ['com.fun.lastwar.gp'])
+            # 2. Missing gold_mine_pos logs warning, skips mine tap, still closes app
+            cfg2 = _make_merged_cfg(tmp)
+            cfg2.ACCOUNTS[1]['gold_mine_pos'] = None
+            driver2 = _FakeDriver([])
+            with mock.patch('builtins.print') as print_mock:
+                ok2 = alt_main.run_cycle(
+                    driver=driver2,
+                    cfg=cfg2,
+                    matcher=matcher,
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=FakeGatherTask,
+                )
+            self.assertTrue(ok2)
+            self.assertEqual(driver2.taps, [(100, 200)])
+            self.assertEqual(driver2.closed_packages, ['com.fun.lastwar.gp'])
+            self.assertTrue(
+                any('No gold_mine_pos configured' in str(c) for c in print_mock.call_args_list)
+            )
 
     def test_cycle_fallback_direct_launch_app_when_launcher_icon_missing(self):
         call_log = []
@@ -374,7 +382,7 @@ class TestAltCycleAndFinally(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _make_merged_cfg(tmp)
-            cfg.ACCOUNTS[1]['gold_mine_fallback_pos'] = (400, 500)
+            cfg.ACCOUNTS[1]['gold_mine_pos'] = (400, 500)
             driver = _FakeDriver(call_log)
             matcher = _FakeMatcher({'base_btn.png': (10, 20)})
             ok = alt_main.run_cycle(

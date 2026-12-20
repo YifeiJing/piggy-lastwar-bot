@@ -53,6 +53,7 @@ ACCOUNTS = [
     #     'game_package': 'com.fun.lastwar.gp',
     #     'interval_hours': 5,
     #     'gather_preference': {'squads': [2, 3], 'levels': [10, 9, 8, 7], 'pause_sat': False},
+    #     'gold_mine_pos': (115, 530),   # Direct tap coordinate for Base gold mine
     # },
 ]
 
@@ -89,13 +90,12 @@ TELEGRAM_CHAT_ACCESS = {
 ## Alt Account Bot (`alt_main.py`)
 `alt_main.py` runs a minimal scheduled loop for alt accounts configured in `config.py` (`'mode': 'alt'`, ignored by `main.py`), without Telegram and with runtime storage completely isolated from `main.py`:
 
-1. In `config.py` (copied from `config.example.py`), add an entry in `ACCOUNTS` with `'mode': 'alt'`, `'user_id'`, `'driver'` (`'mumu'` or `'adb'`), `'simulator_index': 2` (or `'device_id'` for ADB), `'game_package': 'com.fun.lastwar.gp'`, `'interval_hours': 5`, and `'gather_preference': {'squads': [2, 3], 'levels': [10, 9, 8, 7], 'pause_sat': False}` (optional keys: `'launch_timeout'`, `'post_base_delay'`, `'post_mine_delay'`, `'gold_mine_icon_template'`, `'gold_mine_icon_threshold'`, `'gold_mine_icon_scan_area'`, `'gold_mine_fallback_pos'`).
-2. Capture `assets/gold_mine_icon.png` (for the base gold mine tap) or set `'gold_mine_fallback_pos': (x, y)` on the alt account entry in `config.py`.
-3. Launch standalone with `python alt_main.py`, or automatically alongside `main.py` via `python supervisor.py -s`.
+1. In `config.py` (copied from `config.example.py`), add an entry in `ACCOUNTS` with `'mode': 'alt'`, `'user_id'`, `'driver'` (`'mumu'` or `'adb'`), `'simulator_index': 2` (or `'device_id'` for ADB), `'game_package': 'com.fun.lastwar.gp'`, `'interval_hours': 5`, `'gather_preference': {'squads': [2, 3], 'levels': [10, 9, 8, 7], 'pause_sat': False}`, and `'gold_mine_pos': (115, 530)` (optional keys: `'launch_timeout'`, `'post_base_delay'`, `'post_mine_delay'`).
+2. Launch standalone with `python alt_main.py`, or automatically alongside `main.py` via `python supervisor.py -s`.
 
 - **Schedule & Lifecycle**: Runs one cycle immediately on startup and repeats every `interval_hours` (default `5` hours) with interruptible sleep (`Ctrl+C` / `SIGTERM` exits with code `0`; exits `0` immediately if no `'mode': 'alt'` accounts are configured; fatal init errors exit `1`; per-cycle errors are logged without crashing the loop).
 - **Per-Cycle Flow** (wrapped in `try/finally` so the game app is always closed):
-  `launch game` (`GameLaunchTask`, default `launch_timeout = 90.0`) → `gather` (`GatherGoldTask` with `gather_preference`) → tap `assets/base_btn.png` (`post_base_delay = 1.5`) → tap base gold mine icon (`gold_mine_icon_template` / `gold_mine_fallback_pos`, `post_mine_delay = 1.0`) → `close game` (`driver.close_app()`).
+  `launch game` (`GameLaunchTask`, default `launch_timeout = 90.0`) → `gather` (`GatherGoldTask` with `gather_preference`) → tap `assets/base_btn.png` (`post_base_delay = 1.5`) → directly tap configured `'gold_mine_pos'` coordinate (`post_mine_delay = 1.0`) → `close game` (`driver.close_app()`).
 - **Full Isolation**: Shares only read-only emulator/display globals (`MUMU_SIMULATOR_FOLDER`, `SCREEN_WIDTH`, `SCREEN_HEIGHT`, `ASSETS_DIR`, `BASE_DIR`) from `config.py`, while isolating all runtime files in `logs_alt/` (`alt_bot.log`, `activity.db`, `squad_<user_id>_<sid>.png`) and `dumps_alt/` (`dumps_alt/captures/`).
 
 ## Core Features
