@@ -256,6 +256,7 @@ class RecordingEngine:
         self.pause_sat_calls = []
         self.daily_recall_calls = []
         self.daily_dw_calls = []
+        self.daily_de_calls = []
         self.gather_squads_calls = []
         self.gather_levels_calls = []
         self.queued_tasks = []
@@ -315,11 +316,24 @@ class RecordingEngine:
         self.daily_dw_calls.append(bool(enabled))
         return True
 
+    def set_daily_de(self, enabled=None, target=None):
+        self.daily_de_calls.append((enabled, target))
+        if target is not None and (isinstance(target, bool) or not isinstance(target, int) or target < 1):
+            return False
+        return True
+
     def format_dw_status(self):
         return (
             '❌ DW (Doom Walker): disabled\n'
             'Level: Lv 210-220 | Squads: 1 | Whitelist: none\n'
             'Daily 11:00 auto-DW (11:00–11:30): ON'
+        )
+
+    def format_de_status(self):
+        return (
+            '❌ DE (Doom Elite): disabled\n'
+            'Level: Lv 30-30 | Squads: 2,3 | Whitelist: none\n'
+            'Daily auto-DE (after DW -> gather): ON (target 40, cutoff 12:30)'
         )
 
     def set_gather_squads(self, squads):
@@ -921,10 +935,37 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         finally:
             self.eng_a._notifier = None
 
-        # Help text documents /setgather and /setdw daily
+        # /setde status (no args) & /setde daily|auto <on|off|count> (+ dedup)
+        msg_de0 = FakeMessage()
+        self._run(ctrl._dispatch('/setde', [], msg_de0, 100))
+        self.assertTrue(any('Daily auto-DE' in r and '/setde daily <on|off|40>' in r for r in msg_de0.replies))
+        msg_de_off = FakeMessage()
+        self._run(ctrl._dispatch('/setde', ['daily', 'off'], msg_de_off, 100))
+        self.assertEqual(self.eng_a.daily_de_calls[-1], (False, None))
+        self.assertTrue(any('Daily auto-DE set to off' in r for r in msg_de_off.replies))
+        msg_de_num = FakeMessage()
+        self._run(ctrl._dispatch('/setde', ['daily', '40'], msg_de_num, 100))
+        self.assertEqual(self.eng_a.daily_de_calls[-1], (True, 40))
+        self.assertTrue(any('target: 40' in r for r in msg_de_num.replies))
+        self._run(ctrl._dispatch('/setde', ['auto', 'on', '25'], FakeMessage(), 100))
+        self.assertEqual(self.eng_a.daily_de_calls[-1], (True, 25))
+        for bad_de in (['daily'], ['daily', '0'], ['daily', 'bogus'], ['daily', 'on', '0']):
+            msg_de_bad = FakeMessage()
+            self._run(ctrl._dispatch('/setde', bad_de, msg_de_bad, 100))
+            self.assertTrue(any('Usage: /setde daily <on|off|count>' in r for r in msg_de_bad.replies), (bad_de, msg_de_bad.replies))
+        self.eng_a._notifier = lambda _t: None
+        try:
+            m_de_dup = FakeMessage()
+            self._run(ctrl._dispatch('/setde', ['daily', '30'], m_de_dup, 100))
+            self.assertEqual(m_de_dup.replies, [])
+        finally:
+            self.eng_a._notifier = None
+
+        # Help text documents /setgather, /setdw daily, and /setde daily
         self.assertIn('/setgather', ctrl.help_text())
         self.assertIn('dailyrecall', ctrl.help_text())
         self.assertIn('daily <on|off>', ctrl.help_text())
+        self.assertIn('daily <on|off|count>', ctrl.help_text())
 
     def test_setde_level_ranges_validation_and_help_text(self):
         de_calls = []

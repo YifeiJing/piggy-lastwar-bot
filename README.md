@@ -39,11 +39,11 @@ ACCOUNTS = [
             'levels': [10, 9, 8, 7],      # Gold Mine levels 1..10
             'monday_gather': False,       # Weekly Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall
             'pause_sat': True,            # Auto-pause gather Sat 11:00–Sun 11:00
-            'daily_recall': True,         # Daily 10:55 recall all gathering squads (resume 11:30 or /enable gather; skipped Mon if monday_gather on)
+            'daily_recall': True,         # Daily 10:55 recall all gathering squads (Mon with monday_gather recalls after 11:00)
         },
         'rally_preference': [
-            {'name': 'DE', 'enabled': False, 'level': [30, 30],   'squads': [2, 3], 'whitelist': []},  # [min_level, max_level]
-            {'name': 'DW', 'enabled': False, 'level': [210, 220], 'squads': [1], 'daily_auto': True, 'whitelist': []},  # [min_level, max_level]
+            {'name': 'DE', 'enabled': False, 'level': [30, 30],   'squads': [2, 3], 'daily_auto': True, 'daily_target': 40, 'whitelist': []},  # [min_level, max_level]
+            {'name': 'DW', 'enabled': False, 'level': [210, 220], 'squads': [1],    'daily_auto': True, 'whitelist': []},  # [min_level, max_level]
             {'name': 'ZB', 'enabled': True,  'level': 70,         'squads': [1],    'whitelist': []},
         ],
     },
@@ -118,8 +118,8 @@ TELEGRAM_CHAT_ACCESS = {
   - Uses Squads 2–4 (Squad 1 reserved) across configured Gold Mine levels (e.g. `10→9→8→7`) with black-zone confirmation and other-commander march-conflict cancel/retry handling.
   - **Squad 1–4 Avatar Tracking**: Automatically learns leader portraits on first `/start` (and on demand via `/learnsquads`), inspects live sidebar states via `/squads`, and sends a 4-squad preview strip.
   - **Weekly `monday_gather` Schedule**: Automatically prepares Squads 2/3/4 on **Sun 23:00–Mon 11:00** to finish after Mon 11:00 (PC local time, never interrupting non-gathering busy squads), and recalls gathering squads on **Tue 10:50–10:59** with live avatar row-shift re-location.
-  - **Daily 10:55 Gather Recall (`daily_recall`)**: Recalls all gathering squads at **10:55** every day and pauses auto-gathering until **11:30** or manual `/enable gather` (skipped on Mondays when `monday_gather` is enabled).
-  - **Daily 11:00 Auto-DW (`daily_auto` on DW)**: Automatically enables `DW` with its saved settings at **11:00** every day; once 1 DW rally is joined (or at **11:30** if none joined), disables `DW` and resumes normal `gather` (skipped on Mondays when `monday_gather` is enabled).
+  - **Daily 10:55 Gather Recall (`daily_recall`)**: Recalls all gathering squads at **10:55** every day and pauses auto-gathering until **11:30** or manual `/enable gather`. When `monday_gather` is enabled, Mondays skip pre-11:00 recall and instead recall all gathering squads **after 11:00** once Monday Gather Phase 1 ends.
+  - **Daily 11:00 Auto-DW → Auto-DE Pipeline & Daily DE Limit (`daily_auto` / `daily_target`)**: Automatically enables `DW` with its saved settings at **11:00** (on Mondays with `monday_gather` on, waits until post-11:00 recall finishes and **all squads are IDLE**); after **1 DW join** or at **11:30**, disables `DW` and enables `DE` with its saved settings until today's (11:00–10:59) DE total reaches `daily_target` (default `40`) or **12:30**, then disables `DE` and resumes normal `gather`. The same daily DE cap (`today_rally_de_count >= daily_target`) also applies whenever `DE` is enabled manually at any time of day — automatically closing `DE` and switching to `gather` once the cap is reached.
   - **Saturday Kill Event Pause (`pause_sat`)**: Automatically pauses regular gathering **Sat 11:00–Sun 11:00** (while keeping alerts/other tasks active).
 - **Auto-Recovery & Logout Safety (`/recover off|safe|full`)**:
   - **`safe`** (default): `driver.reconnect()` with exponential backoff + escalating `press_back()`, **never** relaunches the app so another logged-in phone is never kicked.
@@ -135,7 +135,7 @@ TELEGRAM_CHAT_ACCESS = {
 | :--- | :--- |
 | **Lifecycle & Reboot** | `/start`, `/stop`, `/pause`, `/resume` (auto-navigates to World Map), `/kill` (abort active task), `/reboot [start\|alt]` (admin-only; restart `main.py` paused/`-s` + schedule `alt_main.py` 10 min later, or `alt` to launch `alt_main.py --share-location` immediately via `logs_alt/.reboot_alt` without touching `main.py`) |
 | **Status, Diagnostics & Logs** | `/status` (state + stats + settings + screenshot), `/report` (stats + settings text), `/stats` (today 11:00–10:59 & total counters, auto-rollover at 11:00 AM), `/resetstats [today]` / `/clearstats [today]` (reset all or today only), `/screenshot` (100px grid), `/capture [prefix]`, `/ocr [text]`, `/history [n]` (1–20), `/record <id>`, `/logs [n]` (admin-only; 1–100, default 30) |
-| **Tasks & Preferences** | `/tasks` (sub-task-aware `❌` when all sub-tasks are off), `/enable <dig\|help\|lucky_gift\|congratulations\|gather\|de\|dw\|zb>` (`de`/`dw`/`zb` uses saved settings, disables `gather` & recalls gathering squads; direct `/enable rally` is disabled; enabling `gather` disables `rally` & all sub-tasks), `/disable <task>` (`rally` disables all DE/DW/ZB sub-tasks; `de`/`dw`/`zb` disables individually), `/run <help\|dig\|lucky_gift\|launch\|flower\|rally\|congratulations\|gather\|learn_squads>`, `/setdig <check_and_tap\|pre_tap>`, `/setde <enabled> <min,max> \| squads <2,3>`, `/setdw [daily <on\|off> \| squads <1> \| <enabled> <min,max>]`, `/setzb <enabled> <level> \| squads <1> \| any <60>`, `/setzbwhitelist <on\|off\|add\|remove> <name>`, `/recover [off\|safe\|full]`, `/setgather [monday\|satpause\|dailyrecall\|squads\|levels] ...`, `/monday_gather [on\|off]` |
+| **Tasks & Preferences** | `/tasks` (sub-task-aware `❌` when all sub-tasks are off), `/enable <dig\|help\|lucky_gift\|congratulations\|gather\|de\|dw\|zb>` (`de`/`dw`/`zb` uses saved settings, disables `gather` & recalls gathering squads; direct `/enable rally` is disabled; enabling `gather` disables `rally` & all sub-tasks), `/disable <task>` (`rally` disables all DE/DW/ZB sub-tasks; `de`/`dw`/`zb` disables individually), `/run <help\|dig\|lucky_gift\|launch\|flower\|rally\|congratulations\|gather\|learn_squads>`, `/setdig <check_and_tap\|pre_tap>`, `/setde [daily <on\|off\|40> \| squads <2,3> \| <enabled> <min,max>]`, `/setdw [daily <on\|off> \| squads <1> \| <enabled> <min,max>]`, `/setzb <enabled> <level> \| squads <1> \| any <60>`, `/setzbwhitelist <on\|off\|add\|remove> <name>`, `/recover [off\|safe\|full]`, `/setgather [monday\|satpause\|dailyrecall\|squads\|levels] ...`, `/monday_gather [on\|off]` |
 | **Squad Avatars** | `/squads` (Squad 1–4 live states + avatar strip), `/learnsquads` (re-capture portraits without dispatching) |
 | **Raw Device Actions** | `/tap <x> <y>`, `/swipe <x1> <y1> <x2> <y2> [ms]`, `/back` |
 | **Multi-Account & Help** | `/users`, `/setuser <user_id>`, `/help` |

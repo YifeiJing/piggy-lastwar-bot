@@ -487,7 +487,7 @@ class TelegramController:
             '/swipe <x1> <y1> <x2> <y2> [ms] — swipe\n'
             '/back — Android back button\n'
             '/resetstats [today] (or /clearstats) — reset stats counters (all, or today only)\n'
-            '/setde <enabled> <min,max> | squads <2,3> — set Doom Elite preference (default Squads 2/3, e.g. /setde yes 15,30)\n'
+            '/setde <enabled> <min,max> | squads <2,3> | daily <on|off|count> — view or configure Doom Elite preference & daily auto-DE (default Squads 2/3, e.g. /setde yes 15,30, /setde daily 40)\n'
             '/setdw <enabled> <min,max> | squads <1> | daily <on|off> — view or configure Doom Walker preference & daily 11:00 auto-DW (e.g. /setdw yes 210,220)\n'
             '/setzb <enabled> <level> | squads <1> | any <60> — set Zombie Boss preference\n'
             '/setzbwhitelist <on|off|add|remove> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
@@ -728,6 +728,48 @@ class TelegramController:
                     await msg.reply_text(f'❌ Invalid squads. Usage: {cmd} squads <1..4, e.g. {example}>')
             elif not getattr(engine, '_notifier', None):
                 await msg.reply_text(f'✅ {label} squads set to {squads}')
+        elif cmd == '/setde' and args and args[0].lower() in ('daily', 'auto'):
+            de_daily_usage = 'Usage: /setde daily <on|off|count> (e.g. /setde daily on, /setde daily 40, /setde daily off)'
+            if len(args) < 2 or len(args) > 3:
+                await msg.reply_text(de_daily_usage)
+                return
+            arg1_low = args[1].strip().lower()
+            target_arg = None
+            if arg1_low in ('on', 'yes', 'true', 'off', 'no', 'false'):
+                enabled_arg = arg1_low in ('on', 'yes', 'true')
+                if len(args) == 3:
+                    try:
+                        target_arg = int(args[2])
+                    except ValueError:
+                        await msg.reply_text(de_daily_usage)
+                        return
+                    if target_arg < 1:
+                        await msg.reply_text(de_daily_usage)
+                        return
+            else:
+                if len(args) != 2:
+                    await msg.reply_text(de_daily_usage)
+                    return
+                try:
+                    target_arg = int(args[1])
+                except ValueError:
+                    await msg.reply_text(de_daily_usage)
+                    return
+                if target_arg < 1:
+                    await msg.reply_text(de_daily_usage)
+                    return
+                enabled_arg = True
+            ok = engine.set_daily_de(enabled=enabled_arg, target=target_arg)
+            if ok is False:
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f'❌ Invalid daily DE setting. {de_daily_usage}')
+            elif not getattr(engine, '_notifier', None):
+                if target_arg is not None:
+                    await msg.reply_text(
+                        f"✅ Daily auto-DE set to {'on' if enabled_arg else 'off'} (target: {target_arg}, cutoff 12:30)."
+                    )
+                else:
+                    await msg.reply_text(f"✅ Daily auto-DE set to {'on' if enabled_arg else 'off'}.")
         elif cmd == '/setdw' and args and args[0].lower() in ('daily', 'auto'):
             daily_usage = 'Usage: /setdw daily <on|off>'
             if len(args) < 2:
@@ -744,11 +786,15 @@ class TelegramController:
             is_de = (cmd == '/setde')
             label = 'Doom Elite' if is_de else 'Doom Walker'
             usage = (
-                'Usage: /setde <enabled> <min,max>\nExample: /setde yes 15,30'
+                'Usage: /setde <enabled> <min,max>\nExample: /setde yes 15,30\n'
+                'Also: /setde squads <2,3> | /setde daily <on|off|40>'
                 if is_de else
                 'Usage: /setdw <enabled> <min,max>\nExample: /setdw yes 210,220\n'
                 'Also: /setdw squads <1> | /setdw daily <on|off>'
             )
+            if is_de and not args and hasattr(engine, 'format_de_status'):
+                await msg.reply_text(f'{engine.format_de_status()}\n{usage}')
+                return
             if not is_de and not args and hasattr(engine, 'format_dw_status'):
                 await msg.reply_text(f'{engine.format_dw_status()}\n{usage}')
                 return
