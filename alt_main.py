@@ -20,8 +20,10 @@ from datetime import datetime
 import inspect
 import json
 import os
+import re
 import signal
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -39,11 +41,18 @@ from core.logger import (
     prune_activity_db,
     setup_file_logging,
 )
-from tasks.daily_tasks import ExitStuckStateTask, GameLaunchTask, GatherGoldTask
+from tasks.daily_tasks import (
+    ExitStuckStateTask,
+    GameLaunchTask,
+    GatherGoldTask,
+    parse_hms_seconds,
+    read_sidebar_status_and_remaining,
+)
 from vision.matcher import TemplateMatcher
 from vision.ocr import OCREngine, _box_to_xyxy, _crop_image
 
 
+EXIT_ALT_RESCHEDULE = 44
 DEFAULT_ALT_SIMULATOR_INDEX = 2
 DEFAULT_ALT_DRIVER = 'mumu'
 DEFAULT_ALT_GAME_PACKAGE = 'com.fun.lastwar.gp'
@@ -53,6 +62,12 @@ DEFAULT_ALT_POST_LAUNCH_DELAY = 3.0
 DEFAULT_ALT_POST_BASE_DELAY = 5.0
 DEFAULT_ALT_POST_MINE_DELAY = 3.0
 DEFAULT_ALT_DISPATCH_SETTLE_DELAY = 1.0
+DEFAULT_ALT_POST_GATHER_WAIT = 120.0
+DEFAULT_ALT_MIN_REMAINING_BUFFER = 120.0
+DEFAULT_ALT_MIN_SCHEDULE_DELAY = 300.0
+MIN_VALID_GATHER_SECONDS = 60.0
+SIDEBAR_SQUAD_SCAN_AREA = (10, 340, 115, 760)
+SIDEBAR_TIMER_SCAN_AREA = (90, 300, 270, 820)
 DEFAULT_BASE_RELOCATED_CONFIRM_POS = (449, 888)
 CHAT_BAR_POS = (400, 1500)
 CHAT_TOP_TAB_AREA = (0, 115, 900, 205)
@@ -62,6 +77,7 @@ CHAT_PLUS_BTN_TEMPLATE = 'chat_plus_btn.png'
 CHAT_SHARE_LOCATION_BTN_TEMPLATE = 'chat_share_location_btn.png'
 CHAT_SEND_CONFIRM_BTN_TEMPLATE = 'chat_send_confirm_btn.png'
 ALT_LOG_FILENAME = 'alt_bot.log'
+ALT_NEXT_RUN_FILENAME = '.next_run'
 SQUAD_TEMPLATE_MIN_STD = 25.0
 
 
@@ -74,6 +90,9 @@ def resolve_alt_paths(cfg=config) -> dict:
     alt_log_filename = getattr(cfg, 'ALT_LOG_FILENAME', ALT_LOG_FILENAME)
     alt_log_path = getattr(cfg, 'ALT_LOG_PATH', os.path.join(alt_log_dir, alt_log_filename))
     alt_log_db = getattr(cfg, 'ALT_LOG_DB', os.path.join(alt_log_dir, 'activity.db'))
+    alt_next_run_path = getattr(
+        cfg, 'ALT_NEXT_RUN_PATH', os.path.join(alt_log_dir, ALT_NEXT_RUN_FILENAME)
+    )
     alt_dump_dir = getattr(cfg, 'ALT_DUMP_DIR', os.path.join(base_dir, 'dumps_alt'))
     alt_capture_dir = getattr(cfg, 'ALT_CAPTURE_DIR', os.path.join(alt_dump_dir, 'captures'))
     return {
@@ -83,6 +102,7 @@ def resolve_alt_paths(cfg=config) -> dict:
         'log_filename': alt_log_filename,
         'log_path': alt_log_path,
         'log_db': alt_log_db,
+        'next_run_path': alt_next_run_path,
         'dump_dir': alt_dump_dir,
         'capture_dir': alt_capture_dir,
     }
@@ -102,6 +122,9 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
     acc.setdefault('post_launch_delay', DEFAULT_ALT_POST_LAUNCH_DELAY)
     acc.setdefault('post_base_delay', DEFAULT_ALT_POST_BASE_DELAY)
     acc.setdefault('post_mine_delay', DEFAULT_ALT_POST_MINE_DELAY)
+    acc.setdefault('post_gather_wait', DEFAULT_ALT_POST_GATHER_WAIT)
+    acc.setdefault('gather_return_buffer', DEFAULT_ALT_MIN_REMAINING_BUFFER)
+    acc.setdefault('min_schedule_delay', DEFAULT_ALT_MIN_SCHEDULE_DELAY)
     acc.setdefault('relocate_notify_target', '')
     acc.setdefault('base_relocated_confirm_pos', DEFAULT_BASE_RELOCATED_CONFIRM_POS)
     if acc.get('gold_mine_pos') is None and acc.get('gold_mine_fallback_pos') is not None:
@@ -748,6 +771,203 @@ def send_telegram_report(
     return sent
 
 
+def format_duration_human(seconds: float) -> str:
+    """Format a duration in seconds into a concise human string like '2h 14m'."""
+    total = max(0, int(round(float(seconds))))
+    h = total // 3600
+    m = (total % 3600) // 60
+    s = total % 60
+    if h > 0 and m > 0:
+        return f"{h}h {m}m"
+    if h > 0:
+        return f"{h}h"
+    if m > 0:
+        return f"{m}m"
+    return f"{s}s"
+
+
+def extract_durations_seconds(
+    texts,
+    min_seconds: float = MIN_VALID_GATHER_SECONDS,
+) -> List[float]:
+    """Extract duration values in seconds from OCR texts (HH:MM:SS, XhYm, MM:SS).
+
+    Ignores durations strictly below `min_seconds` to filter transient noise.
+    """
+    durations: List[float] = []
+    hms_re = re.compile(r'(\d{1,2})\s*:\s*(\d{2})\s*:\s*(\d{2})')
+    hm_re = re.compile(
+        r'(\d+)\s*[hH]\s*(?:(\d+)\s*[mM])?(?:\s*(\d+)\s*[sS])?|(\d+)\s*[mM](?:\s*(\d+)\s*[sS])?'
+    )
+    ms_re = re.compile(r'(\d{1,2})\s*:\s*(\d{2})')
+
+    def _overlaps(span: Tuple[int, int], occupied: List[Tuple[int, int]]) -> bool:
+        return any(not (span[1] <= a or span[0] >= b) for a, b in occupied)
+
+    for raw in texts or []:
+        s = str(raw)
+        used: List[Tuple[int, int]] = []
+        found: List[Tuple[int, float]] = []
+
+        for m in hms_re.finditer(s):
+            used.append(m.span())
+            val = float(int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)))
+            found.append((m.start(), val))
+
+        for m in hm_re.finditer(s):
+            if _overlaps(m.span(), used):
+                continue
+            used.append(m.span())
+            if m.group(1) is not None:
+                val = float(
+                    int(m.group(1)) * 3600
+                    + int(m.group(2) or 0) * 60
+                    + int(m.group(3) or 0)
+                )
+            else:
+                val = float(int(m.group(4)) * 60 + int(m.group(5) or 0))
+            found.append((m.start(), val))
+
+        for m in ms_re.finditer(s):
+            if _overlaps(m.span(), used):
+                continue
+            mm = int(m.group(1))
+            ss = int(m.group(2))
+            if ss >= 60:
+                continue
+            used.append(m.span())
+            found.append((m.start(), float(mm * 60 + ss)))
+
+        found.sort(key=lambda item: item[0])
+        for _, val in found:
+            if val > 0 and val >= float(min_seconds):
+                durations.append(val)
+
+    return durations
+
+
+def parse_duration_seconds(text: str) -> Optional[float]:
+    """Parse the first duration (HH:MM:SS, XhYm, or MM:SS) from text into seconds."""
+    if not text:
+        return None
+    hms = parse_hms_seconds(text)
+    if hms is not None:
+        return float(hms)
+    vals = extract_durations_seconds([text], min_seconds=0.0)
+    return vals[0] if vals else None
+
+
+def _scan_sidebar_gather_remaining(
+    screen,
+    ocr_engine,
+    alt_log_dir: str,
+    user_id: str,
+    matcher=None,
+    assets_dir: str = '',
+    min_seconds: float = MIN_VALID_GATHER_SECONDS,
+) -> List[float]:
+    """Scan World Map left squad sidebar via OCR and return active gather Xi durations (seconds)."""
+    if screen is None or ocr_engine is None or not hasattr(ocr_engine, 'extract_texts'):
+        return []
+
+    durations: List[float] = []
+    uid_slug = (user_id or 'alt1').replace('/', '_').replace('\\', '_')
+
+    if matcher is not None:
+        for sid in (1, 2, 3, 4):
+            pos = None
+            learned_path = os.path.join(alt_log_dir, f'squad_{uid_slug}_{sid}.png')
+            if os.path.isfile(learned_path):
+                if hasattr(matcher, 'find_template_img'):
+                    tmpl = cv2.imread(learned_path)
+                    if tmpl is not None:
+                        pos = matcher.find_template_img(
+                            screen, tmpl, threshold=0.80, scan_area=SIDEBAR_SQUAD_SCAN_AREA
+                        )
+                else:
+                    pos = matcher.find_template(
+                        screen, learned_path, threshold=0.80, scan_area=SIDEBAR_SQUAD_SCAN_AREA
+                    )
+            elif sid == 1 and assets_dir:
+                leader_path = os.path.join(assets_dir, 'quad_leader.png')
+                if os.path.isfile(leader_path):
+                    pos = matcher.find_template(
+                        screen, leader_path, scan_area=SIDEBAR_SQUAD_SCAN_AREA
+                    )
+
+            if pos is None:
+                continue
+
+            try:
+                status_txt, rem = read_sidebar_status_and_remaining(screen, pos, ocr_engine)
+            except Exception as e:
+                print(f"[-] [alt] Sidebar OCR read error for S{sid}: {e}")
+                continue
+
+            if rem is not None:
+                if float(rem) >= float(min_seconds):
+                    durations.append(float(rem))
+            elif status_txt:
+                durations.extend(extract_durations_seconds([status_txt], min_seconds=min_seconds))
+
+    if not durations:
+        try:
+            txts = ocr_engine.extract_texts(screen, SIDEBAR_TIMER_SCAN_AREA) or []
+            durations.extend(extract_durations_seconds(txts, min_seconds=min_seconds))
+        except Exception as e:
+            print(f"[-] [alt] Sidebar timer ROI OCR error: {e}")
+
+    return durations
+
+
+def compute_next_schedule_delay(
+    remaining_durations: List[float],
+    interval_hours: float,
+    gather_return_buffer: float = DEFAULT_ALT_MIN_REMAINING_BUFFER,
+    min_schedule_delay: float = DEFAULT_ALT_MIN_SCHEDULE_DELAY,
+) -> Tuple[float, Optional[float]]:
+    """Compute (next_delay_seconds, min_xi_seconds_or_None)."""
+    config_interval_s = max(0.0, float(interval_hours) * 3600.0)
+    valid = [float(x) for x in (remaining_durations or []) if x is not None and float(x) > 0]
+    if not valid:
+        return config_interval_s, None
+
+    min_xi = min(valid)
+    candidate = min_xi + max(0.0, float(gather_return_buffer))
+    floor = max(0.0, float(min_schedule_delay))
+    if config_interval_s >= floor:
+        delay = min(config_interval_s, max(floor, candidate))
+    else:
+        delay = min(config_interval_s, candidate)
+    return float(delay), float(min_xi)
+
+
+def write_next_run_file(
+    path: str,
+    delay_seconds: float,
+    now_epoch_fn: Callable[[], float] = time.time,
+) -> str:
+    """Atomically write supervisor next-run JSON handoff file."""
+    delay = max(0.0, float(delay_seconds))
+    run_at = float(now_epoch_fn()) + delay
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    os.makedirs(parent, exist_ok=True)
+    payload = {'delay_seconds': delay, 'run_at': run_at}
+    fd, tmp_path = tempfile.mkstemp(prefix='.next_run_', suffix='.tmp', dir=parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(payload, f)
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    return abs_path
+
+
 def format_cycle_report(summary: dict) -> str:
     """Format a concise multi-line Telegram cycle report from structured summary data."""
     uid = summary.get('user_id') or 'alt'
@@ -786,6 +1006,11 @@ def format_cycle_report(summary: dict) -> str:
         gather_status = summary.get('gather_status') or 'none'
         lines.append(f"Gather: {gather_status}")
 
+    gather_remaining = summary.get('gather_remaining_seconds') or []
+    if gather_remaining:
+        timers_str = ', '.join(format_duration_human(x) for x in gather_remaining)
+        lines.append(f"Gather Timers (Xi): {timers_str}")
+
     if summary.get('base_gold_mine_tapped'):
         pos = summary.get('gold_mine_pos')
         if isinstance(pos, (tuple, list)) and len(pos) == 2:
@@ -804,7 +1029,20 @@ def format_cycle_report(summary: dict) -> str:
     dur = summary.get('duration_s')
     interval_h = summary.get('interval_hours')
     dur_str = f"{float(dur):.1f}s" if dur is not None else '?'
-    next_str = f"{float(interval_h):g}h" if interval_h is not None else '?'
+    next_delay = summary.get('next_delay_seconds')
+    min_xi = summary.get('min_remaining_seconds')
+    buffer_s = float(summary.get('gather_return_buffer', DEFAULT_ALT_MIN_REMAINING_BUFFER))
+    if next_delay is not None and min_xi is not None:
+        next_str = (
+            f"{format_duration_human(next_delay)} "
+            f"(min Xi={format_duration_human(min_xi)} + {format_duration_human(buffer_s)} buffer)"
+        )
+    elif interval_h is not None:
+        next_str = f"{float(interval_h):g}h"
+    elif next_delay is not None:
+        next_str = format_duration_human(next_delay)
+    else:
+        next_str = '?'
     lines.append(f"Duration: {dur_str} | Next: {next_str}")
     return '\n'.join(lines)
 
@@ -823,6 +1061,7 @@ def run_cycle(
     now_fn: Optional[Callable[[], datetime]] = None,
     force_share_location: bool = False,
     report_fn: Optional[Callable[[str], object]] = None,
+    schedule_out: Optional[dict] = None,
 ) -> bool:
     """Execute one alt-account cycle inside try/finally so the game is always closed."""
     if account is not None:
@@ -839,6 +1078,11 @@ def run_cycle(
     launch_timeout = float(acc.get('launch_timeout', DEFAULT_ALT_LAUNCH_TIMEOUT))
     tm = matcher or TemplateMatcher()
     ocr = ocr_engine or OCREngine.shared()
+    interval_hours = float(acc.get('interval_hours', DEFAULT_ALT_INTERVAL_HOURS))
+    post_gather_wait = float(acc.get('post_gather_wait', DEFAULT_ALT_POST_GATHER_WAIT))
+    gather_return_buffer = float(acc.get('gather_return_buffer', DEFAULT_ALT_MIN_REMAINING_BUFFER))
+    min_schedule_delay = float(acc.get('min_schedule_delay', DEFAULT_ALT_MIN_SCHEDULE_DELAY))
+    default_delay_s = max(0.0, interval_hours * 3600.0)
 
     t0 = time.monotonic()
     summary = {
@@ -852,11 +1096,15 @@ def run_cycle(
         'relocate_target': str(acc.get('relocate_notify_target') or '').strip(),
         'gather_dispatched': [],
         'gather_status': '',
+        'gather_remaining_seconds': [],
+        'min_remaining_seconds': None,
+        'gather_return_buffer': gather_return_buffer,
+        'next_delay_seconds': default_delay_s,
         'base_gold_mine_tapped': False,
         'gold_mine_pos': acc.get('gold_mine_pos') or acc.get('gold_mine_fallback_pos'),
         'app_closed': False,
         'error_msg': '',
-        'interval_hours': float(acc.get('interval_hours', DEFAULT_ALT_INTERVAL_HOURS)),
+        'interval_hours': interval_hours,
         'duration_s': 0.0,
     }
     was_killed = False
@@ -1040,6 +1288,47 @@ def run_cycle(
                     summary['gather_status'] = 'all busy / none dispatched'
                     print('[*] [alt] Gather did not dispatch a squad (busy or none available).')
 
+                # Wait for newly dispatched squads to reach mines and read sidebar Xi timers on World Map.
+                if post_gather_wait > 0:
+                    print(
+                        f"[*] [alt] Waiting {post_gather_wait:.0f}s before scanning "
+                        'World Map squad gather timers...'
+                    )
+                    if _interruptible_sleep(post_gather_wait, stop_event):
+                        raise TaskKilled('alt cycle stopped during post-gather wait')
+
+                timer_screen = driver.screenshot()
+                xi_list = _scan_sidebar_gather_remaining(
+                    screen=timer_screen,
+                    ocr_engine=ocr,
+                    alt_log_dir=alt_log_dir,
+                    user_id=uid,
+                    matcher=tm,
+                    assets_dir=assets_dir,
+                )
+                next_delay_s, min_xi = compute_next_schedule_delay(
+                    xi_list,
+                    interval_hours=interval_hours,
+                    gather_return_buffer=gather_return_buffer,
+                    min_schedule_delay=min_schedule_delay,
+                )
+                summary['gather_remaining_seconds'] = xi_list
+                summary['min_remaining_seconds'] = min_xi
+                summary['next_delay_seconds'] = next_delay_s
+                if xi_list and min_xi is not None:
+                    timers_fmt = ', '.join(format_duration_human(x) for x in xi_list)
+                    print(
+                        f"[*] [alt] Sidebar gather timers Xi=[{timers_fmt}] "
+                        f"-> next cycle in {format_duration_human(next_delay_s)} "
+                        f"(min Xi={format_duration_human(min_xi)} + "
+                        f"{format_duration_human(gather_return_buffer)} buffer)."
+                    )
+                else:
+                    print(
+                        f"[*] [alt] No active sidebar gather timers detected — "
+                        f"using configured {interval_hours:g}h interval ({next_delay_s:.0f}s)."
+                    )
+
             # Steps 3 & 4: Tap base_btn -> tap gold mine icon.
             summary['base_gold_mine_tapped'] = bool(
                 _tap_base_and_gold_mine(
@@ -1074,6 +1363,10 @@ def run_cycle(
                 print(f"[-] [alt] Failed to close {game_package}: {e}")
 
     summary['duration_s'] = max(0.0, time.monotonic() - t0)
+    if schedule_out is not None:
+        schedule_out['next_delay'] = summary['next_delay_seconds']
+        schedule_out['gather_remaining_seconds'] = list(summary['gather_remaining_seconds'])
+        schedule_out['min_remaining_seconds'] = summary['min_remaining_seconds']
     if not was_killed:
         try:
             report_text = format_cycle_report(summary)
@@ -1098,8 +1391,10 @@ def run_loop(
     entries: Optional[List[Tuple[dict, object, object]]] = None,
     clock_fn: Callable[[], float] = time.monotonic,
     force_share_first_cycle: bool = False,
+    supervised: Optional[bool] = None,
+    now_epoch_fn: Callable[[], float] = time.time,
 ) -> int:
-    """Run cycles forever per account interval_hours; first cycle runs immediately."""
+    """Run cycles forever per dynamic/interval delay; exits 44 with .next_run when supervised."""
     stop_ev = stop_event or threading.Event()
     if entries is None:
         alt_accounts = get_alt_accounts(cfg)
@@ -1109,14 +1404,26 @@ def run_loop(
     if not entries:
         return 0
 
+    is_supervised = (
+        bool(supervised)
+        if supervised is not None
+        else (os.environ.get('BOT_SUPERVISED') == '1')
+    )
+    paths = resolve_alt_paths(cfg)
+
     try:
         csig = inspect.signature(cycle_fn)
         accepts_force_share = (
             'force_share_location' in csig.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
         )
+        accepts_schedule_out = (
+            'schedule_out' in csig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
+        )
     except (TypeError, ValueError):
         accepts_force_share = False
+        accepts_schedule_out = False
 
     next_due = [0.0 for _ in entries]
     shared_once = [False for _ in entries]
@@ -1136,11 +1443,12 @@ def run_loop(
                 ran_any = True
                 should_force_share = bool(force_share_first_cycle and not shared_once[idx])
                 shared_once[idx] = True
-                extra_kwargs = (
-                    {'force_share_location': should_force_share}
-                    if accepts_force_share
-                    else {}
-                )
+                extra_kwargs = {}
+                if accepts_force_share:
+                    extra_kwargs['force_share_location'] = should_force_share
+                cycle_schedule = {}
+                if accepts_schedule_out:
+                    extra_kwargs['schedule_out'] = cycle_schedule
                 try:
                     cycle_fn(
                         driver=drv,
@@ -1155,18 +1463,37 @@ def run_loop(
                     print(traceback.format_exc())
 
                 interval_hours = float(acc.get('interval_hours', DEFAULT_ALT_INTERVAL_HOURS))
-                next_due[idx] = (clock_fn() + virtual_elapsed) + max(0.0, interval_hours * 3600.0)
+                if 'next_delay' in cycle_schedule and cycle_schedule['next_delay'] is not None:
+                    cycle_delay = max(0.0, float(cycle_schedule['next_delay']))
+                else:
+                    cycle_delay = max(0.0, interval_hours * 3600.0)
+                next_due[idx] = (clock_fn() + virtual_elapsed) + cycle_delay
 
-                if max_cycles is not None and cycles >= max_cycles:
+                if not is_supervised and max_cycles is not None and cycles >= max_cycles:
                     return 0
 
             if stop_ev.is_set():
                 break
-            if max_cycles is not None and cycles >= max_cycles:
-                break
 
             now_after = clock_fn() + virtual_elapsed
             wait_seconds = max(0.0, min(next_due) - now_after)
+
+            if is_supervised:
+                write_next_run_file(
+                    paths['next_run_path'],
+                    wait_seconds,
+                    now_epoch_fn=now_epoch_fn,
+                )
+                print(
+                    f"[*] [alt] Supervised reschedule: next run in "
+                    f"{format_duration_human(wait_seconds)} ({wait_seconds:.0f}s) "
+                    f"via exit {EXIT_ALT_RESCHEDULE}."
+                )
+                return EXIT_ALT_RESCHEDULE
+
+            if max_cycles is not None and cycles >= max_cycles:
+                break
+
             if ran_any or wait_seconds > 0:
                 print(
                     f"[*] [alt] Sleeping {wait_seconds / 3600.0:g}h ({wait_seconds:.0f}s) "

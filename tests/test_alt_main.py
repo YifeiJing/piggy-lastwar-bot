@@ -94,6 +94,7 @@ def _make_merged_cfg(tmp_dir, accounts=None, **overrides):
                 'post_launch_delay': 0.0,
                 'post_base_delay': 0.0,
                 'post_mine_delay': 0.0,
+                'post_gather_wait': 0.0,
                 'gold_mine_pos': (512, 678),
                 'gather_preference': {
                     'squads': [2, 4],
@@ -139,6 +140,9 @@ class TestMergedConfigAndFiltering(unittest.TestCase):
             self.assertEqual(alts[0]['post_launch_delay'], 3.0)
             self.assertEqual(alts[0]['post_base_delay'], 5.0)
             self.assertEqual(alts[0]['post_mine_delay'], 3.0)
+            self.assertEqual(alts[0]['post_gather_wait'], 120.0)
+            self.assertEqual(alts[0]['gather_return_buffer'], 120.0)
+            self.assertEqual(alts[0]['min_schedule_delay'], 300.0)
             self.assertIsNone(alts[0]['gold_mine_pos'])
 
     def test_alt_paths_strictly_isolated_from_main_config(self):
@@ -1582,6 +1586,304 @@ class TestAltTelegramReporting(unittest.TestCase):
                 report_fn=failing_report,
             )
         self.assertTrue(ok_report_err)
+
+
+class TestAltDynamicRescheduling(unittest.TestCase):
+    def test_extract_durations_seconds_formats_and_noise_filter(self):
+        texts = [
+            '採集中 02:12:05',
+            '2h14m',
+            '1h 05m 30s',
+            '45:30',
+            '00:45',       # < 60s transient noise -> ignored
+            '0m40s',       # < 60s transient noise -> ignored
+            '15m',
+            '01:10:00 03:00:00',
+        ]
+        vals = alt_main.extract_durations_seconds(texts)
+        self.assertEqual(
+            vals,
+            [
+                7925.0,   # 02:12:05
+                8040.0,   # 2h14m
+                3930.0,   # 1h 05m 30s
+                2730.0,   # 45:30
+                900.0,    # 15m
+                4200.0,   # 01:10:00
+                10800.0,  # 03:00:00
+            ],
+        )
+        self.assertEqual(alt_main.parse_duration_seconds('2h 12m'), 7920.0)
+        self.assertEqual(alt_main.parse_duration_seconds('01:02:03'), 3723.0)
+        self.assertIsNone(alt_main.parse_duration_seconds('no timer here'))
+
+    def test_compute_next_schedule_delay_bounds_and_fallback(self):
+        # 1. min(Xi) + 120s < configInterval (5h = 18000s) -> min(Xi) + 120s
+        delay, min_xi = alt_main.compute_next_schedule_delay(
+            [12000.0, 7920.0], interval_hours=5.0
+        )
+        self.assertEqual(min_xi, 7920.0)
+        self.assertEqual(delay, 8040.0)
+
+        # 2. min(Xi) + 120s > configInterval -> clamped to configInterval
+        delay, min_xi = alt_main.compute_next_schedule_delay(
+            [21600.0], interval_hours=5.0
+        )
+        self.assertEqual(min_xi, 21600.0)
+        self.assertEqual(delay, 18000.0)
+
+        # 3. Empty Xi -> fallback to configInterval
+        delay, min_xi = alt_main.compute_next_schedule_delay([], interval_hours=5.0)
+        self.assertIsNone(min_xi)
+        self.assertEqual(delay, 18000.0)
+
+        # 4. Safety floor (300s) prevents rapid restart loops
+        delay, min_xi = alt_main.compute_next_schedule_delay([60.0], interval_hours=5.0)
+        self.assertEqual(min_xi, 60.0)
+        self.assertEqual(delay, 300.0)
+
+        # 5. If configInterval itself < floor, respect configInterval
+        delay, min_xi = alt_main.compute_next_schedule_delay([60.0], interval_hours=0.05)
+        self.assertEqual(delay, 180.0)
+
+    def test_scan_sidebar_gather_remaining_avatar_and_fallback_roi(self):
+        screen = np.zeros((1600, 900, 3), dtype=np.uint8)
+
+        class FakeAvatarMatcher:
+            def find_template_img(self, img, tmpl, threshold=0.8, scan_area=None):
+                return (55, 420)
+
+            def find_template(self, img, path, threshold=0.8, scan_area=None):
+                return None
+
+        class FakeOCR:
+            def __init__(self, responses):
+                self.responses = list(responses)
+                self.areas = []
+
+            def extract_texts(self, img, scan_area=None):
+                self.areas.append(scan_area)
+                return self.responses.pop(0) if self.responses else []
+
+        # Learned avatar exists on disk -> read_sidebar_status_and_remaining scans row ROI
+        with tempfile.TemporaryDirectory() as tmp:
+            avatar_path = os.path.join(tmp, 'squad_alt_test_2.png')
+            import cv2
+            cv2.imwrite(avatar_path, np.full((40, 58, 3), 120, dtype=np.uint8))
+            ocr1 = FakeOCR([['採集中', '02:12:00']])
+            xis = alt_main._scan_sidebar_gather_remaining(
+                screen=screen,
+                ocr_engine=ocr1,
+                alt_log_dir=tmp,
+                user_id='alt_test',
+                matcher=FakeAvatarMatcher(),
+            )
+            self.assertEqual(xis, [7920.0])
+            self.assertEqual(ocr1.areas, [(95, 378, 255, 468)])
+
+        # Fallback when no avatars matched -> scans SIDEBAR_TIMER_SCAN_AREA
+        with tempfile.TemporaryDirectory() as tmp:
+            ocr2 = FakeOCR([['採集中 03:00:00', '02:12:00', '00:25']])
+            xis2 = alt_main._scan_sidebar_gather_remaining(
+                screen=screen,
+                ocr_engine=ocr2,
+                alt_log_dir=tmp,
+                user_id='alt_test',
+                matcher=_FakeMatcher({}),
+            )
+            self.assertEqual(xis2, [10800.0, 7920.0])
+            self.assertEqual(ocr2.areas, [alt_main.SIDEBAR_TIMER_SCAN_AREA])
+
+    def test_cycle_order_gather_wait_ocr_base_mine_close_and_report_with_xi(self):
+        call_log = []
+        reports = []
+        sleep_waits = []
+        schedule_out = {}
+
+        class FakeLaunchTask:
+            def __init__(self, driver, launch_timeout=90.0, kill_event=None):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                call_log.append('launch')
+                return True
+
+        class FakeGatherTask:
+            def __init__(self, driver, gather_squads=None, gather_levels=None, **kwargs):
+                self.gather_squads = list(gather_squads or [])
+                self.dispatched_squad = None
+                self.last_gather_info = None
+
+            def run(self, available_squads=None):
+                if available_squads and 2 in available_squads:
+                    self.dispatched_squad = 2
+                    self.last_gather_info = 'S2 Lv9 (300, 400)'
+                    call_log.append('gather')
+                    return True
+                return False
+
+        class FakeSidebarOCR:
+            def extract_texts(self, img, scan_area=None):
+                call_log.append(('ocr_sidebar', scan_area))
+                return ['採集中', '02:12:00', '04:00:00']
+
+        def fake_interruptible_sleep(sec, stop_event=None, sleep_fn=None):
+            call_log.append(('sleep', sec))
+            sleep_waits.append(sec)
+            return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['dispatch_settle_delay'] = 0.0
+            cfg.ACCOUNTS[1].pop('post_gather_wait', None)  # Use default 120.0s
+            driver = _FakeDriver(call_log)
+            with mock.patch.object(alt_main, '_interruptible_sleep', side_effect=fake_interruptible_sleep):
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                    ocr_engine=FakeSidebarOCR(),
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=FakeGatherTask,
+                    report_fn=lambda msg: (call_log.append('report'), reports.append(msg)),
+                    schedule_out=schedule_out,
+                )
+
+        self.assertTrue(ok)
+        self.assertIn(120.0, sleep_waits)
+        self.assertEqual(schedule_out['gather_remaining_seconds'], [7920.0, 14400.0])
+        self.assertEqual(schedule_out['min_remaining_seconds'], 7920.0)
+        self.assertEqual(schedule_out['next_delay'], 8040.0)  # 2h 12m + 2m = 2h 14m
+
+        ordered = [x for x in call_log if x != 'screenshot']
+        self.assertEqual(
+            ordered,
+            [
+                'launch',
+                'gather',
+                ('sleep', 120.0),
+                ('ocr_sidebar', alt_main.SIDEBAR_TIMER_SCAN_AREA),
+                ('tap', 100, 200),
+                ('tap', 512, 678),
+                ('close_app', 'com.fun.lastwar.gp'),
+                'report',
+            ],
+        )
+        self.assertEqual(len(reports), 1)
+        self.assertIn('Gather Timers (Xi): 2h 12m, 4h', reports[0])
+        self.assertIn('Next: 2h 14m (min Xi=2h 12m + 2m buffer)', reports[0])
+
+    def test_saturday_pause_skips_post_gather_wait_and_uses_config_interval(self):
+        call_log = []
+        schedule_out = {}
+
+        class FakeLaunchTask:
+            def __init__(self, driver, **kwargs):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class ExplodingOCR:
+            def extract_texts(self, *a, **kw):
+                raise AssertionError('Sidebar OCR should not run on Saturday gather pause')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1].pop('post_gather_wait', None)
+            cfg.ACCOUNTS[1]['gather_preference']['pause_sat'] = True
+            sat_evening = datetime(2026, 4, 18, 15, 0)  # Saturday 15:00 -> paused
+            driver = _FakeDriver(call_log)
+            with mock.patch.object(alt_main, '_interruptible_sleep', side_effect=AssertionError('must not sleep')):
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                    ocr_engine=ExplodingOCR(),
+                    launch_task_cls=FakeLaunchTask,
+                    now_fn=lambda: sat_evening,
+                    schedule_out=schedule_out,
+                )
+        self.assertTrue(ok)
+        self.assertEqual(schedule_out['next_delay'], 18000.0)
+        self.assertEqual(schedule_out['gather_remaining_seconds'], [])
+
+    def test_supervised_mode_writes_next_run_and_exits_44_while_standalone_sleeps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            paths = alt_main.resolve_alt_paths(cfg)
+            driver = _FakeDriver([])
+
+            def fake_cycle(
+                driver,
+                cfg,
+                account=None,
+                activity_logger=None,
+                stop_event=None,
+                schedule_out=None,
+            ):
+                if schedule_out is not None:
+                    schedule_out['next_delay'] = 8040.0
+                return True
+
+            # 1. Supervised via BOT_SUPERVISED=1 -> writes logs_alt/.next_run and returns 44
+            sleep_calls = []
+            with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}):
+                rc_sup = alt_main.run_loop(
+                    driver=driver,
+                    cfg=cfg,
+                    sleep_fn=sleep_calls.append,
+                    cycle_fn=fake_cycle,
+                    clock_fn=lambda: 50.0,
+                    now_epoch_fn=lambda: 1000.0,
+                )
+            self.assertEqual(rc_sup, alt_main.EXIT_ALT_RESCHEDULE)
+            self.assertEqual(rc_sup, 44)
+            self.assertEqual(sleep_calls, [])
+            self.assertTrue(os.path.isfile(paths['next_run_path']))
+            with open(paths['next_run_path'], 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            self.assertAlmostEqual(data['delay_seconds'], 8040.0)
+            self.assertAlmostEqual(data['run_at'], 9040.0)
+
+            # 2. Supervised stop_event set -> clean exit 0 (not 44)
+            stop_ev = threading.Event()
+
+            def stopping_cycle(driver, cfg, account=None, activity_logger=None, stop_event=None, schedule_out=None):
+                stop_event.set()
+                if schedule_out is not None:
+                    schedule_out['next_delay'] = 1234.0
+                return False
+
+            rc_stop = alt_main.run_loop(
+                driver=driver,
+                cfg=cfg,
+                stop_event=stop_ev,
+                cycle_fn=stopping_cycle,
+                supervised=True,
+            )
+            self.assertEqual(rc_stop, 0)
+
+            # 3. Standalone mode (BOT_SUPERVISED unset) -> sleeps dynamic delay in-process
+            standalone_sleeps = []
+            stop_ev2 = threading.Event()
+
+            def fake_sleep(sec):
+                standalone_sleeps.append(sec)
+                stop_ev2.set()
+
+            env_no_sup = {k: v for k, v in os.environ.items() if k != 'BOT_SUPERVISED'}
+            with mock.patch.dict(os.environ, env_no_sup, clear=True):
+                rc_standalone = alt_main.run_loop(
+                    driver=driver,
+                    cfg=cfg,
+                    stop_event=stop_ev2,
+                    sleep_fn=fake_sleep,
+                    cycle_fn=fake_cycle,
+                )
+            self.assertEqual(rc_standalone, 0)
+            self.assertEqual(len(standalone_sleeps), 1)
+            self.assertAlmostEqual(standalone_sleeps[0], 8040.0, delta=0.5)
 
 
 if __name__ == '__main__':

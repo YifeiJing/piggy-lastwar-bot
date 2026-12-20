@@ -83,6 +83,9 @@ ACCOUNTS = [
     #     # 'post_launch_delay': 3.0,
     #     # 'post_base_delay': 5.0,
     #     # 'post_mine_delay': 3.0,
+    #     # 'post_gather_wait': 120.0,     # Seconds to wait after gather before OCR-scanning Xi timers
+    #     # 'gather_return_buffer': 120.0, # Buffer added to min(Xi) when scheduling next cycle
+    #     # 'min_schedule_delay': 300.0,   # Safety floor (seconds) for dynamic rescheduling
     #     # 'base_relocated_confirm_pos': (449, 888),
     # },
 ]

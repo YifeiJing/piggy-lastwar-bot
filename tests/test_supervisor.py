@@ -3,6 +3,7 @@
 import ast
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -69,7 +70,7 @@ class TestSupervisor(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported.add(node.module.split('.')[0])
 
-        allowed_stdlib = {'argparse', 'datetime', 'importlib', 'os', 'subprocess', 'sys', 'time'}
+        allowed_stdlib = {'argparse', 'datetime', 'importlib', 'json', 'os', 'subprocess', 'sys', 'time'}
         forbidden_heavy = {'cv2', 'numpy', 'rapidocr', 'telegram', 'main', 'alt_main', 'telegram_controller'}
         self.assertTrue(imported.issubset(allowed_stdlib), f'Unexpected imports: {imported - allowed_stdlib}')
         self.assertTrue(imported.isdisjoint(forbidden_heavy), f'Heavy imports found: {imported & forbidden_heavy}')
@@ -698,6 +699,223 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(alt_launches, [
             ([sys.executable, alt_script], 8.0),
         ])
+
+    def test_alt_reschedule_44_uses_next_run_json_even_with_no_crash_restart(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        now = [0.0]
+        # alt:
+        #   run 1 (0..10s): exits 44 with .next_run delay_seconds=7200 -> relaunches at 7210s
+        #   run 2 (7210..7220s): exits 0
+        alt_schedule = [(10.0, supervisor.EXIT_ALT_RESCHEDULE), (10.0, 0)]
+        main_schedule = [(7230.0, 0)]
+        launches = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            wrote_next = [False]
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, list(cmd), now[0]))
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+            def fake_sleep(dt):
+                now[0] += dt
+                if now[0] >= 10.0 and not wrote_next[0]:
+                    wrote_next[0] = True
+                    with open(next_run_path, 'w', encoding='utf-8') as f:
+                        json.dump({'delay_seconds': 7200.0, 'run_at': 123456.0}, f)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = supervisor.run_supervisor(
+                    supervisor.parse_args(['--no-crash-restart']),
+                    spawn_fn=fake_spawn,
+                    sleep_fn=fake_sleep,
+                    clock_fn=lambda: now[0],
+                    exists_fn=lambda p: p in (alt_script, config_path),
+                    has_alt_fn=lambda _: True,
+                    poll_interval=1.0,
+                    alt_reboot_delay=0.0,
+                    alt_reboot_flag_path=flag_path,
+                    alt_next_run_path=next_run_path,
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(next_run_path))
+
+        alt_launches = [(cmd, t) for s, cmd, t in launches if s == 'alt_main.py']
+        self.assertEqual(alt_launches, [
+            ([sys.executable, alt_script], 0.0),
+            ([sys.executable, alt_script], 7210.0),
+        ])
+        self.assertIn('completed cycle (code=44', buf.getvalue())
+        self.assertIn('7200s (2h 0m)', buf.getvalue())
+
+    def test_reboot_alt_cancels_scheduled_44_wait_and_passes_share_location(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        now = [0.0]
+        # alt exits 44 at t=5s with delay_seconds=7200 -> scheduled for t=7205s
+        # .reboot_alt arrives at t=20s -> cancels 7200s wait, deletes .next_run if present, launches at t=21s with --share-location
+        alt_schedule = [(5.0, supervisor.EXIT_ALT_RESCHEDULE), (5.0, 0)]
+        main_schedule = [(30.0, 0)]
+        launches = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            wrote_next = [False]
+            wrote_reboot = [False]
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, list(cmd), now[0]))
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+            def fake_sleep(dt):
+                now[0] += dt
+                if now[0] >= 5.0 and not wrote_next[0]:
+                    wrote_next[0] = True
+                    with open(next_run_path, 'w', encoding='utf-8') as f:
+                        json.dump({'delay_seconds': 7200.0, 'run_at': 123456.0}, f)
+                if now[0] >= 20.0 and not wrote_reboot[0]:
+                    wrote_reboot[0] = True
+                    with open(flag_path, 'w', encoding='utf-8') as f:
+                        f.write('1')
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args([]),
+                spawn_fn=fake_spawn,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: now[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_delay=0.0,
+                alt_reboot_flag_path=flag_path,
+                alt_next_run_path=next_run_path,
+            )
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(flag_path))
+            self.assertFalse(os.path.exists(next_run_path))
+
+        alt_launches = [(cmd, t) for s, cmd, t in launches if s == 'alt_main.py']
+        self.assertEqual(alt_launches, [
+            ([sys.executable, alt_script], 0.0),
+            ([sys.executable, alt_script, '--share-location'], 21.0),
+        ])
+
+    def test_alt_reschedule_44_missing_or_corrupt_next_run_falls_back_to_min_backoff(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        now = [0.0]
+        # run 1 (0..5s): exits 44 with MISSING .next_run -> fallback min_backoff=7s -> relaunches at 12s
+        # run 2 (12..17s): exits 44 with CORRUPT .next_run -> fallback min_backoff=7s -> relaunches at 24s
+        # run 3 (24..28s): exits 0
+        alt_schedule = [
+            (5.0, supervisor.EXIT_ALT_RESCHEDULE),
+            (5.0, supervisor.EXIT_ALT_RESCHEDULE),
+            (4.0, 0),
+        ]
+        main_schedule = [(30.0, 0)]
+        launches = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            wrote_corrupt = [False]
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, list(cmd), now[0]))
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+            def fake_sleep(dt):
+                now[0] += dt
+                if now[0] >= 17.0 and not wrote_corrupt[0]:
+                    wrote_corrupt[0] = True
+                    with open(next_run_path, 'w', encoding='utf-8') as f:
+                        f.write('{not valid json')
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = supervisor.run_supervisor(
+                    supervisor.parse_args(['--min-backoff', '7']),
+                    spawn_fn=fake_spawn,
+                    sleep_fn=fake_sleep,
+                    clock_fn=lambda: now[0],
+                    exists_fn=lambda p: p in (alt_script, config_path),
+                    has_alt_fn=lambda _: True,
+                    poll_interval=1.0,
+                    alt_reboot_delay=0.0,
+                    alt_reboot_flag_path=flag_path,
+                    alt_next_run_path=next_run_path,
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(next_run_path))
+
+        alt_launches = [(cmd, t) for s, cmd, t in launches if s == 'alt_main.py']
+        self.assertEqual(alt_launches, [
+            ([sys.executable, alt_script], 0.0),
+            ([sys.executable, alt_script], 12.0),
+            ([sys.executable, alt_script], 24.0),
+        ])
+        self.assertIn('Could not parse .next_run', buf.getvalue())
+
+    def test_stale_next_run_cleaned_at_startup_and_main_treats_44_as_crash(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            with open(next_run_path, 'w', encoding='utf-8') as f:
+                json.dump({'delay_seconds': 9999.0}, f)
+
+            now = [0.0]
+            # main exiting 44 is treated as normal crash (not reschedule)
+            main_schedule = [(2.0, supervisor.EXIT_ALT_RESCHEDULE), (2.0, 0)]
+            alt_schedule = [(10.0, 0)]
+            launches = []
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, now[0]))
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['--min-backoff', '5']),
+                spawn_fn=fake_spawn,
+                sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+                clock_fn=lambda: now[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_delay=0.0,
+                alt_reboot_flag_path=flag_path,
+                alt_next_run_path=next_run_path,
+            )
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(next_run_path))
+            main_launches = [t for s, t in launches if s == 'main.py']
+            self.assertEqual(main_launches, [0.0, 7.0])
 
     def test_stale_reboot_alt_flag_cleaned_at_startup_and_ignored_without_alt(self):
         repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))

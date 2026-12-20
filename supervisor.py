@@ -14,6 +14,8 @@ Runs main.py (and optionally alt_main.py concurrently) with BOT_SUPERVISED=1:
   alt_main.py (started when alt_main.py exists and config.py has a 'mode': 'alt' account, unless --no-alt):
     - Initial launch alongside main.py waits ALT_REBOOT_DELAY_SECONDS (600s) after
       main starts (bypassed by --alt-only or logs_alt/.reboot_alt)
+    - Exit code 44 (EXIT_ALT_RESCHEDULE): clean cycle end; reads delay_seconds
+      from logs_alt/.next_run and schedules next launch without crash backoff
     - Exit code 0:                      clean shutdown (do not restart alt_main.py)
     - Any non-zero exit code:           crash recovery with independent exponential
                                         backoff (42/43 are treated as normal crashes)
@@ -27,6 +29,7 @@ Stdlib-only by design so the supervisor stays tiny and resilient.
 import argparse
 from datetime import datetime
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -34,6 +37,7 @@ import time
 
 EXIT_REBOOT = 42
 EXIT_REBOOT_START = 43
+EXIT_ALT_RESCHEDULE = 44
 REBOOT_SETTLE_SECONDS = 1.0
 ALT_REBOOT_DELAY_SECONDS = 600.0
 POLL_INTERVAL_SECONDS = 0.25
@@ -255,9 +259,49 @@ def _consume_reboot_flag(flag_path: str) -> bool:
     except FileNotFoundError:
         return False
     except OSError as exc:
-        _log(f"[alt] Failed to remove reboot trigger {flag_path}: {exc}")
+        _log(f"[alt] Failed to remove trigger file {flag_path}: {exc}")
         return False
     return True
+
+
+def _consume_next_run_delay(next_run_path: str):
+    """Read and delete logs_alt/.next_run JSON, returning non-negative delay_seconds or None."""
+    try:
+        if not os.path.isfile(next_run_path):
+            return None
+    except OSError:
+        return None
+    delay = None
+    try:
+        with open(next_run_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        val = data.get('delay_seconds') if isinstance(data, dict) else None
+        if val is not None and not isinstance(val, bool):
+            parsed = float(val)
+            if parsed == parsed and parsed != float('inf') and parsed != float('-inf'):
+                delay = max(0.0, parsed)
+    except Exception as exc:
+        _log(f"[alt] Could not parse .next_run ({exc}) — using fallback backoff.")
+        delay = None
+    finally:
+        try:
+            os.remove(next_run_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            _log(f"[alt] Failed to remove .next_run {next_run_path}: {exc}")
+    return delay
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
 
 
 def run_supervisor(
@@ -271,6 +315,7 @@ def run_supervisor(
     poll_interval: float = POLL_INTERVAL_SECONDS,
     alt_reboot_delay: float = None,
     alt_reboot_flag_path: str = None,
+    alt_next_run_path: str = None,
 ) -> int:
     if spawn_fn is None:
         if runner is not None:
@@ -286,6 +331,7 @@ def run_supervisor(
     alt_script = os.path.join(repo_root, 'alt_main.py')
     config_path = os.path.join(repo_root, 'config.py')
     flag_path = alt_reboot_flag_path or os.path.join(repo_root, 'logs_alt', '.reboot_alt')
+    next_run_path = alt_next_run_path or os.path.join(repo_root, 'logs_alt', '.next_run')
 
     min_backoff = max(0.0, float(args.min_backoff))
     max_backoff = max(min_backoff, float(args.max_backoff))
@@ -350,6 +396,8 @@ def run_supervisor(
     alt_child = next((c for c in children if c.name == 'alt'), None)
     if _consume_reboot_flag(flag_path):
         _log('[alt] Removed stale .reboot_alt trigger file at startup.')
+    if _consume_reboot_flag(next_run_path):
+        _log('[alt] Removed stale .next_run schedule file at startup.')
 
     final_rc = 0
     prev_after_sleep = None
@@ -367,6 +415,7 @@ def run_supervisor(
             if _consume_reboot_flag(flag_path):
                 if alt_child is not None:
                     _log('[alt] Reboot trigger detected (.reboot_alt) — restarting alt_main.py --share-location without touching main.')
+                    _consume_reboot_flag(next_run_path)
                     _stop_child(alt_child, clock_fn=clock_fn)
                     alt_child.active = True
                     alt_child.backoff = min_backoff
@@ -420,6 +469,7 @@ def run_supervisor(
                     child.backoff = min_backoff
                     child.wait_remaining = REBOOT_SETTLE_SECONDS
                     if alt_child is not None:
+                        _consume_reboot_flag(next_run_path)
                         _stop_child(alt_child, clock_fn=clock_fn)
                         alt_child.active = True
                         alt_child.backoff = min_backoff
@@ -429,6 +479,18 @@ def run_supervisor(
                             f"[alt] Linked reboot with main — relaunching in "
                             f"{alt_delay:.0f}s after main starts."
                         )
+                    continue
+
+                if (not child.handles_reboot_codes) and rc == EXIT_ALT_RESCHEDULE:
+                    scheduled_delay = _consume_next_run_delay(next_run_path)
+                    delay = min_backoff if scheduled_delay is None else scheduled_delay
+                    child.active = True
+                    child.backoff = min_backoff
+                    child.wait_remaining = delay
+                    _log(
+                        f"[{child.name}] {script_name} completed cycle (code={rc}, uptime={uptime:.1f}s) — "
+                        f"next run scheduled in {delay:.0f}s ({_format_duration(delay)})."
+                    )
                     continue
 
                 if args.no_crash_restart:
