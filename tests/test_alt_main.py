@@ -132,6 +132,8 @@ class TestMergedConfigAndFiltering(unittest.TestCase):
             self.assertEqual(alts[0]['interval_hours'], 5.0)
             self.assertEqual(alts[0]['driver'], 'mumu')
             self.assertEqual(alts[0]['game_package'], 'com.fun.lastwar.gp')
+            self.assertEqual(alts[0]['post_base_delay'], 5.0)
+            self.assertEqual(alts[0]['post_mine_delay'], 3.0)
             self.assertIsNone(alts[0]['gold_mine_pos'])
 
     def test_alt_paths_strictly_isolated_from_main_config(self):
@@ -351,6 +353,58 @@ class TestAltCycleAndFinally(unittest.TestCase):
             self.assertEqual(driver2.closed_packages, ['com.fun.lastwar.gp'])
             self.assertTrue(
                 any('No gold_mine_pos configured' in str(c) for c in print_mock.call_args_list)
+            )
+
+    def test_cycle_uses_default_5s_base_and_3s_mine_wait_timings(self):
+        call_log = []
+
+        class FakeLaunchTask:
+            def __init__(self, driver, launch_timeout=90.0, kill_event=None):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class FakeGatherTask:
+            def __init__(self, driver, **kwargs):
+                pass
+
+            def run(self):
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1].pop('post_base_delay', None)
+            cfg.ACCOUNTS[1].pop('post_mine_delay', None)
+            driver = _FakeDriver(call_log)
+            matcher = _FakeMatcher({'base_btn.png': (100, 200)})
+            sleeps = []
+
+            def fake_sleep(sec, stop_event=None, sleep_fn=None):
+                sleeps.append(sec)
+                call_log.append(('sleep', sec))
+                return False
+
+            with mock.patch.object(alt_main, '_interruptible_sleep', side_effect=fake_sleep):
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=matcher,
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=FakeGatherTask,
+                )
+            self.assertTrue(ok)
+            self.assertEqual(sleeps, [5.0, 3.0])
+            ordered = [x for x in call_log if x != 'screenshot']
+            self.assertEqual(
+                ordered,
+                [
+                    ('tap', 100, 200),
+                    ('sleep', 5.0),
+                    ('tap', 512, 678),
+                    ('sleep', 3.0),
+                    ('close_app', 'com.fun.lastwar.gp'),
+                ],
             )
 
     def test_cycle_fallback_direct_launch_app_when_launcher_icon_missing(self):

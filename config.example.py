@@ -79,8 +79,8 @@ ACCOUNTS = [
     #     'gold_mine_pos': (115, 530),       # Base-view Gold Mine coordinate (900x1600)
     #     # Optional alt timings:
     #     # 'launch_timeout': 90.0,
-    #     # 'post_base_delay': 1.5,
-    #     # 'post_mine_delay': 1.0,
+    #     # 'post_base_delay': 5.0,
+    #     # 'post_mine_delay': 3.0,
     # },
 ]
 MUMU_SIMULATOR_FOLDER = 'E:\\mumu\\MuMuPlayer\\nx_main'

@@ -95,7 +95,7 @@ TELEGRAM_CHAT_ACCESS = {
 
 - **Schedule & Lifecycle**: Runs one cycle immediately on startup and repeats every `interval_hours` (default `5` hours) with interruptible sleep (`Ctrl+C` / `SIGTERM` exits with code `0`; exits `0` immediately if no `'mode': 'alt'` accounts are configured; fatal init errors exit `1`; per-cycle errors are logged without crashing the loop).
 - **Per-Cycle Flow** (wrapped in `try/finally` so the game app is always closed):
-  `launch game` (`GameLaunchTask`, default `launch_timeout = 90.0`) → `gather` (`GatherGoldTask` with `gather_preference`) → tap `assets/base_btn.png` (`post_base_delay = 1.5`) → directly tap configured `'gold_mine_pos'` coordinate (`post_mine_delay = 1.0`) → `close game` (`driver.close_app()`).
+  `launch game` (`GameLaunchTask`, default `launch_timeout = 90.0`) → `gather` (`GatherGoldTask` with `gather_preference`) → tap `assets/base_btn.png` (`post_base_delay = 5.0`) → directly tap configured `'gold_mine_pos'` coordinate (`post_mine_delay = 3.0`) → `close game` (`driver.close_app()`).
 - **Full Isolation**: Shares only read-only emulator/display globals (`MUMU_SIMULATOR_FOLDER`, `SCREEN_WIDTH`, `SCREEN_HEIGHT`, `ASSETS_DIR`, `BASE_DIR`) from `config.py`, while isolating all runtime files in `logs_alt/` (`alt_bot.log`, `activity.db`, `squad_<user_id>_<sid>.png`) and `dumps_alt/` (`dumps_alt/captures/`).
 
 ## Core Features
