@@ -16,7 +16,7 @@ while all runtime outputs remain strictly separated from main.py:
   - dumps_alt/ & dumps_alt/captures/
 """
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import inspect
 import json
 import math
@@ -787,6 +787,17 @@ def format_duration_human(seconds: float) -> str:
     return f"{s}s"
 
 
+JST = timezone(timedelta(hours=9))
+
+
+def format_duration_hm(seconds: float) -> str:
+    """Format a duration in seconds with minute precision as 'Xh Ym'."""
+    total_min = max(0, int(round(float(seconds) / 60.0)))
+    h = total_min // 60
+    m = total_min % 60
+    return f"{h}h {m}m"
+
+
 def extract_durations_seconds(
     texts,
     min_seconds: float = MIN_VALID_GATHER_SECONDS,
@@ -901,12 +912,14 @@ def _scan_sidebar_gather_remaining(
     min_seconds: float = MIN_VALID_GATHER_SECONDS,
     expected_count: int = 4,
     dedup_tolerance_s: float = 90.0,
-) -> List[float]:
+    return_matched_sids: bool = False,
+):
     """Scan World Map left squad sidebar via OCR and return active gather Xi durations (seconds)."""
     if screen is None or ocr_engine is None or not hasattr(ocr_engine, 'extract_texts'):
-        return []
+        return ([], set()) if return_matched_sids else []
 
     avatar_durations: List[float] = []
+    matched_sids = set()
     uid_slug = (user_id or 'alt1').replace('/', '_').replace('\\', '_')
     expected = max(0, int(expected_count))
 
@@ -972,6 +985,7 @@ def _scan_sidebar_gather_remaining(
 
             if parsed_sec is not None:
                 avatar_durations.append(parsed_sec)
+                matched_sids.add(sid)
                 parsed_label = format_duration_human(parsed_sec)
             else:
                 parsed_label = 'none'
@@ -1010,6 +1024,8 @@ def _scan_sidebar_gather_remaining(
         f"[*] [alt] Xi from avatars={len(avatar_durations)}, "
         f"from ROI={len(roi_added)}, expected={expected}"
     )
+    if return_matched_sids:
+        return durations, matched_sids
     return durations
 
 
@@ -1100,8 +1116,13 @@ def format_cycle_report(summary: dict) -> str:
 
     gather_remaining = summary.get('gather_remaining_seconds') or []
     if gather_remaining:
-        timers_str = ', '.join(format_duration_human(x) for x in gather_remaining)
-        lines.append(f"Gather Timers (Xi): {timers_str}")
+        timers_str = ', '.join(format_duration_hm(x) for x in gather_remaining)
+        min_val = summary.get('min_remaining_seconds')
+        if min_val is None:
+            min_val = min(float(x) for x in gather_remaining)
+        lines.append(f"Gather Timers: {timers_str} (min={format_duration_hm(min_val)})")
+    else:
+        lines.append('Gather Timers: none')
 
     if summary.get('base_gold_mine_tapped'):
         pos = summary.get('gold_mine_pos')
@@ -1121,21 +1142,24 @@ def format_cycle_report(summary: dict) -> str:
     dur = summary.get('duration_s')
     interval_h = summary.get('interval_hours')
     dur_str = f"{float(dur):.1f}s" if dur is not None else '?'
+    lines.append(f"Duration: {dur_str}")
+
     next_delay = summary.get('next_delay_seconds')
-    min_xi = summary.get('min_remaining_seconds')
-    buffer_s = float(summary.get('gather_return_buffer', DEFAULT_ALT_MIN_REMAINING_BUFFER))
-    if next_delay is not None and min_xi is not None:
-        next_str = (
-            f"{format_duration_human(next_delay)} "
-            f"(min Xi={format_duration_human(min_xi)} + {format_duration_human(buffer_s)} buffer)"
-        )
-    elif interval_h is not None:
-        next_str = f"{float(interval_h):g}h"
-    elif next_delay is not None:
-        next_str = format_duration_human(next_delay)
+    if next_delay is None and interval_h is not None:
+        next_delay = max(0.0, float(interval_h) * 3600.0)
+    if next_delay is not None:
+        end_epoch = summary.get('ended_at_epoch')
+        if end_epoch is None:
+            end_epoch = time.time()
+        end_jst = datetime.fromtimestamp(float(end_epoch), tz=JST)
+        next_jst = end_jst + timedelta(seconds=max(0.0, float(next_delay)))
+        if next_jst.date() != end_jst.date():
+            jst_label = next_jst.strftime('%m-%d %H:%M')
+        else:
+            jst_label = next_jst.strftime('%H:%M')
+        lines.append(f"Next: {format_duration_hm(next_delay)} (JST {jst_label})")
     else:
-        next_str = '?'
-    lines.append(f"Duration: {dur_str} | Next: {next_str}")
+        lines.append('Next: ?')
     return '\n'.join(lines)
 
 
@@ -1304,122 +1328,153 @@ def run_cycle(
                 print('[*] [alt] Saturday gather pause active — skipping GatherGoldTask.')
                 summary['gather_status'] = 'Saturday pause'
             else:
-                def _on_avatar(sid, tmpl):
-                    _save_alt_squad_template(alt_log_dir, uid, sid, tmpl)
-
-                remaining_squads = list(gather_squads)
-                dispatched_squads = []
-                busy_squads = set()
-                gather_items = []
-                try:
-                    gather_task = gather_task_cls(
-                        driver,
-                        gather_squads=list(remaining_squads),
-                        gather_levels=gather_levels,
-                        on_avatar_learned=_on_avatar,
-                        kill_event=stop_event,
+                skip_gather = False
+                xi_list: List[float] = []
+                base_btn_path = os.path.join(assets_dir, 'base_btn.png')
+                pre_screen = driver.screenshot()
+                if (
+                    pre_screen is not None
+                    and tm.find_template(pre_screen, base_btn_path, threshold=0.82) is not None
+                ):
+                    pre_durations, matched_sids = _scan_sidebar_gather_remaining(
+                        screen=pre_screen,
+                        ocr_engine=ocr,
+                        alt_log_dir=alt_log_dir,
+                        user_id=uid,
+                        matcher=tm,
+                        assets_dir=assets_dir,
+                        expected_count=4,
+                        return_matched_sids=True,
                     )
-                except TypeError:
-                    gather_task = gather_task_cls(
-                        driver,
-                        gather_squads=list(remaining_squads),
-                        gather_levels=gather_levels,
-                    )
-
-                try:
-                    sig = inspect.signature(gather_task.run)
-                    supports_available = (
-                        'available_squads' in sig.parameters
-                        or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD
-                            for p in sig.parameters.values()
+                    if len(pre_durations) >= 4 or set(gather_squads).issubset(matched_sids):
+                        skip_gather = True
+                        xi_list = list(pre_durations)
+                        summary['gather_status'] = 'all busy / skipped gather'
+                        print(
+                            '[*] [alt] All configured squads already active on sidebar '
+                            '— skipping GatherGoldTask and 120s wait.'
                         )
-                    )
-                except (TypeError, ValueError):
-                    supports_available = False
 
-                for _ in range(len(gather_squads)):
-                    if not remaining_squads or (stop_event is not None and stop_event.is_set()):
-                        break
-                    if hasattr(gather_task, 'gather_squads'):
-                        gather_task.gather_squads = list(remaining_squads)
-                    if supports_available:
-                        gather_ok = bool(gather_task.run(available_squads=list(remaining_squads)))
+                if not skip_gather:
+                    def _on_avatar(sid, tmpl):
+                        _save_alt_squad_template(alt_log_dir, uid, sid, tmpl)
+
+                    remaining_squads = list(gather_squads)
+                    dispatched_squads = []
+                    busy_squads = set()
+                    gather_items = []
+                    try:
+                        gather_task = gather_task_cls(
+                            driver,
+                            gather_squads=list(remaining_squads),
+                            gather_levels=gather_levels,
+                            on_avatar_learned=_on_avatar,
+                            kill_event=stop_event,
+                        )
+                    except TypeError:
+                        gather_task = gather_task_cls(
+                            driver,
+                            gather_squads=list(remaining_squads),
+                            gather_levels=gather_levels,
+                        )
+
+                    try:
+                        sig = inspect.signature(gather_task.run)
+                        supports_available = (
+                            'available_squads' in sig.parameters
+                            or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in sig.parameters.values()
+                            )
+                        )
+                    except (TypeError, ValueError):
+                        supports_available = False
+
+                    for _ in range(len(gather_squads)):
+                        if not remaining_squads or (stop_event is not None and stop_event.is_set()):
+                            break
+                        if hasattr(gather_task, 'gather_squads'):
+                            gather_task.gather_squads = list(remaining_squads)
+                        if supports_available:
+                            gather_ok = bool(gather_task.run(available_squads=list(remaining_squads)))
+                        else:
+                            gather_ok = bool(gather_task.run())
+
+                        for sid, (_idle, is_busy) in (
+                            getattr(gather_task, 'last_badge_diag', None) or {}
+                        ).items():
+                            if is_busy:
+                                busy_squads.add(int(sid))
+
+                        if not gather_ok:
+                            break
+
+                        dispatched = getattr(gather_task, 'dispatched_squad', None)
+                        if dispatched in remaining_squads:
+                            remaining_squads.remove(dispatched)
+                            dispatched_squads.append(dispatched)
+                            squad_id = dispatched
+                        else:
+                            removed = remaining_squads.pop(0)
+                            squad_id = dispatched if dispatched is not None else removed
+                            dispatched_squads.append(squad_id)
+
+                        info = getattr(gather_task, 'last_gather_info', None)
+                        print(f"[*] [alt] Gather completed: {info or 'dispatched'}")
+                        gather_items.append(str(info) if info else f"S{squad_id} dispatched")
+                        if activity_logger is not None:
+                            activity_logger.log_gather(info)
+
+                        if remaining_squads and dispatch_settle_delay > 0:
+                            if _interruptible_sleep(dispatch_settle_delay, stop_event):
+                                raise TaskKilled('alt cycle stopped between gather dispatches')
+
+                    if dispatched_squads:
+                        summary['gather_dispatched'] = gather_items
+                        squad_list = ', '.join(f'S{s}' for s in dispatched_squads)
+                        print(
+                            f"[*] [alt] Gather summary: dispatched {len(dispatched_squads)} "
+                            f"squad(s) ({squad_list})."
+                        )
+                        # Wait for newly dispatched squads to reach mines before reading sidebar timers.
+                        if post_gather_wait > 0:
+                            print(
+                                f"[*] [alt] Waiting {post_gather_wait:.0f}s before scanning "
+                                'World Map squad gather timers...'
+                            )
+                            if _interruptible_sleep(post_gather_wait, stop_event):
+                                raise TaskKilled('alt cycle stopped during post-gather wait')
                     else:
-                        gather_ok = bool(gather_task.run())
+                        summary['gather_status'] = 'all busy / none dispatched'
+                        print('[*] [alt] Gather did not dispatch a squad (busy or none available).')
+                        if post_gather_wait > 0:
+                            print(
+                                f"[*] [alt] No squads dispatched — skipping {post_gather_wait:.0f}s wait."
+                            )
 
-                    for sid, (_idle, is_busy) in (
-                        getattr(gather_task, 'last_badge_diag', None) or {}
-                    ).items():
-                        if is_busy:
-                            busy_squads.add(int(sid))
-
-                    if not gather_ok:
-                        break
-
-                    dispatched = getattr(gather_task, 'dispatched_squad', None)
-                    if dispatched in remaining_squads:
-                        remaining_squads.remove(dispatched)
-                        dispatched_squads.append(dispatched)
-                        squad_id = dispatched
+                    timer_screen = driver.screenshot()
+                    known_out = set(dispatched_squads) | busy_squads
+                    if known_out:
+                        expected_xi = min(4, len(known_out))
+                        print(
+                            f"[*] [alt] Xi expected={expected_xi} "
+                            f"(dispatched={sorted(set(dispatched_squads))}, busy={sorted(busy_squads)})"
+                        )
                     else:
-                        removed = remaining_squads.pop(0)
-                        squad_id = dispatched if dispatched is not None else removed
-                        dispatched_squads.append(squad_id)
-
-                    info = getattr(gather_task, 'last_gather_info', None)
-                    print(f"[*] [alt] Gather completed: {info or 'dispatched'}")
-                    gather_items.append(str(info) if info else f"S{squad_id} dispatched")
-                    if activity_logger is not None:
-                        activity_logger.log_gather(info)
-
-                    if remaining_squads and dispatch_settle_delay > 0:
-                        if _interruptible_sleep(dispatch_settle_delay, stop_event):
-                            raise TaskKilled('alt cycle stopped between gather dispatches')
-
-                if dispatched_squads:
-                    summary['gather_dispatched'] = gather_items
-                    squad_list = ', '.join(f'S{s}' for s in dispatched_squads)
-                    print(
-                        f"[*] [alt] Gather summary: dispatched {len(dispatched_squads)} "
-                        f"squad(s) ({squad_list})."
+                        expected_xi = min(4, len(gather_squads))
+                        print(
+                            f"[*] [alt] Xi expected={expected_xi} "
+                            f"(fallback=configured squads {gather_squads})"
+                        )
+                    xi_list = _scan_sidebar_gather_remaining(
+                        screen=timer_screen,
+                        ocr_engine=ocr,
+                        alt_log_dir=alt_log_dir,
+                        user_id=uid,
+                        matcher=tm,
+                        assets_dir=assets_dir,
+                        expected_count=expected_xi,
                     )
-                else:
-                    summary['gather_status'] = 'all busy / none dispatched'
-                    print('[*] [alt] Gather did not dispatch a squad (busy or none available).')
-
-                # Wait for newly dispatched squads to reach mines and read sidebar Xi timers on World Map.
-                if post_gather_wait > 0:
-                    print(
-                        f"[*] [alt] Waiting {post_gather_wait:.0f}s before scanning "
-                        'World Map squad gather timers...'
-                    )
-                    if _interruptible_sleep(post_gather_wait, stop_event):
-                        raise TaskKilled('alt cycle stopped during post-gather wait')
-
-                timer_screen = driver.screenshot()
-                known_out = set(dispatched_squads) | busy_squads
-                if known_out:
-                    expected_xi = min(4, len(known_out))
-                    print(
-                        f"[*] [alt] Xi expected={expected_xi} "
-                        f"(dispatched={sorted(set(dispatched_squads))}, busy={sorted(busy_squads)})"
-                    )
-                else:
-                    expected_xi = min(4, len(gather_squads))
-                    print(
-                        f"[*] [alt] Xi expected={expected_xi} "
-                        f"(fallback=configured squads {gather_squads})"
-                    )
-                xi_list = _scan_sidebar_gather_remaining(
-                    screen=timer_screen,
-                    ocr_engine=ocr,
-                    alt_log_dir=alt_log_dir,
-                    user_id=uid,
-                    matcher=tm,
-                    assets_dir=assets_dir,
-                    expected_count=expected_xi,
-                )
                 next_delay_s, min_xi = compute_next_schedule_delay(
                     xi_list,
                     interval_hours=interval_hours,
@@ -1477,6 +1532,7 @@ def run_cycle(
                 print(f"[-] [alt] Failed to close {game_package}: {e}")
 
     summary['duration_s'] = max(0.0, time.monotonic() - t0)
+    summary['ended_at_epoch'] = time.time()
     if schedule_out is not None:
         schedule_out['next_delay'] = summary['next_delay_seconds']
         schedule_out['gather_remaining_seconds'] = list(summary['gather_remaining_seconds'])

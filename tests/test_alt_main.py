@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Unit tests for merged config.ACCOUNTS ('mode': 'alt'), main.py filtering,
 alt_main.py, and isolated logs_alt/ + dumps_alt/ paths."""
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -1511,9 +1511,11 @@ class TestAltTelegramReporting(unittest.TestCase):
         self.assertIn('[AltBot: alt_test] Cycle Completed', reports[0])
         self.assertIn('Launch / Home: OK', reports[0])
         self.assertIn('Gather (1): S2 Lv9 (300, 400)', reports[0])
+        self.assertIn('Gather Timers: none', reports[0])
         self.assertIn('Base Gold Mine: Tapped (512, 678)', reports[0])
         self.assertIn('App Closed: Yes', reports[0])
-        self.assertIn('Next: 5h', reports[0])
+        self.assertIn('\nDuration: ', reports[0])
+        self.assertIn('\nNext: 5h 0m (JST ', reports[0])
 
         # Error case: report still sent after close_app
         err_reports = []
@@ -1767,6 +1769,7 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             ordered,
             [
                 'launch',
+                ('ocr_sidebar', alt_main.SIDEBAR_TIMER_SCAN_AREA),
                 'gather',
                 ('sleep', 120.0),
                 ('ocr_sidebar', alt_main.SIDEBAR_TIMER_SCAN_AREA),
@@ -1777,8 +1780,9 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             ],
         )
         self.assertEqual(len(reports), 1)
-        self.assertIn('Gather Timers (Xi): 2h 12m, 4h', reports[0])
-        self.assertIn('Next: 2h 14m (min Xi=2h 12m + 2m buffer)', reports[0])
+        self.assertIn('Gather Timers: 2h 12m, 4h 0m (min=2h 12m)', reports[0])
+        self.assertIn('\nNext: 2h 14m (JST ', reports[0])
+        self.assertNotIn('(min Xi=', reports[0])
 
     def test_saturday_pause_skips_post_gather_wait_and_uses_config_interval(self):
         call_log = []
@@ -1927,6 +1931,8 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             def extract_texts(self, img, scan_area=None):
                 self.areas.append(scan_area)
                 if scan_area == alt_main.SIDEBAR_TIMER_SCAN_AREA:
+                    if self.roi_texts and isinstance(self.roi_texts[0], list):
+                        return list(self.roi_texts.pop(0))
                     return list(self.roi_texts)
                 return list(self.by_area.get(scan_area, []))
 
@@ -2045,6 +2051,8 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             def extract_texts(self, img, scan_area=None):
                 self.areas.append(scan_area)
                 if scan_area == alt_main.SIDEBAR_TIMER_SCAN_AREA:
+                    if self.roi_texts and isinstance(self.roi_texts[0], list):
+                        return list(self.roi_texts.pop(0))
                     return list(self.roi_texts)
                 return list(self.by_area.get(scan_area, []))
 
@@ -2090,7 +2098,7 @@ class TestAltDynamicRescheduling(unittest.TestCase):
                 p = os.path.join(paths['log_dir'], f'squad_alt_test_{sid}.png')
                 if os.path.exists(p):
                     os.remove(p)
-            ocr2 = SpyOCR({}, ['02:00:00', '03:00:00', '04:00:00', '05:00:00'])
+            ocr2 = SpyOCR({}, [[], ['02:00:00', '03:00:00', '04:00:00', '05:00:00']])
             sched2 = {}
             buf2 = io.StringIO()
             with contextlib.redirect_stdout(buf2):
@@ -2108,6 +2116,233 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             self.assertEqual(sched2['gather_remaining_seconds'], [7200.0, 10800.0, 14400.0])
             self.assertIn('Xi expected=3 (fallback=configured squads [2, 3, 4])', logs2)
             self.assertIn('Xi from avatars=0, from ROI=3, expected=3', logs2)
+
+    def test_format_cycle_report_timers_and_jst_same_day_vs_rollover(self):
+        jst = timezone(timedelta(hours=9))
+
+        # 1. Same calendar day in JST + multiple gather timers with min=
+        end_same = datetime(2026, 12, 20, 20, 32, tzinfo=jst).timestamp()
+        txt_same = alt_main.format_cycle_report({
+            'user_id': 'alt1',
+            'outcome': 'success',
+            'launch_ok': True,
+            'gather_dispatched': ['Squad 2 -> Gold Lv.9'],
+            'gather_remaining_seconds': [11940.0, 14700.0, 9540.0],
+            'min_remaining_seconds': 9540.0,
+            'next_delay_seconds': 7200.0,
+            'base_gold_mine_tapped': True,
+            'gold_mine_pos': (115, 456),
+            'app_closed': True,
+            'duration_s': 152.3,
+            'ended_at_epoch': end_same,
+        })
+        lines_same = txt_same.splitlines()
+        self.assertIn('Gather Timers: 3h 19m, 4h 5m, 2h 39m (min=2h 39m)', lines_same)
+        self.assertIn('Duration: 152.3s', lines_same)
+        self.assertIn('Next: 2h 0m (JST 22:32)', lines_same)
+        self.assertNotIn('(min Xi=', txt_same)
+
+        # 2. JST calendar date rollover -> MM-DD HH:MM + no timers -> Gather Timers: none
+        end_roll = datetime(2026, 12, 20, 22, 5, tzinfo=jst).timestamp()
+        txt_roll = alt_main.format_cycle_report({
+            'user_id': 'alt1',
+            'outcome': 'skipped',
+            'launch_ok': False,
+            'gather_status': 'Saturday pause',
+            'gather_remaining_seconds': [],
+            'next_delay_seconds': 7200.0,
+            'app_closed': True,
+            'duration_s': 4.2,
+            'ended_at_epoch': end_roll,
+        })
+        lines_roll = txt_roll.splitlines()
+        self.assertIn('Gather Timers: none', lines_roll)
+        self.assertIn('Next: 2h 0m (JST 12-21 00:05)', lines_roll)
+
+    def test_pre_gather_sidebar_skip_and_zero_dispatch_skip_post_gather_wait(self):
+        import cv2
+
+        class FakeLaunchTask:
+            def __init__(self, driver, **kwargs):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class ROITimerOCR:
+            def __init__(self, roi_texts, by_area=None):
+                self.roi_texts = list(roi_texts)
+                self.by_area = dict(by_area or {})
+                self.calls = []
+
+            def extract_texts(self, img, scan_area=None):
+                self.calls.append(scan_area)
+                if scan_area == alt_main.SIDEBAR_TIMER_SCAN_AREA:
+                    return list(self.roi_texts)
+                return list(self.by_area.get(scan_area, []))
+
+        # (a) All 4 squads active on pre-gather sidebar -> GatherGoldTask & 120s wait NOT called
+        gather_called = []
+
+        class ForbidGatherTask:
+            def __init__(self, driver, **kwargs):
+                pass
+
+            def run(self, **kwargs):
+                gather_called.append(True)
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1].pop('post_gather_wait', None)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2, 3, 4]
+            call_log = []
+            reports = []
+            sched_a = {}
+            ocr_a = ROITimerOCR(['03:00:00', '02:00:00', '04:00:00', '03:30:00'])
+            driver = _FakeDriver(call_log)
+            with mock.patch.object(
+                alt_main, '_interruptible_sleep', side_effect=AssertionError('must not sleep')
+            ):
+                ok_a = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                    ocr_engine=ocr_a,
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=ForbidGatherTask,
+                    report_fn=reports.append,
+                    schedule_out=sched_a,
+                )
+            self.assertTrue(ok_a)
+            self.assertEqual(gather_called, [])
+            self.assertEqual(ocr_a.calls, [alt_main.SIDEBAR_TIMER_SCAN_AREA])  # single pre-check scan
+            self.assertEqual(sched_a['gather_remaining_seconds'], [10800.0, 7200.0, 14400.0, 12600.0])
+            self.assertEqual(sched_a['next_delay'], 7320.0)
+            self.assertEqual(driver.taps, [(100, 200), (512, 678)])
+            self.assertEqual(driver.closed_packages, ['com.fun.lastwar.gp'])
+            self.assertIn('Gather Timers: 3h 0m, 2h 0m, 4h 0m, 3h 30m (min=2h 0m)', reports[0])
+            self.assertIn('\nNext: 2h 2m (JST ', reports[0])
+
+        # (a2) Configured subset confirmed by avatar matching -> also skips GatherGoldTask
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1].pop('post_gather_wait', None)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2, 3]
+            paths = alt_main.resolve_alt_paths(cfg)
+            os.makedirs(paths['log_dir'], exist_ok=True)
+            for sid, marker in ((2, 20), (3, 30)):
+                img_t = np.full((40, 58, 3), marker, dtype=np.uint8)
+                cv2.imwrite(os.path.join(paths['log_dir'], f'squad_alt_test_{sid}.png'), img_t)
+
+            class AvatarMatcher:
+                def find_template_img(self, img, tmpl, threshold=0.8, scan_area=None):
+                    m = int(tmpl[0, 0, 0])
+                    return (55, 420) if m == 20 else ((55, 490) if m == 30 else None)
+
+                def find_template(self, img, path, threshold=0.8, scan_area=None):
+                    return (100, 200) if os.path.basename(path) == 'base_btn.png' else None
+
+            ocr_sub = ROITimerOCR(
+                ['02:10:00', '03:10:00'],
+                by_area={(95, 378, 255, 468): ['02:10:00'], (95, 448, 255, 538): ['03:10:00']},
+            )
+            sched_a2 = {}
+            with mock.patch.object(
+                alt_main, '_interruptible_sleep', side_effect=AssertionError('must not sleep')
+            ):
+                ok_a2 = alt_main.run_cycle(
+                    driver=_FakeDriver([]),
+                    cfg=cfg,
+                    matcher=AvatarMatcher(),
+                    ocr_engine=ocr_sub,
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=ForbidGatherTask,
+                    schedule_out=sched_a2,
+                )
+            self.assertTrue(ok_a2)
+            self.assertEqual(gather_called, [])
+            self.assertEqual(sched_a2['gather_remaining_seconds'], [7800.0, 11400.0])
+
+        # (b) Partial gather_squads=[2, 3] with 2 ROI-only timers -> does NOT skip GatherGoldTask
+        # (c) GatherGoldTask dispatches 0 squads -> skips 120s post_gather_wait and scans sidebar
+        gather_runs_b = []
+
+        class BusyZeroDispatchGatherTask:
+            def __init__(self, driver, **kwargs):
+                self.dispatched_squad = None
+                self.last_gather_info = None
+                self.last_badge_diag = {}
+
+            def run(self, available_squads=None):
+                gather_runs_b.append(list(available_squads or []))
+                self.last_badge_diag = {2: (False, True), 3: (False, True)}
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1].pop('post_gather_wait', None)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2, 3]
+            ocr_bc = ROITimerOCR(['02:30:00', '03:00:00'])
+            sched_bc = {}
+            with mock.patch.object(
+                alt_main, '_interruptible_sleep', side_effect=AssertionError('must not sleep 120s')
+            ):
+                ok_bc = alt_main.run_cycle(
+                    driver=_FakeDriver([]),
+                    cfg=cfg,
+                    matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                    ocr_engine=ocr_bc,
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=BusyZeroDispatchGatherTask,
+                    schedule_out=sched_bc,
+                )
+            self.assertTrue(ok_bc)
+            self.assertEqual(gather_runs_b, [[2, 3]])  # NOT skipped despite 2 ROI-only timers
+            self.assertEqual(len(ocr_bc.calls), 2)   # pre-gather check + post-gather scan
+            self.assertEqual(sched_bc['gather_remaining_seconds'], [9000.0, 10800.0])
+
+        # (d) GatherGoldTask dispatches >= 1 squad -> 120s post_gather_wait DOES run
+        waits_d = []
+
+        class OneDispatchGatherTask:
+            def __init__(self, driver, **kwargs):
+                self.dispatched_squad = None
+                self.last_gather_info = None
+                self.last_badge_diag = {}
+                self._done = False
+
+            def run(self, available_squads=None):
+                if not self._done:
+                    self._done = True
+                    self.dispatched_squad = 2
+                    self.last_gather_info = 'Squad 2 -> Gold Lv.9'
+                    self.last_badge_diag = {2: (True, False)}
+                    return True
+                self.last_badge_diag = {3: (False, True)}
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1].pop('post_gather_wait', None)
+            cfg.ACCOUNTS[1]['dispatch_settle_delay'] = 0.0
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2, 3]
+            ocr_d = ROITimerOCR(['02:10:00', '03:00:00'])
+            with mock.patch.object(
+                alt_main,
+                '_interruptible_sleep',
+                side_effect=lambda sec, *a, **kw: (waits_d.append(sec), False)[1],
+            ):
+                ok_d = alt_main.run_cycle(
+                    driver=_FakeDriver([]),
+                    cfg=cfg,
+                    matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                    ocr_engine=ocr_d,
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=OneDispatchGatherTask,
+                )
+            self.assertTrue(ok_d)
+            self.assertEqual(waits_d, [120.0])
 
 
 if __name__ == '__main__':
