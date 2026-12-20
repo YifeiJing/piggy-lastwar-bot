@@ -1594,14 +1594,15 @@ class TestAltTelegramReporting(unittest.TestCase):
 
 
 class TestAltDynamicRescheduling(unittest.TestCase):
-    def test_extract_durations_seconds_formats_and_noise_filter(self):
+    def test_extract_durations_seconds_formats_and_sub_minute_clamping(self):
         texts = [
             '採集中 02:12:05',
             '2h14m',
             '1h 05m 30s',
             '45:30',
-            '00:45',       # < 60s transient noise -> ignored
-            '0m40s',       # < 60s transient noise -> ignored
+            '00:45',       # < 60s -> clamped up to 60s (1 minute)
+            '0m40s',       # < 60s -> clamped up to 60s (1 minute)
+            '00:00:00',    # 0s -> ignored
             '15m',
             '01:10:00 03:00:00',
         ]
@@ -1613,6 +1614,8 @@ class TestAltDynamicRescheduling(unittest.TestCase):
                 8040.0,   # 2h14m
                 3930.0,   # 1h 05m 30s
                 2730.0,   # 45:30
+                60.0,     # 00:45 clamped to 1m
+                60.0,     # 0m40s clamped to 1m
                 900.0,    # 15m
                 4200.0,   # 01:10:00
                 10800.0,  # 03:00:00
@@ -1688,6 +1691,7 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             self.assertEqual(ocr1.areas, [(95, 378, 255, 468)])
 
         # Fallback when no avatars matched -> scans SIDEBAR_TIMER_SCAN_AREA
+        # Sub-60s timer (00:25) is clamped up to 60s (1 minute).
         with tempfile.TemporaryDirectory() as tmp:
             ocr2 = FakeOCR([['採集中 03:00:00', '02:12:00', '00:25']])
             xis2 = alt_main._scan_sidebar_gather_remaining(
@@ -1697,8 +1701,86 @@ class TestAltDynamicRescheduling(unittest.TestCase):
                 user_id='alt_test',
                 matcher=_FakeMatcher({}),
             )
-            self.assertEqual(xis2, [10800.0, 7920.0])
+            self.assertEqual(xis2, [10800.0, 7920.0, 60.0])
             self.assertEqual(ocr2.areas, [alt_main.SIDEBAR_TIMER_SCAN_AREA])
+
+    def test_per_squad_schedule_queue_preserves_all_and_15min_select(self):
+        # 1. Per-squad delays: sub-60s clamped to 60s + 120s buffer -> floor 300s;
+        #    other squads keep their own buffered delays sorted ascending.
+        delays = alt_main.compute_squad_schedule_delays(
+            [10752.0, 4.0, 7046.0, 24.0],
+            interval_hours=5.0,
+            gather_return_buffer=120.0,
+            min_schedule_delay=300.0,
+        )
+        self.assertEqual(delays, [300.0, 300.0, 7166.0, 10872.0])
+
+        # Empty Xi falls back to configured interval
+        self.assertEqual(
+            alt_main.compute_squad_schedule_delays([], interval_hours=3.0),
+            [10800.0],
+        )
+
+        # 2. Recording preserves ALL distinct future timestamps (no 15m merge on write);
+        #    only past timestamps and <1s duplicates are dropped.
+        now = 1000.0
+        recorded = alt_main.merge_scheduled_runs(
+            existing_runs=[900.0, 2000.0, 5000.0],
+            new_runs=[1300.0, 1300.0, 2600.0, 5500.0, 7000.0],
+            now_epoch=now,
+        )
+        self.assertEqual(recorded, [1300.0, 2000.0, 2600.0, 5000.0, 5500.0, 7000.0])
+
+        # 3. Anchor-based 15-minute (900s) merge rule:
+        #    [1300, 2000 (+700s < 900s), 2600 (+1300s >= 900s)] -> selects 2000 (NOT chained to 2600!)
+        self.assertEqual(alt_main.select_next_run_timestamp(recorded), 2000.0)
+        #    Exact user example: 0:01 (60s), 0:13 (780s), 0:26 (1560s) -> 780s, then 1560s
+        self.assertEqual(alt_main.select_next_run_timestamp([60.0, 780.0, 1560.0]), 780.0)
+        self.assertEqual(alt_main.select_next_run_timestamp([1560.0]), 1560.0)
+
+        # 4. update_schedule_file writes all distinct timestamps to scheduled_runs,
+        #    while run_at/delay_seconds reflect the 15-minute merged launch slot.
+        with tempfile.TemporaryDirectory() as tmp:
+            sched_path = os.path.join(tmp, '.next_run')
+            q1 = alt_main.update_schedule_file(
+                sched_path,
+                [1300.0, 1900.0, 8166.0, 11872.0],
+                now_epoch_fn=lambda: 1000.0,
+            )
+            self.assertEqual(q1, [1300.0, 1900.0, 8166.0, 11872.0])
+            with open(sched_path, 'r', encoding='utf-8') as f:
+                data1 = json.load(f)
+            self.assertEqual(data1['scheduled_runs'], [1300.0, 1900.0, 8166.0, 11872.0])
+            self.assertEqual(data1['run_at'], 1900.0)
+            self.assertAlmostEqual(data1['delay_seconds'], 900.0)
+
+            # Next run at t=1905: 1300 & 1900 expired; new 8220 is recorded alongside 8166
+            q2 = alt_main.update_schedule_file(
+                sched_path,
+                [8220.0, 15000.0],
+                now_epoch_fn=lambda: 1905.0,
+            )
+            self.assertEqual(q2, [8166.0, 8220.0, 11872.0, 15000.0])
+
+            # 5. Restarting alt_main prunes expired entries while keeping future ones
+            removed, remaining = alt_main.prune_expired_schedule_file(
+                sched_path,
+                now_epoch_fn=lambda: 12000.0,
+            )
+            self.assertEqual(removed, 3)
+            self.assertEqual(remaining, [15000.0])
+            with open(sched_path, 'r', encoding='utf-8') as f:
+                data3 = json.load(f)
+            self.assertEqual(data3['scheduled_runs'], [15000.0])
+
+            # If all entries are expired on restart, file is removed
+            removed2, remaining2 = alt_main.prune_expired_schedule_file(
+                sched_path,
+                now_epoch_fn=lambda: 20000.0,
+            )
+            self.assertEqual(removed2, 1)
+            self.assertEqual(remaining2, [])
+            self.assertFalse(os.path.exists(sched_path))
 
     def test_cycle_order_gather_wait_ocr_base_mine_close_and_report_with_xi(self):
         call_log = []

@@ -67,6 +67,7 @@ DEFAULT_ALT_POST_GATHER_WAIT = 120.0
 DEFAULT_ALT_MIN_REMAINING_BUFFER = 120.0
 DEFAULT_ALT_MIN_SCHEDULE_DELAY = 300.0
 MIN_VALID_GATHER_SECONDS = 60.0
+SCHEDULE_MERGE_GAP_SECONDS = 900.0
 SIDEBAR_SQUAD_SCAN_AREA = (10, 340, 115, 760)
 SIDEBAR_TIMER_SCAN_AREA = (90, 300, 270, 820)
 DEFAULT_BASE_RELOCATED_CONFIRM_POS = (449, 888)
@@ -126,6 +127,7 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
     acc.setdefault('post_gather_wait', DEFAULT_ALT_POST_GATHER_WAIT)
     acc.setdefault('gather_return_buffer', DEFAULT_ALT_MIN_REMAINING_BUFFER)
     acc.setdefault('min_schedule_delay', DEFAULT_ALT_MIN_SCHEDULE_DELAY)
+    acc.setdefault('schedule_merge_minutes', SCHEDULE_MERGE_GAP_SECONDS / 60.0)
     acc.setdefault('relocate_notify_target', '')
     acc.setdefault('base_relocated_confirm_pos', DEFAULT_BASE_RELOCATED_CONFIRM_POS)
     if acc.get('gold_mine_pos') is None and acc.get('gold_mine_fallback_pos') is not None:
@@ -804,7 +806,9 @@ def extract_durations_seconds(
 ) -> List[float]:
     """Extract duration values in seconds from OCR texts (HH:MM:SS, XhYm, MM:SS).
 
-    Ignores durations strictly below `min_seconds` to filter transient noise.
+    Positive durations below `min_seconds` (e.g. < 60s) are clamped up to
+    `min_seconds` (1 minute) so nearly-finished squads are still scheduled.
+    Zero durations (00:00:00) are ignored.
     """
     durations: List[float] = []
     hms_re = re.compile(r'(\d{1,2})\s*:\s*(\d{2})\s*:\s*(\d{2})')
@@ -852,8 +856,9 @@ def extract_durations_seconds(
 
         found.sort(key=lambda item: item[0])
         for _, val in found:
-            if val > 0 and val >= float(min_seconds):
-                durations.append(val)
+            if val > 0:
+                clamped = max(float(min_seconds), val) if float(min_seconds) > 0 else val
+                durations.append(clamped)
 
     return durations
 
@@ -976,8 +981,12 @@ def _scan_sidebar_gather_remaining(
                 continue
 
             parsed_sec: Optional[float] = None
-            if rem is not None and float(rem) >= float(min_seconds):
-                parsed_sec = float(rem)
+            if rem is not None and float(rem) > 0:
+                parsed_sec = (
+                    max(float(min_seconds), float(rem))
+                    if float(min_seconds) > 0
+                    else float(rem)
+                )
             elif status_txt:
                 extra = extract_durations_seconds([status_txt], min_seconds=min_seconds)
                 if extra:
@@ -1029,6 +1038,40 @@ def _scan_sidebar_gather_remaining(
     return durations
 
 
+def compute_squad_schedule_delays(
+    remaining_durations: List[float],
+    interval_hours: float,
+    gather_return_buffer: float = DEFAULT_ALT_MIN_REMAINING_BUFFER,
+    min_schedule_delay: float = DEFAULT_ALT_MIN_SCHEDULE_DELAY,
+    min_gather_seconds: float = MIN_VALID_GATHER_SECONDS,
+) -> List[float]:
+    """Compute per-squad next-run delays (seconds), falling back to config interval.
+
+    Each positive remaining duration below `min_gather_seconds` is treated as
+    `min_gather_seconds` (60s = 1m), then buffered by `gather_return_buffer`
+    (for squad return travel) and bounded by `[min_schedule_delay, config_interval]`.
+    """
+    config_interval_s = max(0.0, float(interval_hours) * 3600.0)
+    valid = [float(x) for x in (remaining_durations or []) if x is not None and float(x) > 0]
+    if not valid:
+        return [config_interval_s]
+
+    buf = max(0.0, float(gather_return_buffer))
+    floor = max(0.0, float(min_schedule_delay))
+    min_xi_floor = max(0.0, float(min_gather_seconds))
+    delays: List[float] = []
+    for raw_xi in valid:
+        xi = max(min_xi_floor, raw_xi) if min_xi_floor > 0 else raw_xi
+        candidate = xi + buf
+        if config_interval_s >= floor:
+            delay = min(config_interval_s, max(floor, candidate))
+        else:
+            delay = min(config_interval_s, candidate)
+        delays.append(float(delay))
+    delays.sort()
+    return delays
+
+
 def compute_next_schedule_delay(
     remaining_durations: List[float],
     interval_hours: float,
@@ -1037,36 +1080,218 @@ def compute_next_schedule_delay(
 ) -> Tuple[float, Optional[float]]:
     """Compute (next_delay_seconds, min_xi_seconds_or_None)."""
     config_interval_s = max(0.0, float(interval_hours) * 3600.0)
-    valid = [float(x) for x in (remaining_durations or []) if x is not None and float(x) > 0]
+    valid = [
+        max(MIN_VALID_GATHER_SECONDS, float(x))
+        for x in (remaining_durations or [])
+        if x is not None and float(x) > 0
+    ]
     if not valid:
         return config_interval_s, None
 
-    min_xi = min(valid)
-    candidate = min_xi + max(0.0, float(gather_return_buffer))
-    floor = max(0.0, float(min_schedule_delay))
-    if config_interval_s >= floor:
-        delay = min(config_interval_s, max(floor, candidate))
-    else:
-        delay = min(config_interval_s, candidate)
-    return float(delay), float(min_xi)
+    delays = compute_squad_schedule_delays(
+        valid,
+        interval_hours=interval_hours,
+        gather_return_buffer=gather_return_buffer,
+        min_schedule_delay=min_schedule_delay,
+    )
+    return float(delays[0]), float(min(valid))
 
 
-def write_next_run_file(
+def _is_finite_number(val) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return False
+    return f == f and f != float('inf') and f != float('-inf')
+
+
+def select_next_run_timestamp(
+    runs: List[float],
+    merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
+) -> Optional[float]:
+    """Select the next launch timestamp from sorted runs anchored at the earliest slot.
+
+    All timestamps falling within `[runs[0], runs[0] + merge_gap_seconds)` (default
+    900s = 15m) are merged into a single launch at the latest timestamp in that window,
+    guaranteeing the earliest squad waits at most `merge_gap_seconds`.
+    """
+    valid = sorted(float(x) for x in (runs or []) if _is_finite_number(x))
+    if not valid:
+        return None
+    gap = max(0.0, float(merge_gap_seconds))
+    anchor = valid[0]
+    chosen = anchor
+    for ts in valid[1:]:
+        if (ts - anchor) < gap:
+            chosen = ts
+        else:
+            break
+    return chosen
+
+
+def merge_scheduled_runs(
+    existing_runs: List[float],
+    new_runs: List[float],
+    now_epoch: float,
+    merge_gap_seconds: float = 1.0,
+) -> List[float]:
+    """Combine existing and newly-computed future run timestamps in ascending order.
+
+    - Past timestamps (`<= now_epoch`) from `existing_runs` are dropped.
+    - All distinct future squad timestamps are preserved (only exact/sub-second
+      duplicates within `merge_gap_seconds`, default 1.0s, are collapsed);
+      the 15-minute launch coalescing happens in supervisor when picking/popping
+      the next launch slot.
+    """
+    now = float(now_epoch)
+    gap = max(0.0, float(merge_gap_seconds))
+    candidates: List[float] = []
+    for ts in existing_runs or []:
+        if _is_finite_number(ts) and float(ts) > now:
+            candidates.append(float(ts))
+    for ts in new_runs or []:
+        if _is_finite_number(ts) and float(ts) >= now:
+            candidates.append(float(ts))
+
+    candidates.sort()
+    merged: List[float] = []
+    for ts in candidates:
+        if merged and (ts - merged[-1]) < gap:
+            merged[-1] = ts
+        else:
+            merged.append(ts)
+    return merged
+
+
+def load_scheduled_runs(path: str) -> List[float]:
+    """Read persisted future run timestamps from logs_alt/.next_run, or [] on missing/error."""
+    try:
+        if not os.path.isfile(path):
+            return []
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw_list = data.get('scheduled_runs')
+    if isinstance(raw_list, list):
+        return [float(x) for x in raw_list if _is_finite_number(x)]
+    run_at = data.get('run_at')
+    if _is_finite_number(run_at):
+        return [float(run_at)]
+    return []
+
+
+def prune_expired_schedule_file(
     path: str,
-    delay_seconds: float,
     now_epoch_fn: Callable[[], float] = time.time,
-) -> str:
-    """Atomically write supervisor next-run JSON handoff file."""
-    delay = max(0.0, float(delay_seconds))
-    run_at = float(now_epoch_fn()) + delay
+) -> Tuple[int, List[float]]:
+    """Drop expired timestamps (<= now) from logs_alt/.next_run on alt startup/restart.
+
+    Preserves future timestamps in ascending order; removes the file if none remain.
+    Returns `(removed_count, remaining_timestamps)`.
+    """
     abs_path = os.path.abspath(path)
+    try:
+        if not os.path.isfile(abs_path):
+            return 0, []
+    except OSError:
+        return 0, []
+
+    now = float(now_epoch_fn())
+    existing = load_scheduled_runs(abs_path)
+    if not existing:
+        try:
+            os.remove(abs_path)
+        except OSError:
+            pass
+        return 1, []
+
+    sorted_runs = sorted(existing)
+    remaining = [ts for ts in sorted_runs if ts > now]
+    removed = len(sorted_runs) - len(remaining)
+    if not remaining:
+        try:
+            os.remove(abs_path)
+        except OSError:
+            pass
+        return max(1, removed), []
+
+    if removed > 0:
+        next_run_at = float(remaining[0])
+        parent = os.path.dirname(abs_path)
+        os.makedirs(parent, exist_ok=True)
+        payload = {
+            'delay_seconds': max(0.0, next_run_at - now),
+            'run_at': next_run_at,
+            'scheduled_runs': remaining,
+            'scheduled_runs_human': [
+                datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
+                for ts in remaining
+            ],
+        }
+        fd, tmp_path = tempfile.mkstemp(prefix='.next_run_', suffix='.tmp', dir=parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump(payload, f, indent=2)
+            os.replace(tmp_path, abs_path)
+        except Exception:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+    return removed, remaining
+
+
+def update_schedule_file(
+    path: str,
+    new_run_timestamps: List[float],
+    now_epoch_fn: Callable[[], float] = time.time,
+    merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
+) -> List[float]:
+    """Record all future squad run timestamps into logs_alt/.next_run atomically.
+
+    Every distinct future timestamp is preserved in `scheduled_runs` in ascending
+    order; `run_at` / `delay_seconds` reflect the next supervisor launch slot
+    after applying the 15-minute merge window.
+    """
+    now = float(now_epoch_fn())
+    abs_path = os.path.abspath(path)
+    existing = load_scheduled_runs(abs_path)
+    merged = merge_scheduled_runs(
+        existing,
+        new_run_timestamps,
+        now_epoch=now,
+        merge_gap_seconds=1.0,
+    )
+    if not merged:
+        merged = [now]
+
+    gap = max(0.0, float(merge_gap_seconds))
+    next_run_at = select_next_run_timestamp(merged, merge_gap_seconds=gap)
+    if next_run_at is None:
+        next_run_at = float(merged[0])
+    delay = max(0.0, next_run_at - now)
     parent = os.path.dirname(abs_path)
     os.makedirs(parent, exist_ok=True)
-    payload = {'delay_seconds': delay, 'run_at': run_at}
+    payload = {
+        'delay_seconds': delay,
+        'run_at': next_run_at,
+        'merge_gap_seconds': gap,
+        'scheduled_runs': merged,
+        'scheduled_runs_human': [
+            datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
+            for ts in merged
+        ],
+    }
     fd, tmp_path = tempfile.mkstemp(prefix='.next_run_', suffix='.tmp', dir=parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(payload, f)
+            json.dump(payload, f, indent=2)
         os.replace(tmp_path, abs_path)
     except Exception:
         try:
@@ -1074,7 +1299,29 @@ def write_next_run_file(
         except OSError:
             pass
         raise
-    return abs_path
+    return merged
+
+
+def write_next_run_file(
+    path: str,
+    delay_seconds: float,
+    now_epoch_fn: Callable[[], float] = time.time,
+    scheduled_delays: Optional[List[float]] = None,
+    merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
+) -> str:
+    """Atomically write/merge supervisor next-run JSON handoff file."""
+    now = float(now_epoch_fn())
+    if scheduled_delays:
+        new_runs = [now + max(0.0, float(d)) for d in scheduled_delays]
+    else:
+        new_runs = [now + max(0.0, float(delay_seconds))]
+    update_schedule_file(
+        path,
+        new_runs,
+        now_epoch_fn=lambda: now,
+        merge_gap_seconds=merge_gap_seconds,
+    )
+    return os.path.abspath(path)
 
 
 def format_cycle_report(summary: dict) -> str:
@@ -1475,6 +1722,12 @@ def run_cycle(
                         assets_dir=assets_dir,
                         expected_count=expected_xi,
                     )
+                squad_delays = compute_squad_schedule_delays(
+                    xi_list,
+                    interval_hours=interval_hours,
+                    gather_return_buffer=gather_return_buffer,
+                    min_schedule_delay=min_schedule_delay,
+                )
                 next_delay_s, min_xi = compute_next_schedule_delay(
                     xi_list,
                     interval_hours=interval_hours,
@@ -1484,6 +1737,7 @@ def run_cycle(
                 summary['gather_remaining_seconds'] = xi_list
                 summary['min_remaining_seconds'] = min_xi
                 summary['next_delay_seconds'] = next_delay_s
+                summary['scheduled_delays'] = squad_delays
                 if xi_list and min_xi is not None:
                     timers_fmt = ', '.join(format_duration_human(x) for x in xi_list)
                     print(
@@ -1535,6 +1789,9 @@ def run_cycle(
     summary['ended_at_epoch'] = time.time()
     if schedule_out is not None:
         schedule_out['next_delay'] = summary['next_delay_seconds']
+        schedule_out['scheduled_delays'] = list(
+            summary.get('scheduled_delays') or [summary['next_delay_seconds']]
+        )
         schedule_out['gather_remaining_seconds'] = list(summary['gather_remaining_seconds'])
         schedule_out['min_remaining_seconds'] = summary['min_remaining_seconds']
     if not was_killed:
@@ -1580,6 +1837,15 @@ def run_loop(
         else (os.environ.get('BOT_SUPERVISED') == '1')
     )
     paths = resolve_alt_paths(cfg)
+    pruned_n, kept_runs = prune_expired_schedule_file(
+        paths['next_run_path'],
+        now_epoch_fn=now_epoch_fn,
+    )
+    if pruned_n > 0:
+        print(
+            f"[*] [alt] Pruned {pruned_n} expired schedule slot(s) from .next_run on startup "
+            f"({len(kept_runs)} future slot(s) kept)."
+        )
 
     try:
         csig = inspect.signature(cycle_fn)
@@ -1604,6 +1870,7 @@ def run_loop(
         while not stop_ev.is_set():
             now = clock_fn() + virtual_elapsed
             ran_any = False
+            cycle_new_run_timestamps: List[float] = []
             for idx, (acc, drv, act_log) in enumerate(entries):
                 if stop_ev.is_set():
                     break
@@ -1633,10 +1900,21 @@ def run_loop(
                     print(traceback.format_exc())
 
                 interval_hours = float(acc.get('interval_hours', DEFAULT_ALT_INTERVAL_HOURS))
+                raw_delays = cycle_schedule.get('scheduled_delays')
+                if isinstance(raw_delays, list) and raw_delays:
+                    per_squad_delays = [max(0.0, float(d)) for d in raw_delays if _is_finite_number(d)]
+                else:
+                    per_squad_delays = []
                 if 'next_delay' in cycle_schedule and cycle_schedule['next_delay'] is not None:
                     cycle_delay = max(0.0, float(cycle_schedule['next_delay']))
+                elif per_squad_delays:
+                    cycle_delay = min(per_squad_delays)
                 else:
                     cycle_delay = max(0.0, interval_hours * 3600.0)
+                if not per_squad_delays:
+                    per_squad_delays = [cycle_delay]
+                now_ep = float(now_epoch_fn())
+                cycle_new_run_timestamps.extend(now_ep + d for d in per_squad_delays)
                 next_due[idx] = (clock_fn() + virtual_elapsed) + cycle_delay
 
                 if not is_supervised and max_cycles is not None and cycles >= max_cycles:
@@ -1649,15 +1927,38 @@ def run_loop(
             wait_seconds = max(0.0, min(next_due) - now_after)
 
             if is_supervised:
-                write_next_run_file(
+                now_ep = float(now_epoch_fn())
+                if not cycle_new_run_timestamps:
+                    cycle_new_run_timestamps = [now_ep + wait_seconds]
+                merge_minutes_vals = [
+                    float(acc.get('schedule_merge_minutes', SCHEDULE_MERGE_GAP_SECONDS / 60.0))
+                    for acc, _, _ in entries
+                    if _is_finite_number(acc.get('schedule_merge_minutes', SCHEDULE_MERGE_GAP_SECONDS / 60.0))
+                ]
+                merge_gap_s = (
+                    max(0.0, min(merge_minutes_vals) * 60.0)
+                    if merge_minutes_vals
+                    else SCHEDULE_MERGE_GAP_SECONDS
+                )
+                merged_runs = update_schedule_file(
                     paths['next_run_path'],
-                    wait_seconds,
-                    now_epoch_fn=now_epoch_fn,
+                    cycle_new_run_timestamps,
+                    now_epoch_fn=lambda: now_ep,
+                    merge_gap_seconds=merge_gap_s,
+                )
+                chosen_run_at = (
+                    select_next_run_timestamp(merged_runs, merge_gap_seconds=merge_gap_s)
+                    or merged_runs[0]
+                )
+                effective_wait = max(0.0, chosen_run_at - now_ep)
+                queue_fmt = ', '.join(
+                    datetime.fromtimestamp(ts).strftime('%H:%M:%S')
+                    for ts in merged_runs
                 )
                 print(
                     f"[*] [alt] Supervised reschedule: next run in "
-                    f"{format_duration_human(wait_seconds)} ({wait_seconds:.0f}s) "
-                    f"via exit {EXIT_ALT_RESCHEDULE}."
+                    f"{format_duration_human(effective_wait)} ({effective_wait:.0f}s) "
+                    f"via exit {EXIT_ALT_RESCHEDULE} | queue ({len(merged_runs)}): [{queue_fmt}]."
                 )
                 return EXIT_ALT_RESCHEDULE
 

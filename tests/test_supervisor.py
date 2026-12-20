@@ -1101,6 +1101,168 @@ class TestSupervisor(unittest.TestCase):
         self.assertTrue(procs['alt_main.py'].terminated)
         self.assertTrue(procs['alt_main.py'].killed)
 
+    def test_alt_schedule_queue_picks_nearest_and_pops_on_launch(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        now = [1000.0]
+        # alt (anchor-based 15m = 900s window, matching 0:01 / 0:13 / 0:26 example):
+        #   run 1 (1000..1010): exits 44 writing 3 raw slots [1060, 1780 (+12m), 2560 (+25m)]
+        #     - anchor=1060: 1780 - 1060 = 720s < 900s -> merged to 1780.0
+        #     - 2560 - 1060 = 1500s >= 900s -> NOT chained, stays for next launch!
+        #   run 2 launches at 1780.0 -> supervisor pops [1060, 1780], leaving [2560.0]
+        #   run 2 (1780..1790): exits 44 WITHOUT rewriting .next_run -> supervisor schedules 2560.0
+        #   run 3 launches at 2560.0 -> supervisor pops 2560.0, removes empty .next_run, exits 0
+        alt_schedule = [
+            (10.0, supervisor.EXIT_ALT_RESCHEDULE),
+            (10.0, supervisor.EXIT_ALT_RESCHEDULE),
+            (10.0, 0),
+        ]
+        main_schedule = [(2650.0, 0)]
+        launches = []
+        remaining_on_launch = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            run_count = [0]
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, now[0]))
+                if script == 'alt_main.py':
+                    run_count[0] += 1
+                    if os.path.isfile(next_run_path):
+                        with open(next_run_path, 'r', encoding='utf-8') as f:
+                            remaining_on_launch.append(json.load(f).get('scheduled_runs'))
+                    else:
+                        remaining_on_launch.append(None)
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+            def fake_sleep(dt):
+                now[0] += dt
+                # Simulate alt_main.py writing 3 raw squad timestamps right before run 1 exits
+                if run_count[0] == 1 and now[0] >= 1010.0 and not os.path.isfile(next_run_path):
+                    with open(next_run_path, 'w', encoding='utf-8') as f:
+                        json.dump(
+                            {
+                                'delay_seconds': 770.0,
+                                'run_at': 1780.0,
+                                'merge_gap_seconds': 900.0,
+                                'scheduled_runs': [1060.0, 1780.0, 2560.0],
+                            },
+                            f,
+                        )
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['--min-backoff', '5']),
+                spawn_fn=fake_spawn,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: now[0],
+                now_epoch_fn=lambda: now[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_delay=0.0,
+                alt_reboot_flag_path=flag_path,
+                alt_next_run_path=next_run_path,
+            )
+
+            self.assertEqual(rc, 0)
+            alt_launches = [t for s, t in launches if s == 'alt_main.py']
+            self.assertEqual(alt_launches, [1000.0, 1780.0, 2560.0])
+            # On launch 1: no file; on launch 2: [1060, 1780] popped leaving [2560]; on launch 3: file removed
+            self.assertEqual(remaining_on_launch, [None, [2560.0], None])
+            self.assertFalse(os.path.exists(next_run_path))
+
+    def test_supervisor_startup_and_reboot_alt_prune_expired_but_keep_future_slots(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            # Pre-populate .next_run before supervisor startup with 2 expired and 2 future slots
+            with open(next_run_path, 'w', encoding='utf-8') as f:
+                json.dump(
+                    {
+                        'delay_seconds': 0.0,
+                        'run_at': 500.0,
+                        'scheduled_runs': [500.0, 900.0, 1500.0, 2500.0],
+                    },
+                    f,
+                )
+
+            now = [1000.0]
+            alt_schedule = [(5.0, supervisor.EXIT_ALT_RESCHEDULE), (5.0, 0)]
+            main_schedule = [(1600.0, 0)]
+            seen_on_launch = []
+            wrote_reboot = [False]
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                if script == 'alt_main.py':
+                    if os.path.isfile(next_run_path):
+                        with open(next_run_path, 'r', encoding='utf-8') as f:
+                            seen_on_launch.append(json.load(f).get('scheduled_runs'))
+                    else:
+                        seen_on_launch.append(None)
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+            def fake_sleep(dt):
+                now[0] += dt
+                # At t=1550 (after 1500 has expired), trigger /reboot alt while waiting
+                if not wrote_reboot[0] and now[0] >= 1550.0:
+                    wrote_reboot[0] = True
+                    # Rewrite with an expired slot (1520) and a future slot (2500)
+                    with open(next_run_path, 'w', encoding='utf-8') as f:
+                        json.dump(
+                            {
+                                'delay_seconds': 0.0,
+                                'run_at': 1520.0,
+                                'scheduled_runs': [1520.0, 2500.0],
+                            },
+                            f,
+                        )
+                    with open(flag_path, 'w', encoding='utf-8') as f:
+                        f.write('reboot')
+
+            # Use alt_reboot_delay=0 so launch 1 happens right at startup (t=1000);
+            # run 1 exits 44 at t=1005 and schedules for 1500 (delay 495);
+            # wait until t=1550 won't happen unless slot > 1550, so let's keep slot 1 at 1600
+            with open(next_run_path, 'w', encoding='utf-8') as f:
+                json.dump(
+                    {
+                        'delay_seconds': 0.0,
+                        'run_at': 500.0,
+                        'scheduled_runs': [500.0, 900.0, 1600.0, 2500.0],
+                    },
+                    f,
+                )
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['--min-backoff', '5']),
+                spawn_fn=fake_spawn,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: now[0],
+                now_epoch_fn=lambda: now[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_delay=0.0,
+                alt_reboot_flag_path=flag_path,
+                alt_next_run_path=next_run_path,
+            )
+
+            self.assertEqual(rc, 0)
+            # Startup pruned [500, 900] -> kept [1600, 2500];
+            # /reboot alt at t=1550 pruned [1520] -> kept [2500]
+            self.assertEqual(seen_on_launch, [[1600.0, 2500.0], [2500.0]])
+
 
 if __name__ == '__main__':
     unittest.main()

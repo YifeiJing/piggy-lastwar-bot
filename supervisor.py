@@ -40,6 +40,7 @@ EXIT_REBOOT_START = 43
 EXIT_ALT_RESCHEDULE = 44
 REBOOT_SETTLE_SECONDS = 1.0
 ALT_REBOOT_DELAY_SECONDS = 600.0
+ALT_SCHEDULE_MERGE_GAP_SECONDS = 900.0
 POLL_INTERVAL_SECONDS = 0.25
 CLEAN_EXIT_TIMEOUT = 10.0
 TERMINATE_TIMEOUT = 5.0
@@ -142,6 +143,7 @@ class _ChildState:
         self.proc = None
         self.started_at = 0.0
         self.wait_remaining = 0.0
+        self.scheduled_run_at = None
         self.next_launch_args = []
 
     def build_cmd(self):
@@ -264,32 +266,259 @@ def _consume_reboot_flag(flag_path: str) -> bool:
     return True
 
 
-def _consume_next_run_delay(next_run_path: str):
-    """Read and delete logs_alt/.next_run JSON, returning non-negative delay_seconds or None."""
+def _is_finite_number(val) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
     try:
-        if not os.path.isfile(next_run_path):
-            return None
-    except OSError:
-        return None
-    delay = None
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return False
+    return parsed == parsed and parsed != float('inf') and parsed != float('-inf')
+
+
+def _load_alt_merge_gap_seconds(config_path: str) -> float:
+    """Read schedule_merge_minutes from alt account(s) in config.py (default 15m = 900s)."""
     try:
-        with open(next_run_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        val = data.get('delay_seconds') if isinstance(data, dict) else None
-        if val is not None and not isinstance(val, bool):
-            parsed = float(val)
-            if parsed == parsed and parsed != float('inf') and parsed != float('-inf'):
-                delay = max(0.0, parsed)
-    except Exception as exc:
-        _log(f"[alt] Could not parse .next_run ({exc}) — using fallback backoff.")
-        delay = None
-    finally:
+        if not os.path.isfile(config_path):
+            return ALT_SCHEDULE_MERGE_GAP_SECONDS
+        spec = importlib.util.spec_from_file_location('_supervisor_config_merge', config_path)
+        if spec is None or spec.loader is None:
+            return ALT_SCHEDULE_MERGE_GAP_SECONDS
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        accounts = getattr(mod, 'ACCOUNTS', None)
+        if not isinstance(accounts, (list, tuple)):
+            return ALT_SCHEDULE_MERGE_GAP_SECONDS
+        vals = []
+        for acc in accounts:
+            if isinstance(acc, dict) and acc.get('mode') == 'alt':
+                raw = acc.get('schedule_merge_minutes')
+                if _is_finite_number(raw):
+                    vals.append(max(0.0, float(raw) * 60.0))
+        if vals:
+            return min(vals)
+    except Exception:
+        pass
+    return ALT_SCHEDULE_MERGE_GAP_SECONDS
+
+
+def _write_schedule_queue(
+    next_run_path: str,
+    runs,
+    now_epoch: float,
+    merge_gap_seconds: float = ALT_SCHEDULE_MERGE_GAP_SECONDS,
+) -> None:
+    """Atomically write remaining scheduled_runs to next_run_path, or remove if empty."""
+    abs_path = os.path.abspath(next_run_path)
+    if not runs:
         try:
-            os.remove(next_run_path)
+            os.remove(abs_path)
         except FileNotFoundError:
             pass
         except OSError as exc:
-            _log(f"[alt] Failed to remove .next_run {next_run_path}: {exc}")
+            _log(f"[alt] Failed to remove .next_run {abs_path}: {exc}")
+        return
+
+    sorted_runs = sorted(float(x) for x in runs)
+    gap = max(0.0, float(merge_gap_seconds))
+    next_ts, _ = _select_merged_next_run(sorted_runs, merge_gap_seconds=gap)
+    payload = {
+        'delay_seconds': max(0.0, next_ts - float(now_epoch)),
+        'run_at': next_ts,
+        'merge_gap_seconds': gap,
+        'scheduled_runs': sorted_runs,
+        'scheduled_runs_human': [
+            datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
+            for ts in sorted_runs
+        ],
+    }
+    parent = os.path.dirname(abs_path)
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{abs_path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _select_merged_next_run(runs, merge_gap_seconds: float = ALT_SCHEDULE_MERGE_GAP_SECONDS):
+    """Pick the next launch timestamp from sorted runs anchored at the earliest slot.
+
+    All timestamps within `[runs[0], runs[0] + merge_gap_seconds)` (default 900s = 15m)
+    are merged into the latest timestamp inside that window so the earliest squad
+    never waits longer than `merge_gap_seconds`.
+    Returns `(chosen_timestamp, merged_slot_count)`.
+    """
+    sorted_runs = sorted(float(x) for x in runs)
+    gap = max(0.0, float(merge_gap_seconds))
+    anchor = sorted_runs[0]
+    chosen = anchor
+    merged_count = 1
+    for ts in sorted_runs[1:]:
+        if (ts - anchor) < gap:
+            chosen = ts
+            merged_count += 1
+        else:
+            break
+    return chosen, merged_count
+
+
+def _peek_next_run_schedule(
+    next_run_path: str,
+    now_epoch_fn=time.time,
+    merge_gap_seconds: float = ALT_SCHEDULE_MERGE_GAP_SECONDS,
+):
+    """Inspect logs_alt/.next_run and return (delay_seconds, next_run_at, queue_len).
+
+    For queue-format files (`scheduled_runs`), the file is kept on disk with all
+    recorded timestamps intact; supervisor merges timestamps within
+    `[first, first + merge_gap_seconds)` when selecting `next_run_at`, and
+    `_pop_scheduled_run` removes all timestamps up through `next_run_at` once
+    that launch fires. Legacy single-shot files (`delay_seconds` only) are
+    consumed immediately.
+    """
+    try:
+        if not os.path.isfile(next_run_path):
+            return None, None, 0
+    except OSError:
+        return None, None, 0
+
+    try:
+        with open(next_run_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError('expected JSON object')
+
+        raw_runs = data.get('scheduled_runs')
+        if isinstance(raw_runs, list) and raw_runs:
+            runs = sorted(float(x) for x in raw_runs if _is_finite_number(x))
+            if runs:
+                now_ep = float(now_epoch_fn())
+                file_gap = data.get('merge_gap_seconds')
+                effective_gap = (
+                    max(0.0, float(file_gap))
+                    if _is_finite_number(file_gap)
+                    else max(0.0, float(merge_gap_seconds))
+                )
+                next_ts, _ = _select_merged_next_run(runs, merge_gap_seconds=effective_gap)
+                delay = max(0.0, next_ts - now_ep)
+                return delay, next_ts, len(runs)
+
+        val = data.get('delay_seconds')
+        if _is_finite_number(val):
+            delay = max(0.0, float(val))
+            try:
+                os.remove(next_run_path)
+            except OSError:
+                pass
+            return delay, None, 1
+
+        raise ValueError('missing scheduled_runs and delay_seconds')
+    except Exception as exc:
+        _log(f"[alt] Could not parse .next_run ({exc}) — using fallback backoff.")
+        try:
+            os.remove(next_run_path)
+        except OSError:
+            pass
+        return None, None, 0
+
+
+def _pop_scheduled_run(next_run_path: str, target_run_at=None, now_epoch_fn=time.time) -> int:
+    """Remove the launched timestamp (and any due/past timestamps) from logs_alt/.next_run.
+
+    Returns the number of future timestamps remaining in the file.
+    """
+    try:
+        if not os.path.isfile(next_run_path):
+            return 0
+        with open(next_run_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception:
+        return 0
+
+    if not isinstance(data, dict):
+        return 0
+    raw_runs = data.get('scheduled_runs')
+    if not isinstance(raw_runs, list):
+        return 0
+
+    now_ep = float(now_epoch_fn())
+    runs = sorted(float(x) for x in raw_runs if _is_finite_number(x))
+    if not runs:
+        _write_schedule_queue(next_run_path, [], now_ep)
+        return 0
+
+    cutoff = now_ep
+    if target_run_at is not None and _is_finite_number(target_run_at):
+        cutoff = max(cutoff, float(target_run_at) + 1.0)
+
+    remaining = [ts for ts in runs if ts > cutoff]
+    if len(remaining) == len(runs) and target_run_at is not None:
+        # Fallback: drop the earliest entry if clock skew left it slightly above cutoff.
+        remaining = runs[1:]
+
+    file_gap = data.get('merge_gap_seconds')
+    eff_gap = (
+        max(0.0, float(file_gap))
+        if _is_finite_number(file_gap)
+        else ALT_SCHEDULE_MERGE_GAP_SECONDS
+    )
+    _write_schedule_queue(next_run_path, remaining, now_ep, merge_gap_seconds=eff_gap)
+    return len(remaining)
+
+
+def _prune_expired_scheduled_runs(next_run_path: str, now_epoch_fn=time.time):
+    """Inspect logs_alt/.next_run, drop expired timestamps (<= now), and preserve future ones.
+
+    Legacy single-shot files without `scheduled_runs` (or corrupt files) are removed.
+    Returns `(removed_count, remaining_count)`.
+    """
+    try:
+        if not os.path.isfile(next_run_path):
+            return 0, 0
+    except OSError:
+        return 0, 0
+
+    try:
+        with open(next_run_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception:
+        _consume_reboot_flag(next_run_path)
+        return 1, 0
+
+    if not isinstance(data, dict) or not isinstance(data.get('scheduled_runs'), list):
+        _consume_reboot_flag(next_run_path)
+        return 1, 0
+
+    now_ep = float(now_epoch_fn())
+    runs = sorted(float(x) for x in data['scheduled_runs'] if _is_finite_number(x))
+    remaining = [ts for ts in runs if ts > now_ep]
+    removed = len(runs) - len(remaining)
+    if removed > 0 or not remaining:
+        file_gap = data.get('merge_gap_seconds')
+        eff_gap = (
+            max(0.0, float(file_gap))
+            if _is_finite_number(file_gap)
+            else ALT_SCHEDULE_MERGE_GAP_SECONDS
+        )
+        _write_schedule_queue(next_run_path, remaining, now_ep, merge_gap_seconds=eff_gap)
+    return removed, len(remaining)
+
+
+def _consume_next_run_delay(next_run_path: str):
+    """Read and delete logs_alt/.next_run JSON, returning non-negative delay_seconds or None."""
+    delay, next_ts, _ = _peek_next_run_schedule(next_run_path)
+    if next_ts is not None:
+        try:
+            os.remove(next_run_path)
+        except OSError:
+            pass
     return delay
 
 
@@ -316,6 +545,7 @@ def run_supervisor(
     alt_reboot_delay: float = None,
     alt_reboot_flag_path: str = None,
     alt_next_run_path: str = None,
+    now_epoch_fn=time.time,
 ) -> int:
     if spawn_fn is None:
         if runner is not None:
@@ -396,8 +626,14 @@ def run_supervisor(
     alt_child = next((c for c in children if c.name == 'alt'), None)
     if _consume_reboot_flag(flag_path):
         _log('[alt] Removed stale .reboot_alt trigger file at startup.')
-    if _consume_reboot_flag(next_run_path):
-        _log('[alt] Removed stale .next_run schedule file at startup.')
+    removed_n, remaining_n = _prune_expired_scheduled_runs(
+        next_run_path, now_epoch_fn=now_epoch_fn
+    )
+    if removed_n > 0 or remaining_n > 0:
+        _log(
+            f"[alt] Checked .next_run at startup: removed {removed_n} expired slot(s), "
+            f"{remaining_n} future slot(s) kept."
+        )
 
     final_rc = 0
     prev_after_sleep = None
@@ -415,11 +651,19 @@ def run_supervisor(
             if _consume_reboot_flag(flag_path):
                 if alt_child is not None:
                     _log('[alt] Reboot trigger detected (.reboot_alt) — restarting alt_main.py --share-location without touching main.')
-                    _consume_reboot_flag(next_run_path)
+                    removed_n, remaining_n = _prune_expired_scheduled_runs(
+                        next_run_path, now_epoch_fn=now_epoch_fn
+                    )
+                    if removed_n > 0:
+                        _log(
+                            f"[alt] Pruned {removed_n} expired slot(s) from .next_run "
+                            f"({remaining_n} future slot(s) kept)."
+                        )
                     _stop_child(alt_child, clock_fn=clock_fn)
                     alt_child.active = True
                     alt_child.backoff = min_backoff
                     alt_child.wait_remaining = REBOOT_SETTLE_SECONDS
+                    alt_child.scheduled_run_at = None
                     alt_child.next_launch_args = ['--share-location']
                 else:
                     _log('[alt] Reboot trigger detected (.reboot_alt), but alt_main.py is not supervised — ignoring.')
@@ -428,6 +672,17 @@ def run_supervisor(
             for child in children:
                 if not (child.active and child.proc is None and child.wait_remaining <= 0.0):
                     continue
+                if child.name == 'alt' and child.scheduled_run_at is not None:
+                    rem_count = _pop_scheduled_run(
+                        next_run_path,
+                        target_run_at=child.scheduled_run_at,
+                        now_epoch_fn=now_epoch_fn,
+                    )
+                    _log(
+                        f"[alt] Consumed scheduled launch slot "
+                        f"({rem_count} future slot(s) remaining in .next_run)."
+                    )
+                    child.scheduled_run_at = None
                 cmd = child.build_cmd()
                 env = os.environ.copy()
                 env['BOT_SUPERVISED'] = '1'
@@ -469,11 +724,19 @@ def run_supervisor(
                     child.backoff = min_backoff
                     child.wait_remaining = REBOOT_SETTLE_SECONDS
                     if alt_child is not None:
-                        _consume_reboot_flag(next_run_path)
+                        removed_n, remaining_n = _prune_expired_scheduled_runs(
+                            next_run_path, now_epoch_fn=now_epoch_fn
+                        )
+                        if removed_n > 0:
+                            _log(
+                                f"[alt] Pruned {removed_n} expired slot(s) from .next_run "
+                                f"({remaining_n} future slot(s) kept)."
+                            )
                         _stop_child(alt_child, clock_fn=clock_fn)
                         alt_child.active = True
                         alt_child.backoff = min_backoff
                         alt_child.wait_remaining = REBOOT_SETTLE_SECONDS + alt_delay
+                        alt_child.scheduled_run_at = None
                         alt_child.next_launch_args = []
                         _log(
                             f"[alt] Linked reboot with main — relaunching in "
@@ -482,14 +745,20 @@ def run_supervisor(
                     continue
 
                 if (not child.handles_reboot_codes) and rc == EXIT_ALT_RESCHEDULE:
-                    scheduled_delay = _consume_next_run_delay(next_run_path)
+                    scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
+                        next_run_path,
+                        now_epoch_fn=now_epoch_fn,
+                        merge_gap_seconds=_load_alt_merge_gap_seconds(config_path),
+                    )
                     delay = min_backoff if scheduled_delay is None else scheduled_delay
                     child.active = True
                     child.backoff = min_backoff
                     child.wait_remaining = delay
+                    child.scheduled_run_at = next_run_at
+                    queue_note = f", {queue_len} queued" if queue_len > 1 else ''
                     _log(
                         f"[{child.name}] {script_name} completed cycle (code={rc}, uptime={uptime:.1f}s) — "
-                        f"next run scheduled in {delay:.0f}s ({_format_duration(delay)})."
+                        f"next run scheduled in {delay:.0f}s ({_format_duration(delay)}{queue_note})."
                     )
                     continue
 
