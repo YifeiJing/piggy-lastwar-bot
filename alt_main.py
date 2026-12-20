@@ -19,6 +19,7 @@ import argparse
 from datetime import datetime
 import inspect
 import json
+import math
 import os
 import re
 import signal
@@ -857,6 +858,39 @@ def parse_duration_seconds(text: str) -> Optional[float]:
     return vals[0] if vals else None
 
 
+def _compute_template_score(
+    screen,
+    tmpl_img,
+    scan_area: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[float]:
+    """Return best normalized cross-correlation score of tmpl_img in scan_area, or None."""
+    if screen is None or getattr(screen, 'size', 0) == 0:
+        return None
+    if tmpl_img is None or getattr(tmpl_img, 'size', 0) == 0:
+        return None
+
+    screen_crop = screen
+    if scan_area is not None:
+        h, w = screen.shape[:2]
+        x1 = max(0, min(w, int(scan_area[0])))
+        y1 = max(0, min(h, int(scan_area[1])))
+        x2 = max(0, min(w, int(scan_area[2])))
+        y2 = max(0, min(h, int(scan_area[3])))
+        if x2 <= x1 or y2 <= y1:
+            return None
+        screen_crop = screen[y1:y2, x1:x2]
+
+    s_gray = cv2.cvtColor(screen_crop, cv2.COLOR_BGR2GRAY) if screen_crop.ndim == 3 else screen_crop
+    t_gray = cv2.cvtColor(tmpl_img, cv2.COLOR_BGR2GRAY) if tmpl_img.ndim == 3 else tmpl_img
+    if s_gray.shape[0] < t_gray.shape[0] or s_gray.shape[1] < t_gray.shape[1]:
+        return None
+
+    res = cv2.matchTemplate(s_gray, t_gray, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, _ = cv2.minMaxLoc(res)
+    val = float(max_val)
+    return val if math.isfinite(val) else None
+
+
 def _scan_sidebar_gather_remaining(
     screen,
     ocr_engine,
@@ -865,58 +899,117 @@ def _scan_sidebar_gather_remaining(
     matcher=None,
     assets_dir: str = '',
     min_seconds: float = MIN_VALID_GATHER_SECONDS,
+    expected_count: int = 4,
+    dedup_tolerance_s: float = 90.0,
 ) -> List[float]:
     """Scan World Map left squad sidebar via OCR and return active gather Xi durations (seconds)."""
     if screen is None or ocr_engine is None or not hasattr(ocr_engine, 'extract_texts'):
         return []
 
-    durations: List[float] = []
+    avatar_durations: List[float] = []
     uid_slug = (user_id or 'alt1').replace('/', '_').replace('\\', '_')
+    expected = max(0, int(expected_count))
 
     if matcher is not None:
         for sid in (1, 2, 3, 4):
-            pos = None
+            tmpl_path = None
             learned_path = os.path.join(alt_log_dir, f'squad_{uid_slug}_{sid}.png')
             if os.path.isfile(learned_path):
-                if hasattr(matcher, 'find_template_img'):
-                    tmpl = cv2.imread(learned_path)
-                    if tmpl is not None:
-                        pos = matcher.find_template_img(
-                            screen, tmpl, threshold=0.80, scan_area=SIDEBAR_SQUAD_SCAN_AREA
-                        )
-                else:
-                    pos = matcher.find_template(
-                        screen, learned_path, threshold=0.80, scan_area=SIDEBAR_SQUAD_SCAN_AREA
-                    )
+                tmpl_path = learned_path
             elif sid == 1 and assets_dir:
                 leader_path = os.path.join(assets_dir, 'quad_leader.png')
                 if os.path.isfile(leader_path):
-                    pos = matcher.find_template(
-                        screen, leader_path, scan_area=SIDEBAR_SQUAD_SCAN_AREA
-                    )
+                    tmpl_path = leader_path
+
+            if not tmpl_path:
+                print(f"[*] [alt] Xi scan S{sid}: template=no -> skipped")
+                continue
+
+            tmpl_img = cv2.imread(tmpl_path)
+            if tmpl_img is None or getattr(tmpl_img, 'size', 0) == 0:
+                print(f"[*] [alt] Xi scan S{sid}: template=no (unreadable) -> skipped")
+                continue
+
+            score = _compute_template_score(screen, tmpl_img, SIDEBAR_SQUAD_SCAN_AREA)
+            score_str = f"{score:.2f}" if score is not None else 'n/a'
+
+            if tmpl_path == learned_path and hasattr(matcher, 'find_template_img'):
+                pos = matcher.find_template_img(
+                    screen, tmpl_img, threshold=0.80, scan_area=SIDEBAR_SQUAD_SCAN_AREA
+                )
+            elif tmpl_path == learned_path:
+                pos = matcher.find_template(
+                    screen, tmpl_path, threshold=0.80, scan_area=SIDEBAR_SQUAD_SCAN_AREA
+                )
+            else:
+                pos = matcher.find_template(
+                    screen, tmpl_path, scan_area=SIDEBAR_SQUAD_SCAN_AREA
+                )
 
             if pos is None:
+                print(
+                    f"[*] [alt] Xi scan S{sid}: template=yes score={score_str} "
+                    'pos=None -> skipped'
+                )
                 continue
 
             try:
                 status_txt, rem = read_sidebar_status_and_remaining(screen, pos, ocr_engine)
             except Exception as e:
-                print(f"[-] [alt] Sidebar OCR read error for S{sid}: {e}")
+                print(
+                    f"[-] [alt] Xi scan S{sid}: template=yes score={score_str} "
+                    f"pos={pos} ocr_error={e}"
+                )
                 continue
 
-            if rem is not None:
-                if float(rem) >= float(min_seconds):
-                    durations.append(float(rem))
+            parsed_sec: Optional[float] = None
+            if rem is not None and float(rem) >= float(min_seconds):
+                parsed_sec = float(rem)
             elif status_txt:
-                durations.extend(extract_durations_seconds([status_txt], min_seconds=min_seconds))
+                extra = extract_durations_seconds([status_txt], min_seconds=min_seconds)
+                if extra:
+                    parsed_sec = float(extra[0])
 
-    if not durations:
+            if parsed_sec is not None:
+                avatar_durations.append(parsed_sec)
+                parsed_label = format_duration_human(parsed_sec)
+            else:
+                parsed_label = 'none'
+            print(
+                f"[*] [alt] Xi scan S{sid}: template=yes score={score_str} "
+                f"pos={pos} ocr={status_txt!r} -> {parsed_label}"
+            )
+
+    roi_added: List[float] = []
+    if not avatar_durations or (expected > 0 and len(avatar_durations) < expected):
         try:
             txts = ocr_engine.extract_texts(screen, SIDEBAR_TIMER_SCAN_AREA) or []
-            durations.extend(extract_durations_seconds(txts, min_seconds=min_seconds))
+            print(f"[*] [alt] Xi ROI {SIDEBAR_TIMER_SCAN_AREA} raw OCR={txts!r}")
+            roi_parsed = extract_durations_seconds(txts, min_seconds=min_seconds)
+            unmatched_avatars = list(avatar_durations)
+            for val in roi_parsed:
+                if expected > 0 and len(avatar_durations) + len(roi_added) >= expected:
+                    break
+                matched_idx = None
+                for idx, av in enumerate(unmatched_avatars):
+                    if abs(av - float(val)) <= float(dedup_tolerance_s):
+                        matched_idx = idx
+                        break
+                if matched_idx is not None:
+                    unmatched_avatars.pop(matched_idx)
+                    continue
+                roi_added.append(float(val))
         except Exception as e:
             print(f"[-] [alt] Sidebar timer ROI OCR error: {e}")
 
+    durations = avatar_durations + roi_added
+    if expected > 0:
+        durations = durations[:expected]
+
+    print(
+        f"[*] [alt] Xi from avatars={len(avatar_durations)}, "
+        f"from ROI={len(roi_added)}, expected={expected}"
+    )
     return durations
 
 
@@ -971,7 +1064,6 @@ def write_next_run_file(
 def format_cycle_report(summary: dict) -> str:
     """Format a concise multi-line Telegram cycle report from structured summary data."""
     uid = summary.get('user_id') or 'alt'
-    sim = summary.get('simulator_index', '?')
     outcome = summary.get('outcome', 'unknown')
     status_map = {
         'success': 'Completed',
@@ -981,7 +1073,7 @@ def format_cycle_report(summary: dict) -> str:
     status_label = status_map.get(outcome, str(outcome))
 
     lines = [
-        f"[AltBot: {uid} (sim {sim})] Cycle {status_label}",
+        f"[AltBot: {uid}] Cycle {status_label}",
         f"Launch / Home: {'OK' if summary.get('launch_ok') else 'Failed / Skipped'}",
     ]
 
@@ -1217,6 +1309,7 @@ def run_cycle(
 
                 remaining_squads = list(gather_squads)
                 dispatched_squads = []
+                busy_squads = set()
                 gather_items = []
                 try:
                     gather_task = gather_task_cls(
@@ -1254,6 +1347,13 @@ def run_cycle(
                         gather_ok = bool(gather_task.run(available_squads=list(remaining_squads)))
                     else:
                         gather_ok = bool(gather_task.run())
+
+                    for sid, (_idle, is_busy) in (
+                        getattr(gather_task, 'last_badge_diag', None) or {}
+                    ).items():
+                        if is_busy:
+                            busy_squads.add(int(sid))
+
                     if not gather_ok:
                         break
 
@@ -1298,6 +1398,19 @@ def run_cycle(
                         raise TaskKilled('alt cycle stopped during post-gather wait')
 
                 timer_screen = driver.screenshot()
+                known_out = set(dispatched_squads) | busy_squads
+                if known_out:
+                    expected_xi = min(4, len(known_out))
+                    print(
+                        f"[*] [alt] Xi expected={expected_xi} "
+                        f"(dispatched={sorted(set(dispatched_squads))}, busy={sorted(busy_squads)})"
+                    )
+                else:
+                    expected_xi = min(4, len(gather_squads))
+                    print(
+                        f"[*] [alt] Xi expected={expected_xi} "
+                        f"(fallback=configured squads {gather_squads})"
+                    )
                 xi_list = _scan_sidebar_gather_remaining(
                     screen=timer_screen,
                     ocr_engine=ocr,
@@ -1305,6 +1418,7 @@ def run_cycle(
                     user_id=uid,
                     matcher=tm,
                     assets_dir=assets_dir,
+                    expected_count=expected_xi,
                 )
                 next_delay_s, min_xi = compute_next_schedule_delay(
                     xi_list,

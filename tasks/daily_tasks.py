@@ -1769,6 +1769,7 @@ class GatherGoldTask(BaseTask):
         self._on_avatar_learned = on_avatar_learned
         self.last_gather_info = None
         self.dispatched_squad = None
+        self.last_badge_diag = {}
         self._current_search_level = None
 
     def _cleanup_gather_ui(self):
@@ -2143,6 +2144,7 @@ class GatherGoldTask(BaseTask):
         self._raise_if_killed()
         self.last_gather_info = None
         self.dispatched_squad = None
+        self.last_badge_diag = {}
         self._current_search_level = None
 
         search_pos = self._ensure_world_map()
@@ -2183,6 +2185,7 @@ class GatherGoldTask(BaseTask):
                         break
 
                     selected_squad, badge_diag = self._scan_dispatch_badges(disp, idle_path, busy_path)
+                    self.last_badge_diag = dict(badge_diag)
 
                     if selected_squad is None and any(
                         not idle and not busy for idle, busy in badge_diag.values()
@@ -2193,6 +2196,7 @@ class GatherGoldTask(BaseTask):
                             selected_squad, badge_diag = self._scan_dispatch_badges(
                                 fresh_disp, idle_path, busy_path
                             )
+                            self.last_badge_diag = dict(badge_diag)
 
                     if selected_squad is None:
                         diag_str = ', '.join(
@@ -2472,6 +2476,7 @@ class MondayGatherTask(GatherGoldTask):
         self._raise_if_killed()
         self.last_gather_info = None
         self.dispatched_squad = None
+        self.last_badge_diag = {}
         self._current_search_level = None
 
         slot = DISPATCH_SQUAD_SLOTS.get(self.target_squad)

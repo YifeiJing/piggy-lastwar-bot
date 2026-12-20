@@ -1475,13 +1475,16 @@ class TestAltTelegramReporting(unittest.TestCase):
                 self.gather_squads = list(gather_squads or [])
                 self.dispatched_squad = None
                 self.last_gather_info = None
+                self.last_badge_diag = {}
 
             def run(self, available_squads=None):
                 if available_squads and 2 in available_squads:
                     self.dispatched_squad = 2
                     self.last_gather_info = 'S2 Lv9 (300, 400)'
+                    self.last_badge_diag = {2: (True, False)}
                     call_log.append('gather')
                     return True
+                self.last_badge_diag = {4: (False, True)}
                 return False
 
         def record_report(text):
@@ -1505,7 +1508,7 @@ class TestAltTelegramReporting(unittest.TestCase):
             call_log.index(('close_app', 'com.fun.lastwar.gp')),
             call_log.index('report'),
         )
-        self.assertIn('[AltBot: alt_test (sim 2)] Cycle Completed', reports[0])
+        self.assertIn('[AltBot: alt_test] Cycle Completed', reports[0])
         self.assertIn('Launch / Home: OK', reports[0])
         self.assertIn('Gather (1): S2 Lv9 (300, 400)', reports[0])
         self.assertIn('Base Gold Mine: Tapped (512, 678)', reports[0])
@@ -1540,7 +1543,7 @@ class TestAltTelegramReporting(unittest.TestCase):
             err_log.index(('close_app', 'com.fun.lastwar.gp')),
             err_log.index('report'),
         )
-        self.assertIn('[AltBot: alt_test (sim 2)] Cycle Failed', err_reports[0])
+        self.assertIn('[AltBot: alt_test] Cycle Failed', err_reports[0])
         self.assertIn('App Closed: Yes', err_reports[0])
         self.assertIn('Error: gather exploded', err_reports[0])
 
@@ -1677,6 +1680,7 @@ class TestAltDynamicRescheduling(unittest.TestCase):
                 alt_log_dir=tmp,
                 user_id='alt_test',
                 matcher=FakeAvatarMatcher(),
+                expected_count=1,
             )
             self.assertEqual(xis, [7920.0])
             self.assertEqual(ocr1.areas, [(95, 378, 255, 468)])
@@ -1713,13 +1717,16 @@ class TestAltDynamicRescheduling(unittest.TestCase):
                 self.gather_squads = list(gather_squads or [])
                 self.dispatched_squad = None
                 self.last_gather_info = None
+                self.last_badge_diag = {}
 
             def run(self, available_squads=None):
                 if available_squads and 2 in available_squads:
                     self.dispatched_squad = 2
                     self.last_gather_info = 'S2 Lv9 (300, 400)'
+                    self.last_badge_diag = {2: (True, False)}
                     call_log.append('gather')
                     return True
+                self.last_badge_diag = {4: (False, True)}
                 return False
 
         class FakeSidebarOCR:
@@ -1884,6 +1891,223 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             self.assertEqual(rc_standalone, 0)
             self.assertEqual(len(standalone_sleeps), 1)
             self.assertAlmostEqual(standalone_sleeps[0], 8040.0, delta=0.5)
+
+    def test_scan_sidebar_diagnostics_supplement_merge_dedup_and_cap(self):
+        import contextlib
+        import io
+        import cv2
+
+        screen = np.full((1600, 900, 3), 20, dtype=np.uint8)
+        # Distinct patch placed only inside SIDEBAR_SQUAD_SCAN_AREA for S3 below threshold testing
+        patch = np.arange(40 * 58 * 3, dtype=np.uint8).reshape((40, 58, 3))
+        screen[500:540, 30:88] = patch
+
+        class PartialMatcher:
+            def __init__(self, skip_y=None):
+                self.skip_y = skip_y
+
+            def find_template_img(self, img, tmpl, threshold=0.8, scan_area=None):
+                marker = int(tmpl[0, 0, 0])
+                # Map distinct templates by marker value 1..4 -> distinct y positions
+                y_map = {10: 380, 20: 450, 30: 520, 40: 590}
+                if marker == self.skip_y:
+                    return None
+                y = y_map.get(marker)
+                return (55, y) if y is not None else None
+
+            def find_template(self, img, path, threshold=0.8, scan_area=None):
+                return None
+
+        class ScriptedOCR:
+            def __init__(self, by_area, roi_texts):
+                self.by_area = dict(by_area)
+                self.roi_texts = list(roi_texts)
+                self.areas = []
+
+            def extract_texts(self, img, scan_area=None):
+                self.areas.append(scan_area)
+                if scan_area == alt_main.SIDEBAR_TIMER_SCAN_AREA:
+                    return list(self.roi_texts)
+                return list(self.by_area.get(scan_area, []))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for sid, marker in ((1, 10), (2, 20), (3, 30), (4, 40)):
+                img_t = np.full((40, 58, 3), marker, dtype=np.uint8)
+                img_t[10:30, 10:48] = (marker * 3) % 255
+                cv2.imwrite(os.path.join(tmp, f'squad_alt_test_{sid}.png'), img_t)
+
+            # 1. S3 misses (3 avatars found < expected_count=4) -> ROI supplements 4th, dedups ±90s, caps at 4
+            row_map = {
+                (95, 338, 255, 428): ['采集 03:19:00'],
+                (95, 408, 255, 498): ['采集 04:05:00'],
+                (95, 548, 255, 638): ['采集 03:26:00'],
+            }
+            roi_texts = ['03:19:20', '04:05:10', '03:25:45', '02:50:00', '05:00:00']
+            ocr1 = ScriptedOCR(row_map, roi_texts)
+            buf1 = io.StringIO()
+            with contextlib.redirect_stdout(buf1):
+                xis1 = alt_main._scan_sidebar_gather_remaining(
+                    screen=screen,
+                    ocr_engine=ocr1,
+                    alt_log_dir=tmp,
+                    user_id='alt_test',
+                    matcher=PartialMatcher(skip_y=30),
+                    expected_count=4,
+                )
+            logs1 = buf1.getvalue()
+            # 3 avatars + 1 non-duplicate ROI timer (02:50:00 = 10200s); 05:00:00 capped
+            self.assertEqual(xis1, [11940.0, 14700.0, 12360.0, 10200.0])
+            self.assertIn(alt_main.SIDEBAR_TIMER_SCAN_AREA, ocr1.areas)
+            self.assertIn('Xi scan S1: template=yes score=', logs1)
+            self.assertIn('Xi scan S3: template=yes score=', logs1)
+            self.assertIn('pos=None -> skipped', logs1)
+            self.assertIn("Xi ROI (90, 300, 270, 820) raw OCR=['03:19:20'", logs1)
+            self.assertIn('Xi from avatars=3, from ROI=1, expected=4', logs1)
+
+            # 2. All 4 avatars match -> ROI supplement is NOT called
+            row_map_full = dict(row_map)
+            row_map_full[(95, 478, 255, 568)] = ['采集 02:50:00']
+            ocr2 = ScriptedOCR(row_map_full, roi_texts)
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                xis2 = alt_main._scan_sidebar_gather_remaining(
+                    screen=screen,
+                    ocr_engine=ocr2,
+                    alt_log_dir=tmp,
+                    user_id='alt_test',
+                    matcher=PartialMatcher(skip_y=None),
+                    expected_count=4,
+                )
+            logs2 = buf2.getvalue()
+            self.assertEqual(xis2, [11940.0, 14700.0, 10200.0, 12360.0])
+            self.assertNotIn(alt_main.SIDEBAR_TIMER_SCAN_AREA, ocr2.areas)
+            self.assertIn('Xi from avatars=4, from ROI=0, expected=4', logs2)
+
+    def test_run_cycle_expected_count_from_dispatched_plus_busy_and_fallback(self):
+        import contextlib
+        import io
+        import cv2
+
+        class FakeLaunchTask:
+            def __init__(self, driver, **kwargs):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class PartialBusyGatherTask:
+            def __init__(self, driver, gather_squads=None, gather_levels=None, **kwargs):
+                self.dispatched_squad = None
+                self.last_gather_info = None
+                self.last_badge_diag = {}
+                self._step = 0
+
+            def run(self, available_squads=None):
+                self._step += 1
+                if self._step == 1:
+                    self.dispatched_squad = 2
+                    self.last_gather_info = 'Squad 2 -> Gold Lv.9'
+                    self.last_badge_diag = {1: (False, True), 2: (True, False)}
+                    return True
+                if self._step == 2:
+                    self.dispatched_squad = 4
+                    self.last_gather_info = 'Squad 4 -> Gold Lv.9'
+                    self.last_badge_diag = {4: (True, False)}
+                    return True
+                self.last_badge_diag = {1: (False, True)}
+                return False
+
+        class NoScreenGatherTask:
+            def __init__(self, driver, **kwargs):
+                self.dispatched_squad = None
+                self.last_gather_info = None
+                self.last_badge_diag = {}
+
+            def run(self, available_squads=None):
+                return False
+
+        class AvatarOnlyMatcher:
+            def find_template_img(self, img, tmpl, threshold=0.8, scan_area=None):
+                marker = int(tmpl[0, 0, 0])
+                y_map = {10: 380, 20: 450, 40: 590}
+                y = y_map.get(marker)
+                return (55, y) if y is not None else None
+
+            def find_template(self, img, path, threshold=0.8, scan_area=None):
+                return None
+
+        class SpyOCR:
+            def __init__(self, by_area, roi_texts):
+                self.by_area = dict(by_area)
+                self.roi_texts = list(roi_texts)
+                self.areas = []
+
+            def extract_texts(self, img, scan_area=None):
+                self.areas.append(scan_area)
+                if scan_area == alt_main.SIDEBAR_TIMER_SCAN_AREA:
+                    return list(self.roi_texts)
+                return list(self.by_area.get(scan_area, []))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [1, 2, 3, 4]
+            cfg.ACCOUNTS[1]['dispatch_settle_delay'] = 0.0
+            paths = alt_main.resolve_alt_paths(cfg)
+            os.makedirs(paths['log_dir'], exist_ok=True)
+            for sid, marker in ((1, 10), (2, 20), (4, 40)):
+                img_t = np.full((40, 58, 3), marker, dtype=np.uint8)
+                cv2.imwrite(os.path.join(paths['log_dir'], f'squad_alt_test_{sid}.png'), img_t)
+
+            # 1. dispatched=[2,4], busy=[1] -> expected=3; all 3 avatars read -> ROI NOT called
+            row_map = {
+                (95, 338, 255, 428): ['採集中 02:00:00'],
+                (95, 408, 255, 498): ['採集中 03:00:00'],
+                (95, 548, 255, 638): ['採集中 04:00:00'],
+            }
+            ocr1 = SpyOCR(row_map, ['01:00:00'])
+            sched1 = {}
+            buf1 = io.StringIO()
+            with contextlib.redirect_stdout(buf1):
+                ok1 = alt_main.run_cycle(
+                    driver=_FakeDriver([]),
+                    cfg=cfg,
+                    matcher=AvatarOnlyMatcher(),
+                    ocr_engine=ocr1,
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=PartialBusyGatherTask,
+                    schedule_out=sched1,
+                )
+            logs1 = buf1.getvalue()
+            self.assertTrue(ok1)
+            self.assertEqual(sched1['gather_remaining_seconds'], [7200.0, 10800.0, 14400.0])
+            self.assertNotIn(alt_main.SIDEBAR_TIMER_SCAN_AREA, ocr1.areas)
+            self.assertIn('Xi expected=3 (dispatched=[2, 4], busy=[1])', logs1)
+            self.assertIn('Xi from avatars=3, from ROI=0, expected=3', logs1)
+
+            # 2. Neither dispatched nor busy -> fallback to len(gather_squads)=3 (capped at 4)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2, 3, 4]
+            for sid in (1, 2, 4):
+                p = os.path.join(paths['log_dir'], f'squad_alt_test_{sid}.png')
+                if os.path.exists(p):
+                    os.remove(p)
+            ocr2 = SpyOCR({}, ['02:00:00', '03:00:00', '04:00:00', '05:00:00'])
+            sched2 = {}
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                ok2 = alt_main.run_cycle(
+                    driver=_FakeDriver([]),
+                    cfg=cfg,
+                    matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                    ocr_engine=ocr2,
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=NoScreenGatherTask,
+                    schedule_out=sched2,
+                )
+            logs2 = buf2.getvalue()
+            self.assertTrue(ok2)
+            self.assertEqual(sched2['gather_remaining_seconds'], [7200.0, 10800.0, 14400.0])
+            self.assertIn('Xi expected=3 (fallback=configured squads [2, 3, 4])', logs2)
+            self.assertIn('Xi from avatars=0, from ROI=3, expected=3', logs2)
 
 
 if __name__ == '__main__':

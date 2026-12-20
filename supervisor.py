@@ -20,7 +20,7 @@ Runs main.py (and optionally alt_main.py concurrently) with BOT_SUPERVISED=1:
     - Any non-zero exit code:           crash recovery with independent exponential
                                         backoff (42/43 are treated as normal crashes)
     - logs_alt/.reboot_alt trigger:     cleanly stop alt_main.py and relaunch
-                                        immediately without touching main.py
+                                        immediately (--share-location) without touching main.py
 
 The supervisor stays running while either child is still meant to run, and
 terminates all running children cleanly on KeyboardInterrupt.

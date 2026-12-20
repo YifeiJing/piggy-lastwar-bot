@@ -39,24 +39,12 @@ def _reboot_alt_trigger_path() -> str:
     return os.path.join(BASE_DIR, 'logs_alt', '.reboot_alt')
 
 
-def _learn_squads_alt_trigger_path() -> str:
-    return os.path.join(BASE_DIR, 'logs_alt', '.learn_squads')
-
-
-def _write_trigger_file(path: str, content: str) -> None:
+def _write_reboot_alt_trigger(path: str) -> None:
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
     with open(path, 'w', encoding='utf-8') as f:
-        f.write(content)
-
-
-def _write_reboot_alt_trigger(path: str) -> None:
-    _write_trigger_file(path, 'reboot\n')
-
-
-def _write_learn_squads_alt_trigger(path: str) -> None:
-    _write_trigger_file(path, 'learn_squads\n')
+        f.write('reboot\n')
 
 
 def _encode_jpeg(img, quality: int = 80):
@@ -485,7 +473,7 @@ class TelegramController:
             '/kill — abort the running task (dead-loop rescue)\n'
             '/tasks — show enabled cycle tasks (dig, lucky_gift, rally, congratulations, help, gather)\n'
             '/squads — show Squad 1-4 live state + tracked leader avatar preview\n'
-            '/learnsquads [alt] — re-capture Squad 1-4 leader avatars from Dispatch screen (main, or alt_main.py via logs_alt/.learn_squads when supervised)\n'
+            '/learnsquads — re-capture Squad 1-4 leader avatars from Dispatch screen\n'
             '/enable <task> — enable a cycle task (dig, help, lucky_gift, congratulations, gather) or rally sub-task (de, dw, zb — uses saved settings, disables gather & recalls gathering squads; direct /enable rally is disabled; enabling gather disables rally & all rally sub-tasks)\n'
             '/disable <task> — disable a cycle task (rally disables all DE/DW/ZB sub-tasks) or rally sub-task (de, dw, zb)\n'
             '/stop — stop the auto loop\n'
@@ -882,33 +870,6 @@ class TelegramController:
                         caption='👥 Tracked Squad 1-4 Leader Avatars',
                     )
         elif cmd == '/learnsquads':
-            if args:
-                if len(args) == 1 and args[0].lower() == 'alt':
-                    if self._get_accessible_users(chat_id) is not None:
-                        await msg.reply_text('⛔ Admin access required for /learnsquads alt.')
-                        return
-                    if os.environ.get('BOT_SUPERVISED') != '1':
-                        await msg.reply_text(
-                            '⚠️ /learnsquads alt requires running under supervisor.py (BOT_SUPERVISED=1).'
-                        )
-                        return
-                    trigger_path = _learn_squads_alt_trigger_path()
-                    try:
-                        await asyncio.to_thread(_write_learn_squads_alt_trigger, trigger_path)
-                    except Exception as e:
-                        await msg.reply_text(f'❌ Failed to request alt squad learning: {e}')
-                        return
-                    await msg.reply_text(
-                        '🔍 Alt squad avatar learning requested (alt_main.py will restart with '
-                        '--learn-squads and save portraits to logs_alt/).'
-                    )
-                    return
-                await msg.reply_text(
-                    'Usage: /learnsquads [alt]\n'
-                    '  /learnsquads     — capture Squad 1-4 avatars for main.py\n'
-                    '  /learnsquads alt — trigger one-shot avatar learning for alt_main.py (admin, supervised only)'
-                )
-                return
             if hasattr(engine, 'queue_task'):
                 engine.queue_task('learn_squads')
             else:
