@@ -37,6 +37,7 @@ from tasks.daily_tasks import (
     JoinRallyTask,
     CongratulationsTask,
     build_squad_preview_image,
+    get_rally_ds_name,
     parse_rally_squads,
     parse_zb_any_squad_max_level,
     read_sidebar_status_and_remaining,
@@ -60,8 +61,8 @@ TASK_MAP = {
 # 'launch' and 'learn_squads' are not included — 'launch' runs automatically,
 # and 'learn_squads' is manual/on-demand only.
 CYCLE_TASKS = frozenset({'help', 'dig', 'lucky_gift', 'rally', 'congratulations', 'gather'})
-RALLY_SUBTASKS = ('de', 'dw', 'zb')
-_DEFAULT_RALLY_LEVELS = {'DE': [30, 30], 'DW': [210, 220], 'ZB': 70}
+RALLY_SUBTASKS = ('de', 'ds', 'dw', 'zb')
+_DEFAULT_RALLY_LEVELS = {'DE': [30, 30], 'DS': [30, 30], 'DW': [210, 220], 'ZB': 70}
 
 # Priority-ordered trigger detection for the automatic cycle: task name →
 # notification template + match threshold (mirrors what each task uses).
@@ -108,6 +109,7 @@ class Stats:
         self.congratulations_count = 0
         self.gather_count = 0
         self.rally_de_count = 0
+        self.rally_ds_count = 0
         self.rally_dw_count = 0
         self.rally_zb_count = 0
         self.today_alliance_help_count = 0
@@ -116,6 +118,7 @@ class Stats:
         self.today_congratulations_count = 0
         self.today_gather_count = 0
         self.today_rally_de_count = 0
+        self.today_rally_ds_count = 0
         self.today_rally_dw_count = 0
         self.today_rally_zb_count = 0
         self._day_key = self.game_day_key(self._now_fn())
@@ -131,6 +134,7 @@ class Stats:
         self.today_congratulations_count = 0
         self.today_gather_count = 0
         self.today_rally_de_count = 0
+        self.today_rally_ds_count = 0
         self.today_rally_dw_count = 0
         self.today_rally_zb_count = 0
 
@@ -173,6 +177,9 @@ class Stats:
         if key == 'DE':
             self.rally_de_count += 1
             self.today_rally_de_count += 1
+        elif key == 'DS':
+            self.rally_ds_count += 1
+            self.today_rally_ds_count += 1
         elif key == 'DW':
             self.rally_dw_count += 1
             self.today_rally_dw_count += 1
@@ -182,8 +189,8 @@ class Stats:
 
     def format_stats(self) -> str:
         self._rollover_if_new_day()
-        today_rallies = self.today_rally_de_count + self.today_rally_dw_count + self.today_rally_zb_count
-        total_rallies = self.rally_de_count + self.rally_dw_count + self.rally_zb_count
+        today_rallies = self.today_rally_de_count + self.today_rally_ds_count + self.today_rally_dw_count + self.today_rally_zb_count
+        total_rallies = self.rally_de_count + self.rally_ds_count + self.rally_dw_count + self.rally_zb_count
         return (
             "📊 Stats (Today 11:00–10:59 | Total)\n"
             f"Alliance Help Executed: {self.today_alliance_help_count} | Total: {self.alliance_help_count}\n"
@@ -191,8 +198,8 @@ class Stats:
             f"Lucky Gift Collected: {self.today_lucky_gift_count} | Total: {self.lucky_gift_count}\n"
             f"Congratulations Gifts Collected: {self.today_congratulations_count} | Total: {self.congratulations_count}\n"
             f"Gold Mines Gathered: {self.today_gather_count} | Total: {self.gather_count}\n"
-            f"Rallies Joined (Today): {today_rallies} (DE: {self.today_rally_de_count}, DW: {self.today_rally_dw_count}, ZB: {self.today_rally_zb_count})\n"
-            f"Rallies Joined (Total): {total_rallies} (DE: {self.rally_de_count}, DW: {self.rally_dw_count}, ZB: {self.rally_zb_count})"
+            f"Rallies Joined (Today): {today_rallies} (DE: {self.today_rally_de_count}, DS: {self.today_rally_ds_count}, DW: {self.today_rally_dw_count}, ZB: {self.today_rally_zb_count})\n"
+            f"Rallies Joined (Total): {total_rallies} (DE: {self.rally_de_count}, DS: {self.rally_ds_count}, DW: {self.rally_dw_count}, ZB: {self.rally_zb_count})"
         )
 
     def print_stats(self):
@@ -211,6 +218,7 @@ class Stats:
             self.congratulations_count = 0
             self.gather_count = 0
             self.rally_de_count = 0
+            self.rally_ds_count = 0
             self.rally_dw_count = 0
             self.rally_zb_count = 0
 
@@ -914,6 +922,61 @@ class BotEngine:
         return True
 
     @_persist_settings_after
+    def set_DS_preference(self, enabled: bool, level, max_level=None) -> bool:
+        """Set the rally preference for DS (configured via RALLY_DS_NAME).
+
+        Accepts:
+          - (enabled, min_lv, max_lv)
+          - (enabled, [min_lv, max_lv]) or (enabled, (min_lv, max_lv))
+          - (enabled, '15,30') or (enabled, '15，30')
+          - (enabled, 30)  (legacy single int)
+        """
+        try:
+            stored_level, lv_desc = self._parse_rally_level_arg(level, max_level)
+        except ValueError as exc:
+            self._notify(f'❌ Invalid DS level: {exc}')
+            return False
+
+        effective_enabled = bool(enabled)
+        with self._config_lock:
+            was_rally_active = (
+                'rally' in self.enabled_tasks
+                and any(p.get('enabled', False) for p in self._rally_preference)
+            )
+            target_pref = None
+            for pref in self._rally_preference:
+                if pref.get('name') == 'DS':
+                    target_pref = pref
+                    break
+            if target_pref is None:
+                target_pref = {
+                    'name': 'DS',
+                    'enabled': effective_enabled,
+                    'level': stored_level,
+                    'squads': list(DEFAULT_RALLY_SQUADS['DS']),
+                    'whitelist': [],
+                }
+                self._rally_preference.append(target_pref)
+            else:
+                target_pref['enabled'] = effective_enabled
+                target_pref['level'] = stored_level
+                target_pref.pop('min_level', None)
+                target_pref.pop('max_level', None)
+            if not effective_enabled and not any(p.get('enabled', False) for p in self._rally_preference):
+                self.enabled_tasks.discard('rally')
+            if 'rally' in self._task_instances:
+                self._task_instances['rally']._rally_preference = self._rally_preference
+        self._notify(f"Rally preference updated: DS - Enabled: {effective_enabled}, Level: {lv_desc}")
+        if effective_enabled and not was_rally_active:
+            gather_was_on, _ = self._activate_rally_master()
+            msg = "✅ Cycle task 'rally' enabled."
+            if gather_was_on:
+                msg += " Auto-disabled 'gather'."
+            msg += ' Queued recall for any gathering squads.'
+            self._notify(msg)
+        return True
+
+    @_persist_settings_after
     def set_DW_preference(self, enabled: bool, level, max_level=None) -> bool:
         """Set the rally preference for Doom Walker (DW).
 
@@ -1031,10 +1094,10 @@ class BotEngine:
 
     @_persist_settings_after
     def set_rally_squads(self, rally_name: str, squads: list) -> bool:
-        """Set allowed squads for a rally type ('DE', 'DW', or 'ZB')."""
+        """Set allowed squads for a rally type ('DE', 'DS', 'DW', or 'ZB')."""
         key = str(rally_name).strip().upper() if rally_name is not None else ''
-        if key not in ('DE', 'DW', 'ZB'):
-            self._notify(f"❌ Invalid rally type '{rally_name}'. Must be DE, DW, or ZB.")
+        if key not in ('DE', 'DS', 'DW', 'ZB'):
+            self._notify(f"❌ Invalid rally type '{rally_name}'. Must be DE, DS, DW, or ZB.")
             return False
         cleaned = []
         try:
@@ -1188,7 +1251,7 @@ class BotEngine:
         with self._squad_lock:
             states = dict(self.squad_states)
             details = dict(self.squad_status_details)
-        rally_squads_map = {name: tuple(DEFAULT_RALLY_SQUADS[name]) for name in ('DW', 'ZB', 'DE')}
+        rally_squads_map = {name: tuple(DEFAULT_RALLY_SQUADS[name]) for name in ('DW', 'ZB', 'DE', 'DS')}
         for pref in rally_snapshot:
             pname = str(pref.get('name', '')).strip().upper()
             if pname in rally_squads_map:
@@ -1197,7 +1260,7 @@ class BotEngine:
         for sid in self.SQUAD_IDS:
             st = states.get(sid, TeamState.IDLE)
             icon = '🟢' if st is TeamState.IDLE else '🟠'
-            roles = [rname for rname in ('DW', 'ZB', 'DE') if sid in rally_squads_map[rname]]
+            roles = [rname for rname in ('DW', 'ZB', 'DE', 'DS') if sid in rally_squads_map[rname]]
             if sid in gather_squads:
                 roles.append('Gather')
             role = '/'.join(roles) if roles else 'Reserve'
@@ -1469,6 +1532,25 @@ class BotEngine:
             f"{icon} DE (Doom Elite): {'enabled' if de_on else 'disabled'}\n"
             f"Level: {lv_str} | Squads: {sq_str} | Whitelist: {wl_str}\n"
             f"Daily auto-DE (after DW -> gather): {auto_str}"
+        )
+
+    def format_ds_status(self) -> str:
+        with self._config_lock:
+            ds_pref = next(
+                (p for p in self._rally_preference if str(p.get('name', '')).strip().upper() == 'DS'),
+                None,
+            )
+            rally_on = 'rally' in self.enabled_tasks
+        ds_on = bool(rally_on and ds_pref and ds_pref.get('enabled', False))
+        icon = '✅' if ds_on else '❌'
+        lv_str = self._format_rally_level(ds_pref) if ds_pref else self._format_rally_level({'level': _DEFAULT_RALLY_LEVELS['DS']})
+        sq_tuple = parse_rally_squads(ds_pref) if ds_pref else tuple(DEFAULT_RALLY_SQUADS['DS'])
+        sq_str = ','.join(str(s) for s in sq_tuple)
+        wl = (ds_pref or {}).get('whitelist') or []
+        wl_str = ', '.join(wl) if wl else 'none'
+        return (
+            f"{icon} DS ({get_rally_ds_name()}): {'enabled' if ds_on else 'disabled'}\n"
+            f"Level: {lv_str} | Squads: {sq_str} | Whitelist: {wl_str}"
         )
 
     @classmethod
@@ -1823,7 +1905,7 @@ class BotEngine:
         key = str(name).strip().lower()
         if key == 'rally':
             self._notify(
-                "ℹ️ Direct '/enable rally' is disabled. Use '/enable de', '/enable dw', "
+                "ℹ️ Direct '/enable rally' is disabled. Use '/enable de', '/enable ds', '/enable dw', "
                 "or '/enable zb' to enable specific rally types with their saved settings."
             )
             return
@@ -1914,7 +1996,7 @@ class BotEngine:
             self._pending_recall_gathering = False
             msg = "✅ Cycle task 'gather' enabled."
             if rally_was_on:
-                msg += " Auto-disabled 'rally' (all DE/DW/ZB sub-tasks off)."
+                msg += " Auto-disabled 'rally' (all DE/DS/DW/ZB sub-tasks off)."
             self._notify(msg)
             return
 
@@ -1940,7 +2022,7 @@ class BotEngine:
                     self._daily_de_triggered_date = today_dis
             self._notify(
                 "⏸️ Cycle task 'rally' disabled "
-                "(all rally sub-tasks DE/DW/ZB turned off; saved levels & whitelists kept)."
+                "(all rally sub-tasks DE/DS/DW/ZB turned off; saved levels & whitelists kept)."
             )
             return
 
@@ -2240,7 +2322,7 @@ class BotEngine:
                         return (True, idle_squads)
                 continue
             allowed = parse_rally_squads(pref)
-            if pname == 'DE':
+            if pname in ('DE', 'DS'):
                 if any(s in idle_squads or s in returning_squads for s in allowed):
                     return (True, idle_squads)
             else:

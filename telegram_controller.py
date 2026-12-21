@@ -13,6 +13,7 @@ from telegram.ext import Application, MessageHandler, filters
 from config import DIG_CAPTURE_DIR, TELEGRAM_ALLOWED_CHATS, TELEGRAM_BOT_TOKEN
 from core.engine import TASK_MAP
 from core.logger import read_recent_logs, save_capture
+from tasks.daily_tasks import get_rally_ds_name
 from vision.annotate import annotate_coordinates
 
 try:
@@ -474,8 +475,8 @@ class TelegramController:
             '/tasks — show enabled cycle tasks (dig, lucky_gift, rally, congratulations, help, gather)\n'
             '/squads — show Squad 1-4 live state + tracked leader avatar preview\n'
             '/learnsquads — re-capture Squad 1-4 leader avatars from Dispatch screen\n'
-            '/enable <task> — enable a cycle task (dig, help, lucky_gift, congratulations, gather) or rally sub-task (de, dw, zb — uses saved settings, disables gather & recalls gathering squads; direct /enable rally is disabled; enabling gather disables rally & all rally sub-tasks)\n'
-            '/disable <task> — disable a cycle task (rally disables all DE/DW/ZB sub-tasks) or rally sub-task (de, dw, zb)\n'
+            '/enable <task> — enable a cycle task (dig, help, lucky_gift, congratulations, gather) or rally sub-task (de, ds, dw, zb — uses saved settings, disables gather & recalls gathering squads; direct /enable rally is disabled; enabling gather disables rally & all rally sub-tasks)\n'
+            '/disable <task> — disable a cycle task (rally disables all DE/DS/DW/ZB sub-tasks) or rally sub-task (de, ds, dw, zb)\n'
             '/stop — stop the auto loop\n'
             '/start — start/resume the auto loop\n'
             '/stats — today (11:00–10:59) & total counters\n'
@@ -488,6 +489,7 @@ class TelegramController:
             '/back — Android back button\n'
             '/resetstats [today] (or /clearstats) — reset stats counters (all, or today only)\n'
             '/setde <enabled> <min,max> | squads <2,3> | daily <on|off|count> — view or configure Doom Elite preference & daily auto-DE (default Squads 2/3, e.g. /setde yes 15,30, /setde daily 40)\n'
+            f'/setds <enabled> <min,max> | squads <2,3> — view or configure DS ({get_rally_ds_name()}) preference (default Squads 2/3, e.g. /setds yes 15,30)\n'
             '/setdw <enabled> <min,max> | squads <1> | daily <on|off> — view or configure Doom Walker preference & daily 11:00 auto-DW (e.g. /setdw yes 210,220)\n'
             '/setzb <enabled> <level> | squads <1> | any <60> — set Zombie Boss preference\n'
             '/setzbwhitelist <on|off|add|remove> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
@@ -532,7 +534,7 @@ class TelegramController:
             '/start', '/stop', '/pause', '/resume', '/run', '/kill',
             '/status', '/stats', '/report', '/history', '/record',
             '/tasks', '/enable', '/disable', '/ocr',
-            '/resetstats', '/clearstats', '/setde', '/setdw', '/setzb', '/setzbwhitelist',
+            '/resetstats', '/clearstats', '/setde', '/setds', '/setdw', '/setzb', '/setzbwhitelist',
             '/setdig', '/recover', '/squads', '/learnsquads', '/setgather', '/monday_gather',
         }
         _driver_cmds = {'/status', '/screenshot', '/capture', '/ocr', '/tap', '/swipe', '/back'}
@@ -661,12 +663,12 @@ class TelegramController:
             await msg.reply_text(engine.format_tasks())
         elif cmd == '/enable':
             if not args:
-                await msg.reply_text('Usage: /enable <dig|help|lucky_gift|congratulations|gather|de|dw|zb>')
+                await msg.reply_text('Usage: /enable <dig|help|lucky_gift|congratulations|gather|de|ds|dw|zb>')
                 return
             engine.enable_task(args[0].lower())
         elif cmd == '/disable':
             if not args:
-                await msg.reply_text('Usage: /disable <dig|help|lucky_gift|congratulations|gather|rally|de|dw|zb>')
+                await msg.reply_text('Usage: /disable <dig|help|lucky_gift|congratulations|gather|rally|de|ds|dw|zb>')
                 return
             engine.disable_task(args[0].lower())
         elif cmd == '/kill':
@@ -712,9 +714,10 @@ class TelegramController:
             else:
                 engine.reset_stats()
                 await msg.reply_text('✅ Stats reset (today & total).')
-        elif cmd in ('/setde', '/setdw', '/setzb') and args and args[0].lower() == 'squads':
+        elif cmd in ('/setde', '/setds', '/setdw', '/setzb') and args and args[0].lower() == 'squads':
             rally_meta = {
                 '/setde': ('DE', 'Doom Elite', '2,3'),
+                '/setds': ('DS', get_rally_ds_name(), '2,3'),
                 '/setdw': ('DW', 'Doom Walker', '1'),
                 '/setzb': ('ZB', 'Zombie Boss', '1'),
             }
@@ -783,20 +786,34 @@ class TelegramController:
             engine.set_daily_dw(val)
             if not getattr(engine, '_notifier', None):
                 await msg.reply_text(f"✅ Daily 11:00 auto-DW set to {'on' if val else 'off'}.")
-        elif cmd in ('/setde', '/setdw'):
+        elif cmd in ('/setde', '/setds', '/setdw'):
             is_de = (cmd == '/setde')
-            label = 'Doom Elite' if is_de else 'Doom Walker'
-            usage = (
-                'Usage: /setde <enabled> <min,max>\nExample: /setde yes 15,30\n'
-                'Also: /setde squads <2,3> | /setde daily <on|off|40>'
-                if is_de else
-                'Usage: /setdw <enabled> <min,max>\nExample: /setdw yes 210,220\n'
-                'Also: /setdw squads <1> | /setdw daily <on|off>'
-            )
+            is_ds = (cmd == '/setds')
+            if is_de:
+                label = 'Doom Elite'
+                usage = (
+                    'Usage: /setde <enabled> <min,max>\nExample: /setde yes 15,30\n'
+                    'Also: /setde squads <2,3> | /setde daily <on|off|40>'
+                )
+            elif is_ds:
+                label = get_rally_ds_name()
+                usage = (
+                    'Usage: /setds <enabled> <min,max>\nExample: /setds yes 15,30\n'
+                    'Also: /setds squads <2,3>'
+                )
+            else:
+                label = 'Doom Walker'
+                usage = (
+                    'Usage: /setdw <enabled> <min,max>\nExample: /setdw yes 210,220\n'
+                    'Also: /setdw squads <1> | /setdw daily <on|off>'
+                )
             if is_de and not args and hasattr(engine, 'format_de_status'):
                 await msg.reply_text(f'{engine.format_de_status()}\n{usage}')
                 return
-            if not is_de and not args and hasattr(engine, 'format_dw_status'):
+            if is_ds and not args and hasattr(engine, 'format_ds_status'):
+                await msg.reply_text(f'{engine.format_ds_status()}\n{usage}')
+                return
+            if not is_de and not is_ds and not args and hasattr(engine, 'format_dw_status'):
                 await msg.reply_text(f'{engine.format_dw_status()}\n{usage}')
                 return
             if len(args) < 2:
@@ -810,7 +827,12 @@ class TelegramController:
             if err is not None:
                 await msg.reply_text(f'{err}\n{usage}' if err else usage)
                 return
-            setter = engine.set_DE_preference if is_de else engine.set_DW_preference
+            if is_de:
+                setter = engine.set_DE_preference
+            elif is_ds:
+                setter = engine.set_DS_preference
+            else:
+                setter = engine.set_DW_preference
             if min_lv is not None:
                 try:
                     res = setter(enabled, min_lv, max_lv)

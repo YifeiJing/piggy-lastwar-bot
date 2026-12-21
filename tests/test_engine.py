@@ -1208,16 +1208,16 @@ class TestSquadTrackingAndGatherScheduling(EngineTestCase):
 
         txt = e_reload.format_squads()
         self.assertIn('Squad 1 (DW/ZB): IDLE [tracked]', txt)
-        self.assertIn('Squad 2 (DE/Gather): IDLE [tracked]', txt)
-        self.assertIn('Squad 3 (DE/Gather): MOVING [tracked]', txt)
+        self.assertIn('Squad 2 (DE/DS/Gather): IDLE [tracked]', txt)
+        self.assertIn('Squad 3 (DE/DS/Gather): MOVING [tracked]', txt)
         self.assertIn('Squad 4 (Reserve): MOVING [tracked]', txt)
         self.assertIn('Gather config: Gold Lv.10→7, Squads 2,3', txt)
-        # Reconfigure gather squads to [2, 4] -> verifies DE vs DE/Gather vs Gather labels
+        # Reconfigure gather squads to [2, 4] -> verifies DE/DS vs DE/DS/Gather vs Gather labels
         self.assertTrue(e_reload.set_gather_squads([2, 4]))
         txt_alt = e_reload.format_squads()
         self.assertIn('Squad 1 (DW/ZB): IDLE [tracked]', txt_alt)
-        self.assertIn('Squad 2 (DE/Gather): IDLE [tracked]', txt_alt)
-        self.assertIn('Squad 3 (DE): MOVING [tracked]', txt_alt)
+        self.assertIn('Squad 2 (DE/DS/Gather): IDLE [tracked]', txt_alt)
+        self.assertIn('Squad 3 (DE/DS): MOVING [tracked]', txt_alt)
         self.assertIn('Squad 4 (Gather): MOVING [tracked]', txt_alt)
         preview = e_reload.build_squad_preview()
         self.assertIsNotNone(preview)
@@ -2423,7 +2423,7 @@ class TestSquadSidebarClassification(EngineTestCase):
             self.assertEqual([y for y, _ in ocr_calls], [420, 520])
             txt1 = e.format_squads(refresh=False)
             self.assertIn('🟠 Squad 1 (DW/ZB): GATHERING (採集中 02:45:10) [tracked]', txt1)
-            self.assertIn('🟠 Squad 2 (DE/Gather): MOVING (行軍中 00:00:15) [tracked]', txt1)
+            self.assertIn('🟠 Squad 2 (DE/DS/Gather): MOVING (行軍中 00:00:15) [tracked]', txt1)
 
             # 2. Steady 3s cycle -> ZERO extra OCR calls
             now[0] = 103.0
@@ -2453,7 +2453,7 @@ class TestSquadSidebarClassification(EngineTestCase):
             self.assertEqual(len(live_shots), 1)
             self.assertEqual([y for y, _ in ocr_calls[3:]], [420, 520])
             self.assertIn('🟠 Squad 1 (DW/ZB): GATHERING (採集中 02:44:19) [tracked]', txt_live)
-            self.assertIn('🟠 Squad 2 (DE/Gather): GATHERING (採集中 05:00:00) [tracked]', txt_live)
+            self.assertIn('🟠 Squad 2 (DE/DS/Gather): GATHERING (採集中 05:00:00) [tracked]', txt_live)
 
             # 6. Squad 1 disappears -> requires 2 consecutive misses (A3) before becoming IDLE & clearing stale detail
             visible_positions[1] = None
@@ -2540,12 +2540,12 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         e.stats.record_rally('dw')
         formatted = e.stats.format_stats()
         self.assertIn('📊 Stats (Today 11:00–10:59 | Total)', formatted)
-        self.assertIn('Rallies Joined (Today): 3 (DE: 1, DW: 1, ZB: 1)', formatted)
-        self.assertIn('Rallies Joined (Total): 3 (DE: 1, DW: 1, ZB: 1)', formatted)
+        self.assertIn('Rallies Joined (Today): 3 (DE: 1, DS: 0, DW: 1, ZB: 1)', formatted)
+        self.assertIn('Rallies Joined (Total): 3 (DE: 1, DS: 0, DW: 1, ZB: 1)', formatted)
         e.reset_stats()
         cleared = e.stats.format_stats()
-        self.assertIn('Rallies Joined (Today): 0 (DE: 0, DW: 0, ZB: 0)', cleared)
-        self.assertIn('Rallies Joined (Total): 0 (DE: 0, DW: 0, ZB: 0)', cleared)
+        self.assertIn('Rallies Joined (Today): 0 (DE: 0, DS: 0, DW: 0, ZB: 0)', cleared)
+        self.assertIn('Rallies Joined (Total): 0 (DE: 0, DS: 0, DW: 0, ZB: 0)', cleared)
 
     def test_set_de_preference_ranges_validation_and_format_tasks_subtask_awareness(self):
         e = BotEngine(
@@ -2891,8 +2891,8 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         # Dynamic format_squads() role labels reflect custom rally + gather squads
         sq_txt = e.format_squads(refresh=False)
         self.assertIn('Squad 1 (DW):', sq_txt)
-        self.assertIn('Squad 2 (DE/Gather):', sq_txt)
-        self.assertIn('Squad 3 (ZB/Gather):', sq_txt)
+        self.assertIn('Squad 2 (DE/DS/Gather):', sq_txt)
+        self.assertIn('Squad 3 (ZB/DS/Gather):', sq_txt)
         self.assertIn('Squad 4 (DW/DE):', sq_txt)
 
         # format_tasks() renders S... suffixes (with / ≤60:any on ZB when < 4 squads configured)
@@ -2979,8 +2979,8 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         self.assertIn('Lucky Gift Collected: 1 | Total: 1', before_rollover)
         self.assertIn('Congratulations Gifts Collected: 1 | Total: 1', before_rollover)
         self.assertIn('Gold Mines Gathered: 1 | Total: 1', before_rollover)
-        self.assertIn('Rallies Joined (Today): 3 (DE: 1, DW: 1, ZB: 1)', before_rollover)
-        self.assertIn('Rallies Joined (Total): 3 (DE: 1, DW: 1, ZB: 1)', before_rollover)
+        self.assertIn('Rallies Joined (Today): 3 (DE: 1, DS: 0, DW: 1, ZB: 1)', before_rollover)
+        self.assertIn('Rallies Joined (Total): 3 (DE: 1, DS: 0, DW: 1, ZB: 1)', before_rollover)
 
         # Crossing 11:00 -> format_stats() rolls over all today_* to 0 while preserving totals
         now[0] = datetime(2026, 4, 21, 11, 0, 0)
@@ -2990,8 +2990,8 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         self.assertIn('Lucky Gift Collected: 0 | Total: 1', after_rollover)
         self.assertIn('Congratulations Gifts Collected: 0 | Total: 1', after_rollover)
         self.assertIn('Gold Mines Gathered: 0 | Total: 1', after_rollover)
-        self.assertIn('Rallies Joined (Today): 0 (DE: 0, DW: 0, ZB: 0)', after_rollover)
-        self.assertIn('Rallies Joined (Total): 3 (DE: 1, DW: 1, ZB: 1)', after_rollover)
+        self.assertIn('Rallies Joined (Today): 0 (DE: 0, DS: 0, DW: 0, ZB: 0)', after_rollover)
+        self.assertIn('Rallies Joined (Total): 3 (DE: 1, DS: 0, DW: 1, ZB: 1)', after_rollover)
 
         # Record a dig on day 2, then advance to day 3 and call record_help() directly (no format_stats first)
         now[0] = datetime(2026, 4, 21, 12, 0, 0)
@@ -4299,6 +4299,44 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
         self.assertIn('rally', e.enabled_tasks)
         self.assertNotIn('gather', e.enabled_tasks)
         self.assertEqual(e._get_today_de_count(), 0)
+
+    def test_ds_rally_preference_enable_disable_squads_stats_and_returning_eligible(self):
+        TeamState = engine_mod.TeamState
+        e = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='ds_pref_u', enabled_tasks={'gather'}, recover_mode='safe',
+        )
+        # set_DS_preference enables rally, auto-disables gather, queues recall
+        self.assertTrue(e.set_DS_preference(True, 15, 30))
+        self.assertIn('rally', e.enabled_tasks)
+        self.assertNotIn('gather', e.enabled_tasks)
+        self.assertIn('DS (Lv 15-30, S2/3)', e.format_tasks())
+        self.assertIn('DS (鐵血戰車): enabled', e.format_ds_status())
+
+        # set_rally_squads('ds', ...) works
+        self.assertTrue(e.set_rally_squads('ds', [2, 4]))
+        self.assertIn('DS (Lv 15-30, S2/4)', e.format_tasks())
+
+        # _eligible_rally_check allows RETURNING squads for DS (same as DE)
+        e.squad_states = {1: TeamState.RALLYING, 2: TeamState.RETURNING, 3: TeamState.GATHERING, 4: TeamState.BUSY}
+        e.team_state = TeamState.RALLYING
+        self.assertEqual(e._eligible_rally_check(), (True, set()))
+
+        # disable_task('ds') disables DS and rally (since no other rally subtask enabled), keeping saved settings
+        e.disable_task('ds')
+        self.assertNotIn('rally', e.enabled_tasks)
+        self.assertIn('DS (鐵血戰車): disabled', e.format_ds_status())
+
+        # enable_task('ds') re-enables DS with saved level/squads
+        e.enable_task('ds')
+        self.assertIn('rally', e.enabled_tasks)
+        self.assertIn('DS (Lv 15-30, S2/4)', e.format_tasks())
+
+        # Stats tracks DS joins
+        e.stats.record_rally('DS')
+        self.assertEqual(e.stats.rally_ds_count, 1)
+        self.assertEqual(e.stats.today_rally_ds_count, 1)
+        self.assertIn('Rallies Joined (Today): 1 (DE: 0, DS: 1, DW: 0, ZB: 0)', e.stats.format_stats())
 
 
 if __name__ == '__main__':

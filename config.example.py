@@ -3,6 +3,9 @@
 # config.py is gitignored — it never gets committed.
 import os
 
+# Rally monster name for DS type (Traditional Chinese, used for OCR matching & display).
+RALLY_DS_NAME = '鐵血戰車'
+
 # Game accounts — one entry per simulator instance to run in parallel.
 ACCOUNTS = [
     {
@@ -38,6 +41,13 @@ ACCOUNTS = [
         #         'squads': [2, 3],   # Squad IDs (1..4) allowed to join DE rallies
         #         'daily_auto': True, # Auto-enable DE after daily DW (or 11:00 if daily DW off) until daily_target joins or 12:30, then resume gather
         #         'daily_target': 40, # Target DE joins before closing DE and resuming gather
+        #         'whitelist': []
+        #     },
+        #     {
+        #         'name': 'DS', # 鐵血戰車 (name configured via RALLY_DS_NAME)
+        #         'enabled': False,
+        #         'level': [30, 30],  # [min_level, max_level]
+        #         'squads': [2, 3],   # Squad IDs (1..4) allowed to join DS rallies (same as DE, lower priority than DE)
         #         'whitelist': []
         #     },
         #     {

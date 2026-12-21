@@ -8,13 +8,25 @@ import time
 import cv2
 import numpy as np
 from tasks.base_task import BaseTask
+import config as _config
 from config import ASSETS_DIR, DUMP_DIR, MODEL_DIR
 from core.logger import save_capture
 from enum import Enum
 from vision.detector import GameObjectDetector
 
+DEFAULT_RALLY_DS_NAME = '鐵血戰車'
+
+
+def get_rally_ds_name() -> str:
+    """Return the configured OCR/display name for the DS rally monster."""
+    raw = getattr(_config, 'RALLY_DS_NAME', DEFAULT_RALLY_DS_NAME)
+    text = str(raw).strip() if raw is not None else ''
+    return text or DEFAULT_RALLY_DS_NAME
+
+
 class MonsterType(Enum):
     DE = 'Doom Elite'
+    DS = get_rally_ds_name()
     DW = 'Doom Walker'
     ZB = 'Zombie'
     UN = 'UNKNOWN'
@@ -1103,6 +1115,7 @@ class LuckyGiftTask(BaseTask):
 
 DEFAULT_RALLY_SQUADS = {
     'DE': (2, 3),
+    'DS': (2, 3),
     'DW': (1,),
     'ZB': (1,),
 }
@@ -1306,9 +1319,12 @@ class JoinRallyTask(BaseTask):
                 if len(ocr_res) == 0:
                     print(f"[Rally] Slot {i}: empty OCR")
                     break
+                ds_name = get_rally_ds_name()
                 for txt in ocr_res:
                     if '末日精英' in txt:
                         monster_type = MonsterType.DE
+                    elif ds_name and ds_name in txt:
+                        monster_type = MonsterType.DS
                     elif '末日遊蕩者' in txt:
                         monster_type = MonsterType.DW
                     elif '喪屍首領' in txt:
@@ -1421,6 +1437,35 @@ class JoinRallyTask(BaseTask):
                                         if m_level > analyze_rally_res[current_target][1]:
                                             current_target = i
                                             target_squads = allowed_squads
+                                    elif analyze_rally_res[current_target][0] is MonsterType.DS:
+                                        current_target = i
+                                        target_squads = allowed_squads
+                                else:
+                                    current_target = i
+                                    target_squads = allowed_squads
+                elif m_type is MonsterType.DS:
+                    for pref in prefs:
+                        if pref.get('name') == 'DS' and pref.get('enabled'):
+                            allowed_squads = parse_rally_squads(pref, 'DS')
+                            if available_squads is not None and not any(
+                                s in available_squads or s in ret_squads for s in allowed_squads
+                            ):
+                                continue
+                            for name in (pref.get('whitelist') or []):
+                                if isinstance(name, str) and name.strip() and name in m_lead:
+                                    join_whitelist = True
+                                    current_target = i
+                                    target_squads = allowed_squads
+                                    break
+                            if join_whitelist:
+                                break
+                            min_lv, max_lv = parse_rally_level_range(pref)
+                            if min_lv <= m_level <= max_lv:
+                                if current_target != -1:
+                                    if analyze_rally_res[current_target][0] is MonsterType.DS:
+                                        if m_level > analyze_rally_res[current_target][1]:
+                                            current_target = i
+                                            target_squads = allowed_squads
                                 else:
                                     current_target = i
                                     target_squads = allowed_squads
@@ -1445,7 +1490,7 @@ class JoinRallyTask(BaseTask):
                                         if m_level > analyze_rally_res[current_target][1]:
                                             current_target = i
                                             target_squads = allowed_squads
-                                    elif analyze_rally_res[current_target][0] is MonsterType.DE:
+                                    elif analyze_rally_res[current_target][0] in (MonsterType.DE, MonsterType.DS):
                                         current_target = i
                                         target_squads = allowed_squads
                                 else:
@@ -1553,8 +1598,8 @@ class JoinRallyTask(BaseTask):
                                 chosen = (sid, cx)
                                 break
 
-                        # Pass 2 (fallback to RETURNING for DE)
-                        if chosen is None and monster[0] is MonsterType.DE:
+                        # Pass 2 (fallback to RETURNING for DE/DS)
+                        if chosen is None and monster[0] in (MonsterType.DE, MonsterType.DS):
                             for sid in target_squads:
                                 if sid in ret_squads:
                                     slot = DISPATCH_SQUAD_SLOTS.get(sid)

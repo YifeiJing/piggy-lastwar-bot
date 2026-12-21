@@ -3677,6 +3677,120 @@ class TestReviewFixesTasks(unittest.TestCase):
         tmpl_s2 = dt_mod.extract_hero_leader_template(disp, squad_id=2)
         self.assertTrue(np.array_equal(tmpl_s2, expected_slot1))
 
+    def test_rally_ds_ocr_config_name_priority_after_de_and_returning_fallback(self):
+        from unittest import mock
+        import config as cfg_mod
+
+        frame = np.full((1600, 900, 3), 50, dtype=np.uint8)
+
+        # 1. OCR recognizes default RALLY_DS_NAME ('鐵血戰車') and custom config override
+        class SlotOCR:
+            def __init__(self, slot_texts):
+                self._slot_texts = slot_texts
+
+            def extract_texts(self, _img, scan_area=None):
+                return list(self._slot_texts[0 if scan_area[1] < 400 else 1])
+
+            def check_text_exists(self, *_a, **_kw):
+                return False
+
+        class JoinBtnMatcher:
+            def find_template(self, _img, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'join_party_btn.png':
+                    return (460, 460) if scan_area[1] < 400 else (460, 870)
+                if name == 'go_back_btn.png':
+                    return (50, 50)
+                if name == 'send_out_btn.png':
+                    return (450, 1300)
+                if name == 'squad_idle_zz.png':
+                    # Only Squad 2 is IDLE when scan_area covers Squad 2 (cx=370)
+                    return (370, 1410) if scan_area and scan_area[0] <= 370 <= scan_area[2] else None
+                return None
+
+        t_ocr = dt_mod.JoinRallyTask(FakeDriver(screen=frame))
+        t_ocr._sleep = lambda _s: None
+        t_ocr.matcher = JoinBtnMatcher()
+        t_ocr.ocr_engine = SlotOCR([
+            ['攻擊', '[DGET]LeadA', '集結中...', 'Lv.30', '鐵血戰車'],
+            ['攻擊', '[DGET]LeadB', '集結中...', 'Lv.25', '末日精英'],
+        ])
+        parsed = t_ocr.analyze_rally_info()
+        self.assertEqual(len(parsed), 2)
+        self.assertIs(parsed[0][0], dt_mod.MonsterType.DS)
+        self.assertEqual(parsed[0][1], 30)
+        self.assertIs(parsed[1][0], dt_mod.MonsterType.DE)
+        self.assertEqual(parsed[1][1], 25)
+
+        # Custom config.RALLY_DS_NAME override is picked up dynamically
+        with mock.patch.object(cfg_mod, 'RALLY_DS_NAME', '自訂戰車'):
+            t_ocr.ocr_engine = SlotOCR([
+                ['攻擊', '[DGET]LeadC', '集結中...', 'Lv.28', '自訂戰車'],
+                [],
+            ])
+            parsed_custom = t_ocr.analyze_rally_info()
+            self.assertEqual(len(parsed_custom), 1)
+            self.assertIs(parsed_custom[0][0], dt_mod.MonsterType.DS)
+            self.assertEqual(parsed_custom[0][1], 28)
+
+        # 2. Priority: DE beats DS regardless of slot order; DW beats DS; higher-level DS beats lower-level DS
+        prefs = [
+            {'name': 'DE', 'enabled': True, 'level': [1, 30], 'squads': [2, 3], 'whitelist': []},
+            {'name': 'DS', 'enabled': True, 'level': [1, 30], 'squads': [2, 3], 'whitelist': []},
+            {'name': 'DW', 'enabled': True, 'level': [200, 220], 'squads': [1], 'whitelist': []},
+        ]
+        for slots, expected_type, expected_lv in (
+            (
+                [(dt_mod.MonsterType.DS, 30, True, 'Lead1'), (dt_mod.MonsterType.DE, 20, True, 'Lead2')],
+                dt_mod.MonsterType.DE, 20,
+            ),
+            (
+                [(dt_mod.MonsterType.DE, 20, True, 'Lead1'), (dt_mod.MonsterType.DS, 30, True, 'Lead2')],
+                dt_mod.MonsterType.DE, 20,
+            ),
+            (
+                [(dt_mod.MonsterType.DS, 30, True, 'Lead1'), (dt_mod.MonsterType.DW, 210, True, 'Lead2')],
+                dt_mod.MonsterType.DW, 210,
+            ),
+            (
+                [(dt_mod.MonsterType.DS, 20, True, 'Lead1'), (dt_mod.MonsterType.DS, 30, True, 'Lead2')],
+                dt_mod.MonsterType.DS, 30,
+            ),
+        ):
+            drv = FakeDriver(screen=frame)
+            task = dt_mod.JoinRallyTask(drv, rally_preference=prefs)
+            task._sleep = lambda _s: None
+            task.matcher = JoinBtnMatcher()
+            task.analyze_rally_info = lambda s=slots: s
+            task._last_join_positions = [(460, 460), (460, 870)]
+            res = task.run(trigger_pos=(800, 1000), available_squads={1, 2, 3})
+            self.assertIsNot(res, False)
+            self.assertIs(task.last_joined_type, expected_type)
+            self.assertEqual(res[1], expected_lv)
+
+        # 3. DS allows RETURNING squad fallback on Dispatch screen (same as DE)
+        class AllBusyMatcher(JoinBtnMatcher):
+            def find_template(self, _img, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'squad_idle_zz.png':
+                    return None
+                if name == 'squad_busy_arrow.png':
+                    return (370, 1410)
+                return super().find_template(_img, path, threshold=threshold, scan_area=scan_area)
+
+        drv_ret = FakeDriver(screen=frame)
+        task_ret = dt_mod.JoinRallyTask(drv_ret, rally_preference=[
+            {'name': 'DS', 'enabled': True, 'level': [20, 30], 'squads': [2, 3], 'whitelist': []},
+        ])
+        task_ret._sleep = lambda _s: None
+        task_ret.matcher = AllBusyMatcher()
+        task_ret.analyze_rally_info = lambda: [(dt_mod.MonsterType.DS, 30, True, 'LeadDS')]
+        task_ret._last_join_positions = [(460, 460)]
+        res_ret = task_ret.run(trigger_pos=(800, 1000), available_squads=set(), returning_squads={3})
+        self.assertIsNot(res_ret, False)
+        self.assertIs(task_ret.last_joined_type, dt_mod.MonsterType.DS)
+        self.assertEqual(task_ret.dispatched_squad, 3)
+
 
 if __name__ == '__main__':
     unittest.main()

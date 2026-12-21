@@ -1080,14 +1080,14 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self._run(ctrl._dispatch('/enable', [], msg_en_usage, 100))
         self.assertEqual(
             msg_en_usage.replies,
-            ['Usage: /enable <dig|help|lucky_gift|congratulations|gather|de|dw|zb>'],
+            ['Usage: /enable <dig|help|lucky_gift|congratulations|gather|de|ds|dw|zb>'],
         )
 
         msg_dis_usage = FakeMessage()
         self._run(ctrl._dispatch('/disable', [], msg_dis_usage, 100))
         self.assertEqual(
             msg_dis_usage.replies,
-            ['Usage: /disable <dig|help|lucky_gift|congratulations|gather|rally|de|dw|zb>'],
+            ['Usage: /disable <dig|help|lucky_gift|congratulations|gather|rally|de|ds|dw|zb>'],
         )
 
         # Forwarded lowercase arguments
@@ -1098,11 +1098,35 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self.assertEqual(enabled_calls, ['de', 'rally'])
         self.assertEqual(disabled_calls, ['rally', 'dw'])
 
-        # help_text documents /enable de|dw|zb, disabled direct /enable rally, and /disable rally
+        # help_text documents /enable de|ds|dw|zb, disabled direct /enable rally, and /disable rally
         help_txt = ctrl.help_text()
-        self.assertIn('de, dw, zb', help_txt)
+        self.assertIn('de, ds, dw, zb', help_txt)
         self.assertIn('direct /enable rally is disabled', help_txt)
-        self.assertIn('rally disables all DE/DW/ZB sub-tasks', help_txt)
+        self.assertIn('rally disables all DE/DS/DW/ZB sub-tasks', help_txt)
+        self.assertIn('/setds', help_txt)
+
+    def test_setds_command_view_and_update(self):
+        ds_calls = []
+
+        class DSEngine(RecordingEngine):
+            def format_ds_status(self):
+                return '❌ DS (鐵血戰車): disabled\nLevel: Lv 30-30 | Squads: 2,3 | Whitelist: none'
+
+            def set_DS_preference(self, enabled, min_lv, max_lv=None):
+                ds_calls.append((enabled, min_lv, max_lv))
+                return True
+
+        eng = DSEngine(self.logger)
+        ctrl = TelegramController({'a': eng}, {'a': FakeDriver()})
+
+        msg_view = FakeMessage()
+        self._run(ctrl._dispatch('/setds', [], msg_view, 100))
+        self.assertTrue(any('DS (鐵血戰車)' in r and 'Usage: /setds' in r for r in msg_view.replies), msg_view.replies)
+
+        msg_set = FakeMessage()
+        self._run(ctrl._dispatch('/setds', ['yes', '15,30'], msg_set, 100))
+        self.assertEqual(ds_calls, [(True, 15, 30)])
+        self.assertTrue(any('enabled=True, level=15-30' in r for r in msg_set.replies), msg_set.replies)
 
     def test_setde_setdw_setzb_squads_subcommand_dedup_and_help_text(self):
         squad_calls = []
@@ -1117,6 +1141,7 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
 
         for cmd, args, expected_call, expected_frag in (
             ('/setde', ['squads', '2,3'], ('DE', [2, 3]), 'Doom Elite squads set to [2, 3]'),
+            ('/setds', ['squads', '2,4'], ('DS', [2, 4]), 'squads set to [2, 4]'),
             ('/setdw', ['squads', '1，2', '2'], ('DW', [1, 2]), 'Doom Walker squads set to [1, 2]'),
             ('/setzb', ['squads', '1', '4'], ('ZB', [1, 4]), 'Zombie Boss squads set to [1, 4]'),
         ):
