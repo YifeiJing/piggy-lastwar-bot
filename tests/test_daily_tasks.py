@@ -279,6 +279,22 @@ class TestExitStuckStateTask(unittest.TestCase):
         task = ExitStuckStateTask(FakeDriver(screen=None))
         self.assertFalse(task.run())
 
+    def test_modal_close_buttons_dismissed_even_when_dimmed_base_btn_matches(self):
+        for tmpl, coord in (
+            ('dig_result_page_close_btn.png', (845, 213)),
+            ('share_location_close_btn.png', (830, 306)),
+            ('lucky_gift_list_exit.jpg', (829, 190)),
+        ):
+            with self.subTest(template=tmpl):
+                driver = FakeDriver()
+                task = self._make_task(driver, {
+                    'base_btn.png': (802, 1530),
+                    tmpl: coord,
+                })
+                self.assertTrue(task.run())
+                self.assertEqual(driver.screenshots, 1)
+                self.assertEqual(driver.taps, [coord])
+
     def test_kill_event_aborts(self):
         kill_event.set()
         task = ExitStuckStateTask(FakeDriver())
@@ -1174,6 +1190,73 @@ class TestDigTaskRegressions(unittest.TestCase):
         mock_save.assert_called_once()
         self.assertEqual(mock_save.call_args[0][1], 'dig_fail')
         self.assertEqual(len(img_notices), 1)
+
+    def test_determine_result_dismisses_stacked_overlays_on_failure(self):
+        from unittest import mock
+
+        frame_fail = np.full((1600, 900, 3), 10, dtype=np.uint8)
+        frame_layer1 = np.full((1600, 900, 3), 20, dtype=np.uint8)
+        frame_layer2 = np.full((1600, 900, 3), 30, dtype=np.uint8)
+        frame_layer3 = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        frame_clean = np.full((1600, 900, 3), 50, dtype=np.uint8)
+        frames = [frame_fail, frame_layer1, frame_layer2, frame_layer3, frame_clean]
+
+        class SeqDriver(FakeDriver):
+            def __init__(self):
+                super().__init__()
+                self.back_presses = 0
+
+            def screenshot(self):
+                self.screenshots += 1
+                return frames.pop(0) if frames else frame_clean
+
+            def press_back(self):
+                self.back_presses += 1
+                return True
+
+        class StackedMatcher:
+            def find_template(self, screen, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                val = int(screen[0, 0, 0])
+                if val in (20, 30, 40) and name == 'share_location_close_btn.png':
+                    return (830, 306)
+                return None
+
+        driver = SeqDriver()
+        task = self._make_dig(driver=driver, strategy='pre_tap')
+        task.matcher = StackedMatcher()
+        task._try_rescue_gift = lambda img=None, timeout=1.5: False
+        task._sleep = lambda _s: None
+
+        with mock.patch.object(dt_mod, 'save_capture', return_value='dig_fail_stacked.jpg'):
+            ok = task.determine_result()
+
+        self.assertFalse(ok)
+        self.assertEqual(driver.taps, [(830, 306), (830, 306), (830, 306)])
+        self.assertEqual(driver.back_presses, 0)
+        self.assertEqual(frames, [])
+
+    def test_determine_result_close_loop_respects_kill_event(self):
+        from unittest import mock
+
+        driver = FakeDriver()
+        task = self._make_dig(driver=driver, strategy='pre_tap')
+        task.matcher = FakeMatcherByTemplate({'share_location_close_btn.png': (830, 306)})
+        task._try_rescue_gift = lambda img=None, timeout=1.5: False
+
+        def kill_on_first_tap(x, y, jitter=3, sleep_time=0.5):
+            driver.taps.append((x, y))
+            kill_event.set()
+            return True
+
+        driver.tap = kill_on_first_tap
+
+        with (
+            mock.patch.object(dt_mod, 'save_capture', return_value='dig_fail_kill.jpg'),
+            self.assertRaises(TaskKilled),
+        ):
+            task.determine_result()
+        self.assertEqual(driver.taps, [(830, 306)])
 
     def test_pre_tap_re_verifies_suspicious_ocr_drop_before_bursting(self):
         from unittest import mock

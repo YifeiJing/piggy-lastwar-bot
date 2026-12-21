@@ -256,11 +256,9 @@ class ExitStuckStateTask(BaseTask):
             self.driver.tap(pos_conflict_cancel[0], pos_conflict_cancel[1])
             return True
 
-        # Healthy home/world screen check BEFORE running expensive OCR checks
-        if (self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82) is not None
-                or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82) is not None):
-            return True
-
+        # Modal close buttons MUST be checked BEFORE base_btn/world_btn because
+        # TM_CCOEFF_NORMED still matches dimmed background HUD buttons (>0.90)
+        # through semi-transparent modal scrims.
         close_btn_pos = self.matcher.find_template(
             screen, os.path.join(ASSETS_DIR, 'dig_result_page_close_btn.png'),
             threshold=0.8, scan_area=(787, 144, 882, 248)
@@ -281,11 +279,16 @@ class ExitStuckStateTask(BaseTask):
 
         lucky_exit_pos = self.matcher.find_template(
             screen, os.path.join(ASSETS_DIR, 'lucky_gift_list_exit.jpg'),
-            threshold=0.8,
+            threshold=0.8, scan_area=(775, 135, 885, 245),
         )
         if lucky_exit_pos:
             print("[*] Starting: Exit stuck state... [lucky_gift_list]")
             self.driver.tap(lucky_exit_pos[0], lucky_exit_pos[1])
+            return True
+
+        # Healthy home/world screen check BEFORE running expensive OCR checks
+        if (self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82) is not None
+                or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82) is not None):
             return True
 
         pos_skip_button = self.ocr_engine.get_text_position(screen, '跳過')
@@ -958,14 +961,21 @@ class DigTask(BaseTask):
                 self._image_notify('[Dig Task] Gift collect failed screen', img)
             self.last_capture_id = None
 
-        img = self.driver.screenshot()
-        if img is not None:
+        # Dismiss stacked overlays (e.g. item tooltip + reward popup + Share modal)
+        # using a fresh screenshot per tap so we never click stale coords onto the map.
+        for _ in range(4):
+            self._raise_if_killed()
+            img = self.driver.screenshot()
+            if img is None:
+                break
             close_btn_pos = self.matcher.find_template(
                 img, os.path.join(ASSETS_DIR, 'dig_result_page_close_btn.png'),
                 threshold=0.8, scan_area=(787, 144, 882, 248)
             )
             if close_btn_pos is not None:
                 self.driver.tap(close_btn_pos[0], close_btn_pos[1], jitter=1, sleep_time=0.1)
+                self._sleep(0.3)
+                continue
 
             share_location_close_btn_pos = self.matcher.find_template(
                 img, os.path.join(ASSETS_DIR, 'share_location_close_btn.png'),
@@ -973,6 +983,9 @@ class DigTask(BaseTask):
             )
             if share_location_close_btn_pos is not None:
                 self.driver.tap(share_location_close_btn_pos[0], share_location_close_btn_pos[1], jitter=1, sleep_time=0.1)
+                self._sleep(0.3)
+                continue
+            break
         self._sleep(0.3)
         return self.last_capture_id is not None
 

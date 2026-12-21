@@ -86,17 +86,19 @@ class BaseTask:
                 screen = self.driver.screenshot()
                 if screen is None:
                     break
-                if (self.matcher.find_template(screen, base_path, threshold=0.82) is not None
-                        or self.matcher.find_template(screen, world_path, threshold=0.82) is not None):
-                    return True
-                pos = self.matcher.find_template(screen, lucky_exit_path, threshold=0.8)
+                pos = self.matcher.find_template(
+                    screen, lucky_exit_path, threshold=0.8, scan_area=(775, 135, 885, 245)
+                )
                 if pos is None:
                     pos = self.matcher.find_template(screen, back_path, threshold=0.8)
                 if pos:
                     self.driver.tap(pos[0], pos[1])
                     time.sleep(0.3)
-                else:
-                    break
+                    continue
+                if (self.matcher.find_template(screen, base_path, threshold=0.82) is not None
+                        or self.matcher.find_template(screen, world_path, threshold=0.82) is not None):
+                    return True
+                break
         except Exception:
             return False
         return False
