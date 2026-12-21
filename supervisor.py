@@ -12,8 +12,11 @@ Runs main.py (and optionally alt_main.py concurrently) with BOT_SUPERVISED=1:
     - Any other non-zero exit code:     crash recovery with exponential backoff
                                         (unless --no-crash-restart is passed)
   alt_main.py (started when alt_main.py exists and config.py has a 'mode': 'alt' account, unless --no-alt):
-    - Initial launch alongside main.py waits ALT_REBOOT_DELAY_SECONDS (600s) after
-      main starts (bypassed by --alt-only or logs_alt/.reboot_alt)
+    - Initial launch alongside main.py (and linked /reboot with main) waits
+      ALT_REBOOT_DELAY_SECONDS (600s) after main starts (bypassed by --alt-only
+      or logs_alt/.reboot_alt); if logs_alt/.next_run has future slot(s) within
+      the merge window after that 600s mark, the launch coalesces forward to the
+      latest such slot so alt does not run twice back-to-back
     - Exit code 44 (EXIT_ALT_RESCHEDULE): clean cycle end; reads delay_seconds
       from logs_alt/.next_run and schedules next launch without crash backoff
     - Exit code 0:                      clean shutdown (do not restart alt_main.py)
@@ -546,6 +549,65 @@ def _consume_next_run_delay(next_run_path: str):
     return delay
 
 
+def _resolve_alt_reboot_wait(
+    base_delay: float,
+    next_run_path: str,
+    now_epoch_fn=time.time,
+    merge_gap_seconds: float = ALT_SCHEDULE_MERGE_GAP_SECONDS,
+):
+    """Return `(effective_delay, merged_run_at)` for a delayed alt launch.
+
+    When `base_delay > 0` and `logs_alt/.next_run` contains future scheduled
+    slot(s) inside `[now + base_delay, now + base_delay + merge_gap_seconds)`,
+    coalesce the launch forward to the latest slot in that window so alt does
+    not launch once after the reboot delay and again shortly afterward.
+    """
+    delay = max(0.0, float(base_delay))
+    if delay <= 0.0:
+        return 0.0, None
+    try:
+        if not os.path.isfile(next_run_path):
+            return delay, None
+        with open(next_run_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception:
+        return delay, None
+
+    if not isinstance(data, dict):
+        return delay, None
+    raw_runs = data.get('scheduled_runs')
+    if not isinstance(raw_runs, list) or not raw_runs:
+        return delay, None
+
+    runs = sorted(float(x) for x in raw_runs if _is_finite_number(x))
+    if not runs:
+        return delay, None
+
+    file_gap = data.get('merge_gap_seconds')
+    effective_gap = (
+        max(0.0, float(file_gap))
+        if _is_finite_number(file_gap)
+        else max(0.0, float(merge_gap_seconds))
+    )
+    if effective_gap <= 0.0:
+        return delay, None
+
+    now_ep = float(now_epoch_fn())
+    base_ts = now_ep + delay
+    chosen = None
+    for ts in runs:
+        if ts < base_ts:
+            continue
+        if (ts - base_ts) < effective_gap:
+            chosen = ts
+        else:
+            break
+
+    if chosen is None:
+        return delay, None
+    return max(delay, chosen - now_ep), chosen
+
+
 def _format_duration(seconds: float) -> str:
     total = max(0, int(round(seconds)))
     hours, rem = divmod(total, 3600)
@@ -640,9 +702,6 @@ def run_supervisor(
                 auto_start=False,
                 backoff=min_backoff,
             )
-            alt_entry.wait_remaining = alt_delay
-            if alt_delay > 0.0:
-                _log(f"[alt] Delaying initial alt_main.py launch by {alt_delay:.0f}s after main starts.")
             children.append(alt_entry)
         else:
             _log("[alt] Skipping alt supervision (alt_main.py missing or no 'mode': 'alt' account in config.py).")
@@ -658,6 +717,24 @@ def run_supervisor(
             f"[alt] Checked .next_run at startup: removed {removed_n} expired slot(s), "
             f"{remaining_n} future slot(s) kept."
         )
+    if (not alt_only) and alt_child is not None and alt_delay > 0.0:
+        eff_delay, merged_run_at = _resolve_alt_reboot_wait(
+            alt_delay,
+            next_run_path,
+            now_epoch_fn=now_epoch_fn,
+            merge_gap_seconds=_load_alt_merge_gap_seconds(config_path),
+        )
+        alt_child.wait_remaining = eff_delay
+        alt_child.scheduled_run_at = merged_run_at
+        if merged_run_at is not None:
+            merged_ts_str = datetime.fromtimestamp(merged_run_at).strftime('%H:%M:%S')
+            _log(
+                f"[alt] Delaying initial alt_main.py launch by {eff_delay:.0f}s "
+                f"({_format_duration(eff_delay)}) — merged with nearby .next_run slot "
+                f"at {merged_ts_str} (base {alt_delay:.0f}s)."
+            )
+        else:
+            _log(f"[alt] Delaying initial alt_main.py launch by {alt_delay:.0f}s after main starts.")
 
     final_rc = 0
     prev_after_sleep = None
@@ -765,13 +842,32 @@ def run_supervisor(
                         _stop_child(alt_child, clock_fn=clock_fn)
                         alt_child.active = True
                         alt_child.backoff = min_backoff
-                        alt_child.wait_remaining = REBOOT_SETTLE_SECONDS + alt_delay
-                        alt_child.scheduled_run_at = None
+                        base_wait = REBOOT_SETTLE_SECONDS + alt_delay
+                        if alt_delay > 0.0:
+                            eff_wait, merged_run_at = _resolve_alt_reboot_wait(
+                                base_wait,
+                                next_run_path,
+                                now_epoch_fn=now_epoch_fn,
+                                merge_gap_seconds=_load_alt_merge_gap_seconds(config_path),
+                            )
+                        else:
+                            eff_wait, merged_run_at = base_wait, None
+                        alt_child.wait_remaining = eff_wait
+                        alt_child.scheduled_run_at = merged_run_at
                         alt_child.next_launch_args = []
-                        _log(
-                            f"[alt] Linked reboot with main — relaunching in "
-                            f"{alt_delay:.0f}s after main starts."
-                        )
+                        if merged_run_at is not None:
+                            merged_ts_str = datetime.fromtimestamp(merged_run_at).strftime('%H:%M:%S')
+                            _log(
+                                f"[alt] Linked reboot with main — relaunching in "
+                                f"{eff_wait:.0f}s ({_format_duration(eff_wait)}), "
+                                f"merged with nearby .next_run slot at {merged_ts_str} "
+                                f"(base {alt_delay:.0f}s)."
+                            )
+                        else:
+                            _log(
+                                f"[alt] Linked reboot with main — relaunching in "
+                                f"{alt_delay:.0f}s after main starts."
+                            )
                     continue
 
                 if (not child.handles_reboot_codes) and rc == EXIT_ALT_RESCHEDULE:

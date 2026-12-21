@@ -433,6 +433,7 @@ class TestSupervisor(unittest.TestCase):
                     has_alt_fn=lambda _: True,
                     poll_interval=1.0,
                     alt_reboot_flag_path=os.path.join(tmp, '.reboot_alt'),
+                    alt_next_run_path=os.path.join(tmp, '.next_run'),
                 )
 
         self.assertEqual(rc, 0)
@@ -556,6 +557,7 @@ class TestSupervisor(unittest.TestCase):
                     has_alt_fn=lambda _: True,
                     poll_interval=1.0,
                     alt_reboot_flag_path=os.path.join(tmp, '.reboot_alt'),
+                    alt_next_run_path=os.path.join(tmp, '.next_run'),
                 )
 
         self.assertEqual(rc, 0)
@@ -1312,6 +1314,180 @@ class TestSupervisor(unittest.TestCase):
             ([sys.executable, alt_script, '--join-alliance', 'DGET'], 6.0),
             ([sys.executable, alt_script], 15.0),
         ])
+
+    def test_initial_startup_merges_600s_delay_with_nearby_next_run_slots(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            # Startup at t=1000, base alt_delay=600 -> base_ts=1600, merge_gap=900 -> window [1600, 2500).
+            # Slots: 1200 (< base_ts), 1720 & 2100 (inside window -> merge to 2100), 5000 (outside window -> keep).
+            with open(next_run_path, 'w', encoding='utf-8') as f:
+                json.dump(
+                    {
+                        'delay_seconds': 200.0,
+                        'run_at': 1200.0,
+                        'merge_gap_seconds': 900.0,
+                        'scheduled_runs': [1200.0, 1720.0, 2100.0, 5000.0],
+                    },
+                    f,
+                )
+
+            now = [1000.0]
+            launches = []
+            remaining_on_launch = []
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, now[0]))
+                if script == 'alt_main.py':
+                    with open(next_run_path, 'r', encoding='utf-8') as f:
+                        remaining_on_launch.append(json.load(f).get('scheduled_runs'))
+                    return _FakeProc(script, now[0] + 10.0, 0, lambda: now[0])
+                return _FakeProc(script, now[0] + 1200.0, 0, lambda: now[0])
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = supervisor.run_supervisor(
+                    supervisor.parse_args(['-s']),
+                    spawn_fn=fake_spawn,
+                    sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+                    clock_fn=lambda: now[0],
+                    now_epoch_fn=lambda: now[0],
+                    exists_fn=lambda p: p in (alt_script, config_path),
+                    has_alt_fn=lambda _: True,
+                    poll_interval=1.0,
+                    alt_reboot_delay=600.0,
+                    alt_reboot_flag_path=flag_path,
+                    alt_next_run_path=next_run_path,
+                )
+
+            self.assertEqual(rc, 0)
+            alt_launches = [t for s, t in launches if s == 'alt_main.py']
+            self.assertEqual(alt_launches, [2100.0])
+            # On launch at t=2100, supervisor popped 1200/1720/2100 and left [5000.0] intact.
+            self.assertEqual(remaining_on_launch, [[5000.0]])
+            self.assertIn('merged with nearby .next_run slot', buf.getvalue())
+
+    def test_initial_startup_keeps_600s_delay_when_next_run_outside_merge_window(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            # Startup at t=1000, base_ts=1600, merge_gap=900 -> boundary 2500.0 is NOT inside [1600, 2500).
+            with open(next_run_path, 'w', encoding='utf-8') as f:
+                json.dump(
+                    {
+                        'delay_seconds': 1500.0,
+                        'run_at': 2500.0,
+                        'merge_gap_seconds': 900.0,
+                        'scheduled_runs': [2500.0, 6000.0],
+                    },
+                    f,
+                )
+
+            now = [1000.0]
+            launches = []
+            remaining_on_launch = []
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, now[0]))
+                if script == 'alt_main.py':
+                    with open(next_run_path, 'r', encoding='utf-8') as f:
+                        remaining_on_launch.append(json.load(f).get('scheduled_runs'))
+                    return _FakeProc(script, now[0] + 10.0, 0, lambda: now[0])
+                return _FakeProc(script, now[0] + 700.0, 0, lambda: now[0])
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['-s']),
+                spawn_fn=fake_spawn,
+                sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+                clock_fn=lambda: now[0],
+                now_epoch_fn=lambda: now[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_delay=600.0,
+                alt_reboot_flag_path=flag_path,
+                alt_next_run_path=next_run_path,
+            )
+
+            self.assertEqual(rc, 0)
+            alt_launches = [t for s, t in launches if s == 'alt_main.py']
+            self.assertEqual(alt_launches, [1600.0])
+            # Far slots were not popped on the unmerged 600s startup launch.
+            self.assertEqual(remaining_on_launch, [[2500.0, 6000.0]])
+
+    def test_linked_reboot_merges_600s_delay_with_nearby_next_run_slot(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            now = [1000.0]
+            # main runs 1000..1010 -> exits 43 (linked reboot at t=1010: base_wait=601 -> base_ts=1611)
+            # At t=1005, .next_run has [1900.0, 5000.0]; 1900 - 1611 = 289 < 900 -> merge to 1900.0!
+            main_schedule = [(10.0, supervisor.EXIT_REBOOT_START), (1000.0, 0)]
+            alt_schedule = [(10.0, 0)]
+            launches = []
+            remaining_on_launch = []
+            wrote_next_run = [False]
+
+            def fake_sleep(dt):
+                now[0] += dt
+                if not wrote_next_run[0] and now[0] >= 1005.0:
+                    wrote_next_run[0] = True
+                    with open(next_run_path, 'w', encoding='utf-8') as f:
+                        json.dump(
+                            {
+                                'delay_seconds': 895.0,
+                                'run_at': 1900.0,
+                                'merge_gap_seconds': 900.0,
+                                'scheduled_runs': [1900.0, 5000.0],
+                            },
+                            f,
+                        )
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, now[0]))
+                if script == 'alt_main.py':
+                    with open(next_run_path, 'r', encoding='utf-8') as f:
+                        remaining_on_launch.append(json.load(f).get('scheduled_runs'))
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = supervisor.run_supervisor(
+                    supervisor.parse_args(['-s']),
+                    spawn_fn=fake_spawn,
+                    sleep_fn=fake_sleep,
+                    clock_fn=lambda: now[0],
+                    now_epoch_fn=lambda: now[0],
+                    exists_fn=lambda p: p in (alt_script, config_path),
+                    has_alt_fn=lambda _: True,
+                    poll_interval=1.0,
+                    alt_reboot_delay=600.0,
+                    alt_reboot_flag_path=flag_path,
+                    alt_next_run_path=next_run_path,
+                )
+
+            self.assertEqual(rc, 0)
+            alt_launches = [t for s, t in launches if s == 'alt_main.py']
+            self.assertEqual(alt_launches, [1900.0])
+            self.assertEqual(remaining_on_launch, [[5000.0]])
+            self.assertIn('Linked reboot with main — relaunching in 890s', buf.getvalue())
+            self.assertIn('merged with nearby .next_run slot', buf.getvalue())
 
 
 if __name__ == '__main__':
