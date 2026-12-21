@@ -1890,6 +1890,7 @@ class GatherGoldTask(BaseTask):
         self.last_gather_info = None
         self.dispatched_squad = None
         self.last_badge_diag = {}
+        self.last_failure_reason = None
         self._current_search_level = None
 
     def _cleanup_gather_ui(self):
@@ -2288,10 +2289,13 @@ class GatherGoldTask(BaseTask):
         self.last_gather_info = None
         self.dispatched_squad = None
         self.last_badge_diag = {}
+        self.last_failure_reason = None
         self._current_search_level = None
 
         search_pos = self._ensure_world_map()
         if search_pos is None:
+            self.last_failure_reason = 'search_btn_not_found'
+            print('[-] [Gather] World map search_btn not found — aborting gather')
             return False
 
         navigated = False
@@ -2311,14 +2315,17 @@ class GatherGoldTask(BaseTask):
                 self.return_to_home()
                 search_pos = self._ensure_world_map()
                 if search_pos is None:
+                    self.last_failure_reason = 'search_popup_not_opened'
                     print("[Gather] Search popup did not open")
                     return False
                 self.driver.tap(search_pos[0], search_pos[1])
                 if self._poll_template(confirm_path, timeout=4.0, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is None:
+                    self.last_failure_reason = 'search_popup_not_opened'
                     print("[Gather] Search popup did not open")
                     return False
 
             if self._select_gather_gold_card() is False:
+                self.last_failure_reason = 'gather_tab_not_found'
                 return False
 
             for target_lv in self.gather_levels:
@@ -2343,6 +2350,7 @@ class GatherGoldTask(BaseTask):
                             self.last_badge_diag = dict(badge_diag)
 
                     if selected_squad is None:
+                        self.last_failure_reason = 'all_busy'
                         diag_str = ', '.join(
                             f'S{sid}:(idle={idle},busy={busy})'
                             for sid, (idle, busy) in badge_diag.items()
@@ -2359,6 +2367,7 @@ class GatherGoldTask(BaseTask):
                     )
 
                     if not self.wait_and_click(send_out_path, timeout=3):
+                        self.last_failure_reason = 'send_out_btn_not_found'
                         print(f"[Gather] Failed to tap send_out_btn for Squad {squad_id}")
                         return False
 
@@ -2377,6 +2386,7 @@ class GatherGoldTask(BaseTask):
                     succeeded = True
                     return True
 
+            self.last_failure_reason = 'no_mine_found'
             print(f"[Gather] No available gold mine found (levels={self.gather_levels})")
             return False
         finally:

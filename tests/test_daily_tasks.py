@@ -3874,6 +3874,73 @@ class TestReviewFixesTasks(unittest.TestCase):
         self.assertIs(task_ret.last_joined_type, dt_mod.MonsterType.DS)
         self.assertEqual(task_ret.dispatched_squad, 3)
 
+    def test_gather_gold_task_records_distinct_last_failure_reasons(self):
+        frame = np.full((1600, 900, 3), 25, dtype=np.uint8)
+
+        # 1. search_btn_not_found when _ensure_world_map returns None
+        t1 = dt_mod.GatherGoldTask(FakeDriver(screen=frame), gather_squads=[2], gather_levels=[10])
+        t1._sleep = lambda _s: None
+        t1._ensure_world_map = lambda: None
+        self.assertFalse(t1.run())
+        self.assertEqual(t1.last_failure_reason, 'search_btn_not_found')
+
+        # 2. search_popup_not_opened when confirm button never appears
+        t2 = dt_mod.GatherGoldTask(FakeDriver(screen=frame), gather_squads=[2], gather_levels=[10])
+        t2._sleep = lambda _s: None
+        t2._ensure_world_map = lambda: (50, 1250)
+        t2._poll_template = lambda *a, **kw: None
+        t2._close_dispatch_to_world = lambda: None
+        t2.return_to_home = lambda: True
+        t2._cleanup_gather_ui = lambda: None
+        self.assertFalse(t2.run())
+        self.assertEqual(t2.last_failure_reason, 'search_popup_not_opened')
+
+        # 3. gather_tab_not_found when _select_gather_gold_card returns False
+        t3 = dt_mod.GatherGoldTask(FakeDriver(screen=frame), gather_squads=[2], gather_levels=[10])
+        t3._sleep = lambda _s: None
+        t3._ensure_world_map = lambda: (50, 1250)
+        t3._poll_template = lambda *a, **kw: (450, 1495)
+        t3._select_gather_gold_card = lambda: False
+        t3._cleanup_gather_ui = lambda: None
+        self.assertFalse(t3.run())
+        self.assertEqual(t3.last_failure_reason, 'gather_tab_not_found')
+
+        # 4. all_busy when dispatch screen opens and all configured squads are busy
+        t4 = dt_mod.GatherGoldTask(FakeDriver(screen=frame), gather_squads=[2, 3], gather_levels=[10])
+        t4._sleep = lambda _s: None
+        t4._ensure_world_map = lambda: (50, 1250)
+        t4._poll_template = lambda *a, **kw: (450, 1495)
+        t4._select_gather_gold_card = lambda: True
+        t4._open_mine_dispatch_for_level = lambda lv: frame
+        t4._scan_dispatch_badges = lambda disp, ip, bp: (None, {2: (False, True), 3: (False, True)})
+        t4._cleanup_gather_ui = lambda: None
+        self.assertFalse(t4.run())
+        self.assertEqual(t4.last_failure_reason, 'all_busy')
+
+        # 5. send_out_btn_not_found when idle squad selected but send_out_btn click fails
+        t5 = dt_mod.GatherGoldTask(FakeDriver(screen=frame), gather_squads=[2], gather_levels=[10])
+        t5._sleep = lambda _s: None
+        t5._ensure_world_map = lambda: (50, 1250)
+        t5._poll_template = lambda *a, **kw: (450, 1495)
+        t5._select_gather_gold_card = lambda: True
+        t5._open_mine_dispatch_for_level = lambda lv: frame
+        t5._scan_dispatch_badges = lambda disp, ip, bp: ((2, 357), {2: (True, False)})
+        t5.wait_and_click = lambda *a, **kw: False
+        t5._cleanup_gather_ui = lambda: None
+        self.assertFalse(t5.run())
+        self.assertEqual(t5.last_failure_reason, 'send_out_btn_not_found')
+
+        # 6. no_mine_found when no level yields a mine dispatch screen
+        t6 = dt_mod.GatherGoldTask(FakeDriver(screen=frame), gather_squads=[2], gather_levels=[10, 9])
+        t6._sleep = lambda _s: None
+        t6._ensure_world_map = lambda: (50, 1250)
+        t6._poll_template = lambda *a, **kw: (450, 1495)
+        t6._select_gather_gold_card = lambda: True
+        t6._open_mine_dispatch_for_level = lambda lv: None
+        t6._cleanup_gather_ui = lambda: None
+        self.assertFalse(t6.run())
+        self.assertEqual(t6.last_failure_reason, 'no_mine_found')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -23,8 +23,11 @@ Runs main.py (and optionally alt_main.py concurrently) with BOT_SUPERVISED=1:
       alt_main.py once after ALT_ERROR_RETRY_DELAY_SECONDS, then falls back to
       logs_alt/.next_run schedule if the retry also fails
     - Exit code 0:                      clean shutdown (do not restart alt_main.py)
-    - Any non-zero exit code:           crash recovery with independent exponential
-                                        backoff (42/43 are treated as normal crashes)
+    - Any other non-zero exit code:     unexpected crash; captures crash screenshot via
+                                        alt_main.py --crash-report and retries once after
+                                        ALT_ERROR_RETRY_DELAY_SECONDS, then falls back to
+                                        logs_alt/.next_run (or configured interval_hours)
+                                        if the retry also fails (42/43 are treated as crashes)
     - logs_alt/.reboot_alt trigger:     cleanly stop alt_main.py and relaunch
                                         immediately (--share-location) without touching main.py
 
@@ -49,6 +52,8 @@ REBOOT_SETTLE_SECONDS = 1.0
 ALT_REBOOT_DELAY_SECONDS = 600.0
 ALT_ERROR_RETRY_DELAY_SECONDS = 5.0
 ALT_ERROR_MAX_RETRIES = 1
+ALT_CRASH_REPORT_TIMEOUT = 30.0
+DEFAULT_ALT_FALLBACK_INTERVAL_SECONDS = 5.0 * 3600.0
 ALT_SCHEDULE_MERGE_GAP_SECONDS = 900.0
 POLL_INTERVAL_SECONDS = 0.25
 CLEAN_EXIT_TIMEOUT = 10.0
@@ -334,6 +339,42 @@ def _load_alt_merge_gap_seconds(config_path: str) -> float:
     except Exception:
         pass
     return ALT_SCHEDULE_MERGE_GAP_SECONDS
+
+
+def _load_alt_interval_seconds(config_path: str) -> float:
+    """Read interval_hours from alt account(s) in config.py (default 5h = 18000s)."""
+    try:
+        if not os.path.isfile(config_path):
+            return DEFAULT_ALT_FALLBACK_INTERVAL_SECONDS
+        spec = importlib.util.spec_from_file_location('_supervisor_config_interval', config_path)
+        if spec is None or spec.loader is None:
+            return DEFAULT_ALT_FALLBACK_INTERVAL_SECONDS
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        accounts = getattr(mod, 'ACCOUNTS', None)
+        if not isinstance(accounts, (list, tuple)):
+            return DEFAULT_ALT_FALLBACK_INTERVAL_SECONDS
+        vals = []
+        for acc in accounts:
+            if isinstance(acc, dict) and acc.get('mode') == 'alt':
+                raw = acc.get('interval_hours')
+                if _is_finite_number(raw) and float(raw) > 0:
+                    vals.append(float(raw) * 3600.0)
+        if vals:
+            return min(vals)
+    except Exception:
+        pass
+    return DEFAULT_ALT_FALLBACK_INTERVAL_SECONDS
+
+
+def _default_alt_crash_report(alt_script: str, rc: int, cwd: str) -> None:
+    """Invoke alt_main.py --crash-report to capture screenshot & notify Telegram."""
+    cmd = [sys.executable, alt_script, '--crash-report', f'exit code {rc}']
+    _log(f"[alt] Capturing crash screenshot & sending report (code={rc})...")
+    try:
+        subprocess.run(cmd, cwd=cwd, timeout=ALT_CRASH_REPORT_TIMEOUT)
+    except Exception as exc:
+        _log(f"[alt] Crash report helper failed ({exc}).")
 
 
 def _write_schedule_queue(
@@ -640,7 +681,9 @@ def run_supervisor(
     alt_next_run_path: str = None,
     alt_error_retry_delay: float = ALT_ERROR_RETRY_DELAY_SECONDS,
     now_epoch_fn=time.time,
+    alt_crash_report_fn=None,
 ) -> int:
+    is_mocked_spawn = (spawn_fn is not None) or (runner is not None)
     if spawn_fn is None:
         if runner is not None:
             def spawn_child(cmd, cwd, env):
@@ -744,6 +787,15 @@ def run_supervisor(
             )
         else:
             _log(f"[alt] Delaying initial alt_main.py launch by {alt_delay:.0f}s after main starts.")
+
+    def _run_alt_crash_report(script_path: str, rc: int) -> None:
+        if alt_crash_report_fn is not None:
+            try:
+                alt_crash_report_fn(script_path, rc)
+            except Exception as exc:
+                _log(f"[alt] Crash report callback failed ({exc}).")
+        elif not is_mocked_spawn:
+            _default_alt_crash_report(script_path, rc, repo_root)
 
     final_rc = 0
     prev_after_sleep = None
@@ -919,7 +971,10 @@ def run_supervisor(
                             now_epoch_fn=now_epoch_fn,
                             merge_gap_seconds=_load_alt_merge_gap_seconds(config_path),
                         )
-                        delay = min_backoff if scheduled_delay is None else scheduled_delay
+                        if scheduled_delay is None:
+                            delay = _load_alt_interval_seconds(config_path)
+                        else:
+                            delay = scheduled_delay
                         child.active = True
                         child.backoff = min_backoff
                         child.wait_remaining = delay
@@ -927,6 +982,52 @@ def run_supervisor(
                         queue_note = f", {queue_len} queued" if queue_len > 1 else ''
                         _log(
                             f"[{child.name}] {script_name} exited with error again "
+                            f"(code={rc}, uptime={uptime:.1f}s; retry "
+                            f"{ALT_ERROR_MAX_RETRIES}/{ALT_ERROR_MAX_RETRIES} exhausted) — "
+                            f"next run scheduled in {delay:.0f}s ({_format_duration(delay)}{queue_note})."
+                        )
+                    continue
+
+                if not child.handles_reboot_codes:
+                    _run_alt_crash_report(child.script_path, rc)
+                    if args.no_crash_restart:
+                        _log(
+                            f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
+                            f"--no-crash-restart set; stopping {child.name}."
+                        )
+                        child.active = False
+                        if final_rc == 0:
+                            final_rc = rc
+                        continue
+                    if child.error_retry_count < ALT_ERROR_MAX_RETRIES:
+                        child.error_retry_count += 1
+                        child.active = True
+                        child.backoff = min_backoff
+                        child.wait_remaining = error_retry_delay
+                        child.scheduled_run_at = None
+                        _log(
+                            f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
+                            f"retrying ({child.error_retry_count}/{ALT_ERROR_MAX_RETRIES}) "
+                            f"in {error_retry_delay:.1f}s."
+                        )
+                    else:
+                        child.error_retry_count = 0
+                        scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
+                            next_run_path,
+                            now_epoch_fn=now_epoch_fn,
+                            merge_gap_seconds=_load_alt_merge_gap_seconds(config_path),
+                        )
+                        if scheduled_delay is None:
+                            delay = _load_alt_interval_seconds(config_path)
+                        else:
+                            delay = scheduled_delay
+                        child.active = True
+                        child.backoff = min_backoff
+                        child.wait_remaining = delay
+                        child.scheduled_run_at = next_run_at
+                        queue_note = f", {queue_len} queued" if queue_len > 1 else ''
+                        _log(
+                            f"[{child.name}] {script_name} crashed again "
                             f"(code={rc}, uptime={uptime:.1f}s; retry "
                             f"{ALT_ERROR_MAX_RETRIES}/{ALT_ERROR_MAX_RETRIES} exhausted) — "
                             f"next run scheduled in {delay:.0f}s ({_format_duration(delay)}{queue_note})."

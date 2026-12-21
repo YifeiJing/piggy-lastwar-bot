@@ -455,12 +455,13 @@ class TestSupervisor(unittest.TestCase):
         #   run 2: runs 35..40s -> exits 0 (stops permanently; alt still running!)
         main_schedule = [(30.0, 1), (5.0, 0)]
         # alt:
-        #   run 1: runs 0..5s -> crashes 42 (42 is NOT reboot for alt! backoff 5s -> relaunches at 10s)
-        #   run 2: runs 10..15s -> crashes 43 (43 is NOT reboot for alt! backoff 10s -> relaunches at 25s)
+        #   run 1: runs 0..5s -> crashes 42 (42 is NOT reboot for alt! retry 1/1 in 5s -> relaunches at 10s)
+        #   run 2: runs 10..15s -> crashes 43 (43 is NOT reboot for alt! retry 1/1 exhausted -> falls back to .next_run +10s -> relaunches at 25s)
         #   run 3: runs 25..45s -> exits 0 (stops at t=45s, AFTER main already exited at t=40s)
         alt_schedule = [(5.0, 42), (5.0, 43), (20.0, 0)]
 
         launches = []
+        crash_reports = []
 
         def fake_clock():
             return now[0]
@@ -468,20 +469,25 @@ class TestSupervisor(unittest.TestCase):
         def fake_sleep(dt):
             now[0] += dt
 
-        def fake_spawn(cmd, cwd, env):
-            self.assertEqual(cwd, repo_root)
-            self.assertEqual(env.get('BOT_SUPERVISED'), '1')
-            script = os.path.basename(cmd[1])
-            launches.append((script, list(cmd), now[0]))
-            if script == 'main.py':
-                dur, code = main_schedule.pop(0)
-            else:
-                dur, code = alt_schedule.pop(0)
-            return _FakeProc(script, now[0] + dur, code, fake_clock)
-
-        buf = io.StringIO()
-        args = supervisor.parse_args(['-s', '--min-backoff', '5', '--max-backoff', '60', '--stable-seconds', '60'])
         with tempfile.TemporaryDirectory() as tmp:
+            next_run_path = os.path.join(tmp, '.next_run')
+
+            def fake_spawn(cmd, cwd, env):
+                self.assertEqual(cwd, repo_root)
+                self.assertEqual(env.get('BOT_SUPERVISED'), '1')
+                script = os.path.basename(cmd[1])
+                launches.append((script, list(cmd), now[0]))
+                if script == 'main.py':
+                    dur, code = main_schedule.pop(0)
+                else:
+                    dur, code = alt_schedule.pop(0)
+                    if code == 43:
+                        with open(next_run_path, 'w', encoding='utf-8') as f:
+                            json.dump({'delay_seconds': 10.0, 'run_at': 1000.0 + now[0] + dur + 10.0}, f)
+                return _FakeProc(script, now[0] + dur, code, fake_clock)
+
+            buf = io.StringIO()
+            args = supervisor.parse_args(['-s', '--min-backoff', '5', '--max-backoff', '60', '--stable-seconds', '60'])
             with contextlib.redirect_stdout(buf):
                 rc = supervisor.run_supervisor(
                     args,
@@ -493,11 +499,14 @@ class TestSupervisor(unittest.TestCase):
                     poll_interval=1.0,
                     alt_reboot_delay=0.0,
                     alt_reboot_flag_path=os.path.join(tmp, '.reboot_alt'),
+                    alt_next_run_path=next_run_path,
+                    alt_crash_report_fn=lambda sp, rc_code: crash_reports.append((os.path.basename(sp), rc_code)),
                 )
 
         self.assertEqual(rc, 0)
         self.assertEqual(main_schedule, [])
         self.assertEqual(alt_schedule, [])
+        self.assertEqual(crash_reports, [('alt_main.py', 42), ('alt_main.py', 43)])
 
         main_launches = [(cmd, t) for s, cmd, t in launches if s == 'main.py']
         alt_launches = [(cmd, t) for s, cmd, t in launches if s == 'alt_main.py']
@@ -1554,6 +1563,67 @@ class TestSupervisor(unittest.TestCase):
             self.assertEqual(launches, [1000.0, 1015.0, 1325.0, 1340.0, 1550.0])
             out = buf.getvalue()
             self.assertIn('retrying (1/1) in 5.0s', out)
+            self.assertIn('retry 1/1 exhausted', out)
+
+    def test_alt_unexpected_crash_takes_screenshot_retries_once_then_falls_back_to_interval(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            now = [1000.0]
+
+            # Sequence of alt runs (no .next_run written because process crashed hard!):
+            # 1) t=1000..1010 -> crash code 139 -> crash report + retry 1/1 in 5s at t=1015
+            # 2) t=1015..1025 -> crash code 139 -> crash report + retry 1/1 exhausted ->
+            #    fallback to configured interval (NOT 5s min_backoff!)
+            # 3) t=1025 + fallback -> clean exit 0
+            alt_schedule = [
+                (10.0, 139),
+                (10.0, 139),
+                (10.0, 0),
+            ]
+            launches = []
+            crash_reports = []
+            expected_fallback = supervisor._load_alt_interval_seconds(config_path)
+
+            def fake_spawn(cmd, cwd, env):
+                launches.append(now[0])
+                dur, code = alt_schedule.pop(0)
+                return _FakeProc('alt_main.py', now[0] + dur, code, lambda: now[0])
+
+            def fake_sleep(dt):
+                now[0] += dt
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = supervisor.run_supervisor(
+                    supervisor.parse_args(['--alt-only']),
+                    spawn_fn=fake_spawn,
+                    sleep_fn=fake_sleep,
+                    clock_fn=lambda: now[0],
+                    now_epoch_fn=lambda: now[0],
+                    exists_fn=lambda p: p in (alt_script, config_path),
+                    has_alt_fn=lambda _: True,
+                    poll_interval=1.0,
+                    alt_reboot_flag_path=flag_path,
+                    alt_next_run_path=next_run_path,
+                    alt_error_retry_delay=5.0,
+                    alt_crash_report_fn=lambda sp, c: crash_reports.append((os.path.basename(sp), c)),
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                launches,
+                [1000.0, 1015.0, 1025.0 + expected_fallback],
+            )
+            self.assertEqual(crash_reports, [('alt_main.py', 139), ('alt_main.py', 139)])
+            out = buf.getvalue()
+            self.assertIn('crashed (code=139', out)
+            self.assertIn('retrying (1/1) in 5.0s', out)
+            self.assertIn('crashed again (code=139', out)
             self.assertIn('retry 1/1 exhausted', out)
 
 

@@ -63,7 +63,7 @@ DEFAULT_ALT_GAME_PACKAGE = 'com.fun.lastwar.gp'
 DEFAULT_ALT_INTERVAL_HOURS = 5.0
 DEFAULT_ALT_LAUNCH_TIMEOUT = 90.0
 DEFAULT_ALT_POST_LAUNCH_DELAY = 3.0
-DEFAULT_ALT_POST_BASE_DELAY = 5.0
+DEFAULT_ALT_POST_BASE_DELAY = 7.0
 DEFAULT_ALT_POST_MINE_DELAY = 3.0
 DEFAULT_ALT_DISPATCH_SETTLE_DELAY = 1.0
 DEFAULT_ALT_POST_GATHER_WAIT = 120.0
@@ -106,6 +106,19 @@ DEFAULT_CRYSTAL_BOSS_RETURN_WAIT = 30.0
 ALT_LOG_FILENAME = 'alt_bot.log'
 ALT_NEXT_RUN_FILENAME = '.next_run'
 SQUAD_TEMPLATE_MIN_STD = 25.0
+GATHER_ERROR_REASONS = frozenset({
+    'search_btn_not_found',
+    'search_popup_not_opened',
+    'gather_tab_not_found',
+    'send_out_btn_not_found',
+})
+CRYSTAL_BOSS_OK_STATUSES = frozenset({
+    '',
+    'not_found',
+    'completed',
+    'no_attacks_left',
+    'all_busy',
+})
 
 
 def resolve_alt_paths(cfg=config) -> dict:
@@ -1031,6 +1044,8 @@ def _attack_crystal_boss(
         'total': None,
         'chest_tapped': False,
         'status': 'not_found',
+        'error_detail': '',
+        'error_screenshot': None,
     }
 
     entry_path = os.path.join(assets_dir, CRYSTAL_BOSS_ENTRY_TEMPLATE)
@@ -1260,6 +1275,7 @@ def _attack_crystal_boss(
             raise TaskKilled('alt cycle stopped jumping to crystal boss')
 
         dispatched = 0
+        last_stop_reason = ''
         for idx in range(remaining):
             if stop_event is not None and stop_event.is_set():
                 raise TaskKilled('alt cycle stopped during crystal boss attack loop')
@@ -1269,6 +1285,7 @@ def _attack_crystal_boss(
             for busy_try in range(max_busy_retries + 1):
                 atk_pos = _find_attack_btn_on_boss(allow_recenter=(idx > 0 or busy_try > 0))
                 if atk_pos is None:
+                    last_stop_reason = 'attack_btn_not_found'
                     print(
                         f"[-] [alt] Crystal Boss attack button not found "
                         f"(attack {idx + 1}/{remaining}) — stopping."
@@ -1296,6 +1313,7 @@ def _attack_crystal_boss(
                         raise TaskKilled('alt cycle stopped waiting for returning boss squad')
                     _dismiss_record_popup_if_present()
                     continue
+                last_stop_reason = status
                 print(
                     f"[-] [alt] Crystal Boss dispatch failed ({status}) "
                     f"on attack {idx + 1}/{remaining} — stopping."
@@ -1316,11 +1334,16 @@ def _attack_crystal_boss(
                     raise TaskKilled('alt cycle stopped waiting for crystal boss squad return')
             _dismiss_record_popup_if_present()
 
-        result['status'] = (
-            'completed' if dispatched >= remaining else (
-                'partial' if dispatched > 0 else 'dispatch_failed'
-            )
-        )
+        if dispatched >= remaining:
+            result['status'] = 'completed'
+        elif dispatched == 0 and last_stop_reason == 'all_busy':
+            result['status'] = 'all_busy'
+        elif dispatched > 0:
+            result['status'] = 'partial'
+            result['error_detail'] = last_stop_reason
+        else:
+            result['status'] = 'dispatch_failed'
+            result['error_detail'] = last_stop_reason
         return result
     except TaskKilled:
         raise
@@ -1330,6 +1353,15 @@ def _attack_crystal_boss(
         result['status'] = f'error: {e}'
         return result
     finally:
+        if (
+            result.get('detected')
+            and result.get('status') not in CRYSTAL_BOSS_OK_STATUSES
+            and result.get('error_screenshot') is None
+        ):
+            try:
+                result['error_screenshot'] = driver.screenshot()
+            except Exception as e:
+                print(f"[-] [alt] Failed to capture Crystal Boss error screenshot: {e}")
         _return_to_world_map(
             driver, assets_dir, matcher, stop_event, stuck_task_cls=stuck_task_cls
         )
@@ -1596,6 +1628,94 @@ def send_telegram_photo(
         except Exception as e:
             print(f"[-] [alt] Failed to send Telegram error screenshot to chat {cid}: {e}")
     return sent
+
+
+def report_crash_screenshot(
+    cfg=config,
+    reason: str = '',
+    exit_code: Optional[int] = None,
+    driver=None,
+    account: Optional[dict] = None,
+    driver_builder=build_alt_driver,
+    report_fn: Optional[Callable[[str], object]] = None,
+    photo_report_fn: Optional[Callable[[object, str], object]] = None,
+) -> int:
+    """Best-effort capture screenshot, close game app, and send Telegram crash report + photo.
+
+    Returns the number of accounts notified. Errors are swallowed and logged.
+    """
+    if account is not None:
+        targets = [resolve_alt_account(account, cfg)]
+    else:
+        targets = get_alt_accounts(cfg)
+    if not targets:
+        return 0
+
+    detail = str(reason or '').strip()
+    if not detail and exit_code is not None:
+        detail = f"exit code {exit_code}"
+    if not detail:
+        detail = 'Unexpected crash'
+
+    notified = 0
+    for acc in targets:
+        uid = acc['user_id']
+        game_package = acc.get('game_package', DEFAULT_ALT_GAME_PACKAGE)
+        drv = driver
+        owns_driver = drv is None
+        img = None
+        app_closed = False
+        try:
+            if drv is None:
+                drv = driver_builder(acc, cfg)
+            if drv is not None and hasattr(drv, 'screenshot'):
+                try:
+                    img = drv.screenshot()
+                    if img is None and hasattr(drv, 'reconnect'):
+                        drv.reconnect()
+                        img = drv.screenshot()
+                except Exception as e:
+                    print(f"[-] [alt] Crash screenshot capture failed ({uid}): {e}")
+            if drv is not None and hasattr(drv, 'close_app') and game_package:
+                try:
+                    app_closed = bool(drv.close_app(game_package))
+                    print(f"[*] [alt] Closed {game_package} after crash (ok={app_closed})")
+                except Exception as e:
+                    print(f"[-] [alt] Failed to close {game_package} after crash: {e}")
+        except Exception as e:
+            print(f"[-] [alt] Crash screenshot driver setup failed ({uid}): {e}")
+        finally:
+            if owns_driver and drv is not None and hasattr(drv, 'close'):
+                try:
+                    drv.close()
+                except Exception:
+                    pass
+
+        report_text = (
+            f"[AltBot: {uid}] Process Crashed\n"
+            f"Error: {detail}\n"
+            f"App Closed: {'Yes' if app_closed else 'No'}"
+        )
+        try:
+            if report_fn is not None:
+                report_fn(report_text)
+            else:
+                send_telegram_report(report_text, cfg=cfg, user_id=uid)
+            notified += 1
+        except Exception as e:
+            print(f"[-] [alt] Crash report delivery failed ({uid}): {e}")
+
+        if img is not None:
+            photo_caption = f"[AltBot: {uid}] Crash screenshot: {detail}"
+            try:
+                if photo_report_fn is not None:
+                    photo_report_fn(img, photo_caption)
+                else:
+                    send_telegram_photo(img, caption=photo_caption, cfg=cfg, user_id=uid)
+            except Exception as e:
+                print(f"[-] [alt] Crash screenshot delivery failed ({uid}): {e}")
+
+    return notified
 
 
 def format_duration_human(seconds: float) -> str:
@@ -2383,6 +2503,7 @@ def run_cycle(
     was_killed = False
     cycle_ok = False
     error_screenshot = None
+    cycle_errors: List[str] = []
 
     print(f"[*] [alt] Starting cycle for {uid} (pkg={game_package})...")
     try:
@@ -2494,14 +2615,37 @@ def run_cycle(
             )
 
             def _record_crystal_boss(cb_res: dict) -> None:
+                nonlocal error_screenshot
                 if not isinstance(cb_res, dict) or not cb_res.get('detected'):
                     return
+                cb_done = int(cb_res.get('attacks_dispatched', 0) or 0)
+                cb_rem = cb_res.get('remaining_before')
+                cb_status = str(cb_res.get('status') or '')
                 summary['crystal_boss_detected'] = True
-                summary['crystal_boss_attacks'] = int(cb_res.get('attacks_dispatched', 0) or 0)
-                summary['crystal_boss_remaining_before'] = cb_res.get('remaining_before')
+                summary['crystal_boss_attacks'] = cb_done
+                summary['crystal_boss_remaining_before'] = cb_rem
                 summary['crystal_boss_total'] = cb_res.get('total')
                 summary['crystal_boss_chest_tapped'] = bool(cb_res.get('chest_tapped', False))
-                summary['crystal_boss_status'] = str(cb_res.get('status') or '')
+                summary['crystal_boss_status'] = cb_status
+                if cb_status not in CRYSTAL_BOSS_OK_STATUSES:
+                    cb_detail = str(cb_res.get('error_detail') or '').strip()
+                    detail_suffix = f": {cb_detail}" if cb_detail else ''
+                    if cb_status == 'partial':
+                        denom = cb_rem if cb_rem is not None else cb_done
+                        cycle_errors.append(
+                            f"Crystal Boss incomplete ({cb_done}/{denom} attacks{detail_suffix})"
+                        )
+                    else:
+                        cycle_errors.append(f"Crystal Boss failed ({cb_status}{detail_suffix})")
+                    if error_screenshot is None:
+                        cb_img = cb_res.get('error_screenshot')
+                        if cb_img is not None:
+                            error_screenshot = cb_img
+                        elif driver is not None:
+                            try:
+                                error_screenshot = driver.screenshot()
+                            except Exception:
+                                pass
 
             def _maybe_run_crystal_boss_when_gather_skipped() -> None:
                 entry_path = os.path.join(assets_dir, CRYSTAL_BOSS_ENTRY_TEMPLATE)
@@ -2610,6 +2754,7 @@ def run_cycle(
                     dispatched_squads = []
                     busy_squads = set()
                     gather_items = []
+                    gather_failure_reason = None
                     try:
                         gather_task = gather_task_cls(
                             driver,
@@ -2656,6 +2801,16 @@ def run_cycle(
                                 busy_squads.add(int(sid))
 
                         if not gather_ok:
+                            gather_failure_reason = getattr(
+                                gather_task, 'last_failure_reason', None
+                            )
+                            if gather_failure_reason in GATHER_ERROR_REASONS:
+                                cycle_errors.append(f"Gather failed ({gather_failure_reason})")
+                                if error_screenshot is None and driver is not None:
+                                    try:
+                                        error_screenshot = driver.screenshot()
+                                    except Exception:
+                                        pass
                             break
 
                         dispatched = getattr(gather_task, 'dispatched_squad', None)
@@ -2694,8 +2849,17 @@ def run_cycle(
                             if _interruptible_sleep(post_gather_wait, stop_event):
                                 raise TaskKilled('alt cycle stopped during post-gather wait')
                     else:
-                        summary['gather_status'] = 'all busy / none dispatched'
-                        print('[*] [alt] Gather did not dispatch a squad (busy or none available).')
+                        if gather_failure_reason in GATHER_ERROR_REASONS:
+                            summary['gather_status'] = f"failed ({gather_failure_reason})"
+                            print(
+                                f"[-] [alt] Gather failed due to UI error ({gather_failure_reason})."
+                            )
+                        elif gather_failure_reason == 'no_mine_found':
+                            summary['gather_status'] = 'no gold mine found'
+                            print('[*] [alt] Gather found no available gold mine.')
+                        else:
+                            summary['gather_status'] = 'all busy / none dispatched'
+                            print('[*] [alt] Gather did not dispatch a squad (busy or none available).')
                         if post_gather_wait > 0:
                             print(
                                 f"[*] [alt] No squads dispatched — skipping {post_gather_wait:.0f}s wait."
@@ -2740,7 +2904,7 @@ def run_cycle(
                 summary['min_remaining_seconds'] = min_xi
                 summary['next_delay_seconds'] = next_delay_s
                 summary['scheduled_delays'] = squad_delays
-                summary['timers_scanned'] = True
+                summary['timers_scanned'] = bool(xi_list) or not cycle_errors
                 if xi_list and min_xi is not None:
                     timers_fmt = ', '.join(format_duration_human(x) for x in xi_list)
                     print(
@@ -2766,8 +2930,14 @@ def run_cycle(
                     stuck_task_cls=stuck_task_cls,
                 )
             )
-            summary['outcome'] = 'success'
-            cycle_ok = True
+            if cycle_errors:
+                summary['outcome'] = 'error'
+                summary['error_msg'] = '; '.join(cycle_errors)
+                print(f"[-] [alt] Cycle finished with incomplete/failed step(s): {summary['error_msg']}")
+                cycle_ok = False
+            else:
+                summary['outcome'] = 'success'
+                cycle_ok = True
             break
     except TaskKilled:
         was_killed = True
@@ -2969,6 +3139,12 @@ def run_loop(
                     cycle_error_msgs.append(str(e))
                     print(f"[-] [alt] Unhandled cycle wrapper error ({acc.get('user_id')}): {e}")
                     print(traceback.format_exc())
+                    report_crash_screenshot(
+                        cfg=cfg,
+                        reason=f"Unhandled exception: {e}",
+                        driver=drv,
+                        account=acc,
+                    )
 
                 if cycle_schedule.get('outcome') == 'error':
                     cycle_had_error = True
@@ -3113,6 +3289,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         default='',
         help='Open alliance menu and apply to the specified alliance (e.g. DGET) on the first cycle.',
     )
+    parser.add_argument(
+        '--crash-report',
+        default='',
+        help='Capture crash screenshot, close game app, send Telegram crash alert, and exit 0.',
+    )
     return parser.parse_args(argv)
 
 
@@ -3137,6 +3318,15 @@ def main(
     os.makedirs(paths['capture_dir'], exist_ok=True)
 
     setup_file_logging(log_dir=paths['log_dir'], filename=paths['log_filename'])
+    if str(getattr(args, 'crash_report', '') or '').strip():
+        reason = str(args.crash_report).strip()
+        print(f"[!] [alt] Crash report mode triggered ({reason}) — capturing screenshot & notifying...")
+        report_crash_screenshot(
+            cfg=cfg,
+            reason=reason,
+            driver_builder=driver_builder,
+        )
+        return 0
     try:
         cleanup_old_files(directories=(paths['dump_dir'], paths['capture_dir']))
     except Exception as e:

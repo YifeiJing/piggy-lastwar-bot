@@ -96,7 +96,7 @@ ACCOUNTS = [
     #     # Optional alt timings & overrides:
     #     # 'launch_timeout': 90.0,
     #     # 'post_launch_delay': 3.0,
-    #     # 'post_base_delay': 5.0,
+    #     # 'post_base_delay': 7.0,
     #     # 'post_mine_delay': 3.0,
     #     # 'post_gather_wait': 120.0,     # Seconds to wait after gather before OCR-scanning Xi timers
     #     # 'gather_return_buffer': 120.0, # Buffer added to min(Xi) when scheduling next cycle
