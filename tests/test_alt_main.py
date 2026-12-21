@@ -3318,6 +3318,123 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             ],
         )
 
+    def test_crystal_boss_reopens_entry_taps_chest_and_returns_world_after_all_attacks(self):
+        f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        f_event = np.full((1600, 900, 3), 2, dtype=np.uint8)
+        f_boss = np.full((1600, 900, 3), 3, dtype=np.uint8)
+        f_atk = np.full((1600, 900, 3), 4, dtype=np.uint8)
+        f_disp = np.full((1600, 900, 3), 5, dtype=np.uint8)
+        f_chest_reward = np.full((1600, 900, 3), 6, dtype=np.uint8)
+
+        class PostChestDriver:
+            def __init__(self):
+                self.state = 'world'
+                self.taps = []
+
+            def screenshot(self):
+                return {
+                    'world': f_world,
+                    'event': f_event,
+                    'boss': f_boss,
+                    'atk': f_atk,
+                    'disp': f_disp,
+                    'chest_reward': f_chest_reward,
+                }[self.state]
+
+            def tap(self, x, y, jitter=4, sleep_time=0.4):
+                pt = (int(x), int(y))
+                self.taps.append(pt)
+                if pt == (381, 1252):
+                    self.state = 'event'
+                elif pt == (449, 1465):
+                    self.state = 'boss'
+                elif pt == (450, 750) and self.state == 'boss':
+                    self.state = 'atk'
+                elif pt == (447, 966):
+                    self.state = 'disp'
+                elif pt == (450, 1400):
+                    self.state = 'boss'
+                elif pt == (822, 650):
+                    self.state = 'chest_reward'
+                elif pt == (450, 200):
+                    self.state = 'event'
+                elif pt == (80, 1490):
+                    self.state = 'world'
+                return True
+
+        class PostChestMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                tag = int(screen[0, 0, 0])
+                name = os.path.basename(template_path)
+                if tag == 1:
+                    return {'base_btn.png': (810, 1520), 'crystal_boss_entry.png': (381, 1252)}.get(name)
+                if tag == 2:
+                    if name == 'crystal_boss_goto_btn.png':
+                        return (449, 1465)
+                    if name == 'crystal_boss_chest_btn.png' and scan_area == alt_main.CRYSTAL_BOSS_CHEST_SCAN_AREA:
+                        return (822, 650)
+                    if name == 'go_back_btn.png':
+                        return (80, 1490)
+                if tag == 3:
+                    return {'base_btn.png': (810, 1520), 'crystal_boss_entry.png': (381, 1252)}.get(name)
+                if tag == 4:
+                    return {'crystal_boss_attack_btn.png': (447, 966)}.get(name)
+                if tag == 5:
+                    return {'send_out_btn.png': (450, 1400), 'squad_idle_zz.png': (110, 1410)}.get(name)
+                return None
+
+        class OneAttackOCR:
+            def extract_texts(self, screen, scan_area=None):
+                if int(screen[0, 0, 0]) == 2 and scan_area == alt_main.CRYSTAL_BOSS_ATTEMPTS_OCR_AREA:
+                    return ['今日剩余攻击次数1/3']
+                return []
+
+        repo_assets = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'assets')
+        drv = PostChestDriver()
+        acc = alt_main.resolve_alt_account({'user_id': 'alt1', 'crystal_boss_return_wait': 0.0})
+        with mock.patch.object(alt_main, '_interruptible_sleep', side_effect=lambda *a, **kw: False):
+            res = alt_main._attack_crystal_boss(
+                driver=drv,
+                acc=acc,
+                assets_dir=repo_assets,
+                matcher=PostChestMatcher(),
+                ocr_engine=OneAttackOCR(),
+                stop_event=None,
+                pre_screen=f_world,
+            )
+
+        self.assertEqual(res['status'], 'completed')
+        self.assertEqual(res['attacks_dispatched'], 1)
+        self.assertTrue(res['chest_tapped'])
+        self.assertEqual(drv.state, 'world')
+        self.assertEqual(
+            drv.taps,
+            [
+                (381, 1252),  # initial crystal_boss_entry
+                (449, 1465),  # 前往
+                (450, 750),   # tap boss
+                (447, 966),   # attack btn
+                (171, 1445),  # select Squad 1
+                (450, 1400),  # send_out
+                (381, 1252),  # re-open crystal_boss_entry after attacks finished
+                (822, 650),   # tap right-side blue chest
+                (450, 200),   # dismiss chest reward popup
+                (80, 1490),   # go_back_btn -> return to World Map
+            ],
+        )
+        rep = alt_main.format_cycle_report({
+            'user_id': 'alt1',
+            'outcome': 'success',
+            'launch_ok': True,
+            'crystal_boss_detected': True,
+            'crystal_boss_attacks': 1,
+            'crystal_boss_remaining_before': 1,
+            'crystal_boss_total': 3,
+            'crystal_boss_chest_tapped': True,
+            'crystal_boss_status': 'completed',
+        })
+        self.assertIn('Crystal Boss: 1/1 attacks (chest tapped)', rep)
+
     def test_send_telegram_photo_posts_multipart_and_swallows_errors(self):
         img = np.full((60, 40, 3), 123, dtype=np.uint8)
         posted = []

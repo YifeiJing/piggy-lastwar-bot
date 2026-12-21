@@ -1210,6 +1210,47 @@ def _attack_crystal_boss(
                     )
         return None
 
+    def _tap_blue_chest_on_event_screen(ev_screen) -> bool:
+        if ev_screen is None:
+            return False
+        chest_path = os.path.join(assets_dir, CRYSTAL_BOSS_CHEST_TEMPLATE)
+        chest_pos = (
+            matcher.find_template(
+                ev_screen,
+                chest_path,
+                threshold=0.72,
+                scan_area=CRYSTAL_BOSS_CHEST_SCAN_AREA,
+            )
+            if os.path.isfile(chest_path)
+            else None
+        )
+        if chest_pos is None:
+            return False
+        print(f"[*] [alt] Crystal Boss: tapping blue chest at {chest_pos}...")
+        driver.tap(chest_pos[0], chest_pos[1])
+        result['chest_tapped'] = True
+        if _interruptible_sleep(1.0, stop_event):
+            raise TaskKilled('alt cycle stopped after tapping crystal boss chest')
+        post_chest = driver.screenshot()
+        if post_chest is not None and (
+            matcher.find_template(
+                post_chest, os.path.join(assets_dir, 'go_back_btn.png'), threshold=0.80
+            )
+            is None
+            and matcher.find_template(
+                post_chest, os.path.join(assets_dir, 'base_btn.png'), threshold=0.82
+            )
+            is None
+            and matcher.find_template(
+                post_chest, os.path.join(assets_dir, 'world_btn.png'), threshold=0.82
+            )
+            is None
+        ):
+            driver.tap(450, 200)
+            if _interruptible_sleep(0.6, stop_event):
+                raise TaskKilled('alt cycle stopped dismissing crystal boss chest reward')
+        return True
+
     try:
         print(f"[*] [alt] Crystal Boss entry icon detected at {entry_pos} — tapping...")
         driver.tap(entry_pos[0], entry_pos[1])
@@ -1234,45 +1275,7 @@ def _attack_crystal_boss(
         )
 
         if remaining is not None and remaining <= 0:
-            chest_path = os.path.join(assets_dir, CRYSTAL_BOSS_CHEST_TEMPLATE)
-            chest_pos = (
-                matcher.find_template(
-                    event_screen,
-                    chest_path,
-                    threshold=0.72,
-                    scan_area=CRYSTAL_BOSS_CHEST_SCAN_AREA,
-                )
-                if os.path.isfile(chest_path)
-                else None
-            )
-            if chest_pos is not None:
-                print(
-                    f"[*] [alt] Crystal Boss has 0 attacks remaining — "
-                    f"tapping blue chest at {chest_pos} before exiting..."
-                )
-                driver.tap(chest_pos[0], chest_pos[1])
-                result['chest_tapped'] = True
-                if _interruptible_sleep(1.0, stop_event):
-                    raise TaskKilled('alt cycle stopped after tapping crystal boss chest')
-                post_chest = driver.screenshot()
-                if post_chest is not None and (
-                    matcher.find_template(
-                        post_chest, os.path.join(assets_dir, 'go_back_btn.png'), threshold=0.80
-                    )
-                    is None
-                    and matcher.find_template(
-                        post_chest, os.path.join(assets_dir, 'base_btn.png'), threshold=0.82
-                    )
-                    is None
-                    and matcher.find_template(
-                        post_chest, os.path.join(assets_dir, 'world_btn.png'), threshold=0.82
-                    )
-                    is None
-                ):
-                    driver.tap(450, 200)
-                    if _interruptible_sleep(0.6, stop_event):
-                        raise TaskKilled('alt cycle stopped dismissing crystal boss chest reward')
-            else:
+            if not _tap_blue_chest_on_event_screen(event_screen):
                 print(
                     '[*] [alt] Crystal Boss has 0 attacks remaining today '
                     '(blue chest not matched) — exiting.'
@@ -1355,6 +1358,33 @@ def _attack_crystal_boss(
 
         if dispatched >= remaining:
             result['status'] = 'completed'
+            # After finishing all attacks, re-open Crystal Boss entry to tap the right-side chest;
+            # finally: _return_to_world_map() then returns back to the World Map.
+            post_screen = driver.screenshot()
+            post_entry_pos = (
+                matcher.find_template(
+                    post_screen,
+                    entry_path,
+                    threshold=0.80,
+                    scan_area=CRYSTAL_BOSS_ENTRY_SCAN_AREA,
+                )
+                if post_screen is not None
+                else None
+            )
+            if post_entry_pos is not None:
+                print(
+                    f"[*] [alt] Crystal Boss: all {remaining} attack(s) finished — "
+                    f"re-opening entry at {post_entry_pos} to claim chest..."
+                )
+                driver.tap(post_entry_pos[0], post_entry_pos[1])
+                _, post_event_screen = _open_event_and_find_goto()
+                if not _tap_blue_chest_on_event_screen(post_event_screen):
+                    print('[*] [alt] Crystal Boss: blue chest not matched after attacks.')
+            else:
+                print(
+                    '[*] [alt] Crystal Boss: entry icon not matched after attacks '
+                    '— skipping chest claim.'
+                )
         elif dispatched == 0 and last_stop_reason == 'all_busy':
             result['status'] = 'all_busy'
         elif dispatched > 0:
@@ -2749,7 +2779,8 @@ def format_cycle_report(summary: dict) -> str:
         cb_tot = summary.get('crystal_boss_total')
         if cb_done > 0:
             denom = cb_rem if cb_rem is not None else cb_done
-            lines.append(f"Crystal Boss: {cb_done}/{denom} attacks")
+            suffix = ' (chest tapped)' if summary.get('crystal_boss_chest_tapped') else ''
+            lines.append(f"Crystal Boss: {cb_done}/{denom} attacks{suffix}")
         elif cb_rem == 0:
             tot_s = f"/{cb_tot}" if cb_tot is not None else ''
             suffix = 'chest tapped' if summary.get('crystal_boss_chest_tapped') else 'done'
