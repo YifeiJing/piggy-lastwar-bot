@@ -54,7 +54,7 @@ DEFAULT_VS_SCHEDULE = {
 
 # Verified screen regions for 900x1600 Last War portrait layout
 VS_TOP_TABS_AREA = (10, 100, 620, 220)
-VS_WEEKDAY_TABS_AREA = (10, 195, 890, 310)
+VS_WEEKDAY_TABS_AREA = (20, 215, 880, 290)
 VS_MY_ALLIANCE_CHECKBOX_AREA = (760, 1435, 880, 1525)
 VS_MY_ALLIANCE_TAP_POS = (826, 1481)
 
@@ -88,6 +88,17 @@ WEEKDAY_TAB_TEXTS = {
     5: '星期五',
     6: '星期六',
 }
+
+WEEKDAY_TAB_OCR_ALIASES = {
+    1: ('星期一', '星期-', '星期1'),
+    2: ('星期二',),
+    3: ('星期三',),
+    4: ('星期四',),
+    5: ('星期五',),
+    6: ('星期六',),
+}
+
+DAILY_RANK_TAB_OCR_ALIASES = ('当日排名', '当目排名', '當日排名')
 
 WEEKDAY_SLUGS = {
     1: 'mon',
@@ -330,6 +341,8 @@ class VSRecordsStateStore:
             if not any(img.get('stage') == st_name for img in images):
                 continue
             if not txt.get(f'{st_name}_start_sent', False) or not txt.get(f'{st_name}_finish_sent', False):
+                return True
+            if not txt.get(f'{st_name}_summary_sent', True):
                 return True
         return False
 
@@ -669,6 +682,7 @@ class VSRecordsTask:
         logger=None,
         user_id: str = 'alt1',
         notify_fn: Optional[Callable[[str], Any]] = None,
+        will_retry_on_error: bool = False,
     ):
         self.driver = driver
         self.cfg = normalize_vs_config(vs_cfg)
@@ -683,6 +697,7 @@ class VSRecordsTask:
         self.logger = logger
         self.user_id = str(user_id or 'alt1')
         self.notify_fn = notify_fn
+        self.will_retry_on_error = bool(will_retry_on_error)
 
     def _notify(self, text: str) -> None:
         print(text)
@@ -706,26 +721,33 @@ class VSRecordsTask:
             wd_num = 1
         return WEEKDAY_NAMES_EN.get(wd_num, 'Monday')
 
-    @classmethod
-    def _stage_progress_label(cls, slot_state: dict, stage_name: str) -> str:
-        wd = cls._stage_weekday_name(slot_state)
+    def _stage_progress_label(self, slot_state: dict, stage_name: str) -> str:
+        wd = self._stage_weekday_name(slot_state)
         if stage_name == 'daily':
             return f'VS daily ({wd})'
         if stage_name == 'weekly':
-            return f'VS weekly (end of {wd})'
+            return f"VS weekly Top {int(self.cfg['weekly_top_rank'])} (end of {wd})"
+        if stage_name == 'contribute':
+            return f"Alliance contribute Top {int(self.cfg['contribute_top_rank'])}"
         return STAGE_PROGRESS_LABELS.get(stage_name, f'VS {stage_name}')
 
-    @classmethod
-    def _pre_capture_scope_label(cls, slot_state: dict) -> str:
-        wd = cls._stage_weekday_name(slot_state)
+    def _pre_capture_scope_label(self, slot_state: dict) -> str:
+        wd = self._stage_weekday_name(slot_state)
         stages_dict = slot_state.get('stages') or {}
         has_daily = 'daily' in stages_dict
-        has_weekly = ('weekly' in stages_dict) or ('contribute' in stages_dict)
+        has_weekly = 'weekly' in stages_dict
+        has_contribute = 'contribute' in stages_dict
+        weekly_top = int(self.cfg['weekly_top_rank'])
+        contrib_top = int(self.cfg['contribute_top_rank'])
         if has_daily and has_weekly:
-            return f'VS daily ({wd}) + weekly (end of {wd})'
+            return f'VS daily ({wd}) + weekly Top {weekly_top} (end of {wd})'
+        if has_daily and has_contribute:
+            return f'VS daily ({wd}) + alliance contribute Top {contrib_top}'
         if has_daily:
             return f'VS daily ({wd})'
-        return f'VS weekly (end of {wd})'
+        if has_weekly:
+            return f'VS weekly Top {weekly_top} (end of {wd})'
+        return f'Alliance contribute Top {contrib_top}'
 
     def _log(self, level: str, msg: str) -> None:
         if self.logger is not None:
@@ -778,10 +800,19 @@ class VSRecordsTask:
             raise VSCutoffReached('Slot cutoff time reached')
         return screen
 
-    def _ocr_boxes(self, image: np.ndarray, scan_area: Optional[Tuple[int, int, int, int]] = None) -> List[Tuple[List[int], str, float]]:
-        """Run OCR once and return coordinate-sorted [(xyxy_full, text, score), ...]."""
+    @staticmethod
+    def _ocr_items_for_engine(
+        image: np.ndarray,
+        scan_area: Optional[Tuple[int, int, int, int]],
+        ocr_engine,
+    ) -> List[Tuple[List[int], str, float]]:
+        """Run OCR once with `ocr_engine` and return coordinate-sorted [(xyxy_full, text, score), ...]."""
+        if image is None or ocr_engine is None:
+            return []
         cropped, offset_x, offset_y = _crop_image(image, scan_area)
-        result = self.ocr_engine._run_ocr(cropped)
+        if cropped is None or getattr(cropped, 'size', 0) == 0:
+            return []
+        result = ocr_engine._run_ocr(cropped)
         if (
             result is None
             or result.boxes is None
@@ -802,6 +833,131 @@ class VSRecordsTask:
         items.sort(key=lambda item: (item[0][1], item[0][0]))
         return items
 
+    def _ocr_boxes(self, image: np.ndarray, scan_area: Optional[Tuple[int, int, int, int]] = None) -> List[Tuple[List[int], str, float]]:
+        """Run OCR once and return coordinate-sorted [(xyxy_full, text, score), ...]."""
+        return self._ocr_items_for_engine(image, scan_area, self.ocr_engine)
+
+    @classmethod
+    def _extract_daily_rows(cls, img: np.ndarray, ocr_engine) -> List[Tuple[str, float, str]]:
+        """Extract [(name, score_num, raw_score_str), ...] from DAILY_LIST_AREA (excludes alliance sub-lines & My Rank)."""
+        header_words = {'排名', '指挥官', '积分', '贡献', '未上榜', '我的同盟', '当日排名', '本周排名'}
+        items = cls._ocr_items_for_engine(img, DAILY_LIST_AREA, ocr_engine)
+        scores: List[Tuple[float, float, str]] = []
+        names: List[list] = []
+        for xyxy, txt, _sc in items:
+            s = txt.strip()
+            if not s:
+                continue
+            xc = (xyxy[0] + xyxy[2]) / 2.0
+            ym = (xyxy[1] + xyxy[3]) / 2.0
+            if xc >= 600:
+                val = parse_vs_score(s)
+                if val is not None:
+                    scores.append((ym, val, s))
+            elif 230 <= xc < 600:
+                if s in header_words or s.startswith('['):
+                    continue
+                names.append([ym, s, False])
+
+        rows: List[Tuple[str, float, str]] = []
+        for sym, sval, sraw in scores:
+            best_idx = None
+            best_dist = None
+            for idx, (nym, _ntxt, used) in enumerate(names):
+                if used or not (sym - 75 <= nym <= sym + 20):
+                    continue
+                dist = abs((sym - 25) - nym)
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+                    best_idx = idx
+            if best_idx is not None:
+                names[best_idx][2] = True
+                rows.append((names[best_idx][1], float(sval), sraw))
+        return rows
+
+    @classmethod
+    def _extract_ranked_rows(
+        cls,
+        img: np.ndarray,
+        list_area: Tuple[int, int, int, int],
+        ocr_engine,
+    ) -> List[Tuple[int, str]]:
+        """Extract [(rank, name), ...] from WEEKLY_LIST_AREA or CONTRIBUTE_LIST_AREA, inferring medal ranks 1..3."""
+        header_words = {'排名', '指挥官', '积分', '贡献', '未上榜', '我的同盟', '当日排名', '本周排名'}
+        items = cls._ocr_items_for_engine(img, list_area, ocr_engine)
+        rank_items: List[Tuple[float, int]] = []
+        score_ys: List[float] = []
+        names: List[list] = []
+        for xyxy, txt, _sc in items:
+            s = txt.strip()
+            if not s:
+                continue
+            xc = (xyxy[0] + xyxy[2]) / 2.0
+            ym = (xyxy[1] + xyxy[3]) / 2.0
+            if xc < 230:
+                r = parse_rank_number(s)
+                if r is not None:
+                    rank_items.append((ym, int(r)))
+            elif xc >= 600:
+                if parse_vs_score(s) is not None:
+                    score_ys.append(ym)
+            else:
+                if s in header_words or s.startswith('['):
+                    continue
+                names.append([ym, s, False])
+
+        paired_ranks = {}
+        for rym, rval in rank_items:
+            best_idx = None
+            best_dist = None
+            for idx, (nym, _ntxt, used) in enumerate(names):
+                if used or idx in paired_ranks or not (rym - 65 <= nym <= rym + 25):
+                    continue
+                dist = abs((rym - 25) - nym)
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+                    best_idx = idx
+            if best_idx is not None:
+                paired_ranks[best_idx] = rval
+                names[best_idx][2] = True
+
+        row_records: List[list] = []
+        for idx, (nym, ntxt, _used) in enumerate(names):
+            if idx in paired_ranks:
+                row_records.append([nym, paired_ranks[idx], ntxt])
+                continue
+            has_score = any(nym - 20 <= sym <= nym + 60 for sym in score_ys)
+            below_claimed = any(
+                (names[j][0] < nym) and (30 <= nym - names[j][0] <= 75)
+                for j in range(idx)
+            )
+            if below_claimed:
+                continue
+            if has_score or not score_ys:
+                row_records.append([nym, None, ntxt])
+
+        row_records.sort(key=lambda rec: rec[0])
+        if not row_records:
+            return []
+
+        first_known = next(((i, rec[1]) for i, rec in enumerate(row_records) if rec[1] is not None), None)
+        if first_known is not None:
+            fi, fr = first_known
+            if 1 <= fr <= 4 and fi > 0:
+                for j in range(fi - 1, -1, -1):
+                    inferred = fr - (fi - j)
+                    if inferred >= 1:
+                        row_records[j][1] = inferred
+            for i in range(1, len(row_records)):
+                if row_records[i][1] is None and row_records[i - 1][1] is not None:
+                    if 110 <= (row_records[i][0] - row_records[i - 1][0]) <= 200:
+                        row_records[i][1] = row_records[i - 1][1] + 1
+        elif 1 <= len(row_records) <= 3 and row_records[0][0] <= list_area[1] + 140:
+            for i in range(len(row_records)):
+                row_records[i][1] = i + 1
+
+        return [(int(r), n) for _ym, r, n in row_records if r is not None]
+
     def _ocr_boxes_with_retry(
         self,
         screen: np.ndarray,
@@ -818,17 +974,22 @@ class VSRecordsTask:
     def _find_ocr_center(
         self,
         image: np.ndarray,
-        target_text: str,
+        target_text,
         scan_area: Optional[Tuple[int, int, int, int]] = None,
     ) -> Optional[Tuple[int, int]]:
+        targets = (
+            tuple(t for t in target_text if t)
+            if isinstance(target_text, (tuple, list))
+            else (str(target_text),)
+        )
         for xyxy, txt, _sc in self._ocr_boxes(image, scan_area):
-            if target_text in txt:
+            if any(t in txt for t in targets):
                 return ((xyxy[0] + xyxy[2]) // 2, (xyxy[1] + xyxy[3]) // 2)
         return None
 
     def _tap_ocr(
         self,
-        target_text: str,
+        target_text,
         scan_area: Optional[Tuple[int, int, int, int]],
         cutoff_dt: Optional[datetime],
         settle: float = 0.9,
@@ -1040,14 +1201,15 @@ class VSRecordsTask:
         self._reset_stage_partial_captures(slot_state, stage)
         self._log('info', f"[VS] Step 1: Entering Daily VS ranking for weekday {slot_state['target_weekday']}")
         self._open_vs_ranking(cutoff_dt)
-        day_label = WEEKDAY_TAB_TEXTS[int(slot_state['target_weekday'])]
+        wd = int(slot_state['target_weekday'])
+        day_targets = WEEKDAY_TAB_OCR_ALIASES.get(wd, (WEEKDAY_TAB_TEXTS[wd],))
         day_pos = None
         for rank_attempt in range(3):
             screen = self._check_safety(None, cutoff_dt, check_cutoff=True)
-            day_pos = self._find_ocr_center(screen, day_label, VS_WEEKDAY_TABS_AREA)
+            day_pos = self._find_ocr_center(screen, day_targets, VS_WEEKDAY_TABS_AREA)
             if day_pos is not None:
                 break
-            daily_tab_pos = self._find_ocr_center(screen, '当日排名', VS_TOP_TABS_AREA)
+            daily_tab_pos = self._find_ocr_center(screen, DAILY_RANK_TAB_OCR_ALIASES, VS_TOP_TABS_AREA)
             if daily_tab_pos is not None:
                 self.driver.tap(daily_tab_pos[0], daily_tab_pos[1])
                 self._sleep(0.9)
@@ -1074,7 +1236,7 @@ class VSRecordsTask:
             self.driver.tap(day_pos[0], day_pos[1])
             self._sleep(0.9)
         else:
-            self._tap_ocr(day_label, VS_WEEKDAY_TABS_AREA, cutoff_dt, settle=0.9)
+            self._tap_ocr(day_targets, VS_WEEKDAY_TABS_AREA, cutoff_dt, settle=0.9)
 
         slot_state['stages'][stage]['captured_at'] = self._now_jst().isoformat()
         self._persist_slot(root_state, slot_state)
@@ -1253,13 +1415,16 @@ class VSRecordsTask:
         col = rem % cols
         return page, int(g['start_x']) + col * int(g['dx']), int(g['start_y']) + row * int(g['dy'])
 
-    @classmethod
-    def _stage_chat_labels(cls, slot_state: dict, stage_name: str) -> Tuple[str, str]:
-        wd = cls._stage_weekday_name(slot_state)
+    def _stage_chat_labels(self, slot_state: dict, stage_name: str) -> Tuple[str, str]:
+        wd = self._stage_weekday_name(slot_state)
         if stage_name == 'daily':
             return (f'daily ({wd}) VS records', f'daily ({wd}) screenshots')
         if stage_name == 'weekly':
-            return (f'weekly (end of {wd}) VS records', f'weekly (end of {wd}) screenshots')
+            top_n = int(self.cfg['weekly_top_rank'])
+            return (f'weekly Top {top_n} (end of {wd}) VS records', f'weekly Top {top_n} (end of {wd}) screenshots')
+        if stage_name == 'contribute':
+            top_n = int(self.cfg['contribute_top_rank'])
+            return (f'alliance contribute Top {top_n} records', f'alliance contribute Top {top_n} screenshots')
         return STAGE_CHAT_LABELS[stage_name]
 
     def _chat_title_matches(self, screen: np.ndarray, chat_name: str) -> Tuple[bool, List[str]]:
@@ -1366,6 +1531,164 @@ class VSRecordsTask:
         self.driver.tap(sx, sy)
         self._sleep(0.8)
 
+    @staticmethod
+    def _format_threshold_label(val: float) -> str:
+        if val >= 1_000_000:
+            m = val / 1_000_000.0
+            return f'{int(m)}M' if m == int(m) else f'{m:g}M'
+        if val >= 1_000:
+            k = val / 1_000.0
+            return f'{int(k)}K' if k == int(k) else f'{k:g}K'
+        return str(int(val))
+
+    @staticmethod
+    def _read_image_file(path: str) -> Optional[np.ndarray]:
+        if not path or not os.path.isfile(path):
+            return None
+        try:
+            data = np.fromfile(path, dtype=np.uint8)
+            if data.size == 0:
+                return None
+            return cv2.imdecode(data, cv2.IMREAD_COLOR)
+        except Exception:
+            return None
+
+    def _filter_and_parse_stage_images(
+        self,
+        root_state: dict,
+        slot_state: dict,
+        stage_name: str,
+        stage_unsent: List[dict],
+    ) -> List[dict]:
+        """Parse player rows from saved PNGs and skip duplicate overlap pages before uploading."""
+        parsed_rows = slot_state.setdefault('parsed_rows', {})
+        stage_rows = parsed_rows.setdefault(stage_name, [])
+        seen_names = {str(r.get('name')) for r in stage_rows if r.get('name')}
+        seen_ranks = {int(r.get('rank')) for r in stage_rows if r.get('rank') is not None}
+
+        to_upload: List[dict] = []
+        for img in stage_unsent:
+            shot = self._read_image_file(img.get('path', ''))
+            if shot is None or self.ocr_engine is None:
+                to_upload.append(img)
+                continue
+
+            if stage_name == 'daily':
+                score_max = float(self.cfg['alliance_score_max'])
+                extracted = self._extract_daily_rows(shot, self.ocr_engine)
+                relevant = [(n, s_val, s_raw) for n, s_val, s_raw in extracted if s_val < score_max]
+                extracted_names = [n for n, _s_val, _s_raw in relevant]
+            else:
+                area = WEEKLY_LIST_AREA if stage_name == 'weekly' else CONTRIBUTE_LIST_AREA
+                top_rank = (
+                    int(self.cfg['weekly_top_rank'])
+                    if stage_name == 'weekly'
+                    else int(self.cfg['contribute_top_rank'])
+                )
+                extracted = self._extract_ranked_rows(shot, area, self.ocr_engine)
+                relevant = [(r, n) for r, n in extracted if 1 <= r <= top_rank]
+                extracted_names = [n for _r, n in relevant]
+
+            if relevant and all(name in seen_names for name in extracted_names):
+                img['sent'] = True
+                img['skipped_duplicate'] = True
+                img['sent_at'] = self._now_jst().isoformat()
+                self._persist_slot(root_state, slot_state)
+                self._log(
+                    'info',
+                    f"[VS] Skipping duplicate {stage_name} screenshot "
+                    f"{os.path.basename(img.get('path', ''))} "
+                    f"(all {len(relevant)} player(s) already recorded)",
+                )
+                continue
+
+            if stage_name == 'daily':
+                for name, s_val, s_raw in relevant:
+                    if name not in seen_names:
+                        stage_rows.append({
+                            'name': name,
+                            'score': float(s_val),
+                            'score_str': s_raw,
+                        })
+                        seen_names.add(name)
+            else:
+                for rank, name in relevant:
+                    if name not in seen_names and int(rank) not in seen_ranks:
+                        stage_rows.append({'rank': int(rank), 'name': name})
+                        seen_names.add(name)
+                        seen_ranks.add(int(rank))
+
+            self._persist_slot(root_state, slot_state)
+            to_upload.append(img)
+        return to_upload
+
+    def _send_stage_summary(self, root_state: dict, slot_state: dict, stage_name: str) -> None:
+        """Send per-stage CJK-friendly summary to in-game VS Records group chat, chunked to <= 160 chars."""
+        txt_flags = slot_state.setdefault('text_messages', {})
+        if txt_flags.get(f'{stage_name}_summary_sent', False):
+            return
+
+        test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
+        wd = self._stage_weekday_name(slot_state)
+        stage_rows = (slot_state.get('parsed_rows') or {}).get(stage_name) or []
+        if stage_name == 'daily':
+            thresh = self._format_threshold_label(float(self.cfg['alliance_score_max']))
+            header = f'{test_prefix}VS daily ({wd}) Summary (< {thresh}):'
+            sorted_rows = sorted(
+                stage_rows,
+                key=lambda r: (-float(r.get('score', 0.0)), str(r.get('name') or '')),
+            )
+            lines = (
+                [f"- {r['name']}: {r['score_str']}" for r in sorted_rows]
+                if sorted_rows
+                else [f'- None (all >= {thresh})']
+            )
+        elif stage_name == 'weekly':
+            top_n = int(self.cfg['weekly_top_rank'])
+            header = f'{test_prefix}VS weekly Top {top_n} (end of {wd}) Summary:'
+            sorted_rows = sorted(stage_rows, key=lambda r: int(r.get('rank', 999999)))
+            lines = (
+                [f"{int(r['rank'])}: {r['name']}" for r in sorted_rows]
+                if sorted_rows
+                else ['(no rows extracted)']
+            )
+        else:
+            top_n = int(self.cfg['contribute_top_rank'])
+            header = f'{test_prefix}Alliance contribute Top {top_n} Summary:'
+            sorted_rows = sorted(stage_rows, key=lambda r: int(r.get('rank', 999999)))
+            lines = (
+                [f"{int(r['rank'])}: {r['name']}" for r in sorted_rows]
+                if sorted_rows
+                else ['(no rows extracted)']
+            )
+
+        max_chars = 160
+        reserve_len = len(header) + len(' (99/99)')
+        raw_chunks: List[List[str]] = []
+        cur_lines: List[str] = []
+        cur_len = len(header)
+        for line in lines:
+            add_len = 1 + len(line)
+            if cur_lines and cur_len + add_len > max_chars:
+                raw_chunks.append(cur_lines)
+                cur_lines = [line]
+                cur_len = reserve_len + 1 + len(line)
+            else:
+                cur_lines.append(line)
+                cur_len += add_len
+        if cur_lines or not raw_chunks:
+            raw_chunks.append(cur_lines)
+
+        total_chunks = len(raw_chunks)
+        base_hdr = header.rstrip(':')
+        colon = ':' if header.endswith(':') else ''
+        for idx, chunk_lines in enumerate(raw_chunks, start=1):
+            hdr = header if idx == 1 else f'{base_hdr} ({idx}/{total_chunks}){colon}'
+            self._send_chat_text('\n'.join([hdr] + chunk_lines))
+
+        txt_flags[f'{stage_name}_summary_sent'] = True
+        self._persist_slot(root_state, slot_state)
+
     def _send_stage_upload_bundle(
         self,
         root_state: dict,
@@ -1375,26 +1698,32 @@ class VSRecordsTask:
         chat_name: str,
         album_idx_start: int,
     ) -> Tuple[int, int]:
-        """Upload one stage ('daily', 'weekly', 'contribute') as start text -> images -> finish text."""
+        """Upload one stage ('daily', 'weekly', 'contribute') as start text -> unique images -> finish text -> summary."""
         all_stage_imgs = [img for img in slot_state.get('images', []) if img.get('stage') == stage_name]
         if not all_stage_imgs:
             return 0, album_idx_start
 
-        stage_unsent = [img for img in unsent_all if img.get('stage') == stage_name]
+        stage_unsent_raw = [img for img in unsent_all if img.get('stage') == stage_name]
         txt_flags = slot_state.setdefault('text_messages', {})
         need_start = not txt_flags.get(f'{stage_name}_start_sent', False)
         need_finish = not txt_flags.get(f'{stage_name}_finish_sent', False)
-        if not stage_unsent and not need_start and not need_finish:
+        need_summary = not txt_flags.get(f'{stage_name}_summary_sent', False)
+        if not stage_unsent_raw and not need_start and not need_finish and not need_summary:
             return 0, album_idx_start
+
+        stage_unsent = self._filter_and_parse_stage_images(
+            root_state, slot_state, stage_name, stage_unsent_raw
+        )
 
         stage_label = self._stage_progress_label(slot_state, stage_name)
         record_label, shot_label = self._stage_chat_labels(slot_state, stage_name)
         test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
 
-        self._notify_stage(
-            slot_state,
-            f"Sending {stage_label} screenshots to {chat_name} ({len(stage_unsent)} image(s))...",
-        )
+        if stage_unsent or need_start or need_finish:
+            self._notify_stage(
+                slot_state,
+                f"Sending {stage_label} screenshots to {chat_name} ({len(stage_unsent)} image(s))...",
+            )
 
         if need_start:
             st_info = (slot_state.get('stages') or {}).get(stage_name) or {}
@@ -1467,18 +1796,21 @@ class VSRecordsTask:
                 sent_now += 1
                 self._persist_slot(root_state, slot_state)
 
-        total_sent = sum(1 for img in all_stage_imgs if img.get('sent'))
-        stage_total = len(all_stage_imgs)
+        active_stage_imgs = [img for img in all_stage_imgs if not img.get('skipped_duplicate')]
+        total_sent = sum(1 for img in active_stage_imgs if img.get('sent'))
+        stage_total = len(active_stage_imgs)
         if need_finish:
             finish_msg = f"{test_prefix}Finished sending {shot_label} ({total_sent}/{stage_total})"
             self._send_chat_text(finish_msg)
             txt_flags[f'{stage_name}_finish_sent'] = True
             self._persist_slot(root_state, slot_state)
 
-        self._notify_stage(
-            slot_state,
-            f"{stage_label} screenshots sent -> {chat_name} ({total_sent}/{stage_total} image(s))",
-        )
+        if stage_unsent or need_start or need_finish:
+            self._notify_stage(
+                slot_state,
+                f"{stage_label} screenshots sent -> {chat_name} ({total_sent}/{stage_total} image(s))",
+            )
+        self._send_stage_summary(root_state, slot_state, stage_name)
         return sent_now, album_idx
 
     def _stage_has_pending_upload(self, slot_state: dict, stage_name: str) -> bool:
@@ -1488,7 +1820,11 @@ class VSRecordsTask:
         if any(not img.get('sent', False) for img in imgs):
             return True
         txt = slot_state.get('text_messages') or {}
-        return not txt.get(f'{stage_name}_start_sent', False) or not txt.get(f'{stage_name}_finish_sent', False)
+        return (
+            not txt.get(f'{stage_name}_start_sent', False)
+            or not txt.get(f'{stage_name}_finish_sent', False)
+            or not txt.get(f'{stage_name}_summary_sent', True)
+        )
 
     def _upload_pending_to_chat(self, root_state: dict, slot_state: dict) -> int:
         stages_dict = slot_state.get('stages') or {}
@@ -1552,14 +1888,18 @@ class VSRecordsTask:
             'incomplete_due_to_cutoff': False,
             'stages': stages,
             'images': [],
+            'parsed_rows': {},
             'text_messages': {
                 'capture_start_sent': False,
                 'daily_start_sent': False,
                 'daily_finish_sent': False,
+                'daily_summary_sent': False,
                 'weekly_start_sent': False,
                 'weekly_finish_sent': False,
+                'weekly_summary_sent': False,
                 'contribute_start_sent': False,
                 'contribute_finish_sent': False,
+                'contribute_summary_sent': False,
             },
         }
 
@@ -1589,6 +1929,41 @@ class VSRecordsTask:
             'images_sent': sent,
             'incomplete_due_to_cutoff': bool(active.get('incomplete_due_to_cutoff', False)),
         }
+
+    def _send_error_notice_to_chat(
+        self,
+        slot_state: dict,
+        cutoff_dt: Optional[datetime],
+        zero_captured_on_cutoff: bool = False,
+    ) -> None:
+        """Best-effort short ASCII error notice to the in-game VS Records group chat."""
+        try:
+            now_jst = self._now_jst()
+            is_test = bool(slot_state.get('is_test', False))
+            test_prefix = '[TEST] ' if is_test else ''
+            slot_name = str(slot_state.get('slot_name') or '')
+            too_late = (cutoff_dt is not None and now_jst >= cutoff_dt) or (
+                not is_test
+                and slot_name in ('sat_weekly', 'sun_close')
+                and now_jst.isoweekday() in (6, 7)
+                and now_jst.hour >= 11
+            )
+            if zero_captured_on_cutoff:
+                msg = f'{test_prefix}VS records capture incomplete, too late to retry.'
+            elif too_late:
+                msg = f'{test_prefix}VS records error, too late to retry.'
+            elif self.will_retry_on_error:
+                msg = f'{test_prefix}VS records error, will retry shortly.'
+            else:
+                msg = f'{test_prefix}VS records error.'
+
+            screen = self._check_safety(None, None, check_cutoff=False)
+            in_room, _ = self._chat_title_matches(screen, self.cfg['chat_name'])
+            if not in_room:
+                self._open_vs_chat()
+            self._send_chat_text(msg)
+        except Exception as exc:
+            self._log('warning', f'[VS] Failed to send VS chat error notice: {exc}')
 
     def run(self, slot_instance: dict) -> dict:
         """Execute (or resume) a due VS Records slot through Steps 1-5."""
@@ -1620,57 +1995,71 @@ class VSRecordsTask:
             st_info.get('status') not in ('done', 'cutoff_partial')
             for st_info in stages_dict.values()
         )
-        if (
-            has_pending_capture
-            and not txt_flags.get('capture_start_sent', False)
-            and (cutoff_dt is None or self._now_jst() < cutoff_dt)
-        ):
-            test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
-            self._open_vs_chat()
-            self._send_chat_text(f"{test_prefix}Starting {self._pre_capture_scope_label(slot_state)} records capture")
-            txt_flags['capture_start_sent'] = True
-            self._persist_slot(root_state, slot_state)
-            self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
-
         cutoff_hit = False
         active_stage = None
         captured_any_stage = False
         try:
-            for st_name, st_fn in capture_plan:
-                if st_name not in stages_dict:
-                    continue
-                if stages_dict[st_name].get('status') in ('done', 'cutoff_partial'):
-                    continue
-                active_stage = st_name
-                captured_any_stage = True
-                stage_label = self._stage_progress_label(slot_state, st_name)
-                self._notify_stage(slot_state, f"Starting {stage_label} capture...")
-                st_fn(root_state, slot_state, cutoff_dt)
-                n_cnt = int(stages_dict[st_name].get('count', 0))
-                self._notify_stage(
-                    slot_state,
-                    f"{stage_label} capture complete ({n_cnt} image(s))",
-                )
-            if captured_any_stage and active_stage != 'contribute':
+            if (
+                has_pending_capture
+                and not txt_flags.get('capture_start_sent', False)
+                and (cutoff_dt is None or self._now_jst() < cutoff_dt)
+            ):
+                test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
+                self._open_vs_chat()
+                self._send_chat_text(f"{test_prefix}Starting {self._pre_capture_scope_label(slot_state)} records capture")
+                txt_flags['capture_start_sent'] = True
+                self._persist_slot(root_state, slot_state)
                 self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
-        except VSCutoffReached:
-            cutoff_hit = True
-            slot_state['incomplete_due_to_cutoff'] = True
-            for st_info in stages_dict.values():
-                if st_info['status'] == 'pending':
-                    st_info['status'] = 'cutoff_partial'
-            self._persist_slot(root_state, slot_state)
-            self._log('warning', f'[VS] Cutoff reached for {slot_key}; uploading partial captures')
-            if active_stage is not None:
-                n_cnt = int(stages_dict[active_stage].get('count', 0))
-                stage_label = self._stage_progress_label(slot_state, active_stage)
-                self._notify_stage(
-                    slot_state,
-                    f"{stage_label} capture complete ({n_cnt} image(s)) (cutoff reached)",
-                )
-            self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
 
-        sent_now = self._upload_pending_to_chat(root_state, slot_state)
+            try:
+                for st_name, st_fn in capture_plan:
+                    if st_name not in stages_dict:
+                        continue
+                    if stages_dict[st_name].get('status') in ('done', 'cutoff_partial'):
+                        continue
+                    active_stage = st_name
+                    captured_any_stage = True
+                    stage_label = self._stage_progress_label(slot_state, st_name)
+                    self._notify_stage(slot_state, f"Starting {stage_label} capture...")
+                    st_fn(root_state, slot_state, cutoff_dt)
+                    n_cnt = int(stages_dict[st_name].get('count', 0))
+                    self._notify_stage(
+                        slot_state,
+                        f"{stage_label} capture complete ({n_cnt} image(s))",
+                    )
+                if captured_any_stage and active_stage != 'contribute':
+                    self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+            except VSCutoffReached:
+                cutoff_hit = True
+                slot_state['incomplete_due_to_cutoff'] = True
+                for st_info in stages_dict.values():
+                    if st_info['status'] == 'pending':
+                        st_info['status'] = 'cutoff_partial'
+                self._persist_slot(root_state, slot_state)
+                self._log('warning', f'[VS] Cutoff reached for {slot_key}; uploading partial captures')
+                if active_stage is not None:
+                    n_cnt = int(stages_dict[active_stage].get('count', 0))
+                    stage_label = self._stage_progress_label(slot_state, active_stage)
+                    self._notify_stage(
+                        slot_state,
+                        f"{stage_label} capture complete ({n_cnt} image(s)) (cutoff reached)",
+                    )
+                self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+                if not slot_state.get('images'):
+                    self._send_error_notice_to_chat(
+                        slot_state, cutoff_dt, zero_captured_on_cutoff=True
+                    )
+                    try:
+                        self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+                    except Exception:
+                        pass
+
+            sent_now = self._upload_pending_to_chat(root_state, slot_state)
+        except TaskKilled:
+            raise
+        except Exception:
+            self._send_error_notice_to_chat(slot_state, cutoff_dt)
+            raise
         slot_state['completed_at'] = self._now_jst().isoformat()
         root_state['completed_slots'][slot_key] = {
             'completed_at': slot_state['completed_at'],

@@ -4823,6 +4823,42 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
                 )
             clean_mock.assert_called_once()
 
+    def test_vs_will_retry_on_error_env_wiring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = []
+            cfg.ACCOUNTS[1]['vs_records'] = {'enabled': True}
+            seen_flags = []
+
+            class FakeLaunch:
+                def __init__(self, driver, **kw):
+                    self.just_launched = False
+
+                def run(self, screen=None, allow_launch=True):
+                    return True
+
+            class FakeVS:
+                def __init__(self, driver, **kw):
+                    seen_flags.append(kw.get('will_retry_on_error'))
+
+                def run(self, slot):
+                    return {'slot_name': slot['slot_name'], 'status': 'completed', 'counts': {'daily': 1}, 'images_sent': 1}
+
+            tue = datetime(2026, 12, 22, 12, 1, tzinfo=timezone(timedelta(hours=9)))
+            with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1', 'BOT_ALT_RETRY_NUM': '0'}):
+                alt_main.run_cycle(
+                    driver=_FakeDriver([]), cfg=cfg, launch_task_cls=FakeLaunch, vs_task_cls=FakeVS,
+                    now_fn=lambda: tue, matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                    report_fn=lambda _m: True,
+                )
+            with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1', 'BOT_ALT_RETRY_NUM': '1'}):
+                alt_main.run_cycle(
+                    driver=_FakeDriver([]), cfg=cfg, launch_task_cls=FakeLaunch, vs_task_cls=FakeVS,
+                    now_fn=lambda: tue, matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                    report_fn=lambda _m: True,
+                )
+            self.assertEqual(seen_flags, [True, False])
+
 
 if __name__ == '__main__':
     unittest.main()

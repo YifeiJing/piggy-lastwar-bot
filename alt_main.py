@@ -3292,10 +3292,19 @@ def run_cycle(
                         stop_event=stop_event,
                     )
                     try:
+                        retry_num = int(os.environ.get('BOT_ALT_RETRY_NUM', '0') or 0)
+                    except (TypeError, ValueError):
+                        retry_num = 0
+                    will_retry = (
+                        os.environ.get('BOT_SUPERVISED') == '1'
+                        and retry_num < 1
+                    )
+                    try:
                         vs_task = vs_task_cls(
                             now_fn=now_fn,
                             user_id=uid,
                             notify_fn=vs_notify,
+                            will_retry_on_error=will_retry,
                             **vs_kwargs,
                         )
                     except TypeError:

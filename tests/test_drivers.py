@@ -329,6 +329,34 @@ class TestMuMuDriver(unittest.TestCase):
             self.assertIn('delete_ok=True', mock_info.call_args.args[0])
             self.assertIn('scan_volume_ok=True', mock_info.call_args.args[0])
 
+    def test_input_unicode_text_uses_nemu_input_text_and_fallbacks(self):
+        m = self._make_mumu()
+        msg = 'VS daily (Mon) Summary:\n- Riverblue柄: 6,500,000'
+        raw = msg.encode('utf-8')
+        m._dll.nemu_input_text.return_value = 0
+        with patch('core.mumu_driver.time.sleep'):
+            self.assertTrue(m.input_text(msg))
+        m._dll.nemu_input_text.assert_called_once_with(1, len(raw), raw)
+
+        # Fallback 1: nemu_input_text fails -> MuMuManager control tool cmd
+        m._dll.nemu_input_text.return_value = -1
+        ok_proc = MagicMock(returncode=0, stdout='{"errcode": 0}', stderr='')
+        with patch('core.mumu_driver.subprocess.run', return_value=ok_proc) as mock_run, \
+             patch('core.mumu_driver.time.sleep'):
+            self.assertTrue(m.input_unicode_text('玩家甲'))
+        cmd_list = mock_run.call_args.args[0]
+        self.assertEqual(
+            cmd_list,
+            ['MuMuManager.exe', 'control', '-v', '0', 'tool', 'cmd', '--cmd', 'input_text', '--text', '玩家甲'],
+        )
+
+        # Fallback 2: both DLL and tool_cmd fail -> sanitized ASCII _player_shell
+        with patch.object(m, '_run_manager', return_value=False), \
+             patch.object(m, '_player_shell', return_value=True) as mock_sh, \
+             patch('core.mumu_driver.time.sleep'):
+            self.assertTrue(m.input_unicode_text('玩家甲\nOK'))
+        mock_sh.assert_called_once_with('input_text ???%sOK')
+
 
 if __name__ == '__main__':
     unittest.main()

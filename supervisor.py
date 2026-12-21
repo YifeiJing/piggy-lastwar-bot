@@ -36,13 +36,15 @@ terminates all running children cleanly on KeyboardInterrupt.
 Stdlib-only by design so the supervisor stays tiny and resilient.
 """
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
 import subprocess
 import sys
 import time
+
+JST = timezone(timedelta(hours=9))
 
 EXIT_REBOOT = 42
 EXIT_REBOOT_START = 43
@@ -159,6 +161,7 @@ class _ChildState:
         self.wait_remaining = 0.0
         self.scheduled_run_at = None
         self.next_launch_args = []
+        self.last_launch_args = []
         self.error_retry_count = 0
 
     def build_cmd(self):
@@ -329,6 +332,64 @@ def _consume_run_vs_flag(flag_path: str):
     target_day = raw_target.strip() if isinstance(raw_target, str) and raw_target.strip() else None
     is_test = bool(data.get('test', False))
     return slot, target_day, is_test
+
+
+def _extract_vs_launch_args(launch_args):
+    """Extract VS Records CLI args from `launch_args`, returning `(vs_args, slot_name)`."""
+    if not launch_args:
+        return [], None
+    args_list = list(launch_args)
+    vs_args = []
+    slot_name = None
+    i = 0
+    while i < len(args_list):
+        arg = args_list[i]
+        if arg == '--run-vs-records':
+            if i + 1 < len(args_list) and not str(args_list[i + 1]).startswith('--'):
+                slot_name = str(args_list[i + 1])
+                vs_args.extend(['--run-vs-records', slot_name])
+                i += 2
+            else:
+                slot_name = 'auto'
+                vs_args.extend(['--run-vs-records', slot_name])
+                i += 1
+        elif arg == '--vs-target-day':
+            if i + 1 < len(args_list) and not str(args_list[i + 1]).startswith('--'):
+                vs_args.extend(['--vs-target-day', str(args_list[i + 1])])
+                i += 2
+            else:
+                i += 1
+        elif arg == '--vs-test':
+            vs_args.append('--vs-test')
+            i += 1
+        else:
+            i += 1
+    if slot_name is None:
+        return [], None
+    return vs_args, slot_name
+
+
+def _prepare_alt_retry_args(child: _ChildState, now_epoch_fn=time.time) -> None:
+    """Populate `child.next_launch_args` for an alt retry, respecting Sat/Sun 11:00 JST reset."""
+    vs_args, slot_name = _extract_vs_launch_args(child.last_launch_args)
+    if not vs_args:
+        child.next_launch_args = []
+        return
+    now_jst = datetime.fromtimestamp(float(now_epoch_fn()), JST)
+    is_weekend_post_11 = now_jst.isoweekday() in (6, 7) and now_jst.hour >= 11
+    is_pre11_slot = (
+        slot_name in ('sat_weekly', 'sun_close')
+        or (slot_name == 'auto' and now_jst.hour == 11)
+    )
+    if is_weekend_post_11 and is_pre11_slot:
+        child.next_launch_args = []
+        _log(
+            f"[alt] Dropping VS args ({' '.join(vs_args)}) on retry #{child.error_retry_count} — "
+            f"past 11:00 JST reset ({now_jst.strftime('%a %H:%M')} JST); retrying plain alt_main.py."
+        )
+    else:
+        child.next_launch_args = list(vs_args)
+        _log(f"[alt] Preserving VS args ({' '.join(vs_args)}) for retry #{child.error_retry_count}.")
 
 
 def _is_finite_number(val) -> bool:
@@ -961,9 +1022,12 @@ def run_supervisor(
                 cmd = child.build_cmd()
                 env = os.environ.copy()
                 env['BOT_SUPERVISED'] = '1'
+                if not child.handles_reboot_codes:
+                    env['BOT_ALT_RETRY_NUM'] = str(child.error_retry_count)
                 _log(f"[{child.name}] Launching {child.launch_label()}: {' '.join(cmd)}")
                 child.started_at = clock_fn()
                 child.proc = spawn_child(cmd, repo_root, env)
+                child.last_launch_args = list(child.next_launch_args)
                 child.next_launch_args = []
 
             # 2. Poll running children and handle exits independently
@@ -1070,6 +1134,7 @@ def run_supervisor(
                             f"retrying ({child.error_retry_count}/{ALT_ERROR_MAX_RETRIES}) "
                             f"in {error_retry_delay:.1f}s."
                         )
+                        _prepare_alt_retry_args(child, now_epoch_fn=now_epoch_fn)
                     else:
                         child.error_retry_count = 0
                         scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
@@ -1116,6 +1181,7 @@ def run_supervisor(
                             f"retrying ({child.error_retry_count}/{ALT_ERROR_MAX_RETRIES}) "
                             f"in {error_retry_delay:.1f}s."
                         )
+                        _prepare_alt_retry_args(child, now_epoch_fn=now_epoch_fn)
                     else:
                         child.error_retry_count = 0
                         scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(

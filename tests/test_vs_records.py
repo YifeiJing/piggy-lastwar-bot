@@ -14,6 +14,7 @@ from core.mumu_driver import MuMu12IPC
 from tasks.vs_records_task import (
     JST,
     VSBaseRelocatedError,
+    VSCutoffReached,
     VSRecordsError,
     VSRecordsStateStore,
     VSRecordsTask,
@@ -174,8 +175,9 @@ class TestMuMuGalleryAndInputText(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 ipc.clear_gallery_dir(gallery_subdir='../escape', shared_dir=shared)
-            with self.assertRaises(ValueError):
-                ipc.input_text('中文')
+            with mock.patch.object(ipc, 'input_unicode_text', return_value=True) as mock_uni:
+                self.assertTrue(ipc.input_text('中文'))
+            mock_uni.assert_called_once_with('中文')
 
 
 class _DummyVSDriver:
@@ -365,6 +367,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     'Starting VS daily (Monday) records capture',
                     'Start sending daily (Monday) VS records, captured time 2026-12-22 12:01:00 JST',
                     'Finished sending daily (Monday) screenshots (2/2)',
+                    'VS daily (Monday) Summary (< 7.2M):\n- None (all >= 7.2M)',
                 ],
             )
             store = VSRecordsStateStore(state_path)
@@ -471,9 +474,10 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             self.assertEqual(
                 drv.texts,
                 [
-                    'Starting VS weekly (end of Friday) records capture',
-                    'Start sending weekly (end of Friday) VS records, captured time 2026-12-26 10:59:40 JST (cutoff)',
-                    'Finished sending weekly (end of Friday) screenshots (1/1)',
+                    'Starting VS weekly Top 30 (end of Friday) records capture',
+                    'Start sending weekly Top 30 (end of Friday) VS records, captured time 2026-12-26 10:59:40 JST (cutoff)',
+                    'Finished sending weekly Top 30 (end of Friday) screenshots (1/1)',
+                    'VS weekly Top 30 (end of Friday) Summary:\n(no rows extracted)',
                 ],
             )
 
@@ -615,11 +619,13 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             self.assertEqual(
                 drv.texts,
                 [
-                    'Starting VS weekly (end of Friday) records capture',
-                    'Start sending weekly (end of Friday) VS records, captured time 2026-12-26 10:50:00 JST',
-                    'Finished sending weekly (end of Friday) screenshots (1/1)',
-                    'Start sending alliance contribute records, captured time 2026-12-26 10:50:00 JST',
-                    'Finished sending alliance contribute screenshots (1/1)',
+                    'Starting VS weekly Top 30 (end of Friday) records capture',
+                    'Start sending weekly Top 30 (end of Friday) VS records, captured time 2026-12-26 10:50:00 JST',
+                    'Finished sending weekly Top 30 (end of Friday) screenshots (1/1)',
+                    'VS weekly Top 30 (end of Friday) Summary:\n(no rows extracted)',
+                    'Start sending alliance contribute Top 30 records, captured time 2026-12-26 10:50:00 JST',
+                    'Finished sending alliance contribute Top 30 screenshots (1/1)',
+                    'Alliance contribute Top 30 Summary:\n(no rows extracted)',
                 ],
             )
 
@@ -807,31 +813,34 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                 [
                     '[AltBot: alt1] Starting VS daily (Saturday) capture...',
                     '[AltBot: alt1] VS daily (Saturday) capture complete (1 image(s))',
-                    '[AltBot: alt1] Starting VS weekly (end of Saturday) capture...',
-                    '[AltBot: alt1] VS weekly (end of Saturday) capture complete (1 image(s))',
-                    '[AltBot: alt1] Starting Alliance contribute capture...',
-                    '[AltBot: alt1] Alliance contribute capture complete (1 image(s))',
+                    '[AltBot: alt1] Starting VS weekly Top 30 (end of Saturday) capture...',
+                    '[AltBot: alt1] VS weekly Top 30 (end of Saturday) capture complete (1 image(s))',
+                    '[AltBot: alt1] Starting Alliance contribute Top 30 capture...',
+                    '[AltBot: alt1] Alliance contribute Top 30 capture complete (1 image(s))',
                     '[AltBot: alt1] Sending VS daily (Saturday) screenshots to VS Records (1 image(s))...',
                     '[AltBot: alt1] VS daily (Saturday) screenshots sent -> VS Records (1/1 image(s))',
-                    '[AltBot: alt1] Sending VS weekly (end of Saturday) screenshots to VS Records (1 image(s))...',
-                    '[AltBot: alt1] VS weekly (end of Saturday) screenshots sent -> VS Records (1/1 image(s))',
-                    '[AltBot: alt1] Sending Alliance contribute screenshots to VS Records (1 image(s))...',
-                    '[AltBot: alt1] Alliance contribute screenshots sent -> VS Records (1/1 image(s))',
+                    '[AltBot: alt1] Sending VS weekly Top 30 (end of Saturday) screenshots to VS Records (1 image(s))...',
+                    '[AltBot: alt1] VS weekly Top 30 (end of Saturday) screenshots sent -> VS Records (1/1 image(s))',
+                    '[AltBot: alt1] Sending Alliance contribute Top 30 screenshots to VS Records (1 image(s))...',
+                    '[AltBot: alt1] Alliance contribute Top 30 screenshots sent -> VS Records (1/1 image(s))',
                 ],
             )
             self.assertEqual(
                 chat_timeline,
                 [
-                    ('TEXT', 'Starting VS daily (Saturday) + weekly (end of Saturday) records capture'),
+                    ('TEXT', 'Starting VS daily (Saturday) + weekly Top 30 (end of Saturday) records capture'),
                     ('TEXT', 'Start sending daily (Saturday) VS records, captured time 2026-12-27 10:50:00 JST'),
                     'IMAGE',
                     ('TEXT', 'Finished sending daily (Saturday) screenshots (1/1)'),
-                    ('TEXT', 'Start sending weekly (end of Saturday) VS records, captured time 2026-12-27 10:50:00 JST'),
+                    ('TEXT', 'VS daily (Saturday) Summary (< 7.2M):\n- None (all >= 7.2M)'),
+                    ('TEXT', 'Start sending weekly Top 30 (end of Saturday) VS records, captured time 2026-12-27 10:50:00 JST'),
                     'IMAGE',
-                    ('TEXT', 'Finished sending weekly (end of Saturday) screenshots (1/1)'),
-                    ('TEXT', 'Start sending alliance contribute records, captured time 2026-12-27 10:50:00 JST'),
+                    ('TEXT', 'Finished sending weekly Top 30 (end of Saturday) screenshots (1/1)'),
+                    ('TEXT', 'VS weekly Top 30 (end of Saturday) Summary:\n(no rows extracted)'),
+                    ('TEXT', 'Start sending alliance contribute Top 30 records, captured time 2026-12-27 10:50:00 JST'),
                     'IMAGE',
-                    ('TEXT', 'Finished sending alliance contribute screenshots (1/1)'),
+                    ('TEXT', 'Finished sending alliance contribute Top 30 screenshots (1/1)'),
+                    ('TEXT', 'Alliance contribute Top 30 Summary:\n(no rows extracted)'),
                 ],
             )
 
@@ -893,6 +902,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     '[TEST] Starting VS daily (Monday) records capture',
                     '[TEST] Start sending daily (Monday) VS records, captured time 2026-12-22 12:01:00 JST',
                     '[TEST] Finished sending daily (Monday) screenshots (1/1)',
+                    '[TEST] VS daily (Monday) Summary (< 7.2M):\n- None (all >= 7.2M)',
                 ],
             )
             self.assertTrue(os.path.isfile(os.path.join(out_dir, 'week_2026-12-21_test', 'daily_mon_01.png')))
@@ -935,7 +945,13 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             res_resume = task_resume.flush_pending_uploads()
             self.assertEqual(res_resume['images_sent'], 0)
             self.assertEqual(drv_resume.pushed, [])
-            self.assertEqual(drv_resume.texts, ['Finished sending daily (Monday) screenshots (1/1)'])
+            self.assertEqual(
+                drv_resume.texts,
+                [
+                    'Finished sending daily (Monday) screenshots (1/1)',
+                    'VS daily (Monday) Summary (< 7.2M):\n- None (all >= 7.2M)',
+                ],
+            )
             self.assertFalse(resume_store.has_pending_uploads())
             st3 = VSRecordsStateStore(test_state_path)
             self.assertFalse(st3.is_slot_completed('daily:2026-12-22'))
@@ -1352,6 +1368,393 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             task2._capture_daily_stage(root2, slot2, cutoff_dt=None)
             self.assertEqual(slot2['stages']['daily']['status'], 'done')
             self.assertGreaterEqual(slot2['stages']['daily']['count'], 1)
+
+    def test_row_ocr_dedupe_and_telegram_summaries_including_chunking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'vs_state.json')
+            out_dir = os.path.join(tmp, 'vs_records')
+            os.makedirs(out_dir, exist_ok=True)
+
+            # Create distinct pixel tags for disk PNGs so OCR stub returns per-page rows
+            d1 = os.path.join(out_dir, 'daily_mon_01.png')
+            d2 = os.path.join(out_dir, 'daily_mon_02.png')
+            w1 = os.path.join(out_dir, 'weekly_sat_01.png')
+            w2 = os.path.join(out_dir, 'weekly_sat_02.png')
+            c1 = os.path.join(out_dir, 'weekly_contribute_sat_01.png')
+            for tag, p in [(21, d1), (22, d2), (23, w1), (24, w2), (25, c1)]:
+                cv2.imwrite(p, np.full((1600, 900, 3), tag, dtype=np.uint8))
+
+            screens = {
+                name: np.full((1600, 900, 3), idx, dtype=np.uint8)
+                for idx, name in enumerate([
+                    'world', 'chat_room', 'chat_drawer', 'album_grid', 'album_confirm',
+                ], start=1)
+            }
+
+            def on_tap(d, pt):
+                if d.state == 'world' and pt == (400, 1500):
+                    d.state = 'chat_room'
+                elif d.state == 'chat_room' and pt == (795, 1290):
+                    d.state = 'chat_drawer'
+                elif d.state == 'chat_drawer' and pt == (140, 1440):
+                    d.state = 'album_grid'
+                elif d.state == 'album_grid' and pt in ((110, 1143), (337, 1143)):
+                    d.state = 'album_confirm'
+                elif d.state == 'album_confirm' and pt == (600, 890):
+                    d.state = 'chat_room'
+                elif d.state == 'chat_room' and pt == (60, 1500):
+                    d.state = 'world'
+
+            def match_fn(screen, tpl, scan_area):
+                code = int(screen[0, 0, 0])
+                if code == 1 and tpl == 'base_btn.png':
+                    return (830, 1520)
+                if code == 2 and tpl == 'go_back_btn.png':
+                    return (60, 1500)
+                if code == 2 and tpl == 'chat_plus_btn.png':
+                    return (795, 1290)
+                if code == 2 and tpl == 'chat_input_box.png':
+                    return (280, 1290)
+                if code == 2 and tpl == 'send_msg_btn.png':
+                    return (810, 1290)
+                if code == 3 and tpl == 'chat_album_btn.png':
+                    return (140, 1440)
+                if code == 5 and tpl == 'chat_album_send_btn.png':
+                    return (600, 890)
+                return None
+
+            def boxes_fn(cropped):
+                code = int(cropped[0, 0, 0])
+                if code == 2:
+                    return [_box(350, 20, 550, 60)], ['VS Records']
+                # Daily page 1 (code 21): PlayerB (4.12M) listed BEFORE 玩家甲 (6.5M) to verify descending score sort!
+                if code == 21:
+                    return (
+                        [
+                            _box(295, 37, 450, 70), _box(680, 64, 840, 95), _box(295, 87, 650, 120),
+                            _box(295, 191, 450, 224), _box(680, 223, 840, 253), _box(295, 242, 650, 284),
+                        ],
+                        ['PlayerB', '4,120,000', '[DGET] 莫忘Dont forget', '玩家甲', '6,500,000', '[DGET] 莫忘Dont forget'],
+                    )
+                # Daily page 2 (code 22): duplicate overlap with 玩家甲 & PlayerB plus 8.5M row (>= 7.2M) -> should be skipped!
+                if code == 22:
+                    return (
+                        [
+                            _box(295, 37, 450, 70), _box(680, 64, 840, 95),
+                            _box(295, 191, 450, 224), _box(680, 223, 840, 253),
+                            _box(295, 355, 450, 386), _box(680, 380, 840, 411),
+                        ],
+                        ['玩家甲', '6,500,000', 'PlayerB', '4,120,000', 'HighScorer', '8,500,000'],
+                    )
+                # Weekly page 1 (code 23): Ranks 1..3 (medal icons, NO rank digits!) + Rank 4 explicit
+                if code == 23:
+                    return (
+                        [
+                            _box(293, 45, 465, 85), _box(680, 74, 843, 110), _box(292, 96, 654, 138),
+                            _box(296, 211, 425, 242), _box(685, 236, 844, 269), _box(296, 263, 653, 293),
+                            _box(290, 366, 410, 406), _box(694, 396, 843, 430), _box(294, 418, 653, 457),
+                            _box(99, 550, 141, 598), _box(295, 531, 364, 563), _box(683, 556, 844, 589),
+                        ],
+                        [
+                            'Riverblue柄', '62,030,320', '[DGET] 莫忘Dont forget',
+                            'Elbo1971', '60,761,656', '[FAW] From Ash and Water',
+                            'VAN', '58,171,837', '[DGET] 莫忘Dont forget',
+                            '4', 'MCa', '54,444,102',
+                        ],
+                    )
+                # Weekly page 2 (code 24): exact overlap Ranks 2..4 -> duplicate, must be skipped!
+                if code == 24:
+                    return (
+                        [
+                            _box(99, 50, 141, 90), _box(296, 30, 425, 65),
+                            _box(99, 210, 141, 250), _box(290, 190, 410, 225),
+                            _box(99, 370, 141, 410), _box(295, 350, 364, 385),
+                        ],
+                        ['2', 'Elbo1971', '3', 'VAN', '4', 'MCa'],
+                    )
+                # Contribute page 1 (code 25): Rank 1 & Rank 2 (no scores, medal + explicit 2)
+                if code == 25:
+                    return (
+                        [
+                            _box(295, 40, 450, 80),
+                            _box(99, 215, 141, 255), _box(295, 195, 450, 235),
+                        ],
+                        ['LeaderOne', '2', 'HelperTwo'],
+                    )
+                return [], []
+
+            events = []
+            drv = _DummyVSDriver(screens, on_tap=on_tap)
+            cfg = normalize_vs_config({
+                'enabled': True,
+                'weekly_top_rank': 100,
+                'contribute_top_rank': 50,
+            })
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: datetime(2026, 12, 27, 10, 50, tzinfo=JST),
+                user_id='alt1',
+                notify_fn=events.append,
+            )
+            store = VSRecordsStateStore(state_path)
+            root_s = store.load()
+            slot_s = {
+                'slot_key': 'test:sun_close:2026-12-27_01',
+                'slot_name': 'sun_close',
+                'is_test': True,
+                'slot_weekday': 7,
+                'target_weekday': 6,
+                'week': '2026-12-21',
+                'stages': {
+                    'daily': {'status': 'done', 'count': 2, 'captured_at': '2026-12-27T10:50:00+09:00'},
+                    'weekly': {'status': 'done', 'count': 2, 'captured_at': '2026-12-27T10:51:00+09:00'},
+                    'contribute': {'status': 'done', 'count': 1, 'captured_at': '2026-12-27T10:52:00+09:00'},
+                },
+                'images': [
+                    {'index': 1, 'stage': 'daily', 'path': d1, 'sent': False, 'sent_at': None},
+                    {'index': 2, 'stage': 'daily', 'path': d2, 'sent': False, 'sent_at': None},
+                    {'index': 3, 'stage': 'weekly', 'path': w1, 'sent': False, 'sent_at': None},
+                    {'index': 4, 'stage': 'weekly', 'path': w2, 'sent': False, 'sent_at': None},
+                    {'index': 5, 'stage': 'contribute', 'path': c1, 'sent': False, 'sent_at': None},
+                ],
+                'parsed_rows': {},
+                'text_messages': {'capture_start_sent': True},
+            }
+            root_s['active_slot'] = slot_s
+            store.save(root_s)
+
+            sent_count = task._upload_pending_to_chat(root_s, slot_s)
+            # Only d1, w1, c1 were pushed & uploaded; d2 and w2 skipped as duplicates!
+            self.assertEqual(sent_count, 3)
+            self.assertEqual(drv.pushed, [[d1], [w1], [c1]])
+            self.assertTrue(slot_s['images'][1].get('skipped_duplicate'))
+            self.assertTrue(slot_s['images'][3].get('skipped_duplicate'))
+            self.assertIn('[TEST] Finished sending daily (Saturday) screenshots (1/1)', drv.texts)
+            self.assertIn('[TEST] Finished sending weekly Top 100 (end of Saturday) screenshots (1/1)', drv.texts)
+            self.assertIn('[TEST] Finished sending alliance contribute Top 50 screenshots (1/1)', drv.texts)
+
+            # Verify summaries sent to in-game group chat (sorted descending for daily) and NOT Telegram notify_fn
+            self.assertIn(
+                '[TEST] VS daily (Saturday) Summary (< 7.2M):\n- 玩家甲: 6,500,000\n- PlayerB: 4,120,000',
+                drv.texts,
+            )
+            self.assertIn(
+                '[TEST] VS weekly Top 100 (end of Saturday) Summary:\n'
+                '1: Riverblue柄\n2: Elbo1971\n3: VAN\n4: MCa',
+                drv.texts,
+            )
+            self.assertIn(
+                '[TEST] Alliance contribute Top 50 Summary:\n'
+                '1: LeaderOne\n2: HelperTwo',
+                drv.texts,
+            )
+            self.assertFalse(any('Summary' in e for e in events))
+
+            # Verify idempotency: calling _send_stage_summary again does NOT duplicate chat summary
+            texts_before = len(drv.texts)
+            task._send_stage_summary(root_s, slot_s, 'daily')
+            self.assertEqual(len(drv.texts), texts_before)
+            self.assertTrue(slot_s['text_messages']['daily_summary_sent'])
+
+            # Verify in-game chat summary chunking <= 160 chars with (2/N) headers for long Top 100 list
+            chunk_events = []
+            drv_chunk = _DummyVSDriver(screens, on_tap=on_tap)
+            drv_chunk.state = 'chat_room'
+            task_chunk = VSRecordsTask(
+                driver=drv_chunk,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                user_id='alt1',
+                notify_fn=chunk_events.append,
+            )
+            long_slot = {
+                'slot_key': 'sat_weekly:2026-12-26',
+                'is_test': False,
+                'target_weekday': 5,
+                'parsed_rows': {
+                    'weekly': [
+                        {'rank': r, 'name': f'Player_{r:03d}_名称'}
+                        for r in range(1, 31)
+                    ]
+                },
+                'text_messages': {},
+            }
+            task_chunk._send_stage_summary({'version': 1, 'active_slot': long_slot, 'completed_slots': {}}, long_slot, 'weekly')
+            self.assertEqual(chunk_events, [])
+            self.assertGreaterEqual(len(drv_chunk.texts), 2)
+            self.assertTrue(all(len(msg) <= 160 for msg in drv_chunk.texts))
+            self.assertTrue(drv_chunk.texts[0].startswith('VS weekly Top 100 (end of Friday) Summary:\n1: '))
+            n_chunks = len(drv_chunk.texts)
+            self.assertTrue(drv_chunk.texts[1].startswith(f'VS weekly Top 100 (end of Friday) Summary (2/{n_chunks}):\n'))
+            self.assertIn('30: Player_030_名称', drv_chunk.texts[-1])
+
+    def test_error_notice_sent_to_group_chat_and_never_masks_original_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, 'vs_records')
+            screens = {
+                name: np.full((1600, 900, 3), idx, dtype=np.uint8)
+                for idx, name in enumerate(['world', 'chat_list', 'chat_room'], start=1)
+            }
+
+            def on_tap(d, pt):
+                if d.state == 'world' and pt == (400, 1500):
+                    d.state = 'chat_list'
+                elif d.state == 'chat_list' and pt == (550, 720):
+                    d.state = 'chat_room'
+                elif d.state == 'chat_room' and pt == (60, 1500):
+                    d.state = 'world'
+
+            def match_fn(screen, tpl, scan_area):
+                code = int(screen[0, 0, 0])
+                if code == 1 and tpl == 'base_btn.png':
+                    return (830, 1520)
+                if code == 3 and tpl == 'go_back_btn.png':
+                    return (60, 1500)
+                if code == 3 and tpl == 'chat_input_box.png':
+                    return (280, 1290)
+                if code == 3 and tpl == 'send_msg_btn.png':
+                    return (810, 1290)
+                return None
+
+            def boxes_fn(cropped):
+                code = int(cropped[0, 0, 0])
+                if code == 2:
+                    if cropped.shape[0] > 200:
+                        return [_box(350, 470, 550, 530)], ['VS Records']
+                    return [_box(620, 40, 740, 80)], ['私聊']
+                if code == 3:
+                    return [_box(350, 20, 550, 60)], ['VS Records']
+                return [], []
+
+            cfg = normalize_vs_config({'enabled': True})
+
+            # 1. will_retry_on_error=True (not past cutoff) -> 'VS records error, will retry shortly.'
+            drv1 = _DummyVSDriver(screens, on_tap=on_tap)
+            t1 = VSRecordsTask(
+                driver=drv1, vs_cfg=cfg, assets_dir=tmp, vs_output_dir=out_dir,
+                state_path=os.path.join(tmp, 's1.json'),
+                matcher=_StubMatcher(match_fn), ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: datetime(2026, 12, 22, 12, 1, tzinfo=JST),
+                will_retry_on_error=True,
+            )
+            slot_daily = resolve_due_vs_slot(datetime(2026, 12, 22, 12, 1, tzinfo=JST), cfg)
+            with mock.patch.object(t1, '_capture_daily_stage', side_effect=VSRecordsError('boom1')):
+                with self.assertRaises(VSRecordsError) as ctx1:
+                    t1.run(slot_daily)
+            self.assertIn('boom1', str(ctx1.exception))
+            self.assertEqual(drv1.texts[-1], 'VS records error, will retry shortly.')
+
+            # 2. Past cutoff (or sat_weekly/sun_close >= 11:00 JST) -> 'VS records error, too late to retry.'
+            drv2 = _DummyVSDriver(screens, on_tap=on_tap)
+            sun_1102 = datetime(2026, 12, 27, 11, 2, tzinfo=JST)
+            t2 = VSRecordsTask(
+                driver=drv2, vs_cfg=cfg, assets_dir=tmp, vs_output_dir=out_dir,
+                state_path=os.path.join(tmp, 's2.json'),
+                matcher=_StubMatcher(match_fn), ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False, now_fn=lambda: sun_1102,
+                will_retry_on_error=True,
+            )
+            slot_sun = resolve_due_vs_slot(datetime(2026, 12, 27, 10, 50, tzinfo=JST), cfg)
+            with mock.patch.object(t2, '_capture_daily_stage', side_effect=VSRecordsError('boom2')):
+                with self.assertRaises(VSRecordsError):
+                    t2.run(slot_sun)
+            self.assertEqual(drv2.texts[-1], 'VS records error, too late to retry.')
+
+            # 3. will_retry_on_error=False & not too late (with is_test=True) -> '[TEST] VS records error.'
+            drv3 = _DummyVSDriver(screens, on_tap=on_tap)
+            t3 = VSRecordsTask(
+                driver=drv3, vs_cfg=cfg, assets_dir=tmp, vs_output_dir=out_dir,
+                state_path=os.path.join(tmp, 's3.json'),
+                matcher=_StubMatcher(match_fn), ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: datetime(2026, 12, 22, 12, 1, tzinfo=JST),
+                will_retry_on_error=False,
+            )
+            slot_test = resolve_due_vs_slot(datetime(2026, 12, 22, 12, 1, tzinfo=JST), cfg, forced_slot='daily', is_test=True)
+            with mock.patch.object(t3, '_capture_daily_stage', side_effect=VSRecordsError('boom3')):
+                with self.assertRaises(VSRecordsError):
+                    t3.run(slot_test)
+            self.assertEqual(drv3.texts[-1], '[TEST] VS records error.')
+
+            # 4. Zero images captured on cutoff -> 'VS records capture incomplete, too late to retry.'
+            drv4 = _DummyVSDriver(screens, on_tap=on_tap)
+            clock4 = [datetime(2026, 12, 27, 10, 59, 40, tzinfo=JST)]
+            t4 = VSRecordsTask(
+                driver=drv4, vs_cfg=cfg, assets_dir=tmp, vs_output_dir=out_dir,
+                state_path=os.path.join(tmp, 's4.json'),
+                matcher=_StubMatcher(match_fn), ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False, now_fn=lambda: clock4[0],
+                will_retry_on_error=True,
+            )
+            def hit_cutoff_immediately(*_a, **_kw):
+                clock4[0] = datetime(2026, 12, 27, 10, 59, 46, tzinfo=JST)
+                raise VSCutoffReached('cutoff reached')
+            with mock.patch.object(t4, '_capture_daily_stage', side_effect=hit_cutoff_immediately):
+                res4 = t4.run(slot_sun)
+            self.assertEqual(res4['status'], 'cutoff_partial')
+            self.assertEqual(res4['images_captured'], 0)
+            self.assertEqual(drv4.texts[-1], 'VS records capture incomplete, too late to retry.')
+
+            # 5. If _open_vs_chat raises while sending the error notice, original error propagates cleanly
+            drv5 = _DummyVSDriver(screens, on_tap=on_tap)
+            t5 = VSRecordsTask(
+                driver=drv5, vs_cfg=cfg, assets_dir=tmp, vs_output_dir=out_dir,
+                state_path=os.path.join(tmp, 's5.json'),
+                matcher=_StubMatcher(match_fn), ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: datetime(2026, 12, 22, 12, 1, tzinfo=JST),
+                will_retry_on_error=True,
+            )
+            with mock.patch.object(t5, '_capture_daily_stage', side_effect=VSBaseRelocatedError('relocated')), \
+                 mock.patch.object(t5, '_open_vs_chat', side_effect=RuntimeError('chat broke')) as open_mock:
+                # Note: allow pre-capture notice by calling run after capture_start_sent or patch _send_error_notice_to_chat's chat open
+                pass
+            # Re-test #5 cleanly with capture_start_sent=True so only the error notice calls _open_vs_chat
+            st5 = VSRecordsStateStore(os.path.join(tmp, 's5b.json'))
+            t5b = VSRecordsTask(
+                driver=drv5, vs_cfg=cfg, assets_dir=tmp, vs_output_dir=out_dir,
+                state_path=os.path.join(tmp, 's5b.json'),
+                matcher=_StubMatcher(match_fn), ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: datetime(2026, 12, 22, 12, 1, tzinfo=JST),
+                will_retry_on_error=True,
+            )
+            st5.save({
+                'version': 1,
+                'active_slot': {
+                    'slot_key': slot_daily['slot_key'],
+                    'slot_name': 'daily',
+                    'is_test': False,
+                    'slot_weekday': 2,
+                    'week': '2026-12-21',
+                    'target_weekday': 1,
+                    'target_date': '2026-12-21',
+                    'stages': {'daily': {'status': 'pending', 'count': 0, 'captured_at': None}},
+                    'images': [],
+                    'parsed_rows': {},
+                    'text_messages': {'capture_start_sent': True},
+                },
+                'completed_slots': {},
+            })
+            with mock.patch.object(t5b, '_capture_daily_stage', side_effect=VSBaseRelocatedError('relocated')), \
+                 mock.patch.object(t5b, '_open_vs_chat', side_effect=RuntimeError('chat broke')) as open_mock:
+                with self.assertRaises(VSBaseRelocatedError) as ctx5:
+                    t5b.run(slot_daily)
+            self.assertIn('relocated', str(ctx5.exception))
+            open_mock.assert_called_once()
 
 
 if __name__ == '__main__':

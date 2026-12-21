@@ -2,6 +2,7 @@
 """Deterministic unit tests for the stdlib-only dual-child process supervisor."""
 import ast
 import contextlib
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -2076,7 +2077,7 @@ class TestSupervisor(unittest.TestCase):
                 ([sys.executable, alt_script, '--run-vs-records', 'daily', '--vs-target-day', 'current_day'], 1006.0),
                 ([sys.executable, alt_script], future_slot),
                 ([sys.executable, alt_script, '--share-location', '--run-vs-records', 'sat_weekly'], 2011.0),
-                ([sys.executable, alt_script], 2020.0),
+                ([sys.executable, alt_script, '--run-vs-records', 'sat_weekly'], 2020.0),
             ])
             # main.py was only launched once and ran undisturbed
             main_launches = [(cmd, t) for s, cmd, t in launches if s == 'main.py']
@@ -2177,6 +2178,145 @@ class TestSupervisor(unittest.TestCase):
                 ([sys.executable, alt_script, '--run-vs-records', 'sat_weekly'], 1016.0),
                 ([sys.executable, alt_script, '--share-location'], 1026.0),
             ])
+
+    def test_alt_vs_retry_preserves_args_and_sets_retry_num_env(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+        jst = timezone(timedelta(hours=9))
+        # Tuesday 12:05 JST
+        tue_epoch = datetime(2026, 12, 22, 12, 5, 0, tzinfo=jst).timestamp()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reboot_flag = os.path.join(tmp, '.reboot_alt')
+            vs_flag = os.path.join(tmp, '.run_vs_records')
+            next_run_path = os.path.join(tmp, '.next_run')
+            mono = [0.0]
+
+            alt_schedule = [
+                (2.0, supervisor.EXIT_ALT_ERROR_RETRY),  # initial VS run fails 45
+                (2.0, supervisor.EXIT_ALT_ERROR_RETRY),  # retry #1 also fails 45 -> fallback
+                (2.0, 0),                                # fallback clean exit
+            ]
+            main_schedule = [(100.0, 0)]
+            alt_launches = []
+            triggered = [False]
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                if script == 'alt_main.py':
+                    alt_launches.append((list(cmd), env.get('BOT_ALT_RETRY_NUM'), mono[0]))
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                return _FakeProc(script, mono[0] + dur, code, lambda: mono[0])
+
+            def fake_sleep(dt):
+                mono[0] += dt
+                if mono[0] >= 2.0 and not triggered[0]:
+                    triggered[0] = True
+                    with open(vs_flag, 'w', encoding='utf-8') as f:
+                        json.dump({'slot': 'daily', 'target_day': 'current_day', 'test': True}, f)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = supervisor.run_supervisor(
+                    supervisor.parse_args(['-s', '--min-backoff', '5', '--alt-reboot-delay', '600']),
+                    spawn_fn=fake_spawn,
+                    sleep_fn=fake_sleep,
+                    clock_fn=lambda: mono[0],
+                    now_epoch_fn=lambda: tue_epoch + mono[0],
+                    exists_fn=lambda p: p in (alt_script, config_path),
+                    has_alt_fn=lambda _: True,
+                    poll_interval=1.0,
+                    alt_reboot_flag_path=reboot_flag,
+                    alt_run_vs_flag_path=vs_flag,
+                    alt_next_run_path=next_run_path,
+                    alt_error_retry_delay=5.0,
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(alt_launches, [
+                ([sys.executable, alt_script, '--run-vs-records', 'daily', '--vs-target-day', 'current_day', '--vs-test'], '0', 3.0),
+                ([sys.executable, alt_script, '--run-vs-records', 'daily', '--vs-target-day', 'current_day', '--vs-test'], '1', 10.0),
+                ([sys.executable, alt_script], '0', 12.0 + supervisor._load_alt_interval_seconds(config_path)),
+            ])
+            self.assertIn('Preserving VS args (--run-vs-records daily --vs-target-day current_day --vs-test) for retry #1.', buf.getvalue())
+
+    def test_alt_vs_retry_drops_pre11_slots_on_weekend_post_11_jst_and_keeps_before_11(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+        jst = timezone(timedelta(hours=9))
+
+        cases = [
+            # (label, start_jst, slot, expect_preserved_on_retry)
+            ('sun_post11_sun_close', datetime(2026, 12, 27, 11, 2, 0, tzinfo=jst), 'sun_close', False),
+            ('sat_post11_sat_weekly', datetime(2026, 12, 26, 11, 5, 0, tzinfo=jst), 'sat_weekly', False),
+            ('sun_11xx_auto', datetime(2026, 12, 27, 11, 5, 0, tzinfo=jst), 'auto', False),
+            ('sun_pre11_sun_close', datetime(2026, 12, 27, 10, 53, 0, tzinfo=jst), 'sun_close', True),
+        ]
+
+        for label, start_dt, slot_name, expect_preserved in cases:
+            with self.subTest(label=label):
+                base_epoch = start_dt.timestamp()
+                with tempfile.TemporaryDirectory() as tmp:
+                    reboot_flag = os.path.join(tmp, '.reboot_alt')
+                    vs_flag = os.path.join(tmp, '.run_vs_records')
+                    next_run_path = os.path.join(tmp, '.next_run')
+                    mono = [0.0]
+                    alt_schedule = [
+                        (2.0, supervisor.EXIT_ALT_ERROR_RETRY),
+                        (2.0, 0),
+                    ]
+                    main_schedule = [(30.0, 0)]
+                    alt_launches = []
+                    triggered = [False]
+
+                    def fake_spawn(cmd, cwd, env):
+                        script = os.path.basename(cmd[1])
+                        if script == 'alt_main.py':
+                            alt_launches.append((list(cmd), env.get('BOT_ALT_RETRY_NUM')))
+                        dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                        return _FakeProc(script, mono[0] + dur, code, lambda: mono[0])
+
+                    def fake_sleep(dt):
+                        mono[0] += dt
+                        if mono[0] >= 2.0 and not triggered[0]:
+                            triggered[0] = True
+                            with open(vs_flag, 'w', encoding='utf-8') as f:
+                                json.dump({'slot': slot_name}, f)
+
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = supervisor.run_supervisor(
+                            supervisor.parse_args(['-s', '--min-backoff', '5', '--alt-reboot-delay', '600']),
+                            spawn_fn=fake_spawn,
+                            sleep_fn=fake_sleep,
+                            clock_fn=lambda: mono[0],
+                            now_epoch_fn=lambda: base_epoch + mono[0],
+                            exists_fn=lambda p: p in (alt_script, config_path),
+                            has_alt_fn=lambda _: True,
+                            poll_interval=1.0,
+                            alt_reboot_flag_path=reboot_flag,
+                            alt_run_vs_flag_path=vs_flag,
+                            alt_next_run_path=next_run_path,
+                            alt_error_retry_delay=5.0,
+                        )
+
+                    self.assertEqual(rc, 0)
+                    expected_retry_cmd = (
+                        [sys.executable, alt_script, '--run-vs-records', slot_name]
+                        if expect_preserved
+                        else [sys.executable, alt_script]
+                    )
+                    self.assertEqual(alt_launches, [
+                        ([sys.executable, alt_script, '--run-vs-records', slot_name], '0'),
+                        (expected_retry_cmd, '1'),
+                    ])
+                    out = buf.getvalue()
+                    if expect_preserved:
+                        self.assertIn(f'Preserving VS args (--run-vs-records {slot_name}) for retry #1.', out)
+                    else:
+                        self.assertIn(f'Dropping VS args (--run-vs-records {slot_name}) on retry #1', out)
 
 
 if __name__ == '__main__':

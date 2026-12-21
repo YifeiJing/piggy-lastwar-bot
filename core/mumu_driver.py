@@ -224,6 +224,14 @@ class MuMu12IPC:
         ]
         self._dll.nemu_input_event_key_up.restype = ctypes.c_int
 
+        if hasattr(self._dll, 'nemu_input_text'):
+            self._dll.nemu_input_text.argtypes = [
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_char_p,
+            ]
+            self._dll.nemu_input_text.restype = ctypes.c_int
+
     def get_setting_core_version(self) -> str:
         """获取模拟器 core_version 信息，只执行一次并缓存"""
         if self._setting_info is None:
@@ -883,15 +891,57 @@ class MuMu12IPC:
         # without /bin/sh parsing the text arg, so backslash-escaping `(` / `)` types literal `\`.
         return str(text).replace(' ', '%s')
 
-    def input_text(self, text: str) -> bool:
-        """Type ASCII text into the focused Android input field via MuMu player shell."""
+    def input_unicode_text(self, text: str) -> bool:
+        """Type UTF-8 / multiline text into focused Android field via nemu_input_text -> MuMu tool_cmd -> ASCII fallback."""
         if text is None:
             return False
         s = str(text)
         if not s:
             return True
-        if not s.isascii():
-            raise ValueError(f'input_text supports ASCII only, got: {s!r}')
+
+        dll = getattr(self, '_dll', None)
+        conn = getattr(self, '_conn', 0) or 0
+        if dll is not None and conn > 0 and hasattr(dll, 'nemu_input_text'):
+            raw = s.encode('utf-8')
+            try:
+                lock = getattr(self, '_lock', None)
+                if lock is not None:
+                    with lock:
+                        rc = dll.nemu_input_text(conn, len(raw), raw)
+                else:
+                    rc = dll.nemu_input_text(conn, len(raw), raw)
+                if rc == 0:
+                    time.sleep(0.4)
+                    return True
+                logger.error(f'nemu_input_text returned rc={rc}; trying MuMuManager tool_cmd fallback')
+            except Exception as e:
+                logger.error(f'nemu_input_text failed ({e}); trying MuMuManager tool_cmd fallback')
+
+        if getattr(self, '_manager', None):
+            ok = self._run_manager(
+                ['control', '-v', str(getattr(self, '_index', 0)), 'tool', 'cmd', '--cmd', 'input_text', '--text', s],
+                f'tool input_text ({len(s)} chars)',
+            )
+            if ok:
+                time.sleep(0.4)
+                return True
+
+        sanitized = s.replace('\n', ' ').encode('ascii', 'replace').decode('ascii')
+        encoded = self._encode_shell_input_text(sanitized)
+        ok = self._player_shell(f'input_text {encoded}')
+        if ok:
+            time.sleep(0.4)
+        return ok
+
+    def input_text(self, text: str) -> bool:
+        """Type ASCII or UTF-8/multiline text into the focused Android input field."""
+        if text is None:
+            return False
+        s = str(text)
+        if not s:
+            return True
+        if not s.isascii() or '\n' in s:
+            return self.input_unicode_text(s)
         encoded = self._encode_shell_input_text(s)
         ok = self._player_shell(f'input_text {encoded}')
         if ok:
