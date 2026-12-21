@@ -91,6 +91,7 @@ ACCOUNTS = [
     #         'pause_sat': False,            # Set True to auto-pause gather Sat 11:00 -> Sun 11:00
     #     },
     #     'gold_mine_pos': (115, 456),       # Base-view Gold Mine coordinate (900x1600)
+    #     'purple_mine_pos': (227, 326),     # Optional base-view Purple Crystal Mine coordinate (900x1600)
     #     'relocate_notify_target': '',      # Optional private-chat recipient to share new coords if base relocated
     #     # Optional alt timings & overrides:
     #     # 'launch_timeout': 90.0,

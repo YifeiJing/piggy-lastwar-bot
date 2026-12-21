@@ -5,7 +5,7 @@ Every interval_hours (default 5h, first cycle immediately at startup):
   1. Launch Last War and wait until the game home screen is ready.
   2. Run GatherGoldTask using the account's gather_preference.
   3. Tap base_btn.png to enter Base view.
-  4. Tap the configured base gold mine coordinate (gold_mine_pos).
+  4. Tap the configured base gold mine coordinate (gold_mine_pos) and optional purple mine (purple_mine_pos).
   5. Close the Last War app (guaranteed via try/finally).
 
 Configuration lives in config.py (ACCOUNTS entries with 'mode': 'alt'),
@@ -142,6 +142,7 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
         acc['gold_mine_pos'] = acc['gold_mine_fallback_pos']
     else:
         acc.setdefault('gold_mine_pos', None)
+    acc.setdefault('purple_mine_pos', None)
     gp = acc.get('gather_preference')
     if not isinstance(gp, dict):
         acc['gather_preference'] = {
@@ -795,7 +796,7 @@ def _tap_base_and_gold_mine(
     stop_event: Optional[threading.Event],
     stuck_task_cls=ExitStuckStateTask,
 ) -> bool:
-    """Tap base_btn.png to open Base view, then tap the configured gold_mine_pos."""
+    """Tap base_btn.png to open Base view, then tap gold_mine_pos and optional purple_mine_pos."""
     base_btn_path = os.path.join(assets_dir, 'base_btn.png')
     world_btn_path = os.path.join(assets_dir, 'world_btn.png')
     post_base_delay = float(acc.get('post_base_delay', DEFAULT_ALT_POST_BASE_DELAY))
@@ -855,6 +856,14 @@ def _tap_base_and_gold_mine(
         if post_mine_delay > 0:
             if _interruptible_sleep(post_mine_delay, stop_event):
                 raise TaskKilled('alt cycle stopped after tapping gold mine')
+        purple_pos = acc.get('purple_mine_pos')
+        if isinstance(purple_pos, (tuple, list)) and len(purple_pos) == 2:
+            px, py = int(purple_pos[0]), int(purple_pos[1])
+            print(f"[*] [alt] Tapping purple mine at ({px}, {py})...")
+            driver.tap(px, py)
+            if post_mine_delay > 0:
+                if _interruptible_sleep(post_mine_delay, stop_event):
+                    raise TaskKilled('alt cycle stopped after tapping purple mine')
         return True
 
     print("[!] [alt] No gold_mine_pos configured — set 'gold_mine_pos': (x, y) in config.py.")
@@ -1563,6 +1572,9 @@ def format_cycle_report(summary: dict) -> str:
             lines.append(f"Base Gold Mine: Tapped ({int(pos[0])}, {int(pos[1])})")
         else:
             lines.append('Base Gold Mine: Tapped')
+        ppos = summary.get('purple_mine_pos')
+        if isinstance(ppos, (tuple, list)) and len(ppos) == 2:
+            lines.append(f"Base Purple Mine: Tapped ({int(ppos[0])}, {int(ppos[1])})")
     else:
         lines.append('Base Gold Mine: Skipped')
 
@@ -1655,6 +1667,7 @@ def run_cycle(
         'next_delay_seconds': default_delay_s,
         'base_gold_mine_tapped': False,
         'gold_mine_pos': acc.get('gold_mine_pos') or acc.get('gold_mine_fallback_pos'),
+        'purple_mine_pos': acc.get('purple_mine_pos'),
         'app_closed': False,
         'error_msg': '',
         'interval_hours': interval_hours,

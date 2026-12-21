@@ -2630,6 +2630,68 @@ class TestAltDynamicRescheduling(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(seen_join, ['DGET', ''])
 
+    def test_tap_base_and_gold_mine_also_taps_purple_mine_when_configured(self):
+        class BaseMatcher:
+            def find_template(self, screen, template_path, threshold=0.82, scan_area=None):
+                if template_path.endswith('base_btn.png'):
+                    return (100, 200)
+                return None
+
+        frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        call_log = []
+        driver = _FakeDriver(call_log, frames=[frame])
+        acc = alt_main.resolve_alt_account({
+            'user_id': 'alt1',
+            'post_base_delay': 0.0,
+            'post_mine_delay': 0.0,
+            'gold_mine_pos': (115, 456),
+            'purple_mine_pos': (227, 326),
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = alt_main._tap_base_and_gold_mine(
+                driver=driver,
+                acc=acc,
+                assets_dir=tmp,
+                matcher=BaseMatcher(),
+                stop_event=None,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(
+            driver.taps,
+            [
+                (100, 200),
+                (115, 456),
+                (227, 326),
+            ],
+        )
+
+        # Report includes Base Purple Mine only when purple_mine_pos is configured
+        report_with = alt_main.format_cycle_report({
+            'user_id': 'alt1',
+            'outcome': 'success',
+            'launch_ok': True,
+            'base_gold_mine_tapped': True,
+            'gold_mine_pos': (115, 456),
+            'purple_mine_pos': (227, 326),
+            'app_closed': True,
+            'duration_s': 10.0,
+        })
+        self.assertIn('Base Gold Mine: Tapped (115, 456)', report_with)
+        self.assertIn('Base Purple Mine: Tapped (227, 326)', report_with)
+
+        report_without = alt_main.format_cycle_report({
+            'user_id': 'alt1',
+            'outcome': 'success',
+            'launch_ok': True,
+            'base_gold_mine_tapped': True,
+            'gold_mine_pos': (115, 456),
+            'purple_mine_pos': None,
+            'app_closed': True,
+            'duration_s': 10.0,
+        })
+        self.assertIn('Base Gold Mine: Tapped (115, 456)', report_without)
+        self.assertNotIn('Base Purple Mine', report_without)
+
 
 if __name__ == '__main__':
     unittest.main()
