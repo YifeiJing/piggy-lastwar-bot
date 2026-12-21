@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 import asyncio
+import json
 import os
+import tempfile
 import threading
 import traceback
 from io import BytesIO
@@ -46,6 +48,40 @@ def _write_reboot_alt_trigger(path: str, payload: str = 'reboot') -> None:
         os.makedirs(parent, exist_ok=True)
     with open(path, 'w', encoding='utf-8') as f:
         f.write(f'{payload}\n')
+
+
+def _run_vs_records_trigger_path() -> str:
+    return os.path.join(BASE_DIR, 'logs_alt', '.run_vs_records')
+
+
+def _write_run_vs_records_trigger(
+    path: str,
+    slot: str,
+    target_day: Optional[str] = None,
+    is_test: bool = False,
+) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    payload = {'slot': str(slot)}
+    if target_day:
+        payload['target_day'] = str(target_day)
+    if is_test:
+        payload['test'] = True
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix='.run_vs_', suffix='.tmp', dir=parent)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(payload, f)
+            f.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _encode_jpeg(img, quality: int = 80):
@@ -499,6 +535,8 @@ class TelegramController:
             '/monday_gather [on|off] — shortcut for /setgather monday (Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall)\n'
             '/reboot [start|alt] — restart main.py (paused, or auto-start with start/-s; supervised mode also restarts alt_main.py 10m later), or restart alt_main.py independently (alt)\n'
             '/join_DGET — launch alt_main.py to apply to alliance DGET (supervised only)\n'
+            '/record_vs_daily [today] [test] — run VS daily capture & upload on alt_main.py (supervised only; today = current game day, test = isolated test key)\n'
+            '/record_vs_weekly [test] — run VS weekly ranking + contribution capture & upload on alt_main.py (supervised only)\n'
             + user_cmds +
             '/help — this text'
         )
@@ -1055,6 +1093,62 @@ class TelegramController:
                 return
             await msg.reply_text(
                 '🛡️ Launching alt_main.py to apply to alliance DGET (then continuing normal cycle).'
+            )
+        elif cmd in ('/record_vs_daily', '/record_vs_weekly'):
+            label = '/record_vs_daily' if cmd == '/record_vs_daily' else '/record_vs_weekly'
+            if self._get_accessible_users(chat_id) is not None:
+                await msg.reply_text(f'⛔ Admin access required for {label}.')
+                return
+            if os.environ.get('BOT_SUPERVISED') != '1':
+                await msg.reply_text(
+                    f'⚠️ {label} requires running under supervisor.py (BOT_SUPERVISED=1).'
+                )
+                return
+            if cmd == '/record_vs_daily':
+                tokens = [str(a).strip().lower() for a in args]
+                allowed = {'today', 'current', 'test'}
+                if (
+                    len(tokens) != len(set(tokens))
+                    or any(t not in allowed for t in tokens)
+                    or ('today' in tokens and 'current' in tokens)
+                ):
+                    await msg.reply_text('Usage: /record_vs_daily [today] [test]')
+                    return
+                slot = 'daily'
+                target_day = 'current_day' if ('today' in tokens or 'current' in tokens) else None
+                is_test = 'test' in tokens
+            else:
+                tokens = [str(a).strip().lower() for a in args]
+                if not tokens:
+                    is_test = False
+                elif tokens == ['test']:
+                    is_test = True
+                else:
+                    await msg.reply_text('Usage: /record_vs_weekly [test]')
+                    return
+                slot = 'sat_weekly'
+                target_day = None
+
+            trigger_path = _run_vs_records_trigger_path()
+            try:
+                await asyncio.to_thread(
+                    _write_run_vs_records_trigger,
+                    trigger_path,
+                    slot,
+                    target_day,
+                    is_test,
+                )
+            except Exception as e:
+                await msg.reply_text(f'❌ Failed to request VS Records run ({label}): {e}')
+                return
+            notes = []
+            if target_day == 'current_day':
+                notes.append('today / current game day')
+            if is_test:
+                notes.append('TEST mode')
+            detail = f" ({', '.join(notes)})" if notes else ''
+            await msg.reply_text(
+                f'📊 Launching alt_main.py for VS Records ({slot}{detail}) without stopping main.py.'
             )
         elif cmd == '/reboot':
             if self._get_accessible_users(chat_id) is not None:

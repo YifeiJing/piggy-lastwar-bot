@@ -32,10 +32,11 @@ import logging
 import os
 import random
 import re
+import shutil
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -702,6 +703,199 @@ class MuMu12IPC:
             )
         if ok:
             time.sleep(random.uniform(0.4, 0.6))
+        return ok
+
+    @staticmethod
+    def _validate_gallery_subdir(gallery_subdir: str) -> str:
+        subdir = str(gallery_subdir or '').strip()
+        if not subdir or not re.fullmatch(r'[A-Za-z0-9_-]+', subdir):
+            raise ValueError(f'Invalid gallery_subdir: {gallery_subdir!r}')
+        return subdir
+
+    @staticmethod
+    def resolve_shared_dir(shared_dir: Optional[str] = None) -> str:
+        """Resolve MuMu shared folder path on Windows host."""
+        if shared_dir:
+            return os.path.expanduser(str(shared_dir))
+        cfg_dir = _config_get('MUMU_SHARED_DIR', '')
+        if cfg_dir:
+            return os.path.expanduser(str(cfg_dir))
+        candidates = (
+            os.path.expanduser(r'~/Documents/MuMu共享文件夹'),
+            os.path.expanduser(r'~/Documents/MuMuShared'),
+        )
+        for path in candidates:
+            if os.path.isdir(path):
+                return path
+        return candidates[0]
+
+    def _resolve_adb_exe(self) -> Optional[str]:
+        emu_root = getattr(self, '_emu_root', '') or ''
+        if emu_root:
+            bundled = os.path.join(emu_root, 'shell', 'adb.exe')
+            if os.path.isfile(bundled):
+                return bundled
+        return shutil.which('adb')
+
+    def _resolve_adb_target(self) -> Optional[str]:
+        dev = str(getattr(self, 'device', '') or '').strip()
+        if re.fullmatch(r'[A-Za-z0-9._-]+:\d+', dev):
+            return dev
+        manager = getattr(self, '_manager', '') or ''
+        if not manager:
+            return None
+        try:
+            res = subprocess.run(
+                [manager, 'info', '-v', str(getattr(self, '_index', 0))],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=SUBPROCESS_TIMEOUT,
+            )
+            if res.returncode != 0 or not res.stdout:
+                return None
+            info = json.loads(res.stdout)
+            if info.get('is_android_started') is False:
+                return None
+            ip = info.get('adb_host_ip')
+            port = info.get('adb_port')
+            if ip and port:
+                return f'{ip}:{port}'
+        except Exception as e:
+            logger.debug(f'_resolve_adb_target failed: {e}')
+        return None
+
+    def _purge_android_mediastore(self, subdir: str) -> bool:
+        """Remove deleted vs_records entries from Android 15 MediaProvider/PhotoPicker via adb."""
+        adb_exe = self._resolve_adb_exe()
+        target = self._resolve_adb_target()
+        if not adb_exe or not target:
+            logger.debug(
+                f'_purge_android_mediastore skipped (adb_exe={adb_exe!r}, target={target!r})'
+            )
+            return False
+        try:
+            subprocess.run(
+                [adb_exe, 'connect', target],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=SUBPROCESS_TIMEOUT,
+            )
+            del_cmd = (
+                'content delete --uri content://media/external/images/media '
+                f'--where "_data LIKE \'/storage/emulated/0/Pictures/{subdir}/%\'"'
+            )
+            del_res = subprocess.run(
+                [adb_exe, '-s', target, 'shell', del_cmd],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=SUBPROCESS_TIMEOUT,
+            )
+            scan_cmd = 'content call --uri content://media --method scan_volume --arg external_primary'
+            scan_res = subprocess.run(
+                [adb_exe, '-s', target, 'shell', scan_cmd],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=SUBPROCESS_TIMEOUT,
+            )
+        except Exception as e:
+            logger.error(f'Android MediaStore purge failed ({target}, {subdir}): {e}')
+            return False
+
+        del_text = f'{del_res.stdout or ""} {del_res.stderr or ""}'.lower()
+        # Android 15 app_process64 on MuMu may exit 139 (SIGSEGV) on teardown after completing the call.
+        del_ok = del_res.returncode in (0, 139) and 'exception' not in del_text and 'error' not in del_text
+        scan_out = (scan_res.stdout or '').lower()
+        scan_ok = ('result: bundle' in scan_out) or (scan_res.returncode == 0)
+        logger.info(
+            f'clear_gallery_dir media purge ({target}, {subdir}): '
+            f'delete_ok={del_ok} (rc={del_res.returncode}), '
+            f'scan_volume_ok={scan_ok} (rc={scan_res.returncode})'
+        )
+        return bool(del_ok and scan_ok)
+
+    def clear_gallery_dir(
+        self,
+        gallery_subdir: str = 'vs_records',
+        shared_dir: Optional[str] = None,
+        notify_android: bool = True,
+    ) -> bool:
+        """Clear VS Records staging folder in Windows shared dir and Android gallery."""
+        subdir = self._validate_gallery_subdir(gallery_subdir)
+        resolved_shared = self.resolve_shared_dir(shared_dir)
+        host_dir = os.path.join(resolved_shared, 'Pictures', subdir)
+        host_ok = True
+        if os.path.isdir(host_dir):
+            try:
+                for entry in os.listdir(host_dir):
+                    entry_path = os.path.join(host_dir, entry)
+                    if os.path.isdir(entry_path):
+                        shutil.rmtree(entry_path)
+                    else:
+                        os.unlink(entry_path)
+            except Exception as e:
+                logger.error(f'清理共享相册目录失败 ({host_dir}): {e}')
+                host_ok = False
+        if notify_android:
+            android_dir = f'/sdcard/Pictures/{subdir}'
+            self._player_shell(f'rm -rf {android_dir}/*')
+            self._purge_android_mediastore(subdir)
+            self._player_shell(
+                'am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE '
+                f'-d file://{android_dir}'
+            )
+        return host_ok
+
+    def push_images_to_gallery(
+        self,
+        local_paths: Sequence[str],
+        gallery_subdir: str = 'vs_records',
+        shared_dir: Optional[str] = None,
+    ) -> List[str]:
+        """Copy local images into MuMu shared Pictures/<subdir> and trigger Android media scan."""
+        subdir = self._validate_gallery_subdir(gallery_subdir)
+        resolved_shared = self.resolve_shared_dir(shared_dir)
+        host_dir = os.path.join(resolved_shared, 'Pictures', subdir)
+        os.makedirs(host_dir, exist_ok=True)
+        android_paths: List[str] = []
+        scan_ok = 0
+        base_mtime = time.time()
+        for idx, src in enumerate(local_paths):
+            if not os.path.isfile(src):
+                raise FileNotFoundError(f'Image to push does not exist: {src}')
+            fname = os.path.basename(src)
+            dst = os.path.join(host_dir, fname)
+            shutil.copy2(src, dst)
+            # Assign strictly descending mtime (2s steps) so newest-first PhotoPicker orders batch[0..3] left-to-right.
+            ts = base_mtime - idx * 2.0
+            try:
+                os.utime(dst, (ts, ts))
+            except OSError:
+                pass
+            android_path = f'/sdcard/Pictures/{subdir}/{fname}'
+            if self._player_shell(
+                'am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE '
+                f'-d file://{android_path}'
+            ):
+                scan_ok += 1
+            android_paths.append(android_path)
+        logger.info(
+            f'push_images_to_gallery: shared_dir={resolved_shared!r}, host_dir={host_dir!r}, '
+            f'pushed={len(android_paths)}, media_scan_ok={scan_ok}/{len(android_paths)}'
+        )
+        return android_paths
+
+    @staticmethod
+    def _encode_shell_input_text(text: str) -> str:
+        """Encode ASCII text for MuMu sh `input_text` (spaces -> %s; no shell backslash escaping)."""
+        # MuMuManager.exe invokes `sh -v <idx> --cmd "input_text ..."` via subprocess arg list
+        # without /bin/sh parsing the text arg, so backslash-escaping `(` / `)` types literal `\`.
+        return str(text).replace(' ', '%s')
+
+    def input_text(self, text: str) -> bool:
+        """Type ASCII text into the focused Android input field via MuMu player shell."""
+        if text is None:
+            return False
+        s = str(text)
+        if not s:
+            return True
+        if not s.isascii():
+            raise ValueError(f'input_text supports ASCII only, got: {s!r}')
+        encoded = self._encode_shell_input_text(s)
+        ok = self._player_shell(f'input_text {encoded}')
+        if ok:
+            time.sleep(0.4)
         return ok
 
 

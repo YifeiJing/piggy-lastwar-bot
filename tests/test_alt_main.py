@@ -1515,7 +1515,7 @@ class TestAltTelegramReporting(unittest.TestCase):
         self.assertIn('Base Gold Mine: Tapped (512, 678)', reports[0])
         self.assertIn('App Closed: Yes', reports[0])
         self.assertIn('\nDuration: ', reports[0])
-        self.assertIn('\nSchedule (JST): ', reports[0])
+        self.assertIn('\nSchedule: ', reports[0])
         self.assertNotIn('\nNext: ', reports[0])
 
         # Error case: report still sent after close_app
@@ -1876,7 +1876,7 @@ class TestAltDynamicRescheduling(unittest.TestCase):
         )
         self.assertEqual(len(reports), 1)
         self.assertIn('Gather Timers: 2h 12m, 4h 0m (min=2h 12m)', reports[0])
-        self.assertIn('\nSchedule (JST): ', reports[0])
+        self.assertIn('\nSchedule: ', reports[0])
         self.assertNotIn('\nNext: ', reports[0])
         self.assertNotIn('(min Xi=', reports[0])
 
@@ -2291,7 +2291,7 @@ class TestAltDynamicRescheduling(unittest.TestCase):
         lines_same = txt_same.splitlines()
         self.assertIn('Gather Timers: 3h 19m, 4h 5m, 2h 39m (min=2h 39m)', lines_same)
         self.assertIn('Duration: 152.3s', lines_same)
-        self.assertIn('Schedule (JST): 22:32', lines_same)
+        self.assertIn('Schedule: 22:32', lines_same)
         self.assertNotIn('Next:', txt_same)
         self.assertNotIn('(min Xi=', txt_same)
 
@@ -2310,7 +2310,7 @@ class TestAltDynamicRescheduling(unittest.TestCase):
         })
         lines_roll = txt_roll.splitlines()
         self.assertIn('Gather Timers: none', lines_roll)
-        self.assertIn('Schedule (JST): 12-21 00:05', lines_roll)
+        self.assertIn('Schedule: 12-21 00:05', lines_roll)
 
         # 3. Upcoming schedule list renders merged launch times in JST (same-day + rollover)
         base_dt = datetime(2026, 12, 21, 19, 20, tzinfo=jst)
@@ -2334,7 +2334,7 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             'app_closed': True,
             'duration_s': 45.0,
         })
-        self.assertIn('Schedule (JST): 19:27, 21:05, 12-22 00:22', txt_sched.splitlines())
+        self.assertIn('Schedule: 19:27, 21:05, 12-22 00:22', txt_sched.splitlines())
 
     def test_pre_gather_sidebar_skip_and_zero_dispatch_skip_post_gather_wait(self):
         import cv2
@@ -2399,7 +2399,7 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             self.assertEqual(driver.taps, [(100, 200), (512, 678)])
             self.assertEqual(driver.closed_packages, ['com.fun.lastwar.gp'])
             self.assertIn('Gather Timers: 3h 0m, 2h 0m, 4h 0m, 3h 30m (min=2h 0m)', reports[0])
-            self.assertIn('\nSchedule (JST): ', reports[0])
+            self.assertIn('\nSchedule: ', reports[0])
             self.assertNotIn('\nNext: ', reports[0])
 
         # (a2) Configured subset confirmed by avatar matching -> also skips GatherGoldTask
@@ -4432,6 +4432,396 @@ class TestAltAllianceTechAndGifts(unittest.TestCase):
                 (450, 800),   # center tap
             ],
         )
+
+
+class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
+    def test_pinned_vs_entries_never_skipped_or_pushed_forward(self):
+        jst = timezone(timedelta(hours=9))
+        base = datetime(2026, 12, 27, 10, 0, tzinfo=jst).timestamp()
+        t1042 = base + 42 * 60
+        t1050 = base + 50 * 60
+        t1054 = base + 54 * 60
+        t1058 = base + 58 * 60
+
+        # 1. Pinned 10:50 + unpinned 10:58 -> launches at 10:50, keeps 10:58
+        e1 = [
+            {'ts': t1050, 'reason': 'VS sun_close', 'pin': True},
+            {'ts': t1058, 'reason': 'Gather', 'pin': False},
+        ]
+        self.assertEqual(alt_main.select_next_run_timestamp(e1, 900.0), t1050)
+        merged1 = alt_main.compute_merged_schedule_entries(e1, 900.0)
+        self.assertEqual([e['ts'] for e in merged1], [t1050, t1058])
+
+        # 2. Unpinned 10:42 + pinned 10:50 -> merges forward into 10:50
+        e2 = [
+            {'ts': t1042, 'reason': 'Gather', 'pin': False},
+            {'ts': t1050, 'reason': 'VS sun_close', 'pin': True},
+        ]
+        self.assertEqual(alt_main.select_next_run_timestamp(e2, 900.0), t1050)
+
+        # 3. 10:42 [Gather] + 10:50 [VS, pin=True] + 10:54 [Gather] -> stops at 10:50, keeps 10:54
+        e3 = [
+            {'ts': t1042, 'reason': 'Gather', 'pin': False},
+            {'ts': t1050, 'reason': 'VS sun_close', 'pin': True},
+            {'ts': t1054, 'reason': 'Gather', 'pin': False},
+        ]
+        merged3 = alt_main.compute_merged_schedule_entries(e3, 900.0)
+        self.assertEqual([e['ts'] for e in merged3], [t1050, t1054])
+
+        # Persistence roundtrip preserves scheduled_entries + pin
+        with tempfile.TemporaryDirectory() as tmp:
+            nxt_path = os.path.join(tmp, '.next_run')
+            alt_main.update_schedule_file(
+                nxt_path,
+                [],
+                now_epoch_fn=lambda: base,
+                merge_gap_seconds=900.0,
+                new_entries=e3,
+            )
+            with open(nxt_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            self.assertEqual(data['run_at'], t1050)
+            self.assertEqual(len(data['scheduled_entries']), 3)
+            self.assertTrue(data['scheduled_entries'][1]['pin'])
+
+            removed, remaining = alt_main.prune_expired_schedule_file(
+                nxt_path,
+                now_epoch_fn=lambda: t1042 + 60,
+            )
+            self.assertEqual(removed, 1)
+            self.assertEqual(remaining, [t1050, t1054])
+
+    def test_format_cycle_report_vs_line_and_schedule_format(self):
+        jst = timezone(timedelta(hours=9))
+        end_dt = datetime(2026, 12, 27, 10, 0, tzinfo=jst)
+        t_end = end_dt.timestamp()
+        rep = alt_main.format_cycle_report({
+            'user_id': 'alt1',
+            'outcome': 'success',
+            'launch_ok': True,
+            'join_alliance_target': 'DGET',
+            'join_alliance_status': 'Applied',
+            'vs_records_ran': True,
+            'vs_records_slot': 'sun_close',
+            'vs_records_status': 'cutoff_partial',
+            'vs_records_counts': {'daily': 2, 'weekly': 1},
+            'vs_records_images_sent': 3,
+            'vs_records_images_total': 3,
+            'vs_records_target_weekday': 6,
+            'vs_records_chat_name': 'VS Records',
+            'crystal_boss_detected': True,
+            'crystal_boss_attacks': 1,
+            'crystal_boss_remaining_before': 1,
+            'gather_status': 'Saturday pause',
+            'base_gold_mine_tapped': True,
+            'app_closed': True,
+            'duration_s': 12.0,
+            'ended_at_epoch': t_end,
+            'scheduled_entries': [
+                {'ts': datetime(2026, 12, 27, 10, 50, tzinfo=jst).timestamp(), 'reason': 'VS sun_close', 'pin': True},
+                {'ts': datetime(2026, 12, 27, 12, 0, tzinfo=jst).timestamp(), 'reason': 'VS daily', 'pin': True},
+                {'ts': datetime(2026, 12, 27, 14, 15, tzinfo=jst).timestamp(), 'reason': 'Gather', 'pin': False},
+            ],
+        })
+        lines = rep.splitlines()
+        join_idx = lines.index('Join Alliance (DGET): Applied')
+        vs_idx = lines.index('VS Records: sun_close (Saturday) — Daily 2, Weekly 1 (3/3 sent to VS Records, partial - cutoff)')
+        cb_idx = lines.index('Crystal Boss: 1/1 attacks')
+        self.assertLess(join_idx, vs_idx)
+        self.assertLess(vs_idx, cb_idx)
+        self.assertIn('Schedule: 10:50 [VS sun_close], 12:00 [VS daily], 14:15 [Gather]', lines)
+        self.assertNotIn('Schedule (JST):', rep)
+        self.assertNotIn('Next Run', rep)
+
+    def test_parse_args_run_vs_records_and_cycle_integration(self):
+        ns_auto = alt_main.parse_args(['--run-vs-records'])
+        self.assertEqual(ns_auto.run_vs_records, 'auto')
+        ns_slot = alt_main.parse_args(['--run-vs-records', 'sun_close'])
+        self.assertEqual(ns_slot.run_vs_records, 'sun_close')
+
+        # Integration in run_cycle: pre-launch clear_gallery_dir -> VS task runs -> cutoff partial is NOT cycle error
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = []
+            cfg.ACCOUNTS[1]['vs_records'] = {'enabled': True}
+            call_log = []
+            drv = _FakeDriver(call_log)
+            drv.clear_gallery_dir = lambda **kw: call_log.append(('clear_gallery', kw.get('notify_android'))) or True
+
+            class FakeLaunch:
+                def __init__(self, driver, **kw):
+                    self.just_launched = False
+
+                def run(self, screen=None, allow_launch=True):
+                    call_log.append('launch_home')
+                    return True
+
+            class FakeVS:
+                def __init__(self, driver, **kw):
+                    pass
+
+                def run(self, slot):
+                    call_log.append(('vs_run', slot['slot_name']))
+                    return {
+                        'slot_name': slot['slot_name'],
+                        'status': 'cutoff_partial',
+                        'counts': {'weekly': 1},
+                        'images_sent': 1,
+                    }
+
+            sat_1051 = datetime(2026, 12, 26, 10, 51, tzinfo=timezone(timedelta(hours=9)))
+            reports = []
+            ok = alt_main.run_cycle(
+                driver=drv,
+                cfg=cfg,
+                launch_task_cls=FakeLaunch,
+                vs_task_cls=FakeVS,
+                now_fn=lambda: sat_1051,
+                matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                report_fn=reports.append,
+            )
+            self.assertTrue(ok)
+            self.assertLess(
+                call_log.index(('clear_gallery', True)),
+                call_log.index('launch_home'),
+            )
+            self.assertIn(('vs_run', 'sat_weekly'), call_log)
+            self.assertIn('VS Records: sat_weekly (end of Friday) — Weekly 1 (1/1 sent to VS Records, partial - cutoff)', reports[0])
+
+    def test_saturday_gather_pause_uses_explicit_jst(self):
+        utc_sat_0205 = datetime(2026, 12, 19, 2, 5, tzinfo=timezone.utc)  # 11:05 JST Saturday
+        self.assertTrue(alt_main._is_saturday_gather_pause(utc_sat_0205))
+        utc_sat_0155 = datetime(2026, 12, 19, 1, 55, tzinfo=timezone.utc)  # 10:55 JST Saturday
+        self.assertFalse(alt_main._is_saturday_gather_pause(utc_sat_0155))
+
+    def test_run_loop_supervised_does_not_duplicate_empty_reason_entry_across_clock_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['interval_hours'] = 2
+            paths = alt_main.resolve_alt_paths(cfg)
+            os.makedirs(paths['log_dir'], exist_ok=True)
+            t_end = 1797873063.709 - 7200.0
+            # Simulate 1.043s elapsed between run_cycle() end_ep and run_loop() now_epoch_fn() calls
+            ep_calls = [0]
+
+            def drifted_now():
+                ep_calls[0] += 1
+                return t_end if ep_calls[0] == 1 else t_end + 1.043
+
+            def fake_cycle(driver=None, cfg=None, account=None, activity_logger=None, stop_event=None, schedule_out=None, **_kw):
+                schedule_out['next_delay'] = 7200.0
+                schedule_out['scheduled_delays'] = [7200.0]
+                schedule_out['scheduled_entries'] = [
+                    {'ts': t_end + 7200.0, 'reason': 'Gather', 'pin': False},
+                ]
+                schedule_out['timers_scanned'] = True
+                schedule_out['outcome'] = 'success'
+                return True
+
+            rc = alt_main.run_loop(
+                cfg=cfg,
+                entries=[(alt_main.resolve_alt_account(cfg.ACCOUNTS[1], cfg), None, None)],
+                cycle_fn=fake_cycle,
+                supervised=True,
+                now_epoch_fn=drifted_now,
+            )
+            self.assertEqual(rc, alt_main.EXIT_ALT_RESCHEDULE)
+            with open(paths['next_run_path'], 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            self.assertEqual(
+                data['scheduled_entries'],
+                [{'ts': t_end + 7200.0, 'reason': 'Gather', 'pin': False}],
+            )
+
+    def test_vs_target_day_current_day_with_run_vs_records_daily(self):
+        ns = alt_main.parse_args(['--run-vs-records', 'daily', '--vs-target-day', 'current_day', '--vs-test'])
+        self.assertEqual(ns.run_vs_records, 'daily')
+        self.assertEqual(ns.vs_target_day, 'current_day')
+        self.assertTrue(ns.vs_test)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = []
+            cfg.ACCOUNTS[1]['vs_records'] = {'enabled': False}
+            call_log = []
+            drv = _FakeDriver(call_log)
+            seen_slots = []
+            reports = []
+
+            class FakeLaunch:
+                def __init__(self, driver, **kw):
+                    self.just_launched = False
+
+                def run(self, screen=None, allow_launch=True):
+                    return True
+
+            class FakeVS:
+                def __init__(self, driver, **kw):
+                    pass
+
+                def run(self, slot):
+                    seen_slots.append(dict(slot))
+                    return {
+                        'slot_name': slot['slot_name'],
+                        'is_test': slot.get('is_test', False),
+                        'status': 'completed',
+                        'counts': {'daily': 1},
+                        'images_sent': 1,
+                    }
+
+            mon_1500 = datetime(2026, 12, 21, 15, 0, tzinfo=timezone(timedelta(hours=9)))
+            ok = alt_main.run_cycle(
+                driver=drv,
+                cfg=cfg,
+                launch_task_cls=FakeLaunch,
+                vs_task_cls=FakeVS,
+                run_vs_records_slot='daily',
+                vs_target_day='current_day',
+                vs_test=True,
+                now_fn=lambda: mon_1500,
+                matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                report_fn=reports.append,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(len(seen_slots), 1)
+            self.assertEqual(seen_slots[0]['slot_name'], 'daily')
+            self.assertEqual(seen_slots[0]['target_day_mode'], 'current_day')
+            self.assertEqual(seen_slots[0]['target_weekday'], 1)
+            self.assertTrue(seen_slots[0]['forced'])
+            self.assertTrue(seen_slots[0]['is_test'])
+            self.assertTrue(seen_slots[0]['slot_key'].startswith('test:daily:'))
+            self.assertIsNone(seen_slots[0]['cutoff_dt'])
+            self.assertIn('VS Records: [TEST] daily (Monday) — Daily 1 (1/1 sent to VS Records)', reports[0])
+
+    def test_vs_error_unwinds_back_to_world_map_before_gather(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = []
+            cfg.ACCOUNTS[1]['vs_records'] = {'enabled': True}
+            call_log = []
+            drv = _FakeDriver(call_log)
+
+            class FakeLaunch:
+                def __init__(self, driver, **kw):
+                    self.just_launched = False
+
+                def run(self, screen=None, allow_launch=True):
+                    return True
+
+            class FailingVS:
+                def __init__(self, driver, **kw):
+                    pass
+
+                def run(self, slot):
+                    raise alt_main.VSRecordsError('Opened chat mismatch')
+
+            sat_1051 = datetime(2026, 12, 26, 10, 51, tzinfo=timezone(timedelta(hours=9)))
+            reports = []
+            with mock.patch.object(
+                alt_main,
+                '_return_to_world_map',
+                side_effect=lambda **_kw: call_log.append('unwind_world') or True,
+            ):
+                ok = alt_main.run_cycle(
+                    driver=drv,
+                    cfg=cfg,
+                    launch_task_cls=FakeLaunch,
+                    vs_task_cls=FailingVS,
+                    now_fn=lambda: sat_1051,
+                    matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                    report_fn=reports.append,
+                )
+            self.assertFalse(ok)
+            self.assertIn('unwind_world', call_log)
+            self.assertIn('VS Records: sat_weekly (end of Friday) (failed)', reports[0])
+
+    def test_cleanup_alt_storage_isolates_from_main_and_runs_every_24h_in_loop(self):
+        import sqlite3
+        from tasks.vs_records_task import VSRecordsStateStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            paths = alt_main.resolve_alt_paths(cfg)
+            os.makedirs(paths['log_dir'], exist_ok=True)
+            os.makedirs(paths['dump_dir'], exist_ok=True)
+            os.makedirs(paths['capture_dir'], exist_ok=True)
+            os.makedirs(os.path.join(paths['vs_output_dir'], 'week_2026-10-01'), exist_ok=True)
+            # Also create main's dirs to prove main is untouched
+            main_dumps = os.path.join(tmp, 'dumps')
+            main_logs = os.path.join(tmp, 'logs')
+            os.makedirs(main_dumps, exist_ok=True)
+            os.makedirs(main_logs, exist_ok=True)
+
+            now_ep = datetime(2026, 12, 22, 12, 0, tzinfo=timezone(timedelta(hours=9))).timestamp()
+            old_ep = now_ep - 35 * 86400.0
+            new_ep = now_ep - 2 * 86400.0
+
+            alt_old_dump = os.path.join(paths['dump_dir'], 'old_err.png')
+            alt_old_cap = os.path.join(paths['capture_dir'], 'old_cap.jpg')
+            alt_new_cap = os.path.join(paths['capture_dir'], 'new_cap.jpg')
+            alt_old_vs = os.path.join(paths['vs_output_dir'], 'week_2026-10-01', 'daily_mon_01.png')
+            main_old_dump = os.path.join(main_dumps, 'main_old.png')
+            for p, mtime in (
+                (alt_old_dump, old_ep),
+                (alt_old_cap, old_ep),
+                (alt_new_cap, new_ep),
+                (alt_old_vs, old_ep),
+                (main_old_dump, old_ep),
+            ):
+                with open(p, 'wb') as f:
+                    f.write(b'x')
+                os.utime(p, (mtime, mtime))
+
+            act = ActivityLogger(db_path=paths['log_db'], user_id='alt_test')
+            act.close()
+            conn = sqlite3.connect(paths['log_db'])
+            conn.execute("INSERT INTO activity (time, user_id, event) VALUES ('2026-10-01 00:00:00', 'alt_test', 'gather')")
+            conn.execute("INSERT INTO activity (time, user_id, event) VALUES ('2026-12-21 00:00:00', 'alt_test', 'gather')")
+            conn.commit()
+            conn.close()
+
+            st = VSRecordsStateStore(paths['vs_state_path'])
+            st.save({
+                'version': 1,
+                'active_slot': None,
+                'completed_slots': {
+                    'daily:2026-10-01': {'completed_at': '2026-10-01T12:05:00+09:00'},
+                    'daily:2026-12-21': {'completed_at': '2026-12-21T12:05:00+09:00'},
+                },
+            })
+
+            alt_main._cleanup_alt_storage(paths, max_age_days=30, now=now_ep)
+            self.assertFalse(os.path.exists(alt_old_dump))
+            self.assertFalse(os.path.exists(alt_old_cap))
+            self.assertTrue(os.path.isfile(alt_new_cap))
+            self.assertFalse(os.path.exists(os.path.join(paths['vs_output_dir'], 'week_2026-10-01')))
+            self.assertTrue(os.path.isfile(main_old_dump))
+            conn = sqlite3.connect(paths['log_db'])
+            rows = conn.execute('SELECT time FROM activity').fetchall()
+            conn.close()
+            self.assertEqual(rows, [('2026-12-21 00:00:00',)])
+            self.assertEqual(list(st.load()['completed_slots'].keys()), ['daily:2026-12-21'])
+
+            # Standalone run_loop triggers _cleanup_alt_storage when >= 86400s elapses
+            ep_box = [now_ep]
+
+            def fake_cycle(driver=None, cfg=None, account=None, activity_logger=None, stop_event=None, schedule_out=None, **_kw):
+                schedule_out['next_delay'] = 86400.0
+                schedule_out['outcome'] = 'success'
+                ep_box[0] += 86400.0
+                return True
+
+            with mock.patch.object(alt_main, '_cleanup_alt_storage') as clean_mock:
+                alt_main.run_loop(
+                    cfg=cfg,
+                    entries=[(alt_main.resolve_alt_account(cfg.ACCOUNTS[1], cfg), None, None)],
+                    cycle_fn=fake_cycle,
+                    sleep_fn=lambda _s: None,
+                    max_cycles=2,
+                    supervised=False,
+                    now_epoch_fn=lambda: ep_box[0],
+                )
+            clean_mock.assert_called_once()
 
 
 if __name__ == '__main__':

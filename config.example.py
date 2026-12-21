@@ -93,6 +93,40 @@ ACCOUNTS = [
     #     'gold_mine_pos': (115, 456),       # Base-view Gold Mine coordinate (900x1600)
     #     'purple_mine_pos': (227, 326),     # Optional base-view Purple Crystal Mine coordinate (900x1600)
     #     'relocate_notify_target': '',      # Optional private-chat recipient to share new coords if base relocated
+    #     'vs_records': {
+    #         'enabled': False,              # Automated VS Records screenshots + group chat upload
+    #         'chat_name': 'VS Records',
+    #         'alliance_score_max': 7_200_000,
+    #         'weekly_top_rank': 30,
+    #         'contribute_top_rank': 30,
+    #         'guard_minutes': 15,           # Merge normal gather runs falling within 15m before a VS slot into the VS slot
+    #         'pre_wait_minutes': 5,         # If launched <= 5m before a VS slot, wait in-game until trigger time to run VS first
+    #         'mumu_shared_dir': None,       # Auto-detect MuMu shared folder if None
+    #         'gallery_subdir': 'vs_records',
+    #         'schedule': {
+    #             'daily': {
+    #                 'weekdays': [2, 3, 4, 5, 6],  # ISO Tue..Sat
+    #                 'time': '12:00',
+    #                 'target_day': 'previous_day',
+    #                 'stages': ['daily'],
+    #                 'cutoff': None,
+    #                 'valid_until_next_day': '10:50',
+    #             },
+    #             'sat_weekly': {
+    #                 'weekdays': [6],              # ISO Sat
+    #                 'time': '10:50',
+    #                 'stages': ['weekly', 'contribute'],
+    #                 'cutoff': '10:59:45',
+    #             },
+    #             'sun_close': {
+    #                 'weekdays': [7],              # ISO Sun
+    #                 'time': '10:50',
+    #                 'target_day': 'current_day',
+    #                 'stages': ['daily', 'weekly', 'contribute'],
+    #                 'cutoff': '10:59:45',
+    #             },
+    #         },
+    #     },
     #     # Optional alt timings & overrides:
     #     # 'launch_timeout': 90.0,
     #     # 'post_launch_delay': 3.0,

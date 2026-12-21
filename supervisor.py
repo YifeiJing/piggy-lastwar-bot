@@ -305,6 +305,32 @@ def _parse_alt_trigger_args(payload: str) -> list:
     return ['--share-location']
 
 
+def _consume_run_vs_flag(flag_path: str):
+    """Read and remove logs_alt/.run_vs_records, returning (slot, target_day, is_test) or None.
+
+    Expects JSON ``{"slot": "<daily|sat_weekly|sun_close>", "target_day": "<optional>", "test": <optional bool>}``.
+    Validates that `slot` is a non-empty string and falls back to `'auto'` (with
+    `target_day=None`, `is_test=False`) if the file is empty or contains invalid/non-dict JSON.
+    """
+    payload = _consume_reboot_flag_payload(flag_path)
+    if payload is None:
+        return None
+    if not payload:
+        return 'auto', None, False
+    try:
+        data = json.loads(payload)
+    except Exception:
+        return 'auto', None, False
+    if not isinstance(data, dict):
+        return 'auto', None, False
+    raw_slot = data.get('slot')
+    slot = raw_slot.strip() if isinstance(raw_slot, str) and raw_slot.strip() else 'auto'
+    raw_target = data.get('target_day')
+    target_day = raw_target.strip() if isinstance(raw_target, str) and raw_target.strip() else None
+    is_test = bool(data.get('test', False))
+    return slot, target_day, is_test
+
+
 def _is_finite_number(val) -> bool:
     if val is None or isinstance(val, bool):
         return False
@@ -377,15 +403,58 @@ def _default_alt_crash_report(alt_script: str, rc: int, cwd: str) -> None:
         _log(f"[alt] Crash report helper failed ({exc}).")
 
 
+def _normalize_schedule_entries(entries_or_runs):
+    """Normalize schedule items (entry dicts or float timestamps) into sorted entry dicts."""
+    normalized = []
+    for item in entries_or_runs or ():
+        if isinstance(item, dict):
+            raw_ts = item.get('ts')
+            if not _is_finite_number(raw_ts):
+                continue
+            reason = item.get('reason', '')
+            normalized.append({
+                'ts': float(raw_ts),
+                'reason': '' if reason is None else str(reason),
+                'pin': bool(item.get('pin', False)),
+            })
+        elif _is_finite_number(item):
+            normalized.append({
+                'ts': float(item),
+                'reason': '',
+                'pin': False,
+            })
+    normalized.sort(key=lambda entry: (entry['ts'], 0 if entry['pin'] else 1))
+    return normalized
+
+
+def _extract_schedule_entries_from_data(data):
+    """Extract normalized schedule entries from a parsed .next_run payload.
+
+    Prefers `scheduled_entries` when present; falls back to synthesizing
+    unpinned entries from `scheduled_runs` for legacy .next_run files.
+    Returns None if neither queue key is a list.
+    """
+    if not isinstance(data, dict):
+        return None
+    raw_entries = data.get('scheduled_entries')
+    if isinstance(raw_entries, list):
+        return _normalize_schedule_entries(raw_entries)
+    raw_runs = data.get('scheduled_runs')
+    if isinstance(raw_runs, list):
+        return _normalize_schedule_entries(raw_runs)
+    return None
+
+
 def _write_schedule_queue(
     next_run_path: str,
     runs,
     now_epoch: float,
     merge_gap_seconds: float = ALT_SCHEDULE_MERGE_GAP_SECONDS,
 ) -> None:
-    """Atomically write remaining scheduled_runs to next_run_path, or remove if empty."""
+    """Atomically write remaining scheduled entries/runs to next_run_path, or remove if empty."""
     abs_path = os.path.abspath(next_run_path)
-    if not runs:
+    entries = _normalize_schedule_entries(runs)
+    if not entries:
         try:
             os.remove(abs_path)
         except FileNotFoundError:
@@ -394,14 +463,15 @@ def _write_schedule_queue(
             _log(f"[alt] Failed to remove .next_run {abs_path}: {exc}")
         return
 
-    sorted_runs = sorted(float(x) for x in runs)
+    sorted_runs = [entry['ts'] for entry in entries]
     gap = max(0.0, float(merge_gap_seconds))
-    next_ts, _ = _select_merged_next_run(sorted_runs, merge_gap_seconds=gap)
+    next_ts, _ = _select_merged_next_run(entries, merge_gap_seconds=gap)
     payload = {
         'delay_seconds': max(0.0, next_ts - float(now_epoch)),
         'run_at': next_ts,
         'merge_gap_seconds': gap,
         'scheduled_runs': sorted_runs,
+        'scheduled_entries': entries,
         'scheduled_runs_human': [
             datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
             for ts in sorted_runs
@@ -422,23 +492,32 @@ def _write_schedule_queue(
         raise
 
 
-def _select_merged_next_run(runs, merge_gap_seconds: float = ALT_SCHEDULE_MERGE_GAP_SECONDS):
-    """Pick the next launch timestamp from sorted runs anchored at the earliest slot.
+def _select_merged_next_run(entries_or_runs, merge_gap_seconds: float = ALT_SCHEDULE_MERGE_GAP_SECONDS):
+    """Pick the next launch timestamp from sorted entries anchored at the earliest slot.
 
-    All timestamps within `[runs[0], runs[0] + merge_gap_seconds)` (default 900s = 15m)
-    are merged into the latest timestamp inside that window so the earliest squad
-    never waits longer than `merge_gap_seconds`.
+    All timestamps within `[first, first + merge_gap_seconds)` (default 900s = 15m)
+    are merged into the latest timestamp inside that window unless pinned:
+    - If the earliest entry has `pin=True`, never merge forward past it.
+    - While scanning forward inside `[first, first + merge_gap_seconds)`, stop
+      immediately upon encountering an entry with `pin=True`.
     Returns `(chosen_timestamp, merged_slot_count)`.
     """
-    sorted_runs = sorted(float(x) for x in runs)
+    entries = _normalize_schedule_entries(entries_or_runs)
     gap = max(0.0, float(merge_gap_seconds))
-    anchor = sorted_runs[0]
+    anchor_entry = entries[0]
+    anchor = anchor_entry['ts']
+    if anchor_entry['pin']:
+        return anchor, 1
+
     chosen = anchor
     merged_count = 1
-    for ts in sorted_runs[1:]:
+    for entry in entries[1:]:
+        ts = entry['ts']
         if (ts - anchor) < gap:
             chosen = ts
             merged_count += 1
+            if entry['pin']:
+                break
         else:
             break
     return chosen, merged_count
@@ -451,11 +530,11 @@ def _peek_next_run_schedule(
 ):
     """Inspect logs_alt/.next_run and return (delay_seconds, next_run_at, queue_len).
 
-    For queue-format files (`scheduled_runs`), the file is kept on disk with all
-    recorded timestamps intact; supervisor merges timestamps within
-    `[first, first + merge_gap_seconds)` when selecting `next_run_at`, and
-    `_pop_scheduled_run` removes all timestamps up through `next_run_at` once
-    that launch fires. Legacy single-shot files (`delay_seconds` only) are
+    For queue-format files (`scheduled_entries` / `scheduled_runs`), the file is
+    kept on disk with all recorded slots intact; supervisor merges slots within
+    `[first, first + merge_gap_seconds)` subject to `pin` rules when selecting
+    `next_run_at`, and `_pop_scheduled_run` removes slots up through `next_run_at`
+    once that launch fires. Legacy single-shot files (`delay_seconds` only) are
     consumed immediately.
     """
     try:
@@ -470,20 +549,18 @@ def _peek_next_run_schedule(
         if not isinstance(data, dict):
             raise ValueError('expected JSON object')
 
-        raw_runs = data.get('scheduled_runs')
-        if isinstance(raw_runs, list) and raw_runs:
-            runs = sorted(float(x) for x in raw_runs if _is_finite_number(x))
-            if runs:
-                now_ep = float(now_epoch_fn())
-                file_gap = data.get('merge_gap_seconds')
-                effective_gap = (
-                    max(0.0, float(file_gap))
-                    if _is_finite_number(file_gap)
-                    else max(0.0, float(merge_gap_seconds))
-                )
-                next_ts, _ = _select_merged_next_run(runs, merge_gap_seconds=effective_gap)
-                delay = max(0.0, next_ts - now_ep)
-                return delay, next_ts, len(runs)
+        entries = _extract_schedule_entries_from_data(data)
+        if entries:
+            now_ep = float(now_epoch_fn())
+            file_gap = data.get('merge_gap_seconds')
+            effective_gap = (
+                max(0.0, float(file_gap))
+                if _is_finite_number(file_gap)
+                else max(0.0, float(merge_gap_seconds))
+            )
+            next_ts, _ = _select_merged_next_run(entries, merge_gap_seconds=effective_gap)
+            delay = max(0.0, next_ts - now_ep)
+            return delay, next_ts, len(entries)
 
         val = data.get('delay_seconds')
         if _is_finite_number(val):
@@ -507,6 +584,7 @@ def _peek_next_run_schedule(
 def _pop_scheduled_run(next_run_path: str, target_run_at=None, now_epoch_fn=time.time) -> int:
     """Remove the launched timestamp (and any due/past timestamps) from logs_alt/.next_run.
 
+    Preserves `scheduled_entries` metadata (`reason`, `pin`) on remaining entries.
     Returns the number of future timestamps remaining in the file.
     """
     try:
@@ -517,15 +595,12 @@ def _pop_scheduled_run(next_run_path: str, target_run_at=None, now_epoch_fn=time
     except Exception:
         return 0
 
-    if not isinstance(data, dict):
-        return 0
-    raw_runs = data.get('scheduled_runs')
-    if not isinstance(raw_runs, list):
+    entries = _extract_schedule_entries_from_data(data)
+    if entries is None:
         return 0
 
     now_ep = float(now_epoch_fn())
-    runs = sorted(float(x) for x in raw_runs if _is_finite_number(x))
-    if not runs:
+    if not entries:
         _write_schedule_queue(next_run_path, [], now_ep)
         return 0
 
@@ -533,10 +608,10 @@ def _pop_scheduled_run(next_run_path: str, target_run_at=None, now_epoch_fn=time
     if target_run_at is not None and _is_finite_number(target_run_at):
         cutoff = max(cutoff, float(target_run_at) + 1.0)
 
-    remaining = [ts for ts in runs if ts > cutoff]
-    if len(remaining) == len(runs) and target_run_at is not None:
+    remaining = [entry for entry in entries if entry['ts'] > cutoff]
+    if len(remaining) == len(entries) and target_run_at is not None:
         # Fallback: drop the earliest entry if clock skew left it slightly above cutoff.
-        remaining = runs[1:]
+        remaining = entries[1:]
 
     file_gap = data.get('merge_gap_seconds')
     eff_gap = (
@@ -551,8 +626,9 @@ def _pop_scheduled_run(next_run_path: str, target_run_at=None, now_epoch_fn=time
 def _prune_expired_scheduled_runs(next_run_path: str, now_epoch_fn=time.time):
     """Inspect logs_alt/.next_run, drop expired timestamps (<= now), and preserve future ones.
 
-    Legacy single-shot files without `scheduled_runs` (or corrupt files) are removed.
-    Returns `(removed_count, remaining_count)`.
+    Preserves `scheduled_entries` metadata (`reason`, `pin`) on remaining entries.
+    Legacy single-shot files without `scheduled_runs`/`scheduled_entries` (or corrupt files)
+    are removed. Returns `(removed_count, remaining_count)`.
     """
     try:
         if not os.path.isfile(next_run_path):
@@ -567,14 +643,14 @@ def _prune_expired_scheduled_runs(next_run_path: str, now_epoch_fn=time.time):
         _consume_reboot_flag(next_run_path)
         return 1, 0
 
-    if not isinstance(data, dict) or not isinstance(data.get('scheduled_runs'), list):
+    entries = _extract_schedule_entries_from_data(data)
+    if entries is None:
         _consume_reboot_flag(next_run_path)
         return 1, 0
 
     now_ep = float(now_epoch_fn())
-    runs = sorted(float(x) for x in data['scheduled_runs'] if _is_finite_number(x))
-    remaining = [ts for ts in runs if ts > now_ep]
-    removed = len(runs) - len(remaining)
+    remaining = [entry for entry in entries if entry['ts'] > now_ep]
+    removed = len(entries) - len(remaining)
     if removed > 0 or not remaining:
         file_gap = data.get('merge_gap_seconds')
         eff_gap = (
@@ -605,10 +681,14 @@ def _resolve_alt_reboot_wait(
 ):
     """Return `(effective_delay, merged_run_at)` for a delayed alt launch.
 
-    When `base_delay > 0` and `logs_alt/.next_run` contains future scheduled
-    slot(s) inside `[now + base_delay, now + base_delay + merge_gap_seconds)`,
-    coalesce the launch forward to the latest slot in that window so alt does
-    not launch once after the reboot delay and again shortly afterward.
+    When `base_delay > 0` and `logs_alt/.next_run` contains:
+    - a `pin=True` entry inside `(now, now + base_delay)`, shorten the wait to
+      hit the earliest such pinned entry (floored at `REBOOT_SETTLE_SECONDS` so
+      `main.py` launches first), or
+    - future scheduled slot(s) inside `[now + base_delay, now + base_delay + merge_gap_seconds)`,
+      coalesce the launch forward to the latest slot in that window unless a
+      `pin=True` entry exists in that window, in which case stop at the earliest
+      `pin=True` entry and never skip past it.
     """
     delay = max(0.0, float(base_delay))
     if delay <= 0.0:
@@ -621,15 +701,16 @@ def _resolve_alt_reboot_wait(
     except Exception:
         return delay, None
 
-    if not isinstance(data, dict):
-        return delay, None
-    raw_runs = data.get('scheduled_runs')
-    if not isinstance(raw_runs, list) or not raw_runs:
+    entries = _extract_schedule_entries_from_data(data)
+    if not entries:
         return delay, None
 
-    runs = sorted(float(x) for x in raw_runs if _is_finite_number(x))
-    if not runs:
-        return delay, None
+    now_ep = float(now_epoch_fn())
+    base_ts = now_ep + delay
+    for entry in entries:
+        ts = entry['ts']
+        if entry['pin'] and now_ep < ts < base_ts:
+            return max(REBOOT_SETTLE_SECONDS, ts - now_ep), ts
 
     file_gap = data.get('merge_gap_seconds')
     effective_gap = (
@@ -640,14 +721,15 @@ def _resolve_alt_reboot_wait(
     if effective_gap <= 0.0:
         return delay, None
 
-    now_ep = float(now_epoch_fn())
-    base_ts = now_ep + delay
     chosen = None
-    for ts in runs:
+    for entry in entries:
+        ts = entry['ts']
         if ts < base_ts:
             continue
         if (ts - base_ts) < effective_gap:
             chosen = ts
+            if entry['pin']:
+                break
         else:
             break
 
@@ -682,6 +764,7 @@ def run_supervisor(
     alt_error_retry_delay: float = ALT_ERROR_RETRY_DELAY_SECONDS,
     now_epoch_fn=time.time,
     alt_crash_report_fn=None,
+    alt_run_vs_flag_path: str = None,
 ) -> int:
     is_mocked_spawn = (spawn_fn is not None) or (runner is not None)
     if spawn_fn is None:
@@ -698,6 +781,7 @@ def run_supervisor(
     alt_script = os.path.join(repo_root, 'alt_main.py')
     config_path = os.path.join(repo_root, 'config.py')
     flag_path = alt_reboot_flag_path or os.path.join(repo_root, 'logs_alt', '.reboot_alt')
+    run_vs_flag_path = alt_run_vs_flag_path or os.path.join(repo_root, 'logs_alt', '.run_vs_records')
     next_run_path = alt_next_run_path or os.path.join(repo_root, 'logs_alt', '.next_run')
 
     min_backoff = max(0.0, float(args.min_backoff))
@@ -761,6 +845,8 @@ def run_supervisor(
     alt_child = next((c for c in children if c.name == 'alt'), None)
     if _consume_reboot_flag(flag_path):
         _log('[alt] Removed stale .reboot_alt trigger file at startup.')
+    if _consume_run_vs_flag(run_vs_flag_path) is not None:
+        _log('[alt] Removed stale .run_vs_records trigger file at startup.')
     removed_n, remaining_n = _prune_expired_scheduled_runs(
         next_run_path, now_epoch_fn=now_epoch_fn
     )
@@ -809,14 +895,33 @@ def run_supervisor(
                     if child.active and child.proc is None and child.wait_remaining > 0.0:
                         child.wait_remaining = max(0.0, child.wait_remaining - work_dt)
 
-            # 0. Check for independent /reboot alt or /join_DGET trigger file
+            # 0. Check for independent /reboot alt, /join_DGET, or /record_vs_* trigger files
             trigger_payload = _consume_reboot_flag_payload(flag_path)
-            if trigger_payload is not None:
-                launch_args = _parse_alt_trigger_args(trigger_payload)
+            vs_trigger = _consume_run_vs_flag(run_vs_flag_path)
+            if trigger_payload is not None or vs_trigger is not None:
+                launch_args = []
+                if trigger_payload is not None:
+                    launch_args.extend(_parse_alt_trigger_args(trigger_payload))
+                if vs_trigger is not None:
+                    vs_slot, vs_target_day, vs_is_test = vs_trigger
+                    launch_args.extend(['--run-vs-records', vs_slot])
+                    if vs_target_day:
+                        launch_args.extend(['--vs-target-day', vs_target_day])
+                    if vs_is_test:
+                        launch_args.append('--vs-test')
+
+                trigger_names = []
+                if trigger_payload is not None:
+                    trigger_names.append('.reboot_alt')
+                if vs_trigger is not None:
+                    trigger_names.append('.run_vs_records')
+                trigger_label = '+'.join(trigger_names)
+
                 if alt_child is not None:
                     args_str = ' '.join(launch_args)
+                    label = 'VS Records' if vs_trigger is not None and trigger_payload is None else 'Reboot'
                     _log(
-                        f"[alt] Reboot trigger detected (.reboot_alt) — restarting "
+                        f"[alt] {label} trigger detected ({trigger_label}) — restarting "
                         f"alt_main.py {args_str} without touching main."
                     )
                     removed_n, remaining_n = _prune_expired_scheduled_runs(
@@ -835,7 +940,8 @@ def run_supervisor(
                     alt_child.next_launch_args = launch_args
                     alt_child.error_retry_count = 0
                 else:
-                    _log('[alt] Reboot trigger detected (.reboot_alt), but alt_main.py is not supervised — ignoring.')
+                    label = 'VS Records' if vs_trigger is not None and trigger_payload is None else 'Reboot'
+                    _log(f"[alt] {label} trigger detected ({trigger_label}), but alt_main.py is not supervised — ignoring.")
 
             # 1. Launch any active child whose backoff/settle timer has elapsed
             for child in children:

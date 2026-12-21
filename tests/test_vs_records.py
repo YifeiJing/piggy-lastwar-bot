@@ -1,0 +1,1358 @@
+# -*- coding: utf-8 -*-
+"""Unit tests for VS Records task, JST schedule/cutoff, state persistence, and MuMu gallery/text helpers."""
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+import cv2
+import numpy as np
+
+from core.mumu_driver import MuMu12IPC
+from tasks.vs_records_task import (
+    JST,
+    VSBaseRelocatedError,
+    VSRecordsError,
+    VSRecordsStateStore,
+    VSRecordsTask,
+    cleanup_old_vs_records,
+    compute_next_vs_entries,
+    is_in_vs_gather_guard,
+    normalize_vs_config,
+    parse_rank_number,
+    parse_vs_score,
+    resolve_due_vs_slot,
+    resolve_target_vs_weekday,
+)
+from vision.matcher import TemplateMatcher
+
+
+class TestVSRecordsParsingAndSchedule(unittest.TestCase):
+    def test_parse_vs_score_and_rank_variants(self):
+        self.assertEqual(parse_vs_score('62,030,320'), 62_030_320.0)
+        self.assertEqual(parse_vs_score('7.2M'), 7_200_000.0)
+        self.assertEqual(parse_vs_score('6.95m'), 6_950_000.0)
+        self.assertEqual(parse_vs_score('950K'), 950_000.0)
+        self.assertEqual(parse_vs_score('720万'), 7_200_000.0)
+        self.assertEqual(parse_vs_score('650.5萬'), 6_505_000.0)
+        self.assertIsNone(parse_vs_score('Elbo1971'))
+        self.assertEqual(parse_rank_number('30'), 30)
+        self.assertIsNone(parse_rank_number('未上榜'))
+
+    def test_real_assets_match_tmp_screenshots(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        assets_dir = os.path.join(repo_root, 'assets')
+        tmp_dir = os.path.join(assets_dir, 'tmp')
+        if not os.path.isdir(tmp_dir):
+            self.skipTest('assets/tmp not present')
+
+        tm = TemplateMatcher()
+        d_unchecked = cv2.imread(os.path.join(tmp_dir, 'daily_rank_page.png'))
+        d_checked = cv2.imread(os.path.join(tmp_dir, 'daily_rank_alliance_only.png'))
+        league_home = cv2.imread(os.path.join(tmp_dir, 'MuMu-20261220-134615-874.png'))
+        normal_home = cv2.imread(os.path.join(tmp_dir, 'MuMu-20261221-131025-819.png'))
+        chat_drawer = cv2.imread(os.path.join(tmp_dir, 'MuMu-20261221-231006-961.png'))
+        album_confirm = cv2.imread(os.path.join(tmp_dir, 'MuMu-20261221-231050-811.png'))
+        chat_focused = cv2.imread(os.path.join(tmp_dir, 'MuMu-20261221-231157-094.png'))
+
+        self.assertIsNotNone(tm.find_template(league_home, os.path.join(assets_dir, 'vs_entry_league.png'), threshold=0.85))
+        self.assertIsNotNone(tm.find_template(normal_home, os.path.join(assets_dir, 'vs_entry_normal.png'), threshold=0.80))
+        self.assertIsNotNone(tm.find_template(d_checked, os.path.join(assets_dir, 'vs_my_alliance_checked.png'), threshold=0.85))
+        self.assertIsNone(tm.find_template(d_unchecked, os.path.join(assets_dir, 'vs_my_alliance_checked.png'), threshold=0.80))
+        self.assertIsNotNone(tm.find_template(chat_drawer, os.path.join(assets_dir, 'chat_album_btn.png'), threshold=0.90))
+        self.assertIsNotNone(tm.find_template(album_confirm, os.path.join(assets_dir, 'chat_album_send_btn.png'), threshold=0.90))
+        self.assertIsNotNone(tm.find_template(chat_focused, os.path.join(assets_dir, 'chat_input_box.png'), threshold=0.85))
+
+    def test_jst_slot_resolution_and_guard(self):
+        cfg = normalize_vs_config({'enabled': True})
+
+        # Tue 12:00 JST -> daily slot targeting Mon (weekday 1)
+        tue_1200 = datetime(2026, 12, 22, 12, 0, tzinfo=JST)
+        due_tue = resolve_due_vs_slot(tue_1200, cfg)
+        self.assertEqual(due_tue['slot_name'], 'daily')
+        self.assertEqual(due_tue['target_weekday'], 1)
+        self.assertEqual(due_tue['wait_seconds'], 0.0)
+
+        # Wed 09:00 JST -> previous day's daily (2026-12-22) still valid until 10:50
+        wed_0900 = datetime(2026, 12, 23, 9, 0, tzinfo=JST)
+        due_wed_early = resolve_due_vs_slot(wed_0900, cfg)
+        self.assertEqual(due_wed_early['slot_key'], 'daily:2026-12-22')
+        self.assertEqual(due_wed_early['target_weekday'], 1)
+
+        # Sat 10:42 JST (with Fri daily already completed) -> blocked by 15-min guard for sat_weekly (10:50)
+        with tempfile.TemporaryDirectory() as tmp:
+            st = VSRecordsStateStore(os.path.join(tmp, 'vs_state.json'))
+            root_s = st.load()
+            root_s['completed_slots']['daily:2026-12-25'] = {'completed_at': '2026-12-25T12:05:00+09:00'}
+            st.save(root_s)
+
+            sat_1042 = datetime(2026, 12, 26, 10, 42, tzinfo=JST)
+            self.assertIsNone(resolve_due_vs_slot(sat_1042, cfg, state_store=st))
+            guard = is_in_vs_gather_guard(sat_1042, cfg, state_store=st)
+            self.assertIsNotNone(guard)
+            self.assertEqual(guard['slot_name'], 'sat_weekly')
+
+            # Sat 10:47 JST -> within 5-min pre_wait_minutes (wait 180s until 10:50)
+            sat_1047 = datetime(2026, 12, 26, 10, 47, tzinfo=JST)
+            due_sat_pre = resolve_due_vs_slot(sat_1047, cfg, state_store=st)
+            self.assertEqual(due_sat_pre['slot_name'], 'sat_weekly')
+            self.assertEqual(due_sat_pre['wait_seconds'], 180.0)
+
+        # Sun 10:50 JST -> sun_close targeting current game day (Saturday = 6)
+        sun_1050 = datetime(2026, 12, 27, 10, 50, tzinfo=JST)
+        due_sun = resolve_due_vs_slot(sun_1050, cfg)
+        self.assertEqual(due_sun['slot_name'], 'sun_close')
+        self.assertEqual(due_sun['target_weekday'], 6)
+        self.assertEqual(resolve_target_vs_weekday(sun_1050, 'current_day'), 6)
+        self.assertEqual(due_sun['week_monday'], '2026-12-21')
+
+        # Upcoming pinned entries from Sun 10:30 include sun_close at 10:50 with pin=True
+        sun_1030 = datetime(2026, 12, 27, 10, 30, tzinfo=JST)
+        entries = compute_next_vs_entries(sun_1030, cfg)
+        self.assertTrue(entries)
+        self.assertEqual(entries[0]['reason'], 'VS sun_close')
+        self.assertTrue(entries[0]['pin'])
+
+
+class TestMuMuGalleryAndInputText(unittest.TestCase):
+    def _make_ipc(self, shell_calls):
+        ipc = MuMu12IPC.__new__(MuMu12IPC)
+        ipc._index = 0
+        ipc._player_shell = lambda cmd: shell_calls.append(cmd) or True
+        return ipc
+
+    def test_clear_push_and_input_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = os.path.join(tmp, 'MuMuShared')
+            src_dir = os.path.join(tmp, 'src')
+            os.makedirs(src_dir, exist_ok=True)
+            img1 = os.path.join(src_dir, 'daily_mon_01.png')
+            img2 = os.path.join(src_dir, 'daily_mon_02.png')
+            cv2.imwrite(img1, np.zeros((20, 20, 3), dtype=np.uint8))
+            cv2.imwrite(img2, np.ones((20, 20, 3), dtype=np.uint8))
+
+            # Pre-seed stale file in Pictures/vs_records
+            stale_dir = os.path.join(shared, 'Pictures', 'vs_records')
+            os.makedirs(stale_dir, exist_ok=True)
+            with open(os.path.join(stale_dir, 'stale.png'), 'wb') as f:
+                f.write(b'x')
+
+            shell_calls = []
+            ipc = self._make_ipc(shell_calls)
+            self.assertTrue(ipc.clear_gallery_dir(gallery_subdir='vs_records', shared_dir=shared, notify_android=False))
+            self.assertEqual(os.listdir(stale_dir), [])
+            self.assertEqual(shell_calls, [])
+
+            pushed = ipc.push_images_to_gallery([img1, img2], gallery_subdir='vs_records', shared_dir=shared)
+            self.assertEqual(
+                pushed,
+                [
+                    '/sdcard/Pictures/vs_records/daily_mon_01.png',
+                    '/sdcard/Pictures/vs_records/daily_mon_02.png',
+                ],
+            )
+            dst1 = os.path.join(stale_dir, 'daily_mon_01.png')
+            dst2 = os.path.join(stale_dir, 'daily_mon_02.png')
+            self.assertGreater(os.path.getmtime(dst1), os.path.getmtime(dst2))
+            self.assertEqual(
+                shell_calls,
+                [
+                    'am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Pictures/vs_records/daily_mon_01.png',
+                    'am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Pictures/vs_records/daily_mon_02.png',
+                ],
+            )
+
+            shell_calls.clear()
+            with mock.patch('core.mumu_driver.time.sleep'):
+                self.assertTrue(ipc.input_text('VS Daily 2026-12-21 12:00 JST (2p)'))
+            self.assertEqual(
+                shell_calls,
+                ['input_text VS%sDaily%s2026-12-21%s12:00%sJST%s(2p)'],
+            )
+
+            with self.assertRaises(ValueError):
+                ipc.clear_gallery_dir(gallery_subdir='../escape', shared_dir=shared)
+            with self.assertRaises(ValueError):
+                ipc.input_text('中文')
+
+
+class _DummyVSDriver:
+    def __init__(self, screens_by_state, on_tap=None, on_swipe=None):
+        self.state = 'world'
+        self.screens_by_state = screens_by_state
+        self.on_tap = on_tap
+        self.on_swipe = on_swipe
+        self.taps = []
+        self.swipes = []
+        self.cleared = []
+        self.pushed = []
+        self.texts = []
+
+    def screenshot(self):
+        return self.screens_by_state[self.state].copy()
+
+    def tap(self, x, y):
+        pt = (int(x), int(y))
+        self.taps.append(pt)
+        if self.on_tap:
+            self.on_tap(self, pt)
+        return True
+
+    def swipe(self, x1, y1, x2, y2, duration_ms=350):
+        sw = (x1, y1, x2, y2)
+        self.swipes.append(sw)
+        if self.on_swipe:
+            self.on_swipe(self, sw)
+        return True
+
+    def press_back(self):
+        return True
+
+    def clear_gallery_dir(self, gallery_subdir='vs_records', shared_dir=None, notify_android=True):
+        self.cleared.append((gallery_subdir, shared_dir, notify_android))
+        return True
+
+    def push_images_to_gallery(self, local_paths, gallery_subdir='vs_records', shared_dir=None):
+        self.pushed.append(list(local_paths))
+        return [f'/sdcard/Pictures/{gallery_subdir}/{os.path.basename(p)}' for p in local_paths]
+
+    def input_text(self, text):
+        self.texts.append(text)
+        return True
+
+
+class _StubMatcher:
+    def __init__(self, match_fn):
+        self.match_fn = match_fn
+
+    def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+        return self.match_fn(screen, os.path.basename(template_path), scan_area)
+
+
+class _StubOCR:
+    def __init__(self, boxes_fn):
+        self.boxes_fn = boxes_fn
+
+    def _run_ocr(self, cropped):
+        boxes, txts = self.boxes_fn(cropped)
+        arr_boxes = np.array(boxes, dtype=np.float32) if boxes else np.empty((0, 4, 2), dtype=np.float32)
+        return mock.Mock(boxes=arr_boxes, txts=txts, scores=np.ones(len(txts), dtype=np.float32))
+
+
+def _box(x1, y1, x2, y2):
+    return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+
+
+class TestVSRecordsTaskFlows(unittest.TestCase):
+    def test_daily_and_upload_full_flow_with_resume_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'vs_state.json')
+            out_dir = os.path.join(tmp, 'vs_records')
+            screens = {
+                name: np.full((1600, 900, 3), idx, dtype=np.uint8)
+                for idx, name in enumerate([
+                    'world', 'vs_main', 'daily_unchk', 'daily_bottom', 'daily_top',
+                    'chat_list', 'chat_room', 'chat_drawer', 'album_grid', 'album_confirm',
+                ], start=1)
+            }
+            # Make daily_bottom & daily_top differ inside DAILY_LIST_AREA so bottom detection triggers after 2 swipes
+            screens['daily_top'][500:600, 200:400] = 200
+
+            def on_tap(drv, pt):
+                if drv.state == 'world' and pt == (800, 400):
+                    drv.state = 'vs_main'
+                elif drv.state == 'world' and pt == (400, 1500):
+                    drv.state = 'chat_list'
+                elif drv.state == 'vs_main' and pt == (750, 300):
+                    drv.state = 'daily_unchk'
+                elif drv.state == 'daily_unchk' and pt == (825, 1480):
+                    drv.state = 'daily_bottom'
+                elif drv.state in ('daily_bottom', 'daily_top') and pt == (60, 1500):
+                    drv.state = 'world'
+                elif drv.state == 'chat_list' and pt == (550, 720):
+                    drv.state = 'chat_room'
+                elif drv.state == 'chat_room' and pt == (795, 1290):
+                    drv.state = 'chat_drawer'
+                elif drv.state == 'chat_drawer' and pt == (140, 1440):
+                    drv.state = 'album_grid'
+                elif drv.state == 'album_grid' and pt in ((110, 1143), (337, 1143)):
+                    drv.state = 'album_confirm'
+                elif drv.state == 'album_confirm' and pt == (600, 890):
+                    drv.state = 'chat_room'
+                elif drv.state == 'chat_room' and pt == (60, 1500):
+                    drv.state = 'world'
+
+            def on_swipe(drv, sw):
+                _, y1, _, y2 = sw
+                if y2 < y1 and drv.state == 'daily_bottom':
+                    # Swiping up to scroll down: stays on daily_bottom (stable bottom)
+                    drv.state = 'daily_bottom'
+                elif y2 > y1 and drv.state == 'daily_bottom':
+                    drv.state = 'daily_top'
+
+            def match_fn(screen, tpl, scan_area):
+                code = int(screen[0, 0, 0])
+                if code == 1 and tpl == 'base_btn.png':
+                    return (830, 1520)
+                if code == 1 and tpl == 'vs_entry_normal.png':
+                    return (800, 400)
+                if code == 2 and tpl == 'vs_rank_entry.png':
+                    return (750, 300)
+                if code == 3 and tpl == 'vs_my_alliance_unchecked.png':
+                    return (825, 1480)
+                if code in (4, 5) and tpl == 'vs_my_alliance_checked.png':
+                    return (825, 1480)
+                if code in (4, 5, 7) and tpl == 'go_back_btn.png':
+                    return (60, 1500)
+                if code == 7 and tpl == 'chat_plus_btn.png':
+                    return (795, 1290)
+                if code == 7 and tpl == 'chat_input_box.png':
+                    return (280, 1290)
+                if code == 7 and tpl == 'send_msg_btn.png':
+                    return (810, 1290)
+                if code == 8 and tpl == 'chat_album_btn.png':
+                    return (140, 1440)
+                if code == 10 and tpl == 'chat_album_send_btn.png':
+                    return (600, 890)
+                return None
+
+            def boxes_fn(cropped):
+                code = int(cropped[0, 0, 0])
+                if code in (3, 4, 5) and cropped.shape[0] < 150:
+                    return [_box(80, 10, 200, 50), _box(30, 10, 140, 50)], ['当日排名', '星期一']
+                if code == 4:  # bottom page -> scores < 7.2M
+                    return [_box(690, 60, 830, 90), _box(690, 260, 830, 290)], ['6,900,000', '5,100,000']
+                if code == 5:  # top page -> top >= 7.2M, bottom < 7.2M
+                    return [_box(690, 60, 830, 90), _box(690, 260, 830, 290)], ['12,000,000', '7,100,000']
+                if code == 6:
+                    if cropped.shape[0] > 200:
+                        return [_box(350, 470, 550, 530)], ['VS Records']
+                    return [_box(620, 40, 740, 80)], ['私聊']
+                if code == 7:
+                    return [_box(350, 20, 550, 60)], ['VS Records']
+                return [], []
+
+            drv = _DummyVSDriver(screens, on_tap=on_tap, on_swipe=on_swipe)
+            cfg = normalize_vs_config({'enabled': True})
+            tue = datetime(2026, 12, 22, 12, 1, tzinfo=JST)
+            slot = resolve_due_vs_slot(tue, cfg)
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: tue,
+            )
+            res = task.run(slot)
+            self.assertEqual(res['status'], 'completed')
+            self.assertEqual(res['counts'], {'daily': 2})
+            self.assertIn((450, 1180, 450, 360), drv.swipes)
+            self.assertIn((450, 390, 450, 1170), drv.swipes)
+            self.assertEqual(res['images_sent'], 2)
+            self.assertEqual(len(drv.pushed), 1)
+            self.assertEqual(len(drv.pushed[0]), 2)
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, 'week_2026-12-21', 'daily_mon_01.png')))
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, 'week_2026-12-21', 'daily_mon_02.png')))
+            self.assertEqual(
+                drv.texts,
+                [
+                    'Starting VS daily (Monday) records capture',
+                    'Start sending daily (Monday) VS records, captured time 2026-12-22 12:01:00 JST',
+                    'Finished sending daily (Monday) screenshots (2/2)',
+                ],
+            )
+            store = VSRecordsStateStore(state_path)
+            self.assertTrue(store.is_slot_completed('daily:2026-12-22'))
+            self.assertFalse(store.has_pending_uploads())
+
+    def test_cutoff_stops_captures_and_uploads_partial_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'vs_state.json')
+            out_dir = os.path.join(tmp, 'vs_records')
+            screens = {
+                name: np.full((1600, 900, 3), idx, dtype=np.uint8)
+                for idx, name in enumerate([
+                    'world', 'vs_main', 'weekly_page', 'chat_list', 'chat_room',
+                    'chat_drawer', 'album_grid', 'album_confirm',
+                ], start=1)
+            }
+            clock_box = [datetime(2026, 12, 26, 10, 59, 40, tzinfo=JST)]
+
+            def on_tap(drv, pt):
+                if drv.state == 'world' and pt == (800, 400):
+                    drv.state = 'vs_main'
+                elif drv.state == 'world' and pt == (400, 1500):
+                    drv.state = 'chat_list'
+                elif drv.state == 'vs_main' and pt == (750, 300):
+                    drv.state = 'weekly_page'
+                elif drv.state in ('daily_page', 'weekly_page') and pt == (60, 1500):
+                    drv.state = 'world'
+                elif drv.state == 'chat_list' and pt == (550, 720):
+                    drv.state = 'chat_room'
+                elif drv.state == 'chat_room' and pt == (795, 1290):
+                    drv.state = 'chat_drawer'
+                elif drv.state == 'chat_drawer' and pt == (140, 1440):
+                    drv.state = 'album_grid'
+                elif drv.state == 'album_grid':
+                    drv.state = 'album_confirm'
+                elif drv.state == 'album_confirm' and pt == (600, 890):
+                    drv.state = 'chat_room'
+                elif drv.state == 'chat_room' and pt == (60, 1500):
+                    drv.state = 'world'
+
+            def on_swipe(drv, sw):
+                # Advance past 10:59:45 cutoff after first capture
+                clock_box[0] = datetime(2026, 12, 26, 10, 59, 46, tzinfo=JST)
+
+            def match_fn(screen, tpl, scan_area):
+                code = int(screen[0, 0, 0])
+                if code == 1 and tpl == 'base_btn.png':
+                    return (830, 1520)
+                if code == 1 and tpl == 'vs_entry_league.png':
+                    return (800, 400)
+                if code == 2 and tpl == 'vs_rank_entry.png':
+                    return (750, 300)
+                if code == 3 and tpl == 'vs_my_alliance_checked.png':
+                    return (825, 1480)
+                if code in (3, 5) and tpl == 'go_back_btn.png':
+                    return (60, 1500)
+                if code == 5 and tpl == 'chat_plus_btn.png':
+                    return (795, 1290)
+                if code == 5 and tpl == 'chat_input_box.png':
+                    return (280, 1290)
+                if code == 5 and tpl == 'send_msg_btn.png':
+                    return (810, 1290)
+                if code == 6 and tpl == 'chat_album_btn.png':
+                    return (140, 1440)
+                if code == 8 and tpl == 'chat_album_send_btn.png':
+                    return (600, 890)
+                return None
+
+            def boxes_fn(cropped):
+                code = int(cropped[0, 0, 0])
+                if code == 3 and cropped.shape[0] < 150:
+                    return [_box(360, 10, 500, 50)], ['本周排名']
+                if code == 3:
+                    return [_box(100, 100, 140, 140)], ['5']
+                if code == 4:
+                    if cropped.shape[0] > 200:
+                        return [_box(350, 470, 550, 530)], ['VS Records']
+                    return [_box(620, 40, 740, 80)], ['私聊']
+                if code == 5:
+                    return [_box(350, 20, 550, 60)], ['VS Records']
+                return [], []
+
+            drv = _DummyVSDriver(screens, on_tap=on_tap, on_swipe=on_swipe)
+            cfg = normalize_vs_config({'enabled': True})
+            slot = resolve_due_vs_slot(datetime(2026, 12, 26, 10, 59, 40, tzinfo=JST), cfg)
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: clock_box[0],
+            )
+            res = task.run(slot)
+            self.assertEqual(res['status'], 'cutoff_partial')
+            self.assertTrue(res['incomplete_due_to_cutoff'])
+            self.assertEqual(res['counts']['weekly'], 1)
+            self.assertEqual(res['counts']['contribute'], 0)
+            self.assertEqual(res['images_sent'], 1)
+            self.assertEqual(
+                drv.texts,
+                [
+                    'Starting VS weekly (end of Friday) records capture',
+                    'Start sending weekly (end of Friday) VS records, captured time 2026-12-26 10:59:40 JST (cutoff)',
+                    'Finished sending weekly (end of Friday) screenshots (1/1)',
+                ],
+            )
+
+    def test_base_relocated_popup_raises_without_saving_dirty_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'vs_state.json')
+            out_dir = os.path.join(tmp, 'vs_records')
+            drv = _DummyVSDriver({'world': np.zeros((1600, 900, 3), dtype=np.uint8)})
+            cfg = normalize_vs_config({'enabled': True})
+            slot = resolve_due_vs_slot(datetime(2026, 12, 22, 12, 0, tzinfo=JST), cfg)
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(lambda _s, tpl, _a: (450, 880) if tpl == 'base_relocated_popup.png' else None),
+                ocr_engine=_StubOCR(lambda _c: ([], [])),
+                sleep_fn=lambda _s: False,
+            )
+            with self.assertRaises(VSBaseRelocatedError):
+                task.run(slot)
+            self.assertFalse(os.path.exists(out_dir))
+
+    def test_sat_weekly_step2_and_step4_contribute_and_resume_pending_upload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'vs_state.json')
+            out_dir = os.path.join(tmp, 'vs_records')
+            screens = {
+                name: np.full((1600, 900, 3), idx, dtype=np.uint8)
+                for idx, name in enumerate([
+                    'world', 'vs_main', 'weekly_page', 'alliance_menu',
+                    'power_rank', 'contrib_rank', 'contrib_weekly',
+                    'chat_list', 'chat_room', 'chat_drawer', 'album_grid', 'album_confirm',
+                ], start=1)
+            }
+
+            def on_tap(drv, pt):
+                if drv.state == 'world' and pt == (800, 400):
+                    drv.state = 'vs_main'
+                elif drv.state == 'vs_main' and pt == (750, 300):
+                    drv.state = 'weekly_page'
+                elif drv.state in ('daily_page', 'weekly_page') and pt == (60, 1500):
+                    drv.state = 'world'
+                elif drv.state == 'world' and pt == (820, 1140):
+                    drv.state = 'alliance_menu'
+                elif drv.state == 'alliance_menu' and pt == (650, 1205):
+                    drv.state = 'power_rank'
+                elif drv.state == 'power_rank' and pt == (300, 400):
+                    drv.state = 'contrib_rank'
+                elif drv.state == 'contrib_rank' and pt == (500, 200):
+                    drv.state = 'contrib_weekly'
+                elif drv.state == 'contrib_weekly' and pt == (60, 1500):
+                    drv.state = 'world'
+                elif drv.state == 'world' and pt == (400, 1500):
+                    drv.state = 'chat_list'
+                elif drv.state == 'chat_list' and pt == (550, 720):
+                    drv.state = 'chat_room'
+                elif drv.state == 'chat_room' and pt == (795, 1290):
+                    drv.state = 'chat_drawer'
+                elif drv.state == 'chat_drawer' and pt == (140, 1440):
+                    drv.state = 'album_grid'
+                elif drv.state == 'album_grid':
+                    drv.state = 'album_confirm'
+                elif drv.state == 'album_confirm' and pt == (600, 890):
+                    drv.state = 'chat_room'
+                elif drv.state == 'chat_room' and pt == (60, 1500):
+                    drv.state = 'world'
+
+            def match_fn(screen, tpl, scan_area):
+                code = int(screen[0, 0, 0])
+                if code == 1 and tpl == 'base_btn.png':
+                    return (830, 1520)
+                if code == 1 and tpl == 'vs_entry_league.png':
+                    return (800, 400)
+                if code == 1 and tpl == 'alliance_entry.png':
+                    return (820, 1140)
+                if code == 2 and tpl == 'vs_rank_entry.png':
+                    return (750, 300)
+                if code == 3 and tpl == 'vs_my_alliance_checked.png':
+                    return (825, 1480)
+                if code in (3, 7, 9) and tpl == 'go_back_btn.png':
+                    return (60, 1500)
+                if code == 9 and tpl == 'chat_plus_btn.png':
+                    return (795, 1290)
+                if code == 9 and tpl == 'chat_input_box.png':
+                    return (280, 1290)
+                if code == 9 and tpl == 'send_msg_btn.png':
+                    return (810, 1290)
+                if code == 10 and tpl == 'chat_album_btn.png':
+                    return (140, 1440)
+                if code == 12 and tpl == 'chat_album_send_btn.png':
+                    return (600, 890)
+                return None
+
+            def boxes_fn(cropped):
+                code = int(cropped[0, 0, 0])
+                if code == 3 and cropped.shape[0] < 150:
+                    return [_box(360, 10, 500, 50)], ['本周排名']
+                if code == 3:
+                    return [_box(100, 100, 140, 140)], ['30']
+                if code == 4:
+                    return [_box(520, 480, 700, 530)], ['实力排行']
+                if code == 5:
+                    return [_box(250, 380, 350, 420)], ['捐献']
+                if code == 6:
+                    return [_box(450, 180, 550, 220)], ['每周']
+                if code == 7:
+                    return [_box(100, 100, 140, 140)], ['31']
+                if code == 8:
+                    if cropped.shape[0] > 200:
+                        return [_box(350, 470, 550, 530)], ['VS Records']
+                    return [_box(620, 40, 740, 80)], ['私聊']
+                if code == 9:
+                    return [_box(350, 20, 550, 60)], ['VS Records']
+                return [], []
+
+            drv = _DummyVSDriver(screens, on_tap=on_tap)
+            cfg = normalize_vs_config({'enabled': True})
+            sat_1050 = datetime(2026, 12, 26, 10, 50, tzinfo=JST)
+            slot = resolve_due_vs_slot(sat_1050, cfg)
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: sat_1050,
+            )
+            res = task.run(slot)
+            self.assertEqual(res['status'], 'completed')
+            self.assertEqual(res['counts'], {'weekly': 1, 'contribute': 1})
+            self.assertEqual(res['images_sent'], 2)
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, 'week_2026-12-21', 'weekly_sat_01.png')))
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, 'week_2026-12-21', 'weekly_contribute_sat_01.png')))
+            self.assertEqual(
+                drv.texts,
+                [
+                    'Starting VS weekly (end of Friday) records capture',
+                    'Start sending weekly (end of Friday) VS records, captured time 2026-12-26 10:50:00 JST',
+                    'Finished sending weekly (end of Friday) screenshots (1/1)',
+                    'Start sending alliance contribute records, captured time 2026-12-26 10:50:00 JST',
+                    'Finished sending alliance contribute screenshots (1/1)',
+                ],
+            )
+
+    def test_state_store_has_pending_uploads_stage_specific_and_ndarray_ocr_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'vs_state.json')
+            store = VSRecordsStateStore(state_path)
+            store.save({
+                'version': 1,
+                'active_slot': {
+                    'slot_key': 'sun_close:2026-12-27',
+                    'stages': {
+                        'daily': {'status': 'done', 'count': 0},
+                        'weekly': {'status': 'done', 'count': 1},
+                    },
+                    'images': [
+                        {'index': 1, 'stage': 'weekly', 'path': 'w1.png', 'sent': True, 'sent_at': 'x'},
+                    ],
+                    'text_messages': {
+                        'capture_start_sent': True,
+                        'daily_start_sent': False,
+                        'daily_finish_sent': False,
+                        'weekly_start_sent': True,
+                        'weekly_finish_sent': True,
+                    },
+                },
+                'completed_slots': {},
+            })
+            self.assertFalse(store.has_pending_uploads())
+
+            task = VSRecordsTask(
+                driver=_DummyVSDriver({'world': np.zeros((1600, 900, 3), dtype=np.uint8)}),
+                vs_cfg=normalize_vs_config({'enabled': True}),
+                assets_dir=tmp,
+                vs_output_dir=tmp,
+                state_path=state_path,
+                matcher=_StubMatcher(lambda *_a: None),
+                ocr_engine=_StubOCR(lambda _c: ([], [])),
+            )
+            self.assertEqual(task._ocr_boxes(np.zeros((100, 100, 3), dtype=np.uint8)), [])
+
+    def test_progress_notifications_order_and_notify_failure_resilience(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'vs_state.json')
+            out_dir = os.path.join(tmp, 'vs_records')
+            screens = {
+                name: np.full((1600, 900, 3), idx, dtype=np.uint8)
+                for idx, name in enumerate([
+                    'world', 'vs_main', 'daily_page', 'weekly_page',
+                    'alliance_menu', 'power_rank', 'contrib_rank', 'contrib_weekly',
+                    'chat_list', 'chat_room', 'chat_drawer', 'album_grid', 'album_confirm',
+                ], start=1)
+            }
+
+            def on_tap(drv, pt):
+                if drv.state == 'world' and pt == (800, 400):
+                    drv.state = 'vs_main'
+                elif drv.state == 'vs_main' and pt == (750, 300):
+                    drv.state = 'daily_page'
+                elif drv.state == 'daily_page' and pt == (400, 135):
+                    drv.state = 'weekly_page'
+                elif drv.state in ('daily_page', 'weekly_page') and pt == (60, 1500):
+                    drv.state = 'world'
+                elif drv.state == 'world' and pt == (820, 1140):
+                    drv.state = 'alliance_menu'
+                elif drv.state == 'alliance_menu' and pt == (650, 1205):
+                    drv.state = 'power_rank'
+                elif drv.state == 'power_rank' and pt == (300, 400):
+                    drv.state = 'contrib_rank'
+                elif drv.state == 'contrib_rank' and pt == (500, 200):
+                    drv.state = 'contrib_weekly'
+                elif drv.state == 'contrib_weekly' and pt == (60, 1500):
+                    drv.state = 'world'
+                elif drv.state == 'world' and pt == (400, 1500):
+                    drv.state = 'chat_list'
+                elif drv.state == 'chat_list' and pt == (550, 720):
+                    drv.state = 'chat_room'
+                elif drv.state == 'chat_room' and pt == (795, 1290):
+                    drv.state = 'chat_drawer'
+                elif drv.state == 'chat_drawer' and pt == (140, 1440):
+                    drv.state = 'album_grid'
+                elif drv.state == 'album_grid':
+                    drv.state = 'album_confirm'
+                elif drv.state == 'album_confirm' and pt == (600, 890):
+                    drv.state = 'chat_room'
+                elif drv.state == 'chat_room' and pt == (60, 1500):
+                    drv.state = 'world'
+
+            def match_fn(screen, tpl, scan_area):
+                code = int(screen[0, 0, 0])
+                if code == 1 and tpl == 'base_btn.png':
+                    return (830, 1520)
+                if code == 1 and tpl == 'vs_entry_league.png':
+                    return (800, 400)
+                if code == 1 and tpl == 'alliance_entry.png':
+                    return (820, 1140)
+                if code == 2 and tpl == 'vs_rank_entry.png':
+                    return (750, 300)
+                if code in (3, 4) and tpl == 'vs_my_alliance_checked.png':
+                    return (825, 1480)
+                if code in (3, 4, 8, 10) and tpl == 'go_back_btn.png':
+                    return (60, 1500)
+                if code == 10 and tpl == 'chat_plus_btn.png':
+                    return (795, 1290)
+                if code == 10 and tpl == 'chat_input_box.png':
+                    return (280, 1290)
+                if code == 10 and tpl == 'send_msg_btn.png':
+                    return (810, 1290)
+                if code == 11 and tpl == 'chat_album_btn.png':
+                    return (140, 1440)
+                if code == 13 and tpl == 'chat_album_send_btn.png':
+                    return (600, 890)
+                return None
+
+            def boxes_fn(cropped):
+                code = int(cropped[0, 0, 0])
+                if code == 3 and cropped.shape[0] < 150:
+                    return [
+                        _box(80, 10, 200, 50),
+                        _box(340, 10, 440, 60),
+                        _box(30, 10, 130, 50),
+                        _box(750, 10, 850, 50),
+                    ], ['当日排名', '本周排名', '星期一', '星期六']
+                if code == 3:
+                    return [_box(690, 60, 830, 90), _box(690, 260, 830, 290)], ['12,000,000', '5,100,000']
+                if code == 4 and cropped.shape[0] < 150:
+                    return [_box(340, 10, 440, 60)], ['本周排名']
+                if code == 4:
+                    return [_box(100, 100, 140, 140)], ['30']
+                if code == 5:
+                    return [_box(520, 480, 700, 530)], ['实力排行']
+                if code == 6:
+                    return [_box(250, 380, 350, 420)], ['捐献']
+                if code == 7:
+                    return [_box(450, 180, 550, 220)], ['每周']
+                if code == 8:
+                    return [_box(100, 100, 140, 140)], ['31']
+                if code == 9:
+                    if cropped.shape[0] > 200:
+                        return [_box(350, 470, 550, 530)], ['VS Records']
+                    return [_box(620, 40, 740, 80)], ['私聊']
+                if code == 10:
+                    # Simulate RapidOCR splitting 'VS Records' into two boxes across CHAT_TITLE_AREA
+                    return [_box(350, 20, 410, 60), _box(420, 20, 550, 60)], ['VS', 'Records']
+                return [], []
+
+            cfg = normalize_vs_config({'enabled': True})
+            sun_1050 = datetime(2026, 12, 27, 10, 50, tzinfo=JST)
+            slot = resolve_due_vs_slot(sun_1050, cfg)
+
+            # 1. Combined sun_close emits 12 Telegram progress notifications AND exact interleaved chat texts + images
+            events = []
+            chat_timeline = []
+
+            class _ChatTrackingDriver(_DummyVSDriver):
+                def tap(self, x, y):
+                    prev_state = self.state
+                    ok = super().tap(x, y)
+                    if prev_state == 'album_confirm' and (int(x), int(y)) == (600, 890):
+                        chat_timeline.append('IMAGE')
+                    return ok
+
+                def input_text(self, text):
+                    chat_timeline.append(('TEXT', text))
+                    return super().input_text(text)
+
+            drv1 = _ChatTrackingDriver(screens, on_tap=on_tap)
+            task1 = VSRecordsTask(
+                driver=drv1,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: sun_1050,
+                user_id='alt1',
+                notify_fn=events.append,
+            )
+            res1 = task1.run(slot)
+            self.assertEqual(res1['status'], 'completed')
+            self.assertEqual(
+                events,
+                [
+                    '[AltBot: alt1] Starting VS daily (Saturday) capture...',
+                    '[AltBot: alt1] VS daily (Saturday) capture complete (1 image(s))',
+                    '[AltBot: alt1] Starting VS weekly (end of Saturday) capture...',
+                    '[AltBot: alt1] VS weekly (end of Saturday) capture complete (1 image(s))',
+                    '[AltBot: alt1] Starting Alliance contribute capture...',
+                    '[AltBot: alt1] Alliance contribute capture complete (1 image(s))',
+                    '[AltBot: alt1] Sending VS daily (Saturday) screenshots to VS Records (1 image(s))...',
+                    '[AltBot: alt1] VS daily (Saturday) screenshots sent -> VS Records (1/1 image(s))',
+                    '[AltBot: alt1] Sending VS weekly (end of Saturday) screenshots to VS Records (1 image(s))...',
+                    '[AltBot: alt1] VS weekly (end of Saturday) screenshots sent -> VS Records (1/1 image(s))',
+                    '[AltBot: alt1] Sending Alliance contribute screenshots to VS Records (1 image(s))...',
+                    '[AltBot: alt1] Alliance contribute screenshots sent -> VS Records (1/1 image(s))',
+                ],
+            )
+            self.assertEqual(
+                chat_timeline,
+                [
+                    ('TEXT', 'Starting VS daily (Saturday) + weekly (end of Saturday) records capture'),
+                    ('TEXT', 'Start sending daily (Saturday) VS records, captured time 2026-12-27 10:50:00 JST'),
+                    'IMAGE',
+                    ('TEXT', 'Finished sending daily (Saturday) screenshots (1/1)'),
+                    ('TEXT', 'Start sending weekly (end of Saturday) VS records, captured time 2026-12-27 10:50:00 JST'),
+                    'IMAGE',
+                    ('TEXT', 'Finished sending weekly (end of Saturday) screenshots (1/1)'),
+                    ('TEXT', 'Start sending alliance contribute records, captured time 2026-12-27 10:50:00 JST'),
+                    'IMAGE',
+                    ('TEXT', 'Finished sending alliance contribute screenshots (1/1)'),
+                ],
+            )
+
+            # 2. Raising notify_fn does not abort the task
+            def boom(_msg):
+                raise RuntimeError('telegram timeout')
+
+            task2 = VSRecordsTask(
+                driver=_DummyVSDriver(screens, on_tap=on_tap),
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=os.path.join(tmp, 'vs_state2.json'),
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: sun_1050,
+                user_id='alt1',
+                notify_fn=boom,
+            )
+            res2 = task2.run(slot)
+            self.assertEqual(res2['status'], 'completed')
+
+            # 3. Test-mode run writes isolated test: slot_key, prefixes [TEST] logs & chat texts, and does NOT mark real daily:{date} completed
+            tue_1201 = datetime(2026, 12, 22, 12, 1, tzinfo=JST)
+            test_state_path = os.path.join(tmp, 'vs_state_test.json')
+            test_slot = resolve_due_vs_slot(tue_1201, cfg, forced_slot='daily', is_test=True)
+            self.assertTrue(test_slot['slot_key'].startswith('test:daily:2026-12-22_'))
+            self.assertTrue(test_slot['is_test'])
+            test_events = []
+            drv3 = _DummyVSDriver(screens, on_tap=on_tap)
+            task3 = VSRecordsTask(
+                driver=drv3,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=test_state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: tue_1201,
+                user_id='alt1',
+                notify_fn=test_events.append,
+            )
+            res3 = task3.run(test_slot)
+            self.assertTrue(res3['is_test'])
+            self.assertEqual(
+                test_events,
+                [
+                    '[AltBot: alt1] [TEST] Starting VS daily (Monday) capture...',
+                    '[AltBot: alt1] [TEST] VS daily (Monday) capture complete (1 image(s))',
+                    '[AltBot: alt1] [TEST] Sending VS daily (Monday) screenshots to VS Records (1 image(s))...',
+                    '[AltBot: alt1] [TEST] VS daily (Monday) screenshots sent -> VS Records (1/1 image(s))',
+                ],
+            )
+            self.assertEqual(
+                drv3.texts,
+                [
+                    '[TEST] Starting VS daily (Monday) records capture',
+                    '[TEST] Start sending daily (Monday) VS records, captured time 2026-12-22 12:01:00 JST',
+                    '[TEST] Finished sending daily (Monday) screenshots (1/1)',
+                ],
+            )
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, 'week_2026-12-21_test', 'daily_mon_01.png')))
+            self.assertFalse(os.path.exists(os.path.join(out_dir, 'week_2026-12-21', 'daily_mon_01.png')))
+
+            # 4. Resume idempotency: capture_start_sent + daily_start_sent + image sent, only finish text left
+            resume_state_path = os.path.join(tmp, 'vs_state_resume.json')
+            img_resume = os.path.join(out_dir, 'week_2026-12-21', 'daily_mon_01.png')
+            resume_store = VSRecordsStateStore(resume_state_path)
+            resume_store.save({
+                'version': 1,
+                'active_slot': {
+                    'slot_key': 'daily:2026-12-22',
+                    'slot_name': 'daily',
+                    'is_test': False,
+                    'target_weekday': 1,
+                    'stages': {'daily': {'status': 'done', 'count': 1, 'captured_at': '2026-12-22T12:01:00+09:00'}},
+                    'images': [{'index': 1, 'stage': 'daily', 'path': img_resume, 'sent': True, 'sent_at': 'x'}],
+                    'text_messages': {
+                        'capture_start_sent': True,
+                        'daily_start_sent': True,
+                        'daily_finish_sent': False,
+                    },
+                },
+                'completed_slots': {},
+            })
+            drv_resume = _DummyVSDriver(screens, on_tap=on_tap)
+            task_resume = VSRecordsTask(
+                driver=drv_resume,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=resume_state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: tue_1201,
+                user_id='alt1',
+            )
+            res_resume = task_resume.flush_pending_uploads()
+            self.assertEqual(res_resume['images_sent'], 0)
+            self.assertEqual(drv_resume.pushed, [])
+            self.assertEqual(drv_resume.texts, ['Finished sending daily (Monday) screenshots (1/1)'])
+            self.assertFalse(resume_store.has_pending_uploads())
+            st3 = VSRecordsStateStore(test_state_path)
+            self.assertFalse(st3.is_slot_completed('daily:2026-12-22'))
+            scheduled_due = resolve_due_vs_slot(tue_1201, cfg, state_store=st3)
+            self.assertIsNotNone(scheduled_due)
+            self.assertEqual(scheduled_due['slot_key'], 'daily:2026-12-22')
+            entries = compute_next_vs_entries(datetime(2026, 12, 22, 11, 0, tzinfo=JST), cfg, state_store=st3)
+            self.assertEqual(entries[0]['reason'], 'VS daily')
+
+    def test_cleanup_old_vs_records_and_prune_old_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vs_dir = os.path.join(tmp, 'vs_records')
+            old_week = os.path.join(vs_dir, 'week_2026-10-05')
+            mixed_week = os.path.join(vs_dir, 'week_2026-12-07')
+            os.makedirs(old_week, exist_ok=True)
+            os.makedirs(mixed_week, exist_ok=True)
+
+            old_img1 = os.path.join(old_week, 'daily_mon_01.png')
+            old_img2 = os.path.join(mixed_week, 'daily_mon_01.png')
+            recent_img = os.path.join(mixed_week, 'daily_tue_01.png')
+            dot_keep = os.path.join(mixed_week, '.keep')
+            for p in (old_img1, old_img2, recent_img, dot_keep):
+                with open(p, 'wb') as f:
+                    f.write(b'png')
+
+            now_ep = datetime(2026, 12, 22, 12, 0, tzinfo=JST).timestamp()
+            old_mtime = now_ep - 35 * 86400.0
+            recent_mtime = now_ep - 5 * 86400.0
+            os.utime(old_img1, (old_mtime, old_mtime))
+            os.utime(old_img2, (old_mtime, old_mtime))
+            os.utime(dot_keep, (old_mtime, old_mtime))
+            os.utime(recent_img, (recent_mtime, recent_mtime))
+
+            removed = cleanup_old_vs_records(vs_dir, max_age_days=30, now=now_ep)
+            self.assertEqual(removed, 2)
+            self.assertFalse(os.path.exists(old_week))
+            self.assertFalse(os.path.exists(old_img2))
+            self.assertTrue(os.path.isfile(recent_img))
+            self.assertTrue(os.path.isfile(dot_keep))
+
+            # State store pruning preserves recent completed and pending active_slot
+            st_path = os.path.join(tmp, 'vs_records_state.json')
+            store = VSRecordsStateStore(st_path)
+            store.save({
+                'version': 1,
+                'active_slot': {
+                    'slot_key': 'daily:2026-10-01',
+                    'started_at': '2026-10-01T12:00:00+09:00',
+                    'stages': {'daily': {'status': 'done', 'count': 1}},
+                    'images': [{'index': 1, 'stage': 'daily', 'path': 'x.png', 'sent': False, 'sent_at': None}],
+                    'text_messages': {},
+                },
+                'completed_slots': {
+                    'daily:2026-10-10': {'completed_at': '2026-10-10T12:05:00+09:00'},
+                    'daily:2026-12-20': {'completed_at': '2026-12-20T12:05:00+09:00'},
+                },
+            })
+            pruned = store.prune_old_slots(max_age_days=30, now_jst=datetime(2026, 12, 22, 12, 0, tzinfo=JST))
+            self.assertEqual(pruned, 1)
+            loaded = store.load()
+            self.assertNotIn('daily:2026-10-10', loaded['completed_slots'])
+            self.assertIn('daily:2026-12-20', loaded['completed_slots'])
+            self.assertIsNotNone(loaded['active_slot'])
+
+    def test_open_vs_chat_retries_swallowed_tap_and_direct_room_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            screens = {
+                name: np.full((1600, 900, 3), idx, dtype=np.uint8)
+                for idx, name in enumerate(['world', 'chat_list', 'chat_room'], start=1)
+            }
+            chat_bar_taps = [0]
+
+            def on_tap(drv, pt):
+                if drv.state == 'world' and pt == (400, 1500):
+                    chat_bar_taps[0] += 1
+                    # 1st tap swallowed -> stay on world; 2nd tap opens chat_list
+                    if chat_bar_taps[0] >= 2:
+                        drv.state = 'chat_list'
+                elif drv.state == 'chat_list' and pt == (550, 720):
+                    drv.state = 'chat_room'
+
+            def match_fn(screen, tpl, scan_area):
+                code = int(screen[0, 0, 0])
+                if code == 1 and tpl == 'base_btn.png':
+                    return (830, 1520)
+                return None
+
+            def boxes_fn(cropped):
+                code = int(cropped[0, 0, 0])
+                if code == 2:
+                    if cropped.shape[0] > 200:
+                        return [_box(350, 470, 550, 530)], ['VS Records']
+                    return [_box(620, 40, 740, 80)], ['私聊']
+                if code == 3:
+                    return [_box(350, 20, 550, 60)], ['VS Records']
+                return [], []
+
+            drv = _DummyVSDriver(screens, on_tap=on_tap)
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=normalize_vs_config({'enabled': True}),
+                assets_dir=tmp,
+                vs_output_dir=os.path.join(tmp, 'vs'),
+                state_path=os.path.join(tmp, 'state.json'),
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+            )
+            task._open_vs_chat()
+            self.assertEqual(chat_bar_taps[0], 2)
+            self.assertEqual(drv.state, 'chat_room')
+
+            # Case 2: tapping CHAT_BAR_POS lands directly in 'VS Records' -> returns immediately without '私聊'
+            chat_bar_taps[0] = 0
+            drv.state = 'world'
+            def on_tap_direct(d, pt):
+                if d.state == 'world' and pt == (400, 1500):
+                    chat_bar_taps[0] += 1
+                    d.state = 'chat_room'
+            drv.on_tap = on_tap_direct
+            task._open_vs_chat()
+            self.assertEqual(chat_bar_taps[0], 1)
+            self.assertEqual(drv.state, 'chat_room')
+
+            # Case 3: all 3 attempts fail -> raises OCR target not found: '私聊'
+            chat_bar_taps[0] = 0
+            drv.state = 'world'
+            def on_tap_swallowed(d, pt):
+                if d.state == 'world' and pt == (400, 1500):
+                    chat_bar_taps[0] += 1
+            drv.on_tap = on_tap_swallowed
+            with self.assertRaises(VSRecordsError) as ctx:
+                task._open_vs_chat()
+            self.assertEqual(chat_bar_taps[0], 3)
+            self.assertIn("'私聊'", str(ctx.exception))
+
+    def test_single_image_slot0_upload_across_more_than_8_images_and_weekly_rank_100_scroll_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'vs_state.json')
+            out_dir = os.path.join(tmp, 'vs_records')
+            os.makedirs(out_dir, exist_ok=True)
+            img_paths = []
+            for idx in range(1, 11):
+                p = os.path.join(out_dir, f'daily_mon_{idx:02d}.png')
+                cv2.imwrite(p, np.full((20, 20, 3), idx, dtype=np.uint8))
+                img_paths.append(p)
+
+            screens = {
+                name: np.full((1600, 900, 3), idx, dtype=np.uint8)
+                for idx, name in enumerate([
+                    'world', 'chat_room', 'chat_drawer', 'album_grid', 'album_confirm',
+                ], start=1)
+            }
+            album_taps = []
+
+            def on_tap(drv, pt):
+                if drv.state == 'world' and pt == (400, 1500):
+                    drv.state = 'chat_room'
+                elif drv.state == 'chat_room' and pt == (795, 1290):
+                    drv.state = 'chat_drawer'
+                elif drv.state == 'chat_drawer' and pt == (140, 1440):
+                    drv.state = 'album_grid'
+                elif drv.state == 'album_grid':
+                    album_taps.append(pt)
+                    if pt in ((110, 1143), (337, 1143), (564, 1143), (791, 1143)):
+                        drv.state = 'album_confirm'
+                elif drv.state == 'album_confirm' and pt == (600, 890):
+                    drv.state = 'chat_room'
+                elif drv.state == 'chat_room' and pt == (60, 1500):
+                    drv.state = 'world'
+
+            def match_fn(screen, tpl, scan_area):
+                code = int(screen[0, 0, 0])
+                if code == 1 and tpl == 'base_btn.png':
+                    return (830, 1520)
+                if code == 2 and tpl == 'go_back_btn.png':
+                    return (60, 1500)
+                if code == 2 and tpl == 'chat_plus_btn.png':
+                    return (795, 1290)
+                if code == 2 and tpl == 'chat_input_box.png':
+                    return (280, 1290)
+                if code == 2 and tpl == 'send_msg_btn.png':
+                    return (810, 1290)
+                if code == 3 and tpl == 'chat_album_btn.png':
+                    return (140, 1440)
+                if code == 5 and tpl == 'chat_album_send_btn.png':
+                    return (600, 890)
+                return None
+
+            def boxes_fn(cropped):
+                code = int(cropped[0, 0, 0])
+                if code == 2:
+                    return [_box(350, 20, 550, 60)], ['VS Records']
+                return [], []
+
+            drv = _DummyVSDriver(screens, on_tap=on_tap)
+            cfg = normalize_vs_config({'enabled': True, 'weekly_top_rank': 100})
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+            )
+            store = VSRecordsStateStore(state_path)
+            root_s = store.load()
+            slot_s = {
+                'slot_key': 'daily:2026-12-22',
+                'slot_name': 'daily',
+                'slot_weekday': 2,
+                'target_weekday': 1,
+                'week': '2026-12-21',
+                'stages': {'daily': {'status': 'done', 'count': 10, 'captured_at': '2026-12-22T12:01:00+09:00'}},
+                'images': [
+                    {'index': i, 'stage': 'daily', 'path': p, 'sent': False, 'sent_at': None}
+                    for i, p in enumerate(img_paths, start=1)
+                ],
+                'text_messages': {},
+            }
+            root_s['active_slot'] = slot_s
+            store.save(root_s)
+
+            sent_count = task._upload_pending_to_chat(root_s, slot_s)
+            self.assertEqual(sent_count, 10)
+            # 10 images -> 3 batches (4 + 4 + 2), Row 0 slots 0..3 / 0..3 / 0..1 with zero album swipes
+            self.assertEqual(len(drv.pushed), 3)
+            self.assertEqual(drv.pushed, [img_paths[0:4], img_paths[4:8], img_paths[8:10]])
+            self.assertEqual(
+                album_taps,
+                [
+                    (110, 1143), (337, 1143), (564, 1143), (791, 1143),
+                    (110, 1143), (337, 1143), (564, 1143), (791, 1143),
+                    (110, 1143), (337, 1143),
+                ],
+            )
+            self.assertEqual(drv.swipes, [])
+            # 3 per-batch clears (notify_android=True) + 1 final clear (notify_android=True)
+            self.assertEqual(len(drv.cleared), 4)
+            self.assertTrue(all(item[2] is True for item in drv.cleared))
+
+            # Verify _scroll_top_down_capture scales past 12 pages when target_rank=100 (e.g. 20 pages @ 5/page)
+            page_counter = [0]
+            weekly_screens = {'scroll': np.full((1600, 900, 3), 9, dtype=np.uint8)}
+            def on_weekly_swipe(d, sw):
+                page_counter[0] += 1
+                fresh = np.full((1600, 900, 3), (page_counter[0] * 17) % 250, dtype=np.uint8)
+                weekly_screens['scroll'] = fresh
+
+            wdrv = _DummyVSDriver(weekly_screens, on_swipe=on_weekly_swipe)
+            wdrv.state = 'scroll'
+            def w_boxes(cropped):
+                start_r = page_counter[0] * 5 + 1
+                return [_box(100, 100 + i * 20, 140, 115 + i * 20) for i in range(5)], [
+                    str(start_r + i) for i in range(5)
+                ]
+
+            wtask = VSRecordsTask(
+                driver=wdrv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(lambda *a: None),
+                ocr_engine=_StubOCR(w_boxes),
+                sleep_fn=lambda _s: False,
+            )
+            wslot = {
+                'slot_key': 'sat_weekly:2026-12-26',
+                'slot_name': 'sat_weekly',
+                'slot_weekday': 6,
+                'target_weekday': 5,
+                'week': '2026-12-21',
+                'stages': {'weekly': {'status': 'pending', 'count': 0, 'captured_at': None}},
+                'images': [],
+                'text_messages': {},
+            }
+            wroot = {'version': 1, 'active_slot': wslot, 'completed_slots': {}}
+            wtask._scroll_top_down_capture(
+                wroot, wslot, 'weekly', 'weekly_sat_t100',
+                (40, 300, 860, 1380), target_rank=100, cutoff_dt=None,
+            )
+            self.assertEqual(wslot['stages']['weekly']['count'], 20)
+            self.assertTrue(wdrv.swipes)
+            self.assertTrue(all(sw == (450, 1170, 450, 390) for sw in wdrv.swipes))
+
+    def test_capture_daily_stage_skips_daily_tab_when_weekday_visible_and_retries_rank_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'vs_state.json')
+            out_dir = os.path.join(tmp, 'vs_records')
+            screens = {
+                name: np.full((1600, 900, 3), idx, dtype=np.uint8)
+                for idx, name in enumerate(['world', 'vs_main', 'daily_page'], start=1)
+            }
+            rank_taps = [0]
+
+            def on_tap(drv, pt):
+                if drv.state == 'world' and pt == (800, 400):
+                    drv.state = 'vs_main'
+                elif drv.state == 'vs_main' and pt == (750, 300):
+                    rank_taps[0] += 1
+                    # 1st tap swallowed -> stay on vs_main; 2nd tap lands directly on daily_page
+                    if rank_taps[0] >= 2:
+                        drv.state = 'daily_page'
+
+            def match_fn(screen, tpl, scan_area):
+                code = int(screen[0, 0, 0])
+                if code == 1 and tpl == 'vs_entry_normal.png':
+                    return (800, 400)
+                if code == 2 and tpl == 'vs_rank_entry.png':
+                    return (750, 300)
+                if code == 3 and tpl == 'vs_my_alliance_checked.png':
+                    return (825, 1480)
+                return None
+
+            def boxes_fn(cropped):
+                code = int(cropped[0, 0, 0])
+                # Notice: '当日排名' is NEVER returned — only '星期一' in VS_WEEKDAY_TABS_AREA (height 75)
+                if code == 3 and cropped.shape[0] < 150:
+                    return [_box(30, 10, 140, 50)], ['星期一']
+                if code == 3:
+                    return [_box(690, 60, 830, 90), _box(690, 160, 830, 190)], ['12,000,000', '5,000,000']
+                return [], []
+
+            drv = _DummyVSDriver(screens, on_tap=on_tap)
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=normalize_vs_config({'enabled': True}),
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+            )
+            slot_s = {
+                'slot_key': 'daily:2026-12-22',
+                'slot_name': 'daily',
+                'slot_weekday': 2,
+                'target_weekday': 1,
+                'week': '2026-12-21',
+                'stages': {'daily': {'status': 'pending', 'count': 0, 'captured_at': None}},
+                'images': [],
+                'text_messages': {},
+            }
+            root_s = {'version': 1, 'active_slot': slot_s, 'completed_slots': {}}
+            task._capture_daily_stage(root_s, slot_s, cutoff_dt=None)
+            self.assertEqual(rank_taps[0], 2)
+            self.assertEqual(slot_s['stages']['daily']['status'], 'done')
+            self.assertGreaterEqual(slot_s['stages']['daily']['count'], 1)
+
+            # Sub-case: Ranking page ALREADY open (vs_rank_entry gone), tabs still rendering on attempt 1, appear on attempt 2
+            screens2 = {
+                name: np.full((1600, 900, 3), idx, dtype=np.uint8)
+                for idx, name in enumerate(['world', 'vs_main', 'daily_loading', 'daily_ready'], start=1)
+            }
+            tab_ocr_checks = [0]
+
+            def on_tap2(d, pt):
+                if d.state == 'world' and pt == (800, 400):
+                    d.state = 'vs_main'
+                elif d.state == 'vs_main' and pt == (750, 300):
+                    d.state = 'daily_loading'
+
+            def match_fn2(screen, tpl, scan_area):
+                code = int(screen[0, 0, 0])
+                if code == 1 and tpl == 'vs_entry_normal.png':
+                    return (800, 400)
+                if code == 2 and tpl == 'vs_rank_entry.png':
+                    return (750, 300)
+                if code == 4 and tpl == 'vs_my_alliance_checked.png':
+                    return (825, 1480)
+                # Notice: code == 3 (daily_loading) does NOT have vs_rank_entry.png!
+                return None
+
+            def boxes_fn2(cropped):
+                code = int(cropped[0, 0, 0])
+                if code == 3:
+                    # First full-check cycle (weekday + daily + weekly OCR) returns empty, then transitions to daily_ready
+                    tab_ocr_checks[0] += 1
+                    if tab_ocr_checks[0] >= 3:
+                        drv2.state = 'daily_ready'
+                    return [], []
+                if code == 4 and cropped.shape[0] < 150:
+                    return [_box(30, 10, 140, 50)], ['星期一']
+                if code == 4:
+                    return [_box(690, 60, 830, 90), _box(690, 160, 830, 190)], ['12,000,000', '5,000,000']
+                return [], []
+
+            drv2 = _DummyVSDriver(screens2, on_tap=on_tap2)
+            task2 = VSRecordsTask(
+                driver=drv2,
+                vs_cfg=normalize_vs_config({'enabled': True}),
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=os.path.join(tmp, 'vs_state2.json'),
+                matcher=_StubMatcher(match_fn2),
+                ocr_engine=_StubOCR(boxes_fn2),
+                sleep_fn=lambda _s: False,
+            )
+            slot2 = {
+                'slot_key': 'daily:2026-12-23',
+                'slot_name': 'daily',
+                'slot_weekday': 3,
+                'target_weekday': 1,
+                'week': '2026-12-21',
+                'stages': {'daily': {'status': 'pending', 'count': 0, 'captured_at': None}},
+                'images': [],
+                'text_messages': {},
+            }
+            root2 = {'version': 1, 'active_slot': slot2, 'completed_slots': {}}
+            task2._capture_daily_stage(root2, slot2, cutoff_dt=None)
+            self.assertEqual(slot2['stages']['daily']['status'], 'done')
+            self.assertGreaterEqual(slot2['stages']['daily']['count'], 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

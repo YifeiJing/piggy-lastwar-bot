@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 import traceback
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 import urllib.request
 
 import cv2
@@ -37,6 +37,7 @@ import config
 from core.adb_driver import AdbDriver
 from core.cancel import TaskKilled
 from core.logger import (
+    CAPTURE_RETENTION_DAYS,
     ActivityLogger,
     cleanup_old_files,
     prune_activity_db,
@@ -50,6 +51,20 @@ from tasks.daily_tasks import (
     GatherGoldTask,
     parse_hms_seconds,
     read_sidebar_status_and_remaining,
+)
+from tasks.vs_records_task import (
+    JST,
+    WEEKDAY_NAMES_EN,
+    VSBaseRelocatedError,
+    VSRecordsError,
+    VSRecordsStateStore,
+    VSRecordsTask,
+    cleanup_old_vs_records,
+    compute_next_vs_entries,
+    is_in_vs_gather_guard,
+    normalize_vs_config,
+    resolve_due_vs_slot,
+    to_jst,
 )
 from vision.matcher import TemplateMatcher
 from vision.ocr import OCREngine, _box_to_xyxy, _crop_image
@@ -154,6 +169,10 @@ def resolve_alt_paths(cfg=config) -> dict:
     )
     alt_dump_dir = getattr(cfg, 'ALT_DUMP_DIR', os.path.join(base_dir, 'dumps_alt'))
     alt_capture_dir = getattr(cfg, 'ALT_CAPTURE_DIR', os.path.join(alt_dump_dir, 'captures'))
+    vs_output_dir = getattr(cfg, 'ALT_VS_OUTPUT_DIR', os.path.join(base_dir, 'vs_records'))
+    vs_state_path = getattr(
+        cfg, 'ALT_VS_STATE_PATH', os.path.join(alt_log_dir, 'vs_records_state.json')
+    )
     return {
         'base_dir': base_dir,
         'assets_dir': assets_dir,
@@ -164,6 +183,8 @@ def resolve_alt_paths(cfg=config) -> dict:
         'next_run_path': alt_next_run_path,
         'dump_dir': alt_dump_dir,
         'capture_dir': alt_capture_dir,
+        'vs_output_dir': vs_output_dir,
+        'vs_state_path': vs_state_path,
     }
 
 
@@ -201,6 +222,7 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
             'levels': [10, 9, 8, 7],
             'pause_sat': False,
         }
+    acc['vs_records'] = normalize_vs_config(acc.get('vs_records'))
     return acc
 
 
@@ -252,8 +274,8 @@ def _interruptible_sleep(
 
 
 def _is_saturday_gather_pause(now_dt: Optional[datetime] = None) -> bool:
-    """True during Saturday 11:00 -> Sunday 11:00 (PC local time)."""
-    now = now_dt or datetime.now()
+    """True during Saturday 11:00 -> Sunday 11:00 (JST)."""
+    now = to_jst(now_dt)
     return (now.weekday() == 5 and now.hour >= 11) or (now.weekday() == 6 and now.hour < 11)
 
 
@@ -2486,56 +2508,119 @@ def _is_finite_number(val) -> bool:
     return f == f and f != float('inf') and f != float('-inf')
 
 
-def compute_merged_schedule_timestamps(
-    runs: List[float],
-    merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
-) -> List[float]:
-    """Group sorted timestamps into anchor-based launch windows and return each launch time.
+def _normalize_schedule_entries(items) -> List[dict]:
+    """Normalize floats or entry dicts into sorted [{'ts', 'reason', 'pin'}, ...]."""
+    normalized: List[dict] = []
+    for item in items or []:
+        if isinstance(item, dict):
+            ts = item.get('ts')
+            if _is_finite_number(ts):
+                normalized.append({
+                    'ts': float(ts),
+                    'reason': str(item.get('reason') or ''),
+                    'pin': bool(item.get('pin', False)),
+                })
+        elif _is_finite_number(item):
+            normalized.append({
+                'ts': float(item),
+                'reason': '',
+                'pin': False,
+            })
+    normalized.sort(key=lambda e: (e['ts'], 0 if e['pin'] else 1))
+    return normalized
 
-    Repeatedly takes the earliest remaining timestamp as the window anchor, merges
-    all timestamps within `[anchor, anchor + merge_gap_seconds)` into the latest
-    timestamp in that window, and continues with the next unmerged timestamp.
+
+def compute_merged_schedule_entries(
+    runs_or_entries: Sequence,
+    merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
+) -> List[dict]:
+    """Group sorted schedule entries honoring pin / anti-skip / anti-forward-merge rules.
+
+    - Anchor at earliest remaining entry e0.
+    - If e0['pin'] is True: NEVER merge forward past e0['ts']; emit e0 alone.
+    - Otherwise scan forward within [e0['ts'], e0['ts'] + merge_gap_seconds),
+      advancing `chosen` and stopping immediately if a `pin: True` entry is reached.
     """
-    valid = sorted(float(x) for x in (runs or []) if _is_finite_number(x))
+    valid = _normalize_schedule_entries(runs_or_entries)
     if not valid:
         return []
     gap = max(0.0, float(merge_gap_seconds))
-    launches: List[float] = []
+    launches: List[dict] = []
     idx = 0
     n = len(valid)
     while idx < n:
         anchor = valid[idx]
-        chosen = anchor
-        idx += 1
-        while idx < n and (valid[idx] - anchor) < gap:
-            chosen = valid[idx]
+        if anchor['pin']:
+            launches.append(dict(anchor))
             idx += 1
+            continue
+        chosen = dict(anchor)
+        idx += 1
+        while idx < n and (valid[idx]['ts'] - anchor['ts']) < gap:
+            chosen = dict(valid[idx])
+            idx += 1
+            if chosen['pin']:
+                break
         launches.append(chosen)
     return launches
 
 
+def compute_merged_schedule_timestamps(
+    runs: Sequence,
+    merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
+) -> List[float]:
+    """Group sorted timestamps/entries into anchor-based launch windows and return timestamps."""
+    return [
+        float(entry['ts'])
+        for entry in compute_merged_schedule_entries(runs, merge_gap_seconds=merge_gap_seconds)
+    ]
+
+
 def select_next_run_timestamp(
-    runs: List[float],
+    runs: Sequence,
     merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
 ) -> Optional[float]:
-    """Select the next launch timestamp from sorted runs anchored at the earliest slot.
+    """Select the next launch timestamp from sorted runs/entries respecting pin rules."""
+    merged = compute_merged_schedule_entries(runs, merge_gap_seconds=merge_gap_seconds)
+    return float(merged[0]['ts']) if merged else None
 
-    All timestamps falling within `[runs[0], runs[0] + merge_gap_seconds)` (default
-    900s = 15m) are merged into a single launch at the latest timestamp in that window,
-    guaranteeing the earliest squad waits at most `merge_gap_seconds`.
-    """
-    valid = sorted(float(x) for x in (runs or []) if _is_finite_number(x))
-    if not valid:
-        return None
+
+def merge_scheduled_entries(
+    existing_entries: Sequence,
+    new_entries: Sequence,
+    now_epoch: float,
+    merge_gap_seconds: float = 1.0,
+) -> List[dict]:
+    """Combine existing and newly-computed future schedule entries in ascending order."""
+    now = float(now_epoch)
     gap = max(0.0, float(merge_gap_seconds))
-    anchor = valid[0]
-    chosen = anchor
-    for ts in valid[1:]:
-        if (ts - anchor) < gap:
-            chosen = ts
+    candidates: List[dict] = []
+    for entry in _normalize_schedule_entries(existing_entries):
+        if entry['ts'] > now:
+            candidates.append(entry)
+    for entry in _normalize_schedule_entries(new_entries):
+        if entry['ts'] >= now:
+            candidates.append(entry)
+
+    candidates.sort(key=lambda e: (e['ts'], 0 if e['pin'] else 1))
+    merged: List[dict] = []
+    for entry in candidates:
+        if merged and (entry['ts'] - merged[-1]['ts']) < gap:
+            prev = merged[-1]
+            keep_pin = bool(prev['pin'] or entry['pin'])
+            if entry['pin'] and not prev['pin']:
+                chosen_reason = entry['reason'] or prev['reason']
+                chosen_ts = entry['ts']
+            elif prev['pin'] and not entry['pin']:
+                chosen_reason = prev['reason'] or entry['reason']
+                chosen_ts = prev['ts']
+            else:
+                chosen_reason = entry['reason'] or prev['reason']
+                chosen_ts = entry['ts']
+            merged[-1] = {'ts': chosen_ts, 'reason': chosen_reason, 'pin': keep_pin}
         else:
-            break
-    return chosen
+            merged.append(dict(entry))
+    return merged
 
 
 def merge_scheduled_runs(
@@ -2544,36 +2629,20 @@ def merge_scheduled_runs(
     now_epoch: float,
     merge_gap_seconds: float = 1.0,
 ) -> List[float]:
-    """Combine existing and newly-computed future run timestamps in ascending order.
-
-    - Past timestamps (`<= now_epoch`) from `existing_runs` are dropped.
-    - All distinct future squad timestamps are preserved (only exact/sub-second
-      duplicates within `merge_gap_seconds`, default 1.0s, are collapsed);
-      the 15-minute launch coalescing happens in supervisor when picking/popping
-      the next launch slot.
-    """
-    now = float(now_epoch)
-    gap = max(0.0, float(merge_gap_seconds))
-    candidates: List[float] = []
-    for ts in existing_runs or []:
-        if _is_finite_number(ts) and float(ts) > now:
-            candidates.append(float(ts))
-    for ts in new_runs or []:
-        if _is_finite_number(ts) and float(ts) >= now:
-            candidates.append(float(ts))
-
-    candidates.sort()
-    merged: List[float] = []
-    for ts in candidates:
-        if merged and (ts - merged[-1]) < gap:
-            merged[-1] = ts
-        else:
-            merged.append(ts)
-    return merged
+    """Combine existing and newly-computed future run timestamps in ascending order."""
+    return [
+        float(e['ts'])
+        for e in merge_scheduled_entries(
+            existing_runs,
+            new_runs,
+            now_epoch=now_epoch,
+            merge_gap_seconds=merge_gap_seconds,
+        )
+    ]
 
 
-def load_scheduled_runs(path: str) -> List[float]:
-    """Read persisted future run timestamps from logs_alt/.next_run, or [] on missing/error."""
+def load_scheduled_entries(path: str) -> List[dict]:
+    """Read persisted schedule entries from logs_alt/.next_run (synthesizing from runs if absent)."""
     try:
         if not os.path.isfile(path):
             return []
@@ -2583,123 +2652,26 @@ def load_scheduled_runs(path: str) -> List[float]:
         return []
     if not isinstance(data, dict):
         return []
+    raw_entries = data.get('scheduled_entries')
+    if isinstance(raw_entries, list):
+        return _normalize_schedule_entries(raw_entries)
     raw_list = data.get('scheduled_runs')
     if isinstance(raw_list, list):
-        return [float(x) for x in raw_list if _is_finite_number(x)]
+        return _normalize_schedule_entries(raw_list)
     run_at = data.get('run_at')
     if _is_finite_number(run_at):
-        return [float(run_at)]
+        return _normalize_schedule_entries([float(run_at)])
     return []
 
 
-def prune_expired_schedule_file(
-    path: str,
-    now_epoch_fn: Callable[[], float] = time.time,
-) -> Tuple[int, List[float]]:
-    """Drop expired timestamps (<= now) from logs_alt/.next_run on alt startup/restart.
-
-    Preserves future timestamps in ascending order; removes the file if none remain.
-    Returns `(removed_count, remaining_timestamps)`.
-    """
-    abs_path = os.path.abspath(path)
-    try:
-        if not os.path.isfile(abs_path):
-            return 0, []
-    except OSError:
-        return 0, []
-
-    now = float(now_epoch_fn())
-    existing = load_scheduled_runs(abs_path)
-    if not existing:
-        try:
-            os.remove(abs_path)
-        except OSError:
-            pass
-        return 1, []
-
-    sorted_runs = sorted(existing)
-    remaining = [ts for ts in sorted_runs if ts > now]
-    removed = len(sorted_runs) - len(remaining)
-    if not remaining:
-        try:
-            os.remove(abs_path)
-        except OSError:
-            pass
-        return max(1, removed), []
-
-    if removed > 0:
-        next_run_at = float(remaining[0])
-        parent = os.path.dirname(abs_path)
-        os.makedirs(parent, exist_ok=True)
-        payload = {
-            'delay_seconds': max(0.0, next_run_at - now),
-            'run_at': next_run_at,
-            'scheduled_runs': remaining,
-            'scheduled_runs_human': [
-                datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
-                for ts in remaining
-            ],
-        }
-        fd, tmp_path = tempfile.mkstemp(prefix='.next_run_', suffix='.tmp', dir=parent)
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                json.dump(payload, f, indent=2)
-            os.replace(tmp_path, abs_path)
-        except Exception:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-            raise
-    return removed, remaining
+def load_scheduled_runs(path: str) -> List[float]:
+    """Read persisted future run timestamps from logs_alt/.next_run, or [] on missing/error."""
+    return [float(e['ts']) for e in load_scheduled_entries(path)]
 
 
-def update_schedule_file(
-    path: str,
-    new_run_timestamps: List[float],
-    now_epoch_fn: Callable[[], float] = time.time,
-    merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
-    replace_existing: bool = False,
-) -> List[float]:
-    """Record all future squad run timestamps into logs_alt/.next_run atomically.
-
-    Every distinct future timestamp is preserved in `scheduled_runs` in ascending
-    order; `run_at` / `delay_seconds` reflect the next supervisor launch slot
-    after applying the anchor-based merge window.
-
-    When `replace_existing=True` (after a live sidebar timer scan succeeded),
-    stale timestamps from previous cycles that no longer match the current
-    in-game squads (e.g. after manual recalls/re-dispatches) are discarded.
-    """
-    now = float(now_epoch_fn())
-    abs_path = os.path.abspath(path)
-    existing = [] if replace_existing else load_scheduled_runs(abs_path)
-    merged = merge_scheduled_runs(
-        existing,
-        new_run_timestamps,
-        now_epoch=now,
-        merge_gap_seconds=1.0,
-    )
-    if not merged:
-        merged = [now]
-
-    gap = max(0.0, float(merge_gap_seconds))
-    next_run_at = select_next_run_timestamp(merged, merge_gap_seconds=gap)
-    if next_run_at is None:
-        next_run_at = float(merged[0])
-    delay = max(0.0, next_run_at - now)
+def _write_next_run_payload(abs_path: str, payload: dict) -> None:
     parent = os.path.dirname(abs_path)
     os.makedirs(parent, exist_ok=True)
-    payload = {
-        'delay_seconds': delay,
-        'run_at': next_run_at,
-        'merge_gap_seconds': gap,
-        'scheduled_runs': merged,
-        'scheduled_runs_human': [
-            datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
-            for ts in merged
-        ],
-    }
     fd, tmp_path = tempfile.mkstemp(prefix='.next_run_', suffix='.tmp', dir=parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -2711,7 +2683,114 @@ def update_schedule_file(
         except OSError:
             pass
         raise
-    return merged
+
+
+def prune_expired_schedule_file(
+    path: str,
+    now_epoch_fn: Callable[[], float] = time.time,
+) -> Tuple[int, List[float]]:
+    """Drop expired timestamps (<= now) from logs_alt/.next_run on alt startup/restart.
+
+    Preserves future entries and timestamps in ascending order; removes file if none remain.
+    Returns `(removed_count, remaining_timestamps)`.
+    """
+    abs_path = os.path.abspath(path)
+    try:
+        if not os.path.isfile(abs_path):
+            return 0, []
+    except OSError:
+        return 0, []
+
+    now = float(now_epoch_fn())
+    existing_entries = load_scheduled_entries(abs_path)
+    if not existing_entries:
+        try:
+            os.remove(abs_path)
+        except OSError:
+            pass
+        return 1, []
+
+    sorted_entries = sorted(existing_entries, key=lambda e: e['ts'])
+    kept_entries = [e for e in sorted_entries if e['ts'] > now]
+    remaining = [float(e['ts']) for e in kept_entries]
+    removed = len(sorted_entries) - len(kept_entries)
+    if not kept_entries:
+        try:
+            os.remove(abs_path)
+        except OSError:
+            pass
+        return max(1, removed), []
+
+    if removed > 0:
+        merge_gap_s = SCHEDULE_MERGE_GAP_SECONDS
+        try:
+            with open(abs_path, 'r', encoding='utf-8') as f:
+                prev_data = json.load(f)
+            if isinstance(prev_data, dict) and _is_finite_number(prev_data.get('merge_gap_seconds')):
+                merge_gap_s = max(0.0, float(prev_data['merge_gap_seconds']))
+        except Exception:
+            pass
+        next_run_at = select_next_run_timestamp(kept_entries, merge_gap_seconds=merge_gap_s)
+        if next_run_at is None:
+            next_run_at = float(remaining[0])
+        payload = {
+            'delay_seconds': max(0.0, next_run_at - now),
+            'run_at': next_run_at,
+            'merge_gap_seconds': merge_gap_s,
+            'scheduled_runs': remaining,
+            'scheduled_entries': kept_entries,
+            'scheduled_runs_human': [
+                datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
+                for ts in remaining
+            ],
+        }
+        _write_next_run_payload(abs_path, payload)
+    return removed, remaining
+
+
+def update_schedule_file(
+    path: str,
+    new_run_timestamps: Sequence,
+    now_epoch_fn: Callable[[], float] = time.time,
+    merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
+    replace_existing: bool = False,
+    new_entries: Optional[Sequence] = None,
+) -> List[float]:
+    """Record all future squad/VS run entries into logs_alt/.next_run atomically."""
+    now = float(now_epoch_fn())
+    abs_path = os.path.abspath(path)
+    existing = [] if replace_existing else load_scheduled_entries(abs_path)
+    incoming = _normalize_schedule_entries(new_run_timestamps)
+    if new_entries:
+        incoming.extend(_normalize_schedule_entries(new_entries))
+    merged_entries = merge_scheduled_entries(
+        existing,
+        incoming,
+        now_epoch=now,
+        merge_gap_seconds=1.0,
+    )
+    if not merged_entries:
+        merged_entries = [{'ts': now, 'reason': '', 'pin': False}]
+
+    merged_runs = [float(e['ts']) for e in merged_entries]
+    gap = max(0.0, float(merge_gap_seconds))
+    next_run_at = select_next_run_timestamp(merged_entries, merge_gap_seconds=gap)
+    if next_run_at is None:
+        next_run_at = float(merged_runs[0])
+    delay = max(0.0, next_run_at - now)
+    payload = {
+        'delay_seconds': delay,
+        'run_at': next_run_at,
+        'merge_gap_seconds': gap,
+        'scheduled_runs': merged_runs,
+        'scheduled_entries': merged_entries,
+        'scheduled_runs_human': [
+            datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
+            for ts in merged_runs
+        ],
+    }
+    _write_next_run_payload(abs_path, payload)
+    return merged_runs
 
 
 def write_next_run_file(
@@ -2720,6 +2799,7 @@ def write_next_run_file(
     now_epoch_fn: Callable[[], float] = time.time,
     scheduled_delays: Optional[List[float]] = None,
     merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
+    scheduled_entries: Optional[Sequence] = None,
 ) -> str:
     """Atomically write/merge supervisor next-run JSON handoff file."""
     now = float(now_epoch_fn())
@@ -2732,6 +2812,7 @@ def write_next_run_file(
         new_runs,
         now_epoch_fn=lambda: now,
         merge_gap_seconds=merge_gap_seconds,
+        new_entries=scheduled_entries,
     )
     return os.path.abspath(path)
 
@@ -2772,6 +2853,54 @@ def format_cycle_report(summary: dict) -> str:
             'Applied' if summary.get('join_alliance_ok') else 'Failed'
         )
         lines.append(f"Join Alliance ({join_target}): {join_status}")
+
+    if summary.get('vs_records_ran') or summary.get('vs_records_status'):
+        vs_slot = str(summary.get('vs_records_slot') or 'auto')
+        vs_status = str(summary.get('vs_records_status') or '')
+        vs_counts = summary.get('vs_records_counts') or {}
+        vs_sent = int(summary.get('vs_records_images_sent', 0) or 0)
+        vs_total = summary.get('vs_records_images_total')
+        if vs_total is None:
+            vs_total = sum(int(v or 0) for v in vs_counts.values())
+        else:
+            vs_total = int(vs_total or 0)
+        chat_name = str(summary.get('vs_records_chat_name') or 'VS Records')
+        test_prefix = '[TEST] ' if summary.get('vs_records_is_test') else ''
+
+        raw_wd = summary.get('vs_records_target_weekday')
+        wd_name = None
+        if raw_wd is not None:
+            try:
+                wd_name = WEEKDAY_NAMES_EN.get(int(raw_wd))
+            except (TypeError, ValueError):
+                wd_name = None
+
+        if wd_name and vs_slot == 'sat_weekly':
+            slot_label = f"{test_prefix}{vs_slot} (end of {wd_name})"
+        elif wd_name:
+            slot_label = f"{test_prefix}{vs_slot} ({wd_name})"
+        else:
+            slot_label = f"{test_prefix}{vs_slot}"
+
+        count_labels = {'daily': 'Daily', 'weekly': 'Weekly', 'contribute': 'Contribute'}
+        counts_s = ', '.join(
+            f"{count_labels.get(k, k)} {int(v or 0)}" for k, v in vs_counts.items()
+        )
+        sent_part = f"{vs_sent}/{vs_total} sent to {chat_name}"
+
+        if vs_status == 'failed':
+            lines.append(f"VS Records: {slot_label} (failed)")
+        elif vs_status == 'uploaded_resume':
+            lines.append(f"VS Records: {slot_label} — resumed ({sent_part})")
+        elif vs_status == 'cutoff_partial':
+            if counts_s:
+                lines.append(f"VS Records: {slot_label} — {counts_s} ({sent_part}, partial - cutoff)")
+            else:
+                lines.append(f"VS Records: {slot_label} ({sent_part}, partial - cutoff)")
+        elif counts_s:
+            lines.append(f"VS Records: {slot_label} — {counts_s} ({sent_part})")
+        else:
+            lines.append(f"VS Records: {slot_label} ({sent_part})")
 
     if summary.get('crystal_boss_detected'):
         cb_done = int(summary.get('crystal_boss_attacks', 0) or 0)
@@ -2865,14 +2994,15 @@ def format_cycle_report(summary: dict) -> str:
             return dt.strftime('%m-%d %H:%M')
         return dt.strftime('%H:%M')
 
+    raw_entries = summary.get('scheduled_entries')
     raw_scheduled = summary.get('scheduled_runs') or []
-    merged_launches: List[float] = []
-    if raw_scheduled:
+    merged_entries: List[dict] = []
+    if raw_entries or raw_scheduled:
         merge_gap_s = summary.get('schedule_merge_gap_seconds', SCHEDULE_MERGE_GAP_SECONDS)
         if not _is_finite_number(merge_gap_s):
             merge_gap_s = SCHEDULE_MERGE_GAP_SECONDS
-        merged_launches = compute_merged_schedule_timestamps(
-            raw_scheduled,
+        merged_entries = compute_merged_schedule_entries(
+            raw_entries if raw_entries else raw_scheduled,
             merge_gap_seconds=float(merge_gap_s),
         )
     else:
@@ -2880,13 +3010,22 @@ def format_cycle_report(summary: dict) -> str:
         if next_delay is None and interval_h is not None:
             next_delay = max(0.0, float(interval_h) * 3600.0)
         if next_delay is not None:
-            merged_launches = [float(end_epoch) + max(0.0, float(next_delay))]
+            merged_entries = [{
+                'ts': float(end_epoch) + max(0.0, float(next_delay)),
+                'reason': '',
+                'pin': False,
+            }]
 
-    if merged_launches:
-        sched_str = ', '.join(_fmt_jst_ts(ts) for ts in merged_launches)
-        lines.append(f"Schedule (JST): {sched_str}")
+    if merged_entries:
+        def _fmt_entry(e: dict) -> str:
+            t_str = _fmt_jst_ts(e['ts'])
+            reason = str(e.get('reason') or '').strip()
+            return f"{t_str} [{reason}]" if reason else t_str
+
+        sched_str = ', '.join(_fmt_entry(e) for e in merged_entries)
+        lines.append(f"Schedule: {sched_str}")
     else:
-        lines.append('Schedule (JST): ?')
+        lines.append('Schedule: ?')
     return '\n'.join(lines)
 
 
@@ -2904,6 +3043,10 @@ def run_cycle(
     now_fn: Optional[Callable[[], datetime]] = None,
     force_share_location: bool = False,
     join_alliance: str = '',
+    run_vs_records_slot: str = '',
+    vs_target_day: Optional[str] = None,
+    vs_test: bool = False,
+    vs_task_cls=VSRecordsTask,
     report_fn: Optional[Callable[[str], object]] = None,
     photo_report_fn: Optional[Callable[[object, str], object]] = None,
     schedule_out: Optional[dict] = None,
@@ -2942,6 +3085,15 @@ def run_cycle(
         'join_alliance_target': str(join_alliance or '').strip(),
         'join_alliance_ok': False,
         'join_alliance_status': '',
+        'vs_records_ran': False,
+        'vs_records_slot': '',
+        'vs_records_status': '',
+        'vs_records_counts': {},
+        'vs_records_images_sent': 0,
+        'vs_records_images_total': None,
+        'vs_records_target_weekday': None,
+        'vs_records_chat_name': '',
+        'vs_records_is_test': bool(vs_test),
         'crystal_boss_detected': False,
         'crystal_boss_attacks': 0,
         'crystal_boss_remaining_before': None,
@@ -2974,6 +3126,36 @@ def run_cycle(
     cycle_ok = False
     error_screenshot = None
     cycle_errors: List[str] = []
+
+    vs_cfg = normalize_vs_config(acc.get('vs_records'))
+    vs_state_store = VSRecordsStateStore(paths['vs_state_path'])
+    forced_vs_slot = str(run_vs_records_slot or '').strip() or None
+    forced_vs_target_day = str(vs_target_day or '').strip() or None
+    pre_due_vs = resolve_due_vs_slot(
+        to_jst(now_fn() if now_fn else None),
+        vs_cfg,
+        state_store=vs_state_store,
+        forced_slot=forced_vs_slot,
+        target_day_override=forced_vs_target_day,
+        is_test=bool(vs_test),
+    )
+    if (
+        (pre_due_vs is not None or vs_state_store.has_pending_uploads())
+        and hasattr(driver, 'clear_gallery_dir')
+    ):
+        try:
+            driver.clear_gallery_dir(
+                gallery_subdir=vs_cfg['gallery_subdir'],
+                shared_dir=vs_cfg['mumu_shared_dir'],
+                notify_android=True,
+            )
+        except TypeError:
+            driver.clear_gallery_dir(
+                gallery_subdir=vs_cfg['gallery_subdir'],
+                shared_dir=vs_cfg['mumu_shared_dir'],
+            )
+        except Exception as e:
+            print(f"[-] [alt] Pre-launch gallery clear warning: {e}")
 
     print(f"[*] [alt] Starting cycle for {uid} (pkg={game_package})...")
     try:
@@ -3069,6 +3251,96 @@ def run_cycle(
                 )
                 summary['join_alliance_ok'] = bool(join_ok)
                 summary['join_alliance_status'] = join_status
+
+            # Step 1.5: Automated VS Records capture & chat upload (if due or pending upload).
+            vs_now_jst = to_jst(now_fn() if now_fn else None)
+            due_vs = resolve_due_vs_slot(
+                vs_now_jst,
+                vs_cfg,
+                state_store=vs_state_store,
+                forced_slot=forced_vs_slot,
+                target_day_override=forced_vs_target_day,
+                is_test=bool(vs_test),
+            )
+            if due_vs is not None and due_vs.get('wait_seconds', 0.0) > 0:
+                wait_s = float(due_vs['wait_seconds'])
+                print(
+                    f"[*] [alt] Pre-wait {wait_s:.1f}s before VS slot {due_vs['slot_name']}..."
+                )
+                if _interruptible_sleep(wait_s, stop_event):
+                    raise TaskKilled('alt cycle stopped during VS pre-wait')
+            if due_vs is not None or vs_state_store.has_pending_uploads():
+                summary['vs_records_ran'] = True
+                summary['vs_records_slot'] = due_vs['slot_name'] if due_vs is not None else 'resume'
+                summary['vs_records_chat_name'] = vs_cfg['chat_name']
+                if due_vs is not None:
+                    summary['vs_records_target_weekday'] = due_vs.get('target_weekday')
+                try:
+                    vs_notify = (
+                        (lambda msg: report_fn(msg))
+                        if report_fn is not None
+                        else (lambda msg: send_telegram_report(msg, cfg=cfg, user_id=uid))
+                    )
+                    vs_kwargs = dict(
+                        driver=driver,
+                        vs_cfg=vs_cfg,
+                        assets_dir=assets_dir,
+                        vs_output_dir=paths['vs_output_dir'],
+                        state_path=paths['vs_state_path'],
+                        matcher=tm,
+                        ocr_engine=ocr,
+                        stop_event=stop_event,
+                    )
+                    try:
+                        vs_task = vs_task_cls(
+                            now_fn=now_fn,
+                            user_id=uid,
+                            notify_fn=vs_notify,
+                            **vs_kwargs,
+                        )
+                    except TypeError:
+                        vs_task = vs_task_cls(**vs_kwargs)
+                    vs_res = (
+                        vs_task.run(due_vs)
+                        if due_vs is not None
+                        else vs_task.flush_pending_uploads()
+                    )
+                    if isinstance(vs_res, dict):
+                        summary['vs_records_slot'] = vs_res.get('slot_name') or summary['vs_records_slot']
+                        summary['vs_records_status'] = str(vs_res.get('status') or 'completed')
+                        summary['vs_records_counts'] = dict(vs_res.get('counts') or {})
+                        summary['vs_records_images_sent'] = int(vs_res.get('images_sent', 0) or 0)
+                        if 'images_captured' in vs_res:
+                            summary['vs_records_images_total'] = int(vs_res.get('images_captured') or 0)
+                        if vs_res.get('target_weekday') is not None:
+                            summary['vs_records_target_weekday'] = vs_res.get('target_weekday')
+                        if vs_res.get('chat_name'):
+                            summary['vs_records_chat_name'] = str(vs_res['chat_name'])
+                        summary['vs_records_is_test'] = bool(vs_res.get('is_test', vs_test))
+                except TaskKilled:
+                    raise
+                except (VSBaseRelocatedError, VSRecordsError, Exception) as vs_exc:
+                    summary['vs_records_status'] = 'failed'
+                    cycle_errors.append(f'VS Records failed: {vs_exc}')
+                    print(f"[-] [alt] VS Records error: {vs_exc}")
+                    if error_screenshot is None and driver is not None:
+                        try:
+                            error_screenshot = driver.screenshot()
+                        except Exception:
+                            pass
+                    if driver is not None:
+                        try:
+                            _return_to_world_map(
+                                driver=driver,
+                                assets_dir=assets_dir,
+                                matcher=tm,
+                                stop_event=stop_event,
+                                stuck_task_cls=stuck_task_cls,
+                            )
+                        except TaskKilled:
+                            raise
+                        except Exception:
+                            pass
 
             # Step 2: Run existing gather functionality for all idle configured squads.
             gp = acc.get('gather_preference') or {}
@@ -3172,6 +3444,19 @@ def run_cycle(
                 _maybe_run_crystal_boss_when_gather_skipped()
                 print('[*] [alt] Saturday gather pause active — skipping GatherGoldTask.')
                 summary['gather_status'] = 'Saturday pause'
+            elif (
+                guard_vs := is_in_vs_gather_guard(
+                    to_jst(now_fn() if now_fn else None),
+                    vs_cfg,
+                    state_store=vs_state_store,
+                )
+            ) is not None:
+                _maybe_run_crystal_boss_when_gather_skipped()
+                print(
+                    f"[*] [alt] VS guard active ({guard_vs['slot_name']} starting within "
+                    f"{vs_cfg['guard_minutes']}m) — skipping GatherGoldTask."
+                )
+                summary['gather_status'] = f"VS guard ({guard_vs['slot_name']})"
             else:
                 skip_gather = False
                 all_squads_busy = False
@@ -3483,20 +3768,37 @@ def run_cycle(
         else SCHEDULE_MERGE_GAP_SECONDS
     )
     cycle_delays = list(summary.get('scheduled_delays') or [summary['next_delay_seconds']])
-    existing_runs = (
+    existing_entries = (
         []
         if summary.get('timers_scanned', False)
-        else load_scheduled_runs(paths['next_run_path'])
+        else load_scheduled_entries(paths['next_run_path'])
     )
-    upcoming_runs = merge_scheduled_runs(
-        existing_runs,
-        [end_ep + max(0.0, float(d)) for d in cycle_delays if _is_finite_number(d)],
+    gather_reason = 'Gather' if summary.get('gather_remaining_seconds') or summary.get('gather_dispatched') else 'Cycle'
+    new_gather_entries = [
+        {
+            'ts': end_ep + max(0.0, float(d)),
+            'reason': gather_reason,
+            'pin': False,
+        }
+        for d in cycle_delays
+        if _is_finite_number(d)
+    ]
+    vs_entries = compute_next_vs_entries(
+        datetime.fromtimestamp(end_ep, tz=JST),
+        vs_cfg,
+        state_store=vs_state_store,
+    )
+    upcoming_entries = merge_scheduled_entries(
+        existing_entries,
+        new_gather_entries + vs_entries,
         now_epoch=end_ep,
         merge_gap_seconds=1.0,
     )
+    upcoming_runs = [float(e['ts']) for e in upcoming_entries]
+    summary['scheduled_entries'] = upcoming_entries
     summary['scheduled_runs'] = upcoming_runs
     summary['schedule_merge_gap_seconds'] = merge_gap_s
-    merged_first = select_next_run_timestamp(upcoming_runs, merge_gap_seconds=merge_gap_s)
+    merged_first = select_next_run_timestamp(upcoming_entries, merge_gap_seconds=merge_gap_s)
     if merged_first is not None:
         summary['next_delay_seconds'] = max(0.0, merged_first - end_ep)
 
@@ -3504,6 +3806,7 @@ def run_cycle(
         schedule_out['next_delay'] = summary['next_delay_seconds']
         schedule_out['scheduled_delays'] = cycle_delays
         schedule_out['scheduled_runs'] = list(upcoming_runs)
+        schedule_out['scheduled_entries'] = list(upcoming_entries)
         schedule_out['timers_scanned'] = bool(summary.get('timers_scanned', False))
         schedule_out['gather_remaining_seconds'] = list(summary['gather_remaining_seconds'])
         schedule_out['min_remaining_seconds'] = summary['min_remaining_seconds']
@@ -3549,6 +3852,9 @@ def run_loop(
     clock_fn: Callable[[], float] = time.monotonic,
     force_share_first_cycle: bool = False,
     join_alliance_first_cycle: str = '',
+    run_vs_records_first_cycle: str = '',
+    vs_target_day_first_cycle: Optional[str] = None,
+    vs_test_first_cycle: bool = False,
     supervised: Optional[bool] = None,
     now_epoch_fn: Callable[[], float] = time.time,
 ) -> int:
@@ -3592,22 +3898,45 @@ def run_loop(
             'schedule_out' in csig.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
         )
+        accepts_vs_slot = (
+            'run_vs_records_slot' in csig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
+        )
+        accepts_vs_target_day = (
+            'vs_target_day' in csig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
+        )
+        accepts_vs_test = (
+            'vs_test' in csig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
+        )
     except (TypeError, ValueError):
         accepts_force_share = False
         accepts_join_alliance = False
         accepts_schedule_out = False
+        accepts_vs_slot = False
+        accepts_vs_target_day = False
+        accepts_vs_test = False
 
     next_due = [0.0 for _ in entries]
     shared_once = [False for _ in entries]
     joined_once = [False for _ in entries]
+    vs_slot_once = [False for _ in entries]
     cycles = 0
     virtual_elapsed = 0.0
+    last_cleanup_epoch = float(now_epoch_fn())
 
     try:
         while not stop_ev.is_set():
+            if not is_supervised:
+                cur_ep = float(now_epoch_fn())
+                if cur_ep - last_cleanup_epoch >= 86400.0:
+                    _cleanup_alt_storage(paths, now=cur_ep)
+                    last_cleanup_epoch = cur_ep
             now = clock_fn() + virtual_elapsed
             ran_any = False
             cycle_new_run_timestamps: List[float] = []
+            cycle_new_entries: List[dict] = []
             cycle_scanned_flags: List[bool] = []
             cycle_had_error = False
             cycle_error_msgs: List[str] = []
@@ -3626,11 +3955,29 @@ def run_loop(
                     else ''
                 )
                 joined_once[idx] = True
+                target_vs_slot = (
+                    str(run_vs_records_first_cycle or '').strip()
+                    if not vs_slot_once[idx]
+                    else ''
+                )
+                target_vs_day = (
+                    str(vs_target_day_first_cycle or '').strip() or None
+                    if not vs_slot_once[idx]
+                    else None
+                )
+                target_vs_test = bool(vs_test_first_cycle and not vs_slot_once[idx])
+                vs_slot_once[idx] = True
                 extra_kwargs = {}
                 if accepts_force_share:
                     extra_kwargs['force_share_location'] = should_force_share
                 if accepts_join_alliance and target_alliance:
                     extra_kwargs['join_alliance'] = target_alliance
+                if accepts_vs_slot and target_vs_slot:
+                    extra_kwargs['run_vs_records_slot'] = target_vs_slot
+                if accepts_vs_target_day and target_vs_day:
+                    extra_kwargs['vs_target_day'] = target_vs_day
+                if accepts_vs_test and target_vs_test:
+                    extra_kwargs['vs_test'] = True
                 cycle_schedule = {}
                 if accepts_schedule_out:
                     extra_kwargs['schedule_out'] = cycle_schedule
@@ -3676,7 +4023,23 @@ def run_loop(
                 if not per_squad_delays:
                     per_squad_delays = [cycle_delay]
                 now_ep = float(now_epoch_fn())
-                cycle_new_run_timestamps.extend(now_ep + d for d in per_squad_delays)
+                sched_entries = cycle_schedule.get('scheduled_entries')
+                if isinstance(sched_entries, list) and sched_entries:
+                    cycle_new_entries.extend(sched_entries)
+                else:
+                    cycle_new_run_timestamps.extend(now_ep + d for d in per_squad_delays)
+                    cycle_new_entries.extend(
+                        {'ts': now_ep + d, 'reason': 'Gather', 'pin': False}
+                        for d in per_squad_delays
+                    )
+                    vs_state_st = VSRecordsStateStore(paths['vs_state_path'])
+                    cycle_new_entries.extend(
+                        compute_next_vs_entries(
+                            datetime.fromtimestamp(now_ep, tz=JST),
+                            acc.get('vs_records'),
+                            state_store=vs_state_st,
+                        )
+                    )
                 cycle_scanned_flags.append(bool(cycle_schedule.get('timers_scanned', False)))
                 next_due[idx] = (clock_fn() + virtual_elapsed) + cycle_delay
 
@@ -3691,7 +4054,7 @@ def run_loop(
 
             if is_supervised:
                 now_ep = float(now_epoch_fn())
-                if not cycle_new_run_timestamps:
+                if not cycle_new_run_timestamps and not cycle_new_entries:
                     cycle_new_run_timestamps = [now_ep + wait_seconds]
                 merge_minutes_vals = [
                     float(acc.get('schedule_merge_minutes', SCHEDULE_MERGE_GAP_SECONDS / 60.0))
@@ -3710,9 +4073,14 @@ def run_loop(
                     now_epoch_fn=lambda: now_ep,
                     merge_gap_seconds=merge_gap_s,
                     replace_existing=replace_stale,
+                    new_entries=cycle_new_entries,
                 )
+                persisted_entries = load_scheduled_entries(paths['next_run_path'])
                 chosen_run_at = (
-                    select_next_run_timestamp(merged_runs, merge_gap_seconds=merge_gap_s)
+                    select_next_run_timestamp(
+                        persisted_entries if persisted_entries else merged_runs,
+                        merge_gap_seconds=merge_gap_s,
+                    )
                     or merged_runs[0]
                 )
                 effective_wait = max(0.0, chosen_run_at - now_ep)
@@ -3786,6 +4154,52 @@ def _restore_signal_handlers(previous):
             pass
 
 
+def _cleanup_alt_storage(
+    paths: dict,
+    max_age_days: float = CAPTURE_RETENTION_DAYS,
+    now: Optional[float] = None,
+) -> None:
+    """Prune alt-only captures, dumps, activity.db rows, VS screenshots, and VS state."""
+    dump_dir = paths.get('dump_dir') or paths.get('alt_dump_dir')
+    capture_dir = paths.get('capture_dir') or paths.get('alt_capture_dir')
+    log_db = paths.get('log_db') or paths.get('alt_log_db')
+    vs_dir = paths.get('vs_output_dir') or (
+        os.path.join(paths['base_dir'], 'vs_records') if paths.get('base_dir') else ''
+    )
+    vs_state_path = paths.get('vs_state_path') or paths.get('vs_records_state_path')
+
+    try:
+        cleanup_old_files(
+            directories=tuple(d for d in (dump_dir, capture_dir) if d),
+            max_age_days=max_age_days,
+            now=now,
+        )
+    except Exception as e:
+        print(f"[-] [alt] Capture/dump cleanup error: {e}")
+
+    try:
+        if log_db:
+            prune_activity_db(db_path=log_db, max_age_days=max_age_days, now=now)
+    except Exception as e:
+        print(f"[-] [alt] Activity DB cleanup error: {e}")
+
+    try:
+        if vs_dir:
+            cleanup_old_vs_records(vs_records_dir=vs_dir, max_age_days=max_age_days, now=now)
+    except Exception as e:
+        print(f"[-] [alt] VS Records cleanup error: {e}")
+
+    try:
+        if vs_state_path:
+            now_jst = datetime.fromtimestamp(float(now), tz=JST) if now is not None else None
+            VSRecordsStateStore(vs_state_path).prune_old_slots(
+                max_age_days=max_age_days,
+                now_jst=now_jst,
+            )
+    except Exception as e:
+        print(f"[-] [alt] VS state prune error: {e}")
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='Last War: Survival Alt Bot Loop')
     parser.add_argument(
@@ -3797,6 +4211,25 @@ def parse_args(argv=None) -> argparse.Namespace:
         '--join-alliance',
         default='',
         help='Open alliance menu and apply to the specified alliance (e.g. DGET) on the first cycle.',
+    )
+    parser.add_argument(
+        '--run-vs-records',
+        nargs='?',
+        const='auto',
+        default='',
+        help='Run VS Records capture & chat upload on the first cycle (optional slot: auto, daily, sat_weekly, sun_close).',
+    )
+    parser.add_argument(
+        '--vs-target-day',
+        choices=['current_day', 'previous_day'],
+        default=None,
+        help='Override target day mode for forced VS Records run (current_day or previous_day).',
+    )
+    parser.add_argument(
+        '--vs-test',
+        action='store_true',
+        default=False,
+        help='Mark forced VS Records run as a test (isolated test: slot key and [TEST] logs).',
     )
     parser.add_argument(
         '--crash-report',
@@ -3836,14 +4269,7 @@ def main(
             driver_builder=driver_builder,
         )
         return 0
-    try:
-        cleanup_old_files(directories=(paths['dump_dir'], paths['capture_dir']))
-    except Exception as e:
-        print(f"[-] [alt] Capture/dump cleanup error: {e}")
-    try:
-        prune_activity_db(db_path=paths['log_db'])
-    except Exception as e:
-        print(f"[-] [alt] Activity DB cleanup error: {e}")
+    _cleanup_alt_storage(paths)
 
     print('==========================================')
     print('     Last War: Survival Alt Bot Loop      ')
@@ -3890,6 +4316,9 @@ def main(
             max_cycles=max_cycles,
             force_share_first_cycle=bool(args.share_location),
             join_alliance_first_cycle=str(args.join_alliance or '').strip(),
+            run_vs_records_first_cycle=str(getattr(args, 'run_vs_records', '') or '').strip(),
+            vs_target_day_first_cycle=getattr(args, 'vs_target_day', None),
+            vs_test_first_cycle=bool(getattr(args, 'vs_test', False)),
         )
     finally:
         _restore_signal_handlers(prev_handlers)

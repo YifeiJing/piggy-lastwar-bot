@@ -1493,6 +1493,95 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
 
         asyncio.run(_verify())
 
+    def test_record_vs_daily_and_weekly_commands_supervised_iam_and_help(self):
+        import json
+        import tempfile
+        from unittest import mock
+
+        engines = self._make_stub_engines()
+        ctrl = TelegramController(engines, {'acc_a': FakeDriver(), 'acc_b': FakeDriver()})
+        help_txt = ctrl.help_text(100)
+        self.assertIn('/record_vs_daily', help_txt)
+        self.assertIn('/record_vs_weekly', help_txt)
+
+        async def _verify():
+            with tempfile.TemporaryDirectory() as tmp:
+                trigger_path = os.path.join(tmp, 'logs_alt', '.run_vs_records')
+                with mock.patch.object(tg_mod, 'BASE_DIR', tmp):
+                    # 1. Non-admin denied for both commands
+                    with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}, clear=False):
+                        for cmd in ('/record_vs_daily', '/record_vs_weekly'):
+                            msg_denied = FakeMessage()
+                            await ctrl._dispatch(cmd, [], msg_denied, 200)
+                            self.assertTrue(any('Admin access required' in r for r in msg_denied.replies))
+                            self.assertFalse(os.path.exists(trigger_path))
+
+                    # 2. Admin when NOT supervised -> warning, no trigger file
+                    with mock.patch.dict(os.environ, {}, clear=False) as env_dict:
+                        env_dict.pop('BOT_SUPERVISED', None)
+                        for cmd in ('/record_vs_daily', '/record_vs_weekly'):
+                            msg_unsup = FakeMessage()
+                            await ctrl._dispatch(cmd, [], msg_unsup, 100)
+                            self.assertTrue(any('supervisor.py' in r for r in msg_unsup.replies))
+                            self.assertFalse(os.path.exists(trigger_path))
+
+                    # 3. Admin + supervised: invalid args reply Usage, valid commands write JSON without touching main
+                    with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}, clear=False):
+                        ev = asyncio.Event()
+                        ctrl._stop_event = ev
+                        ctrl.exit_code = 0
+
+                        msg_bad_d = FakeMessage()
+                        await ctrl._dispatch('/record_vs_daily', ['bogus'], msg_bad_d, 100)
+                        self.assertEqual(msg_bad_d.replies, ['Usage: /record_vs_daily [today] [test]'])
+                        self.assertFalse(os.path.exists(trigger_path))
+
+                        msg_bad_w = FakeMessage()
+                        await ctrl._dispatch('/record_vs_weekly', ['extra'], msg_bad_w, 100)
+                        self.assertEqual(msg_bad_w.replies, ['Usage: /record_vs_weekly [test]'])
+                        self.assertFalse(os.path.exists(trigger_path))
+
+                        msg_d = FakeMessage()
+                        await ctrl._dispatch('/record_vs_daily', [], msg_d, 100)
+                        with open(trigger_path, 'r', encoding='utf-8') as f:
+                            self.assertEqual(json.load(f), {'slot': 'daily'})
+                        self.assertEqual(ctrl.exit_code, 0)
+                        self.assertFalse(ev.is_set())
+
+                        msg_d_test = FakeMessage()
+                        await ctrl._dispatch('/record_vs_daily', ['test'], msg_d_test, 100)
+                        with open(trigger_path, 'r', encoding='utf-8') as f:
+                            self.assertEqual(json.load(f), {'slot': 'daily', 'test': True})
+
+                        msg_dt = FakeMessage()
+                        await ctrl._dispatch('/record_vs_daily', ['today'], msg_dt, 100)
+                        with open(trigger_path, 'r', encoding='utf-8') as f:
+                            self.assertEqual(json.load(f), {'slot': 'daily', 'target_day': 'current_day'})
+                        self.assertEqual(ctrl.exit_code, 0)
+                        self.assertFalse(ev.is_set())
+
+                        msg_dt_test = FakeMessage()
+                        await ctrl._dispatch('/record_vs_daily', ['TEST', 'today'], msg_dt_test, 100)
+                        with open(trigger_path, 'r', encoding='utf-8') as f:
+                            self.assertEqual(
+                                json.load(f),
+                                {'slot': 'daily', 'target_day': 'current_day', 'test': True},
+                            )
+
+                        msg_w = FakeMessage()
+                        await ctrl._dispatch('/record_vs_weekly', [], msg_w, 100)
+                        with open(trigger_path, 'r', encoding='utf-8') as f:
+                            self.assertEqual(json.load(f), {'slot': 'sat_weekly'})
+                        self.assertEqual(ctrl.exit_code, 0)
+                        self.assertFalse(ev.is_set())
+
+                        msg_w_test = FakeMessage()
+                        await ctrl._dispatch('/record_vs_weekly', ['Test'], msg_w_test, 100)
+                        with open(trigger_path, 'r', encoding='utf-8') as f:
+                            self.assertEqual(json.load(f), {'slot': 'sat_weekly', 'test': True})
+
+        asyncio.run(_verify())
+
     def test_reboot_wakes_run_cleanly_without_reconnect_and_returns_exit_code(self):
         for args, expected_code in (([], tg_mod.EXIT_REBOOT), (['start'], tg_mod.EXIT_REBOOT_START)):
             engines = self._make_stub_engines()

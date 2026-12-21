@@ -12,6 +12,7 @@ logs_alt/
 dig_captures/
 dumps/
 dumps_alt/
+vs_records/
 *.db
 .claude/settings.local.json
 runs/

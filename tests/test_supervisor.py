@@ -1626,6 +1626,558 @@ class TestSupervisor(unittest.TestCase):
             self.assertIn('crashed again (code=139', out)
             self.assertIn('retry 1/1 exhausted', out)
 
+    def test_pinned_anchor_blocks_forward_merge_and_preserves_later_entry(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        # 10:50 [VS, pin=True] + 10:58 [Gather, pin=False] (8m apart < 15m merge gap)
+        t_vs = 1600.0      # e.g. 10:50 (+10m from t=1000)
+        t_gather = 2080.0  # e.g. 10:58 (+8m after VS)
+        chosen, count = supervisor._select_merged_next_run(
+            [
+                {'ts': t_vs, 'reason': 'VS sat_weekly', 'pin': True},
+                {'ts': t_gather, 'reason': 'Gather', 'pin': False},
+            ],
+            merge_gap_seconds=900.0,
+        )
+        self.assertEqual((chosen, count), (t_vs, 1))
+
+        now = [1000.0]
+        alt_schedule = [
+            (10.0, supervisor.EXIT_ALT_RESCHEDULE),
+            (10.0, supervisor.EXIT_ALT_RESCHEDULE),
+            (10.0, 0),
+        ]
+        main_schedule = [(2300.0, 0)]
+        launches = []
+        seen_entries_on_launch = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            run_count = [0]
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, now[0]))
+                if script == 'alt_main.py':
+                    run_count[0] += 1
+                    if os.path.isfile(next_run_path):
+                        with open(next_run_path, 'r', encoding='utf-8') as f:
+                            seen_entries_on_launch.append(json.load(f).get('scheduled_entries'))
+                    else:
+                        seen_entries_on_launch.append(None)
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+            def fake_sleep(dt):
+                now[0] += dt
+                if run_count[0] == 1 and now[0] >= 1010.0 and not os.path.isfile(next_run_path):
+                    with open(next_run_path, 'w', encoding='utf-8') as f:
+                        json.dump(
+                            {
+                                'delay_seconds': t_vs - now[0],
+                                'run_at': t_vs,
+                                'merge_gap_seconds': 900.0,
+                                'scheduled_runs': [t_vs, t_gather],
+                                'scheduled_entries': [
+                                    {'ts': t_vs, 'reason': 'VS sat_weekly', 'pin': True},
+                                    {'ts': t_gather, 'reason': 'Gather', 'pin': False},
+                                ],
+                            },
+                            f,
+                        )
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['--min-backoff', '5']),
+                spawn_fn=fake_spawn,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: now[0],
+                now_epoch_fn=lambda: now[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_delay=0.0,
+                alt_reboot_flag_path=flag_path,
+                alt_next_run_path=next_run_path,
+            )
+
+            self.assertEqual(rc, 0)
+            alt_launches = [t for s, t in launches if s == 'alt_main.py']
+            self.assertEqual(alt_launches, [1000.0, t_vs, t_gather])
+            self.assertEqual(
+                seen_entries_on_launch,
+                [
+                    None,
+                    [{'ts': t_gather, 'reason': 'Gather', 'pin': False}],
+                    None,
+                ],
+            )
+            self.assertFalse(os.path.exists(next_run_path))
+
+    def test_unpinned_entry_merges_forward_into_pinned_and_stops_at_pin(self):
+        # Case A: 10:42 [Gather, pin=False] + 10:50 [VS, pin=True] -> merges forward to 10:50
+        t_42 = 1120.0
+        t_50 = 1600.0
+        t_54 = 1840.0
+        chosen_a, count_a = supervisor._select_merged_next_run(
+            [
+                {'ts': t_42, 'reason': 'Gather', 'pin': False},
+                {'ts': t_50, 'reason': 'VS sat_weekly', 'pin': True},
+            ],
+            merge_gap_seconds=900.0,
+        )
+        self.assertEqual((chosen_a, count_a), (t_50, 2))
+
+        # Case B: 10:42 [Gather] + 10:50 [VS, pin=True] + 10:54 [Gather] -> stops at 10:50, keeping 10:54
+        chosen_b, count_b = supervisor._select_merged_next_run(
+            [
+                {'ts': t_42, 'reason': 'Gather', 'pin': False},
+                {'ts': t_50, 'reason': 'VS sat_weekly', 'pin': True},
+                {'ts': t_54, 'reason': 'Gather', 'pin': False},
+            ],
+            merge_gap_seconds=900.0,
+        )
+        self.assertEqual((chosen_b, count_b), (t_50, 2))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            next_run_path = os.path.join(tmp, '.next_run')
+            supervisor._write_schedule_queue(
+                next_run_path,
+                [
+                    {'ts': t_42, 'reason': 'Gather', 'pin': False},
+                    {'ts': t_50, 'reason': 'VS sat_weekly', 'pin': True},
+                    {'ts': t_54, 'reason': 'Gather', 'pin': False},
+                ],
+                now_epoch=1000.0,
+                merge_gap_seconds=900.0,
+            )
+            delay, next_ts, qlen = supervisor._peek_next_run_schedule(
+                next_run_path,
+                now_epoch_fn=lambda: 1000.0,
+            )
+            self.assertEqual((delay, next_ts, qlen), (600.0, t_50, 3))
+
+            remaining_count = supervisor._pop_scheduled_run(
+                next_run_path,
+                target_run_at=next_ts,
+                now_epoch_fn=lambda: t_50,
+            )
+            self.assertEqual(remaining_count, 1)
+            with open(next_run_path, 'r', encoding='utf-8') as f:
+                saved = json.load(f)
+            self.assertEqual(saved['scheduled_runs'], [t_54])
+            self.assertEqual(
+                saved['scheduled_entries'],
+                [{'ts': t_54, 'reason': 'Gather', 'pin': False}],
+            )
+
+    def test_resolve_alt_reboot_wait_stops_at_pinned_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            next_run_path = os.path.join(tmp, '.next_run')
+            now_ep = 1000.0
+            base_delay = 600.0  # base_ts = 1600.0; window [1600.0, 2500.0)
+            t_early_gather = 1720.0
+            t_pinned_vs = 1900.0
+            t_later_gather = 2200.0
+
+            # Unpinned preceding pinned + unpinned after pinned -> stops at earliest pinned (1900.0)
+            supervisor._write_schedule_queue(
+                next_run_path,
+                [
+                    {'ts': t_early_gather, 'reason': 'Gather', 'pin': False},
+                    {'ts': t_pinned_vs, 'reason': 'VS sun_close', 'pin': True},
+                    {'ts': t_later_gather, 'reason': 'Gather', 'pin': False},
+                ],
+                now_epoch=now_ep,
+                merge_gap_seconds=900.0,
+            )
+            eff_delay, merged_ts = supervisor._resolve_alt_reboot_wait(
+                base_delay,
+                next_run_path,
+                now_epoch_fn=lambda: now_ep,
+                merge_gap_seconds=900.0,
+            )
+            self.assertEqual(merged_ts, t_pinned_vs)
+            self.assertEqual(eff_delay, t_pinned_vs - now_ep)
+
+            # Pinned first in window + unpinned later in window -> stops at pinned (1900.0)
+            supervisor._write_schedule_queue(
+                next_run_path,
+                [
+                    {'ts': t_pinned_vs, 'reason': 'VS sun_close', 'pin': True},
+                    {'ts': t_later_gather, 'reason': 'Gather', 'pin': False},
+                ],
+                now_epoch=now_ep,
+                merge_gap_seconds=900.0,
+            )
+            eff_delay_2, merged_ts_2 = supervisor._resolve_alt_reboot_wait(
+                base_delay,
+                next_run_path,
+                now_epoch_fn=lambda: now_ep,
+                merge_gap_seconds=900.0,
+            )
+            self.assertEqual(merged_ts_2, t_pinned_vs)
+            self.assertEqual(eff_delay_2, t_pinned_vs - now_ep)
+
+    def test_pop_and_prune_preserve_scheduled_entries_and_legacy_runs_still_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            next_run_path = os.path.join(tmp, '.next_run')
+            entries = [
+                {'ts': 900.0, 'reason': 'Expired Gather', 'pin': False},
+                {'ts': 1200.0, 'reason': 'VS daily', 'pin': True},
+                {'ts': 1500.0, 'reason': 'Gather', 'pin': False},
+            ]
+            with open(next_run_path, 'w', encoding='utf-8') as f:
+                json.dump(
+                    {
+                        'delay_seconds': 0.0,
+                        'run_at': 900.0,
+                        'merge_gap_seconds': 900.0,
+                        'scheduled_runs': [e['ts'] for e in entries],
+                        'scheduled_entries': entries,
+                    },
+                    f,
+                )
+
+            removed, remaining = supervisor._prune_expired_scheduled_runs(
+                next_run_path,
+                now_epoch_fn=lambda: 1000.0,
+            )
+            self.assertEqual((removed, remaining), (1, 2))
+            with open(next_run_path, 'r', encoding='utf-8') as f:
+                after_prune = json.load(f)
+            self.assertEqual(after_prune['scheduled_runs'], [1200.0, 1500.0])
+            self.assertEqual(after_prune['run_at'], 1200.0)
+            self.assertEqual(
+                after_prune['scheduled_entries'],
+                [
+                    {'ts': 1200.0, 'reason': 'VS daily', 'pin': True},
+                    {'ts': 1500.0, 'reason': 'Gather', 'pin': False},
+                ],
+            )
+
+            left = supervisor._pop_scheduled_run(
+                next_run_path,
+                target_run_at=1200.0,
+                now_epoch_fn=lambda: 1200.0,
+            )
+            self.assertEqual(left, 1)
+            with open(next_run_path, 'r', encoding='utf-8') as f:
+                after_pop = json.load(f)
+            self.assertEqual(after_pop['scheduled_runs'], [1500.0])
+            self.assertEqual(
+                after_pop['scheduled_entries'],
+                [{'ts': 1500.0, 'reason': 'Gather', 'pin': False}],
+            )
+
+            # Legacy scheduled_runs-only .next_run without scheduled_entries still works identically
+            legacy_path = os.path.join(tmp, '.next_run_legacy')
+            with open(legacy_path, 'w', encoding='utf-8') as f:
+                json.dump(
+                    {
+                        'delay_seconds': 60.0,
+                        'run_at': 1060.0,
+                        'merge_gap_seconds': 900.0,
+                        'scheduled_runs': [1060.0, 1780.0, 2560.0],
+                    },
+                    f,
+                )
+            delay, next_ts, qlen = supervisor._peek_next_run_schedule(
+                legacy_path,
+                now_epoch_fn=lambda: 1000.0,
+            )
+            self.assertEqual((delay, next_ts, qlen), (780.0, 1780.0, 3))
+            left_legacy = supervisor._pop_scheduled_run(
+                legacy_path,
+                target_run_at=1780.0,
+                now_epoch_fn=lambda: 1780.0,
+            )
+            self.assertEqual(left_legacy, 1)
+            delay2, next_ts2, qlen2 = supervisor._peek_next_run_schedule(
+                legacy_path,
+                now_epoch_fn=lambda: 1790.0,
+            )
+            self.assertEqual((delay2, next_ts2, qlen2), (770.0, 2560.0, 1))
+
+    def test_resolve_alt_reboot_wait_shortens_for_early_pin_and_ignores_early_unpinned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            next_run_path = os.path.join(tmp, '.next_run')
+            now_ep = 1000.0
+            base_delay = 600.0  # base_ts = 1600.0
+
+            # Unpinned entry inside (now, now + base_delay) keeps full base_delay
+            supervisor._write_schedule_queue(
+                next_run_path,
+                [
+                    {'ts': 1420.0, 'reason': 'Gather', 'pin': False},
+                    {'ts': 3000.0, 'reason': 'Gather', 'pin': False},
+                ],
+                now_epoch=now_ep,
+                merge_gap_seconds=900.0,
+            )
+            eff_delay_unpinned, merged_unpinned = supervisor._resolve_alt_reboot_wait(
+                base_delay,
+                next_run_path,
+                now_epoch_fn=lambda: now_ep,
+                merge_gap_seconds=900.0,
+            )
+            self.assertEqual((eff_delay_unpinned, merged_unpinned), (base_delay, None))
+
+            # Pinned VS entry inside (now, now + base_delay) shortens wait to earliest pin_ts
+            t_early_pin = 1420.0  # +420s (< 600s)
+            supervisor._write_schedule_queue(
+                next_run_path,
+                [
+                    {'ts': 1200.0, 'reason': 'Gather', 'pin': False},
+                    {'ts': t_early_pin, 'reason': 'VS sat_weekly', 'pin': True},
+                    {'ts': 1550.0, 'reason': 'VS sun_close', 'pin': True},
+                ],
+                now_epoch=now_ep,
+                merge_gap_seconds=900.0,
+            )
+            eff_delay_pin, merged_pin = supervisor._resolve_alt_reboot_wait(
+                base_delay,
+                next_run_path,
+                now_epoch_fn=lambda: now_ep,
+                merge_gap_seconds=900.0,
+            )
+            self.assertEqual((eff_delay_pin, merged_pin), (420.0, t_early_pin))
+
+            # Imminent pinned VS entry (< REBOOT_SETTLE_SECONDS) clamps floor at REBOOT_SETTLE_SECONDS
+            t_imminent_pin = now_ep + 0.25
+            supervisor._write_schedule_queue(
+                next_run_path,
+                [{'ts': t_imminent_pin, 'reason': 'VS sat_weekly', 'pin': True}],
+                now_epoch=now_ep,
+                merge_gap_seconds=900.0,
+            )
+            eff_delay_floor, merged_floor = supervisor._resolve_alt_reboot_wait(
+                base_delay,
+                next_run_path,
+                now_epoch_fn=lambda: now_ep,
+                merge_gap_seconds=900.0,
+            )
+            self.assertEqual(
+                (eff_delay_floor, merged_floor),
+                (supervisor.REBOOT_SETTLE_SECONDS, t_imminent_pin),
+            )
+
+    def test_consume_run_vs_flag_parsing_and_fallbacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.run_vs_records')
+            self.assertIsNone(supervisor._consume_run_vs_flag(flag_path))
+
+            with open(flag_path, 'w', encoding='utf-8') as f:
+                json.dump({'slot': 'daily'}, f)
+            self.assertEqual(supervisor._consume_run_vs_flag(flag_path), ('daily', None, False))
+            self.assertFalse(os.path.exists(flag_path))
+
+            with open(flag_path, 'w', encoding='utf-8') as f:
+                json.dump({'slot': 'daily', 'target_day': 'current_day'}, f)
+            self.assertEqual(supervisor._consume_run_vs_flag(flag_path), ('daily', 'current_day', False))
+            self.assertFalse(os.path.exists(flag_path))
+
+            with open(flag_path, 'w', encoding='utf-8') as f:
+                json.dump({'slot': 'daily', 'target_day': 'current_day', 'test': True}, f)
+            self.assertEqual(supervisor._consume_run_vs_flag(flag_path), ('daily', 'current_day', True))
+            self.assertFalse(os.path.exists(flag_path))
+
+            with open(flag_path, 'w', encoding='utf-8') as f:
+                json.dump({'slot': 'sat_weekly', 'target_day': '', 'test': False}, f)
+            self.assertEqual(supervisor._consume_run_vs_flag(flag_path), ('sat_weekly', None, False))
+
+            for raw in ('', 'not-json{', '["list"]', '{"slot": ""}'):
+                with open(flag_path, 'w', encoding='utf-8') as f:
+                    f.write(raw)
+                self.assertEqual(supervisor._consume_run_vs_flag(flag_path), ('auto', None, False))
+                self.assertFalse(os.path.exists(flag_path))
+
+    def test_run_vs_records_trigger_one_shot_preserves_next_run_and_cleans_stale(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reboot_flag = os.path.join(tmp, '.reboot_alt')
+            vs_flag = os.path.join(tmp, '.run_vs_records')
+            next_run_path = os.path.join(tmp, '.next_run')
+
+            # Pre-populate a stale .run_vs_records at startup AND a future .next_run slot
+            with open(vs_flag, 'w', encoding='utf-8') as f:
+                json.dump({'slot': 'sun_close'}, f)
+            now = [1000.0]
+            future_slot = 2000.0
+            supervisor._write_schedule_queue(
+                next_run_path,
+                [{'ts': future_slot, 'reason': 'Gather', 'pin': False}],
+                now_epoch=now[0],
+                merge_gap_seconds=900.0,
+            )
+
+            # Sequence of alt runs:
+            # 1) Triggered at t=1005 -> launches at 1006 with --run-vs-records daily --vs-target-day current_day -> exits 44 (leaves .next_run intact)
+            # 2) Normal scheduled launch at t=2000 -> no VS flags -> exits 44
+            # 3) Triggered at t=2010 with .run_vs_records sat_weekly + .reboot_alt -> launches at 2011 with --share-location --run-vs-records sat_weekly -> crashes 1 at 2015
+            # 4) Crash restart at t=2020 -> clean args (no VS / share-location flags) -> exits 0
+            alt_schedule = [
+                (2.0, supervisor.EXIT_ALT_RESCHEDULE),
+                (20.0, supervisor.EXIT_ALT_RESCHEDULE),
+                (4.0, 1),
+                (5.0, 0),
+            ]
+            main_schedule = [(1050.0, 0)]
+            launches = []
+            triggers = [False, False]
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, list(cmd), now[0]))
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+            def fake_sleep(dt):
+                now[0] += dt
+                if now[0] >= 1005.0 and not triggers[0]:
+                    triggers[0] = True
+                    with open(vs_flag, 'w', encoding='utf-8') as f:
+                        json.dump({'slot': 'daily', 'target_day': 'current_day'}, f)
+                if now[0] >= 2010.0 and not triggers[1]:
+                    triggers[1] = True
+                    with open(vs_flag, 'w', encoding='utf-8') as f:
+                        json.dump({'slot': 'sat_weekly'}, f)
+                    with open(reboot_flag, 'w', encoding='utf-8') as f:
+                        f.write('')
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = supervisor.run_supervisor(
+                    supervisor.parse_args(['-s', '--min-backoff', '5', '--alt-reboot-delay', '600']),
+                    spawn_fn=fake_spawn,
+                    sleep_fn=fake_sleep,
+                    clock_fn=lambda: now[0],
+                    now_epoch_fn=lambda: now[0],
+                    exists_fn=lambda p: p in (alt_script, config_path),
+                    has_alt_fn=lambda _: True,
+                    poll_interval=1.0,
+                    alt_reboot_flag_path=reboot_flag,
+                    alt_run_vs_flag_path=vs_flag,
+                    alt_next_run_path=next_run_path,
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertIn('Removed stale .run_vs_records trigger file at startup.', buf.getvalue())
+            self.assertFalse(os.path.exists(vs_flag))
+            self.assertFalse(os.path.exists(reboot_flag))
+
+            alt_launches = [(cmd, t) for s, cmd, t in launches if s == 'alt_main.py']
+            self.assertEqual(alt_launches, [
+                ([sys.executable, alt_script, '--run-vs-records', 'daily', '--vs-target-day', 'current_day'], 1006.0),
+                ([sys.executable, alt_script], future_slot),
+                ([sys.executable, alt_script, '--share-location', '--run-vs-records', 'sat_weekly'], 2011.0),
+                ([sys.executable, alt_script], 2020.0),
+            ])
+            # main.py was only launched once and ran undisturbed
+            main_launches = [(cmd, t) for s, cmd, t in launches if s == 'main.py']
+            self.assertEqual(main_launches, [([sys.executable, os.path.join(repo_root, 'main.py'), '-s'], 1000.0)])
+
+            # Verify --no-alt ignores .run_vs_records cleanly
+            now_no_alt = [0.0]
+            no_alt_wrote = [False]
+            buf_no_alt = io.StringIO()
+
+            def fake_sleep_no_alt(dt):
+                now_no_alt[0] += dt
+                if now_no_alt[0] >= 1.0 and not no_alt_wrote[0]:
+                    no_alt_wrote[0] = True
+                    with open(vs_flag, 'w', encoding='utf-8') as f:
+                        json.dump({'slot': 'daily'}, f)
+
+            with contextlib.redirect_stdout(buf_no_alt):
+                rc2 = supervisor.run_supervisor(
+                    supervisor.parse_args(['-s', '--no-alt']),
+                    spawn_fn=lambda cmd, cwd, env: _FakeProc('main.py', now_no_alt[0] + 3.0, 0, lambda: now_no_alt[0]),
+                    sleep_fn=fake_sleep_no_alt,
+                    clock_fn=lambda: now_no_alt[0],
+                    now_epoch_fn=lambda: now_no_alt[0],
+                    exists_fn=lambda p: p in (alt_script, config_path),
+                    has_alt_fn=lambda _: True,
+                    poll_interval=1.0,
+                    alt_reboot_flag_path=reboot_flag,
+                    alt_run_vs_flag_path=vs_flag,
+                    alt_next_run_path=next_run_path,
+                )
+            self.assertEqual(rc2, 0)
+            self.assertIn('VS Records trigger detected (.run_vs_records), but alt_main.py is not supervised — ignoring.', buf_no_alt.getvalue())
+            self.assertFalse(os.path.exists(vs_flag))
+
+    def test_run_vs_records_test_flag_appends_vs_test_only_when_true(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reboot_flag = os.path.join(tmp, '.reboot_alt')
+            vs_flag = os.path.join(tmp, '.run_vs_records')
+            next_run_path = os.path.join(tmp, '.next_run')
+            now = [1000.0]
+
+            alt_schedule = [
+                (3.0, supervisor.EXIT_ALT_RESCHEDULE),
+                (3.0, supervisor.EXIT_ALT_RESCHEDULE),
+                (3.0, 0),
+            ]
+            main_schedule = [(35.0, 0)]
+            launches = []
+            triggers = [False, False, False]
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, list(cmd), now[0]))
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+            def fake_sleep(dt):
+                now[0] += dt
+                # 1) test=True -> --run-vs-records daily --vs-target-day current_day --vs-test
+                if now[0] >= 1002.0 and not triggers[0]:
+                    triggers[0] = True
+                    with open(vs_flag, 'w', encoding='utf-8') as f:
+                        json.dump({'slot': 'daily', 'target_day': 'current_day', 'test': True}, f)
+                # 2) test=False -> --run-vs-records sat_weekly (NO --vs-test)
+                if now[0] >= 1015.0 and not triggers[1]:
+                    triggers[1] = True
+                    with open(vs_flag, 'w', encoding='utf-8') as f:
+                        json.dump({'slot': 'sat_weekly', 'test': False}, f)
+                # 3) normal .reboot_alt -> --share-location (NO --run-vs-records / --vs-test)
+                if now[0] >= 1025.0 and not triggers[2]:
+                    triggers[2] = True
+                    with open(reboot_flag, 'w', encoding='utf-8') as f:
+                        f.write('')
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['-s', '--min-backoff', '20', '--alt-reboot-delay', '600']),
+                spawn_fn=fake_spawn,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: now[0],
+                now_epoch_fn=lambda: now[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_flag_path=reboot_flag,
+                alt_run_vs_flag_path=vs_flag,
+                alt_next_run_path=next_run_path,
+            )
+
+            self.assertEqual(rc, 0)
+            alt_launches = [(cmd, t) for s, cmd, t in launches if s == 'alt_main.py']
+            self.assertEqual(alt_launches, [
+                ([sys.executable, alt_script, '--run-vs-records', 'daily', '--vs-target-day', 'current_day', '--vs-test'], 1003.0),
+                ([sys.executable, alt_script, '--run-vs-records', 'sat_weekly'], 1016.0),
+                ([sys.executable, alt_script, '--share-location'], 1026.0),
+            ])
+
 
 if __name__ == '__main__':
     unittest.main()

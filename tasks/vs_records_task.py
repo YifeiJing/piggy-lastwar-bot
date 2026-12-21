@@ -1,0 +1,1695 @@
+# -*- coding: utf-8 -*-
+"""Automated VS Records capture and in-game group chat upload task."""
+from copy import deepcopy
+from datetime import date, datetime, time as dt_time, timedelta, timezone
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+
+from core.cancel import TaskKilled
+from vision.matcher import TemplateMatcher
+from vision.ocr import OCREngine, _box_to_xyxy, _crop_image
+
+
+JST = timezone(timedelta(hours=9))
+
+DEFAULT_CHAT_NAME = 'VS Records'
+DEFAULT_GALLERY_SUBDIR = 'vs_records'
+DEFAULT_ALLIANCE_SCORE_MAX = 7_200_000
+DEFAULT_WEEKLY_TOP_RANK = 30
+DEFAULT_CONTRIBUTE_TOP_RANK = 30
+DEFAULT_GUARD_MINUTES = 15
+DEFAULT_PRE_WAIT_MINUTES = 5
+
+DEFAULT_VS_SCHEDULE = {
+    'daily': {
+        'weekdays': [2, 3, 4, 5, 6],  # ISO Tue..Sat
+        'time': '12:00',
+        'target_day': 'previous_day',
+        'stages': ['daily'],
+        'cutoff': None,
+        'valid_until_next_day': '10:50',
+    },
+    'sat_weekly': {
+        'weekdays': [6],  # ISO Sat
+        'time': '10:50',
+        'stages': ['weekly', 'contribute'],
+        'cutoff': '10:59:45',
+    },
+    'sun_close': {
+        'weekdays': [7],  # ISO Sun
+        'time': '10:50',
+        'target_day': 'current_day',
+        'stages': ['daily', 'weekly', 'contribute'],
+        'cutoff': '10:59:45',
+    },
+}
+
+# Verified screen regions for 900x1600 Last War portrait layout
+VS_TOP_TABS_AREA = (10, 100, 620, 220)
+VS_WEEKDAY_TABS_AREA = (10, 195, 890, 310)
+VS_MY_ALLIANCE_CHECKBOX_AREA = (760, 1435, 880, 1525)
+VS_MY_ALLIANCE_TAP_POS = (826, 1481)
+
+# Excludes header and pinned bottom "My Rank" row
+DAILY_LIST_AREA = (0, 355, 900, 1205)
+WEEKLY_LIST_AREA = (0, 270, 900, 1215)
+CONTRIBUTE_LIST_AREA = (0, 260, 900, 1220)
+
+ALLIANCE_MENU_BUTTONS_AREA = (40, 700, 860, 1420)
+CHAT_BAR_POS = (400, 1500)
+CHAT_TOP_TAB_AREA = (0, 115, 900, 205)
+CHAT_PRIVATE_LIST_AREA = (100, 220, 880, 1450)
+CHAT_TITLE_AREA = (100, 90, 800, 210)
+CHAT_INPUT_FALLBACK_POS = (280, 1290)
+CHAT_SEND_FALLBACK_POS = (815, 1290)
+
+DEFAULT_ALBUM_GRID = {
+    'start_x': 110,
+    'start_y': 1143,
+    'dx': 227,
+    'dy': 227,
+    'cols': 4,
+    'rows_per_page': 2,
+}
+
+WEEKDAY_TAB_TEXTS = {
+    1: '星期一',
+    2: '星期二',
+    3: '星期三',
+    4: '星期四',
+    5: '星期五',
+    6: '星期六',
+}
+
+WEEKDAY_SLUGS = {
+    1: 'mon',
+    2: 'tue',
+    3: 'wed',
+    4: 'thu',
+    5: 'fri',
+    6: 'sat',
+    7: 'sun',
+}
+
+WEEKDAY_NAMES_EN = {
+    1: 'Monday',
+    2: 'Tuesday',
+    3: 'Wednesday',
+    4: 'Thursday',
+    5: 'Friday',
+    6: 'Saturday',
+    7: 'Sunday',
+}
+
+STAGE_PROGRESS_LABELS = {
+    'daily': 'VS daily',
+    'weekly': 'VS weekly',
+    'contribute': 'Alliance contribute',
+}
+
+STAGE_CHAT_LABELS = {
+    'daily': ('daily VS records', 'daily screenshots'),
+    'weekly': ('weekly VS records', 'weekly screenshots'),
+    'contribute': ('alliance contribute records', 'alliance contribute screenshots'),
+}
+
+TEMPLATE_VS_ENTRY_LEAGUE = 'vs_entry_league.png'
+TEMPLATE_VS_ENTRY_NORMAL = 'vs_entry_normal.png'
+TEMPLATE_VS_RANK_ENTRY = 'vs_rank_entry.png'
+TEMPLATE_VS_MY_ALLIANCE_CHECKED = 'vs_my_alliance_checked.png'
+TEMPLATE_VS_MY_ALLIANCE_UNCHECKED = 'vs_my_alliance_unchecked.png'
+TEMPLATE_ALLIANCE_ENTRY = 'alliance_entry.png'
+TEMPLATE_CHAT_PLUS_BTN = 'chat_plus_btn.png'
+TEMPLATE_CHAT_ALBUM_BTN = 'chat_album_btn.png'
+TEMPLATE_CHAT_ALBUM_SEND_BTN = 'chat_album_send_btn.png'
+TEMPLATE_CHAT_INPUT_BOX = 'chat_input_box.png'
+TEMPLATE_SEND_MSG_BTN = 'send_msg_btn.png'
+TEMPLATE_BASE_RELOCATED_POPUP = 'base_relocated_popup.png'
+TEMPLATE_WORLD_BTN = 'world_btn.png'
+TEMPLATE_BASE_BTN = 'base_btn.png'
+TEMPLATE_GO_BACK_BTN = 'go_back_btn.png'
+TEMPLATE_GENERAL_CLOSE_BTN = 'general_close_btn.png'
+
+
+class VSRecordsError(RuntimeError):
+    """Base error raised when VS Records automation encounters a fatal step error."""
+
+
+class VSBaseRelocatedError(VSRecordsError):
+    """Raised immediately if base_relocated_popup is detected mid-VS."""
+
+
+class VSCutoffReached(Exception):
+    """Internal control-flow signal when slot cutoff time (e.g. 10:59:45 JST) arrives."""
+
+
+def to_jst(dt: Optional[datetime] = None) -> datetime:
+    """Return an explicit JST-aware datetime (UTC+9)."""
+    if dt is None:
+        return datetime.now(JST)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=JST)
+    return dt.astimezone(JST)
+
+
+def _parse_hhmmss(value: str) -> dt_time:
+    parts = [int(p) for p in str(value).strip().split(':')]
+    if len(parts) == 2:
+        return dt_time(parts[0], parts[1], 0)
+    if len(parts) == 3:
+        return dt_time(parts[0], parts[1], parts[2])
+    raise ValueError(f'Invalid time spec: {value!r}')
+
+
+def normalize_vs_config(raw_cfg: Optional[dict]) -> dict:
+    """Merge user account vs_records config with defaults."""
+    cfg = deepcopy(raw_cfg) if isinstance(raw_cfg, dict) else {}
+    sched_raw = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
+    schedule = {}
+    for name, defaults in DEFAULT_VS_SCHEDULE.items():
+        merged_slot = deepcopy(defaults)
+        if isinstance(sched_raw.get(name), dict):
+            merged_slot.update(deepcopy(sched_raw[name]))
+        schedule[name] = merged_slot
+    for extra_name, extra_val in sched_raw.items():
+        if extra_name not in schedule and isinstance(extra_val, dict):
+            schedule[extra_name] = deepcopy(extra_val)
+
+    album_grid = deepcopy(DEFAULT_ALBUM_GRID)
+    if isinstance(cfg.get('album_grid'), dict):
+        album_grid.update(cfg['album_grid'])
+
+    return {
+        'enabled': bool(cfg.get('enabled', False)),
+        'chat_name': str(cfg.get('chat_name', DEFAULT_CHAT_NAME) or DEFAULT_CHAT_NAME),
+        'alliance_score_max': float(cfg.get('alliance_score_max', DEFAULT_ALLIANCE_SCORE_MAX)),
+        'weekly_top_rank': int(cfg.get('weekly_top_rank', DEFAULT_WEEKLY_TOP_RANK)),
+        'contribute_top_rank': int(cfg.get('contribute_top_rank', DEFAULT_CONTRIBUTE_TOP_RANK)),
+        'guard_minutes': int(cfg.get('guard_minutes', DEFAULT_GUARD_MINUTES)),
+        'pre_wait_minutes': int(cfg.get('pre_wait_minutes', DEFAULT_PRE_WAIT_MINUTES)),
+        'mumu_shared_dir': cfg.get('mumu_shared_dir'),
+        'gallery_subdir': str(cfg.get('gallery_subdir', DEFAULT_GALLERY_SUBDIR) or DEFAULT_GALLERY_SUBDIR),
+        'album_grid': album_grid,
+        'schedule': schedule,
+    }
+
+
+def get_week_monday_date(dt_jst: datetime) -> date:
+    """Return the ISO Monday date for the week containing dt_jst."""
+    d = to_jst(dt_jst).date()
+    return d - timedelta(days=d.isoweekday() - 1)
+
+
+def resolve_target_vs_weekday(slot_start_jst: datetime, target_day_mode: str) -> int:
+    """Resolve target VS tab weekday (1=Mon..6=Sat) respecting 11:00 JST server reset.
+
+    Game day runs 11:00 JST -> next day 11:00 JST:
+    - Tue..Sat 12:00 with 'previous_day' -> Mon..Fri (1..5)
+    - Sun 10:50 with 'current_day' -> still Saturday's game day (6 = 星期六)
+    """
+    jst = to_jst(slot_start_jst)
+    game_date = jst.date() if jst.time() >= dt_time(11, 0, 0) else (jst.date() - timedelta(days=1))
+    game_wd = game_date.isoweekday()
+    if str(target_day_mode) == 'previous_day':
+        prev_date = game_date - timedelta(days=1)
+        wd = prev_date.isoweekday()
+    else:
+        wd = game_wd
+    if wd == 7:
+        wd = 6
+    return wd
+
+
+def resolve_target_vs_date(slot_start_jst: datetime, target_day_mode: str) -> date:
+    """Return the calendar date (game day date) corresponding to the target VS tab."""
+    jst = to_jst(slot_start_jst)
+    game_date = jst.date() if jst.time() >= dt_time(11, 0, 0) else (jst.date() - timedelta(days=1))
+    if str(target_day_mode) == 'previous_day':
+        return game_date - timedelta(days=1)
+    return game_date
+
+
+def parse_vs_score(text: str) -> Optional[float]:
+    """Parse a VS score token (exact integers or compact M/K/万/萬 suffixes)."""
+    if not text:
+        return None
+    cleaned = str(text).strip().replace(',', '').replace(' ', '')
+    m = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)\s*([MmKk万萬])?', cleaned)
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None
+    suffix = m.group(2)
+    if suffix in ('M', 'm'):
+        return val * 1_000_000.0
+    if suffix in ('K', 'k'):
+        return val * 1_000.0
+    if suffix in ('万', '萬'):
+        return val * 10_000.0
+    return val
+
+
+def parse_rank_number(text: str) -> Optional[int]:
+    """Parse an integer rank token from the left rank column."""
+    if not text:
+        return None
+    cleaned = str(text).strip()
+    if not re.fullmatch(r'\d{1,4}', cleaned):
+        return None
+    val = int(cleaned)
+    return val if val >= 1 else None
+
+
+class VSRecordsStateStore:
+    """Atomic JSON persistence for VS Records capture/upload progress."""
+
+    def __init__(self, state_path: str):
+        self.state_path = str(state_path)
+
+    def load(self) -> dict:
+        if not os.path.exists(self.state_path):
+            return {'version': 1, 'active_slot': None, 'completed_slots': {}}
+        try:
+            with open(self.state_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError('Invalid state JSON root')
+            data.setdefault('version', 1)
+            data.setdefault('active_slot', None)
+            data.setdefault('completed_slots', {})
+            return data
+        except Exception:
+            return {'version': 1, 'active_slot': None, 'completed_slots': {}}
+
+    def save(self, state: dict) -> None:
+        parent = os.path.dirname(os.path.abspath(self.state_path))
+        os.makedirs(parent, exist_ok=True)
+        tmp_path = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix='.vs_state_', suffix='.tmp', dir=parent)
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.state_path)
+            tmp_path = None
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def is_slot_completed(self, slot_key: str) -> bool:
+        data = self.load()
+        return str(slot_key) in data.get('completed_slots', {})
+
+    def has_pending_uploads(self) -> bool:
+        data = self.load()
+        active = data.get('active_slot')
+        if not isinstance(active, dict):
+            return False
+        images = active.get('images') or []
+        if any(not img.get('sent', False) for img in images):
+            return True
+        txt = active.get('text_messages') or {}
+        stages = active.get('stages') or {}
+        for st_name in ('daily', 'weekly', 'contribute'):
+            if st_name not in stages:
+                continue
+            if not any(img.get('stage') == st_name for img in images):
+                continue
+            if not txt.get(f'{st_name}_start_sent', False) or not txt.get(f'{st_name}_finish_sent', False):
+                return True
+        return False
+
+    @staticmethod
+    def _parse_slot_dt(slot_key: str, entry: dict) -> Optional[datetime]:
+        for field in ('completed_at', 'started_at'):
+            raw = entry.get(field) if isinstance(entry, dict) else None
+            if raw:
+                try:
+                    return to_jst(datetime.fromisoformat(str(raw)))
+                except Exception:
+                    pass
+        m = re.search(r'(\d{4}-\d{2}-\d{2})', str(slot_key or ''))
+        if m:
+            try:
+                d = date.fromisoformat(m.group(1))
+                return datetime.combine(d, dt_time(23, 59, 59), tzinfo=JST)
+            except ValueError:
+                pass
+        return None
+
+    def prune_old_slots(
+        self,
+        max_age_days: float = 30,
+        now_jst: Optional[datetime] = None,
+    ) -> int:
+        """Remove completed (and non-pending expired) VS slots older than max_age_days."""
+        if not os.path.exists(self.state_path):
+            return 0
+        ref_jst = to_jst(now_jst)
+        cutoff_dt = ref_jst - timedelta(days=float(max_age_days))
+        data = self.load()
+        pruned = 0
+
+        completed = data.get('completed_slots')
+        if isinstance(completed, dict):
+            kept_completed = {}
+            for key, entry in completed.items():
+                slot_dt = self._parse_slot_dt(key, entry)
+                if slot_dt is not None and slot_dt < cutoff_dt:
+                    pruned += 1
+                else:
+                    kept_completed[key] = entry
+            data['completed_slots'] = kept_completed
+
+        active = data.get('active_slot')
+        if isinstance(active, dict) and not self.has_pending_uploads():
+            act_dt = self._parse_slot_dt(active.get('slot_key', ''), active)
+            if act_dt is not None and act_dt < cutoff_dt:
+                data['active_slot'] = None
+                pruned += 1
+
+        if pruned > 0:
+            self.save(data)
+        return pruned
+
+
+def cleanup_old_vs_records(
+    vs_records_dir: str,
+    max_age_days: float = 30,
+    now: Optional[float] = None,
+) -> int:
+    """Delete regular non-hidden files older than max_age_days under vs_records/ and empty week_* dirs."""
+    if not vs_records_dir or not os.path.isdir(vs_records_dir):
+        return 0
+    cutoff = (time.time() if now is None else float(now)) - float(max_age_days) * 86400.0
+    removed = 0
+    try:
+        with os.scandir(vs_records_dir) as top_entries:
+            entries_list = list(top_entries)
+    except OSError:
+        return 0
+
+    for entry in entries_list:
+        if entry.name.startswith('.'):
+            continue
+        try:
+            if entry.is_symlink():
+                continue
+            if entry.is_file(follow_symlinks=False):
+                if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                    os.remove(entry.path)
+                    removed += 1
+            elif entry.is_dir(follow_symlinks=False) and entry.name.startswith('week_'):
+                try:
+                    with os.scandir(entry.path) as sub_entries:
+                        for sub in list(sub_entries):
+                            if sub.name.startswith('.'):
+                                continue
+                            try:
+                                if not sub.is_file(follow_symlinks=False):
+                                    continue
+                                if sub.stat(follow_symlinks=False).st_mtime < cutoff:
+                                    os.remove(sub.path)
+                                    removed += 1
+                            except OSError:
+                                continue
+                    if not os.listdir(entry.path):
+                        os.rmdir(entry.path)
+                except OSError:
+                    continue
+        except OSError:
+            continue
+
+    if removed > 0:
+        print(
+            f"[*] [alt] Cleanup: removed {removed} VS screenshot(s) older than {int(max_age_days)} days."
+        )
+    return removed
+
+
+def build_slot_instances_around(now_jst: datetime, vs_cfg: dict) -> List[dict]:
+    """Enumerate VS slot instances from 2 days back through 2 days ahead in JST."""
+    jst = to_jst(now_jst)
+    cfg = normalize_vs_config(vs_cfg)
+    if not cfg.get('enabled'):
+        return []
+    base_date = jst.date()
+    instances: List[dict] = []
+    pre_wait_delta = timedelta(minutes=max(0, int(cfg.get('pre_wait_minutes', 5))))
+    for day_offset in range(-3, 4):
+        d = base_date + timedelta(days=day_offset)
+        iso_wd = d.isoweekday()
+        for slot_name, slot_cfg in cfg['schedule'].items():
+            weekdays = [int(w) for w in slot_cfg.get('weekdays', [])]
+            if iso_wd not in weekdays:
+                continue
+            start_t = _parse_hhmmss(slot_cfg.get('time', '12:00'))
+            start_dt = datetime.combine(d, start_t, tzinfo=JST)
+            cutoff_str = slot_cfg.get('cutoff')
+            cutoff_dt = (
+                datetime.combine(d, _parse_hhmmss(cutoff_str), tzinfo=JST)
+                if cutoff_str else None
+            )
+            valid_next_str = slot_cfg.get('valid_until_next_day')
+            if valid_next_str:
+                end_dt = datetime.combine(d + timedelta(days=1), _parse_hhmmss(valid_next_str), tzinfo=JST)
+            elif cutoff_dt is not None:
+                end_dt = cutoff_dt
+            else:
+                end_dt = datetime.combine(d + timedelta(days=1), dt_time(10, 50, 0), tzinfo=JST)
+            target_mode = str(slot_cfg.get('target_day', 'current_day'))
+            instances.append({
+                'slot_key': f'{slot_name}:{d.isoformat()}',
+                'slot_name': slot_name,
+                'date': d,
+                'start_dt': start_dt,
+                'early_dt': start_dt - pre_wait_delta,
+                'end_dt': end_dt,
+                'cutoff_dt': cutoff_dt,
+                'stages': list(slot_cfg.get('stages', ['daily'])),
+                'target_day_mode': target_mode,
+                'target_weekday': resolve_target_vs_weekday(start_dt, target_mode),
+                'target_date': resolve_target_vs_date(start_dt, target_mode),
+                'week_monday': get_week_monday_date(start_dt).isoformat(),
+            })
+    instances.sort(key=lambda item: (item['start_dt'], item['slot_name']))
+    return instances
+
+
+def build_forced_vs_slot(
+    now_jst: datetime,
+    vs_cfg: dict,
+    forced_slot: str = 'auto',
+    target_day_override: Optional[str] = None,
+    is_test: bool = False,
+) -> Optional[dict]:
+    """Build a VS slot instance for a manual forced run (ignores completion & cutoff)."""
+    jst = to_jst(now_jst)
+    cfg = normalize_vs_config(vs_cfg)
+    slot_name = str(forced_slot or 'auto').strip()
+    if slot_name == 'auto':
+        instances = build_slot_instances_around(jst, {**cfg, 'enabled': True})
+        chosen = None
+        for inst in instances:
+            if inst['start_dt'] <= jst < inst['end_dt']:
+                chosen = dict(inst)
+                break
+        if chosen is None:
+            for inst in instances:
+                if inst['early_dt'] <= jst < inst['start_dt']:
+                    chosen = dict(inst)
+                    break
+        if chosen is not None:
+            if target_day_override:
+                chosen['target_day_mode'] = str(target_day_override)
+                chosen['target_weekday'] = resolve_target_vs_weekday(jst, chosen['target_day_mode'])
+                chosen['target_date'] = resolve_target_vs_date(jst, chosen['target_day_mode'])
+            if is_test:
+                chosen['slot_key'] = f"test:{chosen['slot_name']}:{jst.strftime('%Y-%m-%d_%H%M%S')}"
+            chosen['wait_seconds'] = 0.0
+            chosen['cutoff_dt'] = None
+            chosen['forced'] = True
+            chosen['is_test'] = bool(is_test)
+            return chosen
+        slot_name = 'daily'
+
+    slot_cfg = cfg['schedule'].get(slot_name)
+    if not isinstance(slot_cfg, dict):
+        return None
+
+    target_mode = str(target_day_override or slot_cfg.get('target_day', 'current_day'))
+    d = jst.date()
+    slot_key = (
+        f"test:{slot_name}:{jst.strftime('%Y-%m-%d_%H%M%S')}"
+        if is_test
+        else f'{slot_name}:{d.isoformat()}'
+    )
+    return {
+        'slot_key': slot_key,
+        'slot_name': slot_name,
+        'date': d,
+        'start_dt': jst,
+        'early_dt': jst,
+        'end_dt': jst + timedelta(days=1),
+        'cutoff_dt': None,
+        'stages': list(slot_cfg.get('stages', ['daily'])),
+        'target_day_mode': target_mode,
+        'target_weekday': resolve_target_vs_weekday(jst, target_mode),
+        'target_date': resolve_target_vs_date(jst, target_mode),
+        'week_monday': get_week_monday_date(jst).isoformat(),
+        'wait_seconds': 0.0,
+        'forced': True,
+        'is_test': bool(is_test),
+    }
+
+
+def resolve_due_vs_slot(
+    now_jst: datetime,
+    vs_cfg: dict,
+    state_store: Optional[VSRecordsStateStore] = None,
+    forced_slot: Optional[str] = None,
+    target_day_override: Optional[str] = None,
+    is_test: bool = False,
+) -> Optional[dict]:
+    """Return the currently due/active (or pre-wait) VS slot instance, or None."""
+    jst = to_jst(now_jst)
+    cfg = normalize_vs_config(vs_cfg)
+    if not cfg.get('enabled') and not forced_slot:
+        return None
+    if forced_slot:
+        return build_forced_vs_slot(
+            jst,
+            cfg,
+            forced_slot=forced_slot,
+            target_day_override=target_day_override,
+            is_test=is_test,
+        )
+
+    completed = state_store.load().get('completed_slots', {}) if state_store else {}
+    instances = build_slot_instances_around(jst, cfg)
+
+    # Prefer active window [start_dt, end_dt) first, then pre-wait window [early_dt, start_dt)
+    for inst in instances:
+        if inst['slot_key'] in completed:
+            continue
+        if inst['start_dt'] <= jst < inst['end_dt']:
+            inst['wait_seconds'] = 0.0
+            return inst
+
+    for inst in instances:
+        if inst['slot_key'] in completed:
+            continue
+        if inst['early_dt'] <= jst < inst['start_dt']:
+            inst['wait_seconds'] = max(0.0, (inst['start_dt'] - jst).total_seconds())
+            return inst
+
+    return None
+
+
+def compute_next_vs_entries(
+    now_jst: datetime,
+    vs_cfg: dict,
+    state_store: Optional[VSRecordsStateStore] = None,
+    horizon_hours: float = 28.0,
+) -> List[dict]:
+    """Compute pinned upcoming VS schedule entries [{'ts', 'reason', 'pin'}]."""
+    jst = to_jst(now_jst)
+    cfg = normalize_vs_config(vs_cfg)
+    if not cfg.get('enabled'):
+        return []
+    completed = state_store.load().get('completed_slots', {}) if state_store else {}
+    horizon_end = jst + timedelta(hours=max(1.0, float(horizon_hours)))
+    entries: List[dict] = []
+    for inst in build_slot_instances_around(jst, cfg):
+        if inst['slot_key'] in completed:
+            continue
+        # If slot is already active now (not yet run), don't emit future ts in past;
+        # emit future slots cleanly within horizon_end.
+        if jst < inst['start_dt'] <= horizon_end:
+            entries.append({
+                'ts': inst['start_dt'].timestamp(),
+                'reason': f"VS {inst['slot_name']}",
+                'pin': True,
+            })
+    return entries
+
+
+def is_in_vs_gather_guard(
+    now_jst: datetime,
+    vs_cfg: dict,
+    state_store: Optional[VSRecordsStateStore] = None,
+) -> Optional[dict]:
+    """Return the upcoming uncompleted VS slot blocking Gather if within guard_minutes."""
+    jst = to_jst(now_jst)
+    cfg = normalize_vs_config(vs_cfg)
+    if not cfg.get('enabled'):
+        return None
+    guard_sec = max(0, int(cfg.get('guard_minutes', DEFAULT_GUARD_MINUTES))) * 60.0
+    if guard_sec <= 0:
+        return None
+    completed = state_store.load().get('completed_slots', {}) if state_store else {}
+    for inst in build_slot_instances_around(jst, cfg):
+        if inst['slot_key'] in completed:
+            continue
+        delta = (inst['start_dt'] - jst).total_seconds()
+        if 0.0 < delta <= guard_sec:
+            return inst
+    return None
+
+
+class VSRecordsTask:
+    """Executes VS Daily/Weekly/Alliance Contribution captures and chat uploads."""
+
+    def __init__(
+        self,
+        driver,
+        vs_cfg: dict,
+        assets_dir: str,
+        vs_output_dir: str,
+        state_path: str,
+        matcher: Optional[TemplateMatcher] = None,
+        ocr_engine: Optional[OCREngine] = None,
+        stop_event: Optional[threading.Event] = None,
+        sleep_fn: Optional[Callable[[float], bool]] = None,
+        now_fn: Optional[Callable[[], datetime]] = None,
+        logger=None,
+        user_id: str = 'alt1',
+        notify_fn: Optional[Callable[[str], Any]] = None,
+    ):
+        self.driver = driver
+        self.cfg = normalize_vs_config(vs_cfg)
+        self.assets_dir = str(assets_dir)
+        self.vs_output_dir = str(vs_output_dir)
+        self.state_store = VSRecordsStateStore(state_path)
+        self.matcher = matcher if matcher is not None else TemplateMatcher()
+        self.ocr_engine = ocr_engine if ocr_engine is not None else OCREngine.shared()
+        self.stop_event = stop_event
+        self._sleep_fn = sleep_fn
+        self._now_fn = now_fn if now_fn is not None else (lambda: datetime.now(JST))
+        self.logger = logger
+        self.user_id = str(user_id or 'alt1')
+        self.notify_fn = notify_fn
+
+    def _notify(self, text: str) -> None:
+        print(text)
+        self._log('info', text)
+        if callable(self.notify_fn):
+            try:
+                self.notify_fn(text)
+            except Exception as exc:
+                self._log('warning', f'[VS] Progress notification failed: {exc}')
+
+    def _notify_stage(self, slot_state: dict, body: str) -> None:
+        prefix = '[TEST] ' if slot_state.get('is_test') else ''
+        self._notify(f"[AltBot: {self.user_id}] {prefix}{body}")
+
+    @staticmethod
+    def _stage_weekday_name(slot_state: dict) -> str:
+        raw_wd = slot_state.get('target_weekday') or slot_state.get('slot_weekday') or 1
+        try:
+            wd_num = int(raw_wd)
+        except (TypeError, ValueError):
+            wd_num = 1
+        return WEEKDAY_NAMES_EN.get(wd_num, 'Monday')
+
+    @classmethod
+    def _stage_progress_label(cls, slot_state: dict, stage_name: str) -> str:
+        wd = cls._stage_weekday_name(slot_state)
+        if stage_name == 'daily':
+            return f'VS daily ({wd})'
+        if stage_name == 'weekly':
+            return f'VS weekly (end of {wd})'
+        return STAGE_PROGRESS_LABELS.get(stage_name, f'VS {stage_name}')
+
+    @classmethod
+    def _pre_capture_scope_label(cls, slot_state: dict) -> str:
+        wd = cls._stage_weekday_name(slot_state)
+        stages_dict = slot_state.get('stages') or {}
+        has_daily = 'daily' in stages_dict
+        has_weekly = ('weekly' in stages_dict) or ('contribute' in stages_dict)
+        if has_daily and has_weekly:
+            return f'VS daily ({wd}) + weekly (end of {wd})'
+        if has_daily:
+            return f'VS daily ({wd})'
+        return f'VS weekly (end of {wd})'
+
+    def _log(self, level: str, msg: str) -> None:
+        if self.logger is not None:
+            fn = getattr(self.logger, level, None)
+            if callable(fn):
+                fn(msg)
+
+    def _now_jst(self) -> datetime:
+        return to_jst(self._now_fn())
+
+    def _sleep(self, seconds: float) -> None:
+        sec = max(0.0, float(seconds))
+        if sec <= 0.0:
+            if self.stop_event and self.stop_event.is_set():
+                raise TaskKilled('Stop event set during VS Records')
+            return
+        if self._sleep_fn is not None:
+            interrupted = bool(self._sleep_fn(sec))
+            if interrupted or (self.stop_event and self.stop_event.is_set()):
+                raise TaskKilled('Interrupted during VS Records')
+            return
+        end = time.monotonic() + sec
+        while True:
+            if self.stop_event and self.stop_event.is_set():
+                raise TaskKilled('Interrupted during VS Records')
+            rem = end - time.monotonic()
+            if rem <= 0:
+                return
+            time.sleep(min(rem, 0.25))
+
+    def _tpl(self, filename: str) -> str:
+        return os.path.join(self.assets_dir, filename)
+
+    def _screenshot(self) -> np.ndarray:
+        screen = self.driver.screenshot()
+        if screen is None:
+            raise VSRecordsError('Failed to capture screenshot')
+        return screen
+
+    def _check_safety(self, screen: Optional[np.ndarray], cutoff_dt: Optional[datetime], check_cutoff: bool = True) -> np.ndarray:
+        if screen is None:
+            screen = self._screenshot()
+        if self.matcher.find_template(
+            screen,
+            self._tpl(TEMPLATE_BASE_RELOCATED_POPUP),
+            threshold=0.8,
+        ):
+            raise VSBaseRelocatedError('base_relocated_popup detected during VS Records')
+        if check_cutoff and cutoff_dt is not None and self._now_jst() >= cutoff_dt:
+            raise VSCutoffReached('Slot cutoff time reached')
+        return screen
+
+    def _ocr_boxes(self, image: np.ndarray, scan_area: Optional[Tuple[int, int, int, int]] = None) -> List[Tuple[List[int], str, float]]:
+        """Run OCR once and return coordinate-sorted [(xyxy_full, text, score), ...]."""
+        cropped, offset_x, offset_y = _crop_image(image, scan_area)
+        result = self.ocr_engine._run_ocr(cropped)
+        if (
+            result is None
+            or result.boxes is None
+            or result.txts is None
+            or len(result.boxes) == 0
+            or len(result.txts) == 0
+        ):
+            return []
+        items = []
+        scores = result.scores if result.scores is not None else [1.0] * len(result.txts)
+        for box, txt, sc in zip(result.boxes, result.txts, scores):
+            x1, y1, x2, y2 = _box_to_xyxy(box)
+            items.append((
+                [x1 + offset_x, y1 + offset_y, x2 + offset_x, y2 + offset_y],
+                str(txt),
+                float(sc),
+            ))
+        items.sort(key=lambda item: (item[0][1], item[0][0]))
+        return items
+
+    def _ocr_boxes_with_retry(
+        self,
+        screen: np.ndarray,
+        scan_area: Optional[Tuple[int, int, int, int]],
+        cutoff_dt: Optional[datetime],
+    ) -> Tuple[np.ndarray, List[Tuple[List[int], str, float]]]:
+        items = self._ocr_boxes(screen, scan_area)
+        if items:
+            return screen, items
+        self._sleep(0.6)
+        fresh = self._check_safety(None, cutoff_dt, check_cutoff=True)
+        return fresh, self._ocr_boxes(fresh, scan_area)
+
+    def _find_ocr_center(
+        self,
+        image: np.ndarray,
+        target_text: str,
+        scan_area: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Optional[Tuple[int, int]]:
+        for xyxy, txt, _sc in self._ocr_boxes(image, scan_area):
+            if target_text in txt:
+                return ((xyxy[0] + xyxy[2]) // 2, (xyxy[1] + xyxy[3]) // 2)
+        return None
+
+    def _tap_ocr(
+        self,
+        target_text: str,
+        scan_area: Optional[Tuple[int, int, int, int]],
+        cutoff_dt: Optional[datetime],
+        settle: float = 0.9,
+        retries: int = 3,
+        check_cutoff: bool = True,
+    ) -> Tuple[int, int]:
+        for attempt in range(max(1, retries)):
+            screen = self._check_safety(None, cutoff_dt, check_cutoff=check_cutoff)
+            pos = self._find_ocr_center(screen, target_text, scan_area)
+            if pos is not None:
+                self.driver.tap(pos[0], pos[1])
+                self._sleep(settle)
+                return pos
+            if attempt + 1 < retries:
+                self._sleep(0.6)
+        raise VSRecordsError(f'OCR target not found: {target_text!r}')
+
+    def _tap_template(
+        self,
+        templates: Sequence[str],
+        cutoff_dt: Optional[datetime],
+        scan_area: Optional[Tuple[int, int, int, int]] = None,
+        threshold: float = 0.8,
+        settle: float = 0.9,
+        retries: int = 3,
+        check_cutoff: bool = True,
+    ) -> Tuple[int, int]:
+        for attempt in range(max(1, retries)):
+            screen = self._check_safety(None, cutoff_dt, check_cutoff=check_cutoff)
+            for tpl_name in templates:
+                pos = self.matcher.find_template(
+                    screen,
+                    self._tpl(tpl_name),
+                    threshold=threshold,
+                    scan_area=scan_area,
+                )
+                if pos is not None:
+                    self.driver.tap(pos[0], pos[1])
+                    self._sleep(settle)
+                    return pos
+            if attempt + 1 < retries:
+                self._sleep(0.6)
+        raise VSRecordsError(f'Template not found: {list(templates)!r}')
+
+    def _return_to_world_map(self, cutoff_dt: Optional[datetime] = None, check_cutoff: bool = False) -> None:
+        for _ in range(10):
+            screen = self._check_safety(None, cutoff_dt, check_cutoff=check_cutoff)
+            if self.matcher.find_template(screen, self._tpl(TEMPLATE_BASE_BTN), threshold=0.8):
+                return
+            world_pos = self.matcher.find_template(screen, self._tpl(TEMPLATE_WORLD_BTN), threshold=0.8)
+            if world_pos:
+                self.driver.tap(world_pos[0], world_pos[1])
+                self._sleep(1.2)
+                continue
+            back_pos = self.matcher.find_template(screen, self._tpl(TEMPLATE_GO_BACK_BTN), threshold=0.8)
+            if back_pos:
+                self.driver.tap(back_pos[0], back_pos[1])
+                self._sleep(0.7)
+                continue
+            close_pos = self.matcher.find_template(screen, self._tpl(TEMPLATE_GENERAL_CLOSE_BTN), threshold=0.8)
+            if close_pos:
+                self.driver.tap(close_pos[0], close_pos[1])
+                self._sleep(0.7)
+                continue
+            self.driver.press_back()
+            self._sleep(0.7)
+        raise VSRecordsError('Unable to return to World Map after VS Records step')
+
+    @staticmethod
+    def _frames_similar(
+        frame_a: np.ndarray,
+        frame_b: np.ndarray,
+        area: Tuple[int, int, int, int],
+        threshold: float = 2.0,
+    ) -> bool:
+        crop_a, _, _ = _crop_image(frame_a, area)
+        crop_b, _, _ = _crop_image(frame_b, area)
+        if crop_a.shape != crop_b.shape:
+            return False
+        diff = float(np.mean(np.abs(crop_a.astype(np.int16) - crop_b.astype(np.int16))))
+        return diff < threshold
+
+    def _ensure_my_alliance_checked(self, cutoff_dt: Optional[datetime]) -> None:
+        screen = self._check_safety(None, cutoff_dt, check_cutoff=True)
+        if self.matcher.find_template(
+            screen,
+            self._tpl(TEMPLATE_VS_MY_ALLIANCE_CHECKED),
+            threshold=0.8,
+            scan_area=VS_MY_ALLIANCE_CHECKBOX_AREA,
+        ):
+            return
+        tap_pos = self.matcher.find_template(
+            screen,
+            self._tpl(TEMPLATE_VS_MY_ALLIANCE_UNCHECKED),
+            threshold=0.75,
+            scan_area=VS_MY_ALLIANCE_CHECKBOX_AREA,
+        ) or VS_MY_ALLIANCE_TAP_POS
+        self.driver.tap(tap_pos[0], tap_pos[1])
+        self._sleep(0.9)
+        confirm = self._check_safety(None, cutoff_dt, check_cutoff=True)
+        if not self.matcher.find_template(
+            confirm,
+            self._tpl(TEMPLATE_VS_MY_ALLIANCE_CHECKED),
+            threshold=0.8,
+            scan_area=VS_MY_ALLIANCE_CHECKBOX_AREA,
+        ):
+            raise VSRecordsError('Failed to check 我的同盟 filter box')
+
+    def _save_stage_image(
+        self,
+        slot_state: dict,
+        stage: str,
+        filename: str,
+        image: np.ndarray,
+    ) -> str:
+        week_suffix = '_test' if slot_state.get('is_test') else ''
+        week_dir = os.path.join(self.vs_output_dir, f"week_{slot_state['week']}{week_suffix}")
+        os.makedirs(week_dir, exist_ok=True)
+        out_path = os.path.join(week_dir, filename)
+        ok = cv2.imwrite(out_path, image)
+        if not ok:
+            raise VSRecordsError(f'Failed to write VS screenshot: {out_path}')
+        idx = len(slot_state['images']) + 1
+        slot_state['images'].append({
+            'index': idx,
+            'stage': stage,
+            'path': out_path,
+            'sent': False,
+            'sent_at': None,
+        })
+        slot_state['stages'][stage]['count'] += 1
+        return out_path
+
+    def _persist_slot(self, root_state: dict, slot_state: dict) -> None:
+        root_state['active_slot'] = slot_state
+        self.state_store.save(root_state)
+
+    def _extract_scores_in_list(
+        self,
+        screen: np.ndarray,
+        list_area: Tuple[int, int, int, int],
+        cutoff_dt: Optional[datetime],
+    ) -> Tuple[np.ndarray, List[float]]:
+        fresh, boxes = self._ocr_boxes_with_retry(screen, list_area, cutoff_dt)
+        scores: List[float] = []
+        for xyxy, txt, _sc in boxes:
+            x_center = (xyxy[0] + xyxy[2]) / 2.0
+            if x_center < 600:
+                continue
+            val = parse_vs_score(txt)
+            if val is not None:
+                scores.append(val)
+        return fresh, scores
+
+    def _extract_ranks_in_list(
+        self,
+        screen: np.ndarray,
+        list_area: Tuple[int, int, int, int],
+        cutoff_dt: Optional[datetime],
+    ) -> Tuple[np.ndarray, List[int]]:
+        fresh, boxes = self._ocr_boxes_with_retry(screen, list_area, cutoff_dt)
+        ranks: List[int] = []
+        for xyxy, txt, _sc in boxes:
+            x_center = (xyxy[0] + xyxy[2]) / 2.0
+            if x_center > 230:
+                continue
+            rank_val = parse_rank_number(txt)
+            if rank_val is not None:
+                ranks.append(rank_val)
+        return fresh, ranks
+
+    @staticmethod
+    def _reset_stage_partial_captures(slot_state: dict, stage: str) -> None:
+        """Drop leftover images/counts for an incomplete stage before re-capturing it."""
+        slot_state['images'] = [
+            img for img in slot_state.get('images', []) if img.get('stage') != stage
+        ]
+        slot_state['stages'][stage]['count'] = 0
+
+    def _open_vs_ranking(self, cutoff_dt: Optional[datetime]) -> None:
+        """Open VS main panel and tap vs_rank_entry, retrying entry once if needed."""
+        for entry_attempt in range(2):
+            self._tap_template(
+                [TEMPLATE_VS_ENTRY_LEAGUE, TEMPLATE_VS_ENTRY_NORMAL],
+                cutoff_dt,
+                settle=0.9,
+            )
+            try:
+                self._tap_template([TEMPLATE_VS_RANK_ENTRY], cutoff_dt, settle=1.2)
+                return
+            except VSRecordsError:
+                if entry_attempt == 0:
+                    self._log(
+                        'warning',
+                        '[VS] vs_rank_entry not found after tapping vs_entry — retrying...',
+                    )
+                    continue
+                raise
+
+    def _capture_daily_stage(
+        self,
+        root_state: dict,
+        slot_state: dict,
+        cutoff_dt: Optional[datetime],
+    ) -> None:
+        stage = 'daily'
+        if slot_state['stages'][stage]['status'] in ('done', 'cutoff_partial'):
+            return
+        self._reset_stage_partial_captures(slot_state, stage)
+        self._log('info', f"[VS] Step 1: Entering Daily VS ranking for weekday {slot_state['target_weekday']}")
+        self._open_vs_ranking(cutoff_dt)
+        day_label = WEEKDAY_TAB_TEXTS[int(slot_state['target_weekday'])]
+        day_pos = None
+        for rank_attempt in range(3):
+            screen = self._check_safety(None, cutoff_dt, check_cutoff=True)
+            day_pos = self._find_ocr_center(screen, day_label, VS_WEEKDAY_TABS_AREA)
+            if day_pos is not None:
+                break
+            daily_tab_pos = self._find_ocr_center(screen, '当日排名', VS_TOP_TABS_AREA)
+            if daily_tab_pos is not None:
+                self.driver.tap(daily_tab_pos[0], daily_tab_pos[1])
+                self._sleep(0.9)
+                break
+            if rank_attempt < 2 and self._find_ocr_center(screen, '本周排名', VS_TOP_TABS_AREA) is None:
+                rank_btn_pos = self.matcher.find_template(
+                    screen, self._tpl(TEMPLATE_VS_RANK_ENTRY), threshold=0.8
+                )
+                if rank_btn_pos is not None:
+                    self._log(
+                        'warning',
+                        f'[VS] Ranking tabs not visible (attempt {rank_attempt + 1}/3); '
+                        f'tapping vs_rank_entry at {rank_btn_pos}...',
+                    )
+                    self.driver.tap(rank_btn_pos[0], rank_btn_pos[1])
+                    self._sleep(1.2)
+                else:
+                    # Already past vs_rank_entry (ranking screen still rendering tabs).
+                    self._sleep(1.0)
+                continue
+            break
+
+        if day_pos is not None:
+            self.driver.tap(day_pos[0], day_pos[1])
+            self._sleep(0.9)
+        else:
+            self._tap_ocr(day_label, VS_WEEKDAY_TABS_AREA, cutoff_dt, settle=0.9)
+
+        slot_state['stages'][stage]['captured_at'] = self._now_jst().isoformat()
+        self._persist_slot(root_state, slot_state)
+
+        self._ensure_my_alliance_checked(cutoff_dt)
+
+        # Scroll to bottom (2 consecutive stable frames)
+        prev = self._check_safety(None, cutoff_dt, check_cutoff=True)
+        stable_count = 0
+        for _ in range(20):
+            self.driver.swipe(450, 1180, 450, 360, 300)
+            self._sleep(0.5)
+            cur = self._check_safety(None, cutoff_dt, check_cutoff=True)
+            if self._frames_similar(prev, cur, DAILY_LIST_AREA):
+                stable_count += 1
+                if stable_count >= 2:
+                    prev = cur
+                    break
+            else:
+                stable_count = 0
+            prev = cur
+
+        day_slug = WEEKDAY_SLUGS[int(slot_state['target_weekday'])]
+        score_max = float(self.cfg['alliance_score_max'])
+        page_idx = 0
+        stable_top_count = 0
+        cur_screen = prev
+
+        for _ in range(15):
+            cur_screen = self._check_safety(cur_screen, cutoff_dt, check_cutoff=True)
+            cur_screen, scores = self._extract_scores_in_list(cur_screen, DAILY_LIST_AREA, cutoff_dt)
+            should_save = (not scores) or any(s < score_max for s in scores)
+            if should_save:
+                page_idx += 1
+                self._save_stage_image(
+                    slot_state,
+                    stage,
+                    f'daily_{day_slug}_{page_idx:02d}.png',
+                    cur_screen,
+                )
+                self._persist_slot(root_state, slot_state)
+
+            if scores and scores[0] >= score_max:
+                break
+
+            before_swipe = cur_screen
+            self.driver.swipe(450, 390, 450, 1170, 500)
+            self._sleep(0.5)
+            next_screen = self._check_safety(None, cutoff_dt, check_cutoff=True)
+            if self._frames_similar(before_swipe, next_screen, DAILY_LIST_AREA):
+                stable_top_count += 1
+                if stable_top_count >= 2:
+                    break
+            else:
+                stable_top_count = 0
+            cur_screen = next_screen
+
+        slot_state['stages'][stage]['status'] = 'done'
+        self._persist_slot(root_state, slot_state)
+
+    def _scroll_top_down_capture(
+        self,
+        root_state: dict,
+        slot_state: dict,
+        stage: str,
+        filename_prefix: str,
+        list_area: Tuple[int, int, int, int],
+        target_rank: int,
+        cutoff_dt: Optional[datetime],
+    ) -> None:
+        page_idx = 0
+        stable_bottom = 0
+        cur_screen: Optional[np.ndarray] = None
+
+        max_pages = max(12, int(target_rank) // 3 + 5)
+        for _ in range(max_pages):
+            cur_screen = self._check_safety(cur_screen, cutoff_dt, check_cutoff=True)
+            cur_screen, ranks = self._extract_ranks_in_list(cur_screen, list_area, cutoff_dt)
+            page_idx += 1
+            self._save_stage_image(
+                slot_state,
+                stage,
+                f'{filename_prefix}_{page_idx:02d}.png',
+                cur_screen,
+            )
+            self._persist_slot(root_state, slot_state)
+
+            if ranks and max(ranks) >= target_rank:
+                break
+
+            before_swipe = cur_screen
+            self.driver.swipe(450, 1170, 450, 390, 500)
+            self._sleep(0.5)
+            next_screen = self._check_safety(None, cutoff_dt, check_cutoff=True)
+            if self._frames_similar(before_swipe, next_screen, list_area):
+                stable_bottom += 1
+                if stable_bottom >= 2:
+                    break
+            else:
+                stable_bottom = 0
+            cur_screen = next_screen
+
+        slot_state['stages'][stage]['status'] = 'done'
+        self._persist_slot(root_state, slot_state)
+
+    def _capture_weekly_stage(
+        self,
+        root_state: dict,
+        slot_state: dict,
+        cutoff_dt: Optional[datetime],
+    ) -> None:
+        stage = 'weekly'
+        if slot_state['stages'][stage]['status'] in ('done', 'cutoff_partial'):
+            return
+        self._reset_stage_partial_captures(slot_state, stage)
+        self._log('info', '[VS] Step 2: Entering Weekly VS ranking')
+        screen = self._check_safety(None, cutoff_dt, check_cutoff=True)
+        if not self._find_ocr_center(screen, '本周排名', VS_TOP_TABS_AREA):
+            self._open_vs_ranking(cutoff_dt)
+
+        self._tap_ocr('本周排名', VS_TOP_TABS_AREA, cutoff_dt, settle=0.9)
+        slot_state['stages'][stage]['captured_at'] = self._now_jst().isoformat()
+        self._persist_slot(root_state, slot_state)
+
+        self._ensure_my_alliance_checked(cutoff_dt)
+        day_slug = WEEKDAY_SLUGS[int(slot_state['slot_weekday'])]
+        self._scroll_top_down_capture(
+            root_state,
+            slot_state,
+            stage,
+            f'weekly_{day_slug}',
+            WEEKLY_LIST_AREA,
+            int(self.cfg['weekly_top_rank']),
+            cutoff_dt,
+        )
+
+    def _capture_contribute_stage(
+        self,
+        root_state: dict,
+        slot_state: dict,
+        cutoff_dt: Optional[datetime],
+    ) -> None:
+        stage = 'contribute'
+        if slot_state['stages'][stage]['status'] in ('done', 'cutoff_partial'):
+            return
+        self._reset_stage_partial_captures(slot_state, stage)
+        self._log('info', '[VS] Step 4: Capturing Alliance Weekly Contribution ranking')
+        self._return_to_world_map(cutoff_dt, check_cutoff=True)
+        self._tap_template([TEMPLATE_ALLIANCE_ENTRY], cutoff_dt, settle=0.9)
+        self._tap_ocr('实力排行', ALLIANCE_MENU_BUTTONS_AREA, cutoff_dt, settle=0.9)
+        self._tap_ocr('捐献', None, cutoff_dt, settle=0.9)
+        self._tap_ocr('每周', None, cutoff_dt, settle=0.9)
+
+        slot_state['stages'][stage]['captured_at'] = self._now_jst().isoformat()
+        self._persist_slot(root_state, slot_state)
+
+        day_slug = WEEKDAY_SLUGS[int(slot_state['slot_weekday'])]
+        self._scroll_top_down_capture(
+            root_state,
+            slot_state,
+            stage,
+            f'weekly_contribute_{day_slug}',
+            CONTRIBUTE_LIST_AREA,
+            int(self.cfg['contribute_top_rank']),
+            cutoff_dt,
+        )
+
+    def _album_thumb_pos(self, index_in_list: int) -> Tuple[int, int, int]:
+        """Return (page_swipes_needed, x, y) for thumbnail index_in_list."""
+        g = self.cfg['album_grid']
+        cols = max(1, int(g['cols']))
+        per_page = cols * max(1, int(g['rows_per_page']))
+        page = index_in_list // per_page
+        rem = index_in_list % per_page
+        row = rem // cols
+        col = rem % cols
+        return page, int(g['start_x']) + col * int(g['dx']), int(g['start_y']) + row * int(g['dy'])
+
+    @classmethod
+    def _stage_chat_labels(cls, slot_state: dict, stage_name: str) -> Tuple[str, str]:
+        wd = cls._stage_weekday_name(slot_state)
+        if stage_name == 'daily':
+            return (f'daily ({wd}) VS records', f'daily ({wd}) screenshots')
+        if stage_name == 'weekly':
+            return (f'weekly (end of {wd}) VS records', f'weekly (end of {wd}) screenshots')
+        return STAGE_CHAT_LABELS[stage_name]
+
+    def _chat_title_matches(self, screen: np.ndarray, chat_name: str) -> Tuple[bool, List[str]]:
+        if self._find_ocr_center(screen, chat_name, CHAT_TITLE_AREA) is not None:
+            return True, []
+        title_boxes = self._ocr_boxes(screen, CHAT_TITLE_AREA)
+        raw_txts = [t for _, t, _ in title_boxes]
+        joined_norm = re.sub(r'\s+', ' ', ' '.join(raw_txts)).strip().lower()
+        collapsed_norm = re.sub(r'\s+', '', ' '.join(raw_txts)).lower()
+        target_norm = re.sub(r'\s+', ' ', str(chat_name)).strip().lower()
+        target_collapsed = re.sub(r'\s+', '', str(chat_name)).lower()
+        matched = bool(target_norm in joined_norm or target_collapsed in collapsed_norm)
+        return matched, raw_txts
+
+    def _open_vs_chat(self) -> None:
+        self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+        chat_name = self.cfg['chat_name']
+
+        tab_pos = None
+        for attempt in range(3):
+            self.driver.tap(CHAT_BAR_POS[0], CHAT_BAR_POS[1])
+            self._sleep(1.2)
+            screen = self._check_safety(None, None, check_cutoff=False)
+            already_in_room, _ = self._chat_title_matches(screen, chat_name)
+            if already_in_room:
+                return
+            tab_pos = self._find_ocr_center(screen, '私聊', CHAT_TOP_TAB_AREA)
+            if tab_pos is not None:
+                break
+            if attempt < 2:
+                self._log(
+                    'warning',
+                    f"[VS] Chat did not open after tapping CHAT_BAR_POS (attempt {attempt + 1}/3); "
+                    "dismissing transient overlay and retrying...",
+                )
+                close_pos = self.matcher.find_template(
+                    screen, self._tpl(TEMPLATE_GENERAL_CLOSE_BTN), threshold=0.8
+                )
+                if close_pos is not None:
+                    self.driver.tap(close_pos[0], close_pos[1])
+                    self._sleep(0.5)
+                    continue
+                if self.matcher.find_template(screen, self._tpl(TEMPLATE_BASE_BTN), threshold=0.8) is None:
+                    back_pos = self.matcher.find_template(
+                        screen, self._tpl(TEMPLATE_GO_BACK_BTN), threshold=0.8
+                    )
+                    if back_pos is not None:
+                        self.driver.tap(back_pos[0], back_pos[1])
+                        self._sleep(0.7)
+                        after_back = self._check_safety(None, None, check_cutoff=False)
+                        tab_pos = self._find_ocr_center(after_back, '私聊', CHAT_TOP_TAB_AREA)
+                        if tab_pos is not None:
+                            break
+                    self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+
+        if tab_pos is None:
+            raise VSRecordsError("OCR target not found: '私聊'")
+
+        self.driver.tap(tab_pos[0], tab_pos[1])
+        self._sleep(0.8)
+
+        found = False
+        for _ in range(4):
+            screen = self._check_safety(None, None, check_cutoff=False)
+            pos = self._find_ocr_center(screen, chat_name, CHAT_PRIVATE_LIST_AREA)
+            if pos is not None:
+                self.driver.tap(pos[0], pos[1])
+                self._sleep(0.9)
+                found = True
+                break
+            self.driver.swipe(450, 1100, 450, 500, 400)
+            self._sleep(0.5)
+        if not found:
+            raise VSRecordsError(f'Chat room not found: {chat_name!r}')
+
+        title_screen = self._check_safety(None, None, check_cutoff=False)
+        matched_title, raw_txts = self._chat_title_matches(title_screen, chat_name)
+        if not matched_title:
+            self._log('warning', f'[VS] Chat title OCR mismatch for {chat_name!r}: raw={raw_txts!r}')
+            raise VSRecordsError(f'Opened chat does not match {chat_name!r} (OCR={raw_txts!r})')
+
+    @staticmethod
+    def _format_captured_at_ascii(captured_at_iso: Optional[str]) -> str:
+        if not captured_at_iso:
+            return 'N/A'
+        try:
+            return datetime.fromisoformat(str(captured_at_iso)).astimezone(JST).strftime('%Y-%m-%d %H:%M:%S JST')
+        except Exception:
+            return str(captured_at_iso)
+
+    def _send_chat_text(self, text: str) -> None:
+        """Tap input box, type ASCII text via driver, and tap send."""
+        screen = self._check_safety(None, None, check_cutoff=False)
+        input_pos = self.matcher.find_template(screen, self._tpl(TEMPLATE_CHAT_INPUT_BOX), threshold=0.8)
+        tap_x, tap_y = input_pos if input_pos is not None else CHAT_INPUT_FALLBACK_POS
+        self.driver.tap(tap_x, tap_y)
+        self._sleep(0.5)
+        if not self.driver.input_text(text):
+            raise VSRecordsError(f'Failed to input VS chat text: {text!r}')
+        self._sleep(0.5)
+        send_screen = self._check_safety(None, None, check_cutoff=False)
+        send_pos = self.matcher.find_template(send_screen, self._tpl(TEMPLATE_SEND_MSG_BTN), threshold=0.8)
+        sx, sy = send_pos if send_pos is not None else CHAT_SEND_FALLBACK_POS
+        self.driver.tap(sx, sy)
+        self._sleep(0.8)
+
+    def _send_stage_upload_bundle(
+        self,
+        root_state: dict,
+        slot_state: dict,
+        stage_name: str,
+        unsent_all: List[dict],
+        chat_name: str,
+        album_idx_start: int,
+    ) -> Tuple[int, int]:
+        """Upload one stage ('daily', 'weekly', 'contribute') as start text -> images -> finish text."""
+        all_stage_imgs = [img for img in slot_state.get('images', []) if img.get('stage') == stage_name]
+        if not all_stage_imgs:
+            return 0, album_idx_start
+
+        stage_unsent = [img for img in unsent_all if img.get('stage') == stage_name]
+        txt_flags = slot_state.setdefault('text_messages', {})
+        need_start = not txt_flags.get(f'{stage_name}_start_sent', False)
+        need_finish = not txt_flags.get(f'{stage_name}_finish_sent', False)
+        if not stage_unsent and not need_start and not need_finish:
+            return 0, album_idx_start
+
+        stage_label = self._stage_progress_label(slot_state, stage_name)
+        record_label, shot_label = self._stage_chat_labels(slot_state, stage_name)
+        test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
+
+        self._notify_stage(
+            slot_state,
+            f"Sending {stage_label} screenshots to {chat_name} ({len(stage_unsent)} image(s))...",
+        )
+
+        if need_start:
+            st_info = (slot_state.get('stages') or {}).get(stage_name) or {}
+            cap_str = self._format_captured_at_ascii(st_info.get('captured_at'))
+            cutoff_suffix = ' (cutoff)' if st_info.get('status') == 'cutoff_partial' else ''
+            start_msg = f"{test_prefix}Start sending {record_label}, captured time {cap_str}{cutoff_suffix}"
+            self._send_chat_text(start_msg)
+            txt_flags[f'{stage_name}_start_sent'] = True
+            self._persist_slot(root_state, slot_state)
+
+        subdir = self.cfg['gallery_subdir']
+        shared_dir = self.cfg['mumu_shared_dir']
+        resolved_shared = (
+            self.driver.resolve_shared_dir(shared_dir)
+            if hasattr(self.driver, 'resolve_shared_dir')
+            else (shared_dir or 'default')
+        )
+        grid = self.cfg['album_grid']
+        batch_size = max(1, int(grid['cols']))
+        start_x, start_y = int(grid['start_x']), int(grid['start_y'])
+        dx = int(grid['dx'])
+
+        album_idx = album_idx_start
+        sent_now = 0
+        total_unsent = len(stage_unsent)
+        for batch_start in range(0, total_unsent, batch_size):
+            batch = stage_unsent[batch_start:batch_start + batch_size]
+            self.driver.clear_gallery_dir(
+                gallery_subdir=subdir,
+                shared_dir=shared_dir,
+                notify_android=True,
+            )
+            pushed_paths = self.driver.push_images_to_gallery(
+                [img['path'] for img in batch],
+                gallery_subdir=subdir,
+                shared_dir=shared_dir,
+            )
+            self._log(
+                'info',
+                f'[VS] Gallery batch push ({stage_name} {batch_start + 1}-{batch_start + len(batch)}/{total_unsent}): '
+                f'shared_dir={resolved_shared!r}, subdir={subdir!r}, count={len(pushed_paths)}',
+            )
+            self._sleep(0.8)
+
+            for slot_idx, img in enumerate(batch):
+                screen = self._check_safety(None, None, check_cutoff=False)
+                album_pos = self.matcher.find_template(screen, self._tpl(TEMPLATE_CHAT_ALBUM_BTN), threshold=0.8)
+                if album_pos is None:
+                    self._tap_template([TEMPLATE_CHAT_PLUS_BTN], None, settle=0.8, check_cutoff=False)
+                    self._tap_template([TEMPLATE_CHAT_ALBUM_BTN], None, settle=1.3, check_cutoff=False)
+                else:
+                    self.driver.tap(album_pos[0], album_pos[1])
+                    self._sleep(1.3)
+
+                tx = start_x + slot_idx * dx
+                ty = start_y
+                album_idx += 1
+                self._check_safety(None, None, check_cutoff=False)
+                self._log(
+                    'info',
+                    f'[VS] Tapping album Row 0 slot {slot_idx} ({stage_name} {batch_start + slot_idx + 1}/{total_unsent}): '
+                    f'pos=({tx}, {ty})',
+                )
+                self.driver.tap(tx, ty)
+                self._sleep(0.8)
+
+                self._tap_template([TEMPLATE_CHAT_ALBUM_SEND_BTN], None, settle=0.9, check_cutoff=False)
+                img['sent'] = True
+                img['sent_at'] = self._now_jst().isoformat()
+                sent_now += 1
+                self._persist_slot(root_state, slot_state)
+
+        total_sent = sum(1 for img in all_stage_imgs if img.get('sent'))
+        stage_total = len(all_stage_imgs)
+        if need_finish:
+            finish_msg = f"{test_prefix}Finished sending {shot_label} ({total_sent}/{stage_total})"
+            self._send_chat_text(finish_msg)
+            txt_flags[f'{stage_name}_finish_sent'] = True
+            self._persist_slot(root_state, slot_state)
+
+        self._notify_stage(
+            slot_state,
+            f"{stage_label} screenshots sent -> {chat_name} ({total_sent}/{stage_total} image(s))",
+        )
+        return sent_now, album_idx
+
+    def _stage_has_pending_upload(self, slot_state: dict, stage_name: str) -> bool:
+        imgs = [img for img in slot_state.get('images', []) if img.get('stage') == stage_name]
+        if not imgs:
+            return False
+        if any(not img.get('sent', False) for img in imgs):
+            return True
+        txt = slot_state.get('text_messages') or {}
+        return not txt.get(f'{stage_name}_start_sent', False) or not txt.get(f'{stage_name}_finish_sent', False)
+
+    def _upload_pending_to_chat(self, root_state: dict, slot_state: dict) -> int:
+        stages_dict = slot_state.get('stages') or {}
+        pending_stages = [
+            st for st in ('daily', 'weekly', 'contribute')
+            if st in stages_dict and self._stage_has_pending_upload(slot_state, st)
+        ]
+        unsent = [img for img in slot_state.get('images', []) if not img.get('sent', False)]
+        if not pending_stages:
+            return 0
+
+        self._log('info', f'[VS] Step 5: Uploading {len(unsent)} image(s) across {pending_stages}')
+        chat_name = self.cfg['chat_name']
+        subdir = self.cfg['gallery_subdir']
+        shared_dir = self.cfg['mumu_shared_dir']
+
+        self._open_vs_chat()
+
+        sent_total = 0
+        album_idx = 0
+        for stage_name in pending_stages:
+            stage_sent, album_idx = self._send_stage_upload_bundle(
+                root_state=root_state,
+                slot_state=slot_state,
+                stage_name=stage_name,
+                unsent_all=unsent,
+                chat_name=chat_name,
+                album_idx_start=album_idx,
+            )
+            sent_total += stage_sent
+
+        try:
+            self.driver.clear_gallery_dir(
+                gallery_subdir=subdir,
+                shared_dir=shared_dir,
+                notify_android=True,
+            )
+        except Exception:
+            pass
+
+        self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+        return sent_total
+
+    @staticmethod
+    def _new_slot_state(inst: dict, now_jst: datetime) -> dict:
+        stages = {
+            st: {'status': 'pending', 'count': 0, 'captured_at': None}
+            for st in inst['stages']
+        }
+        return {
+            'slot_key': inst['slot_key'],
+            'slot_name': inst['slot_name'],
+            'is_test': bool(inst.get('is_test', False)),
+            'slot_weekday': int(inst['date'].isoweekday()),
+            'week': inst['week_monday'],
+            'target_weekday': int(inst['target_weekday']),
+            'target_date': inst['target_date'].isoformat(),
+            'cutoff_iso': inst['cutoff_dt'].isoformat() if inst.get('cutoff_dt') else None,
+            'started_at': now_jst.isoformat(),
+            'completed_at': None,
+            'incomplete_due_to_cutoff': False,
+            'stages': stages,
+            'images': [],
+            'text_messages': {
+                'capture_start_sent': False,
+                'daily_start_sent': False,
+                'daily_finish_sent': False,
+                'weekly_start_sent': False,
+                'weekly_finish_sent': False,
+                'contribute_start_sent': False,
+                'contribute_finish_sent': False,
+            },
+        }
+
+    def flush_pending_uploads(self) -> Optional[dict]:
+        """Finish any leftover unsent images/texts from an interrupted earlier slot."""
+        root_state = self.state_store.load()
+        active = root_state.get('active_slot')
+        if not isinstance(active, dict) or not self.state_store.has_pending_uploads():
+            return None
+        sent = self._upload_pending_to_chat(root_state, active)
+        active['completed_at'] = self._now_jst().isoformat()
+        root_state['completed_slots'][active['slot_key']] = {
+            'completed_at': active['completed_at'],
+            'incomplete_due_to_cutoff': bool(active.get('incomplete_due_to_cutoff', False)),
+            'counts': {k: v.get('count', 0) for k, v in active.get('stages', {}).items()},
+        }
+        root_state['active_slot'] = None
+        self.state_store.save(root_state)
+        return {
+            'slot_name': active.get('slot_name', ''),
+            'slot_key': active.get('slot_key', ''),
+            'is_test': bool(active.get('is_test', False)),
+            'target_weekday': active.get('target_weekday'),
+            'chat_name': self.cfg['chat_name'],
+            'status': 'cutoff_partial' if active.get('incomplete_due_to_cutoff') else 'uploaded_resume',
+            'images_captured': len(active.get('images', [])),
+            'images_sent': sent,
+            'incomplete_due_to_cutoff': bool(active.get('incomplete_due_to_cutoff', False)),
+        }
+
+    def run(self, slot_instance: dict) -> dict:
+        """Execute (or resume) a due VS Records slot through Steps 1-5."""
+        root_state = self.state_store.load()
+        active = root_state.get('active_slot')
+        slot_key = slot_instance['slot_key']
+        if isinstance(active, dict) and active.get('slot_key') == slot_key:
+            slot_state = active
+        else:
+            if isinstance(active, dict) and self.state_store.has_pending_uploads():
+                self.flush_pending_uploads()
+                root_state = self.state_store.load()
+            slot_state = self._new_slot_state(slot_instance, self._now_jst())
+            self._persist_slot(root_state, slot_state)
+
+        cutoff_dt = slot_instance.get('cutoff_dt')
+        if slot_instance.get('forced'):
+            cutoff_dt = None
+
+        stages_dict = slot_state['stages']
+        capture_plan = [
+            ('daily', self._capture_daily_stage),
+            ('weekly', self._capture_weekly_stage),
+            ('contribute', self._capture_contribute_stage),
+        ]
+
+        txt_flags = slot_state.setdefault('text_messages', {})
+        has_pending_capture = any(
+            st_info.get('status') not in ('done', 'cutoff_partial')
+            for st_info in stages_dict.values()
+        )
+        if (
+            has_pending_capture
+            and not txt_flags.get('capture_start_sent', False)
+            and (cutoff_dt is None or self._now_jst() < cutoff_dt)
+        ):
+            test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
+            self._open_vs_chat()
+            self._send_chat_text(f"{test_prefix}Starting {self._pre_capture_scope_label(slot_state)} records capture")
+            txt_flags['capture_start_sent'] = True
+            self._persist_slot(root_state, slot_state)
+            self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+
+        cutoff_hit = False
+        active_stage = None
+        captured_any_stage = False
+        try:
+            for st_name, st_fn in capture_plan:
+                if st_name not in stages_dict:
+                    continue
+                if stages_dict[st_name].get('status') in ('done', 'cutoff_partial'):
+                    continue
+                active_stage = st_name
+                captured_any_stage = True
+                stage_label = self._stage_progress_label(slot_state, st_name)
+                self._notify_stage(slot_state, f"Starting {stage_label} capture...")
+                st_fn(root_state, slot_state, cutoff_dt)
+                n_cnt = int(stages_dict[st_name].get('count', 0))
+                self._notify_stage(
+                    slot_state,
+                    f"{stage_label} capture complete ({n_cnt} image(s))",
+                )
+            if captured_any_stage and active_stage != 'contribute':
+                self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+        except VSCutoffReached:
+            cutoff_hit = True
+            slot_state['incomplete_due_to_cutoff'] = True
+            for st_info in stages_dict.values():
+                if st_info['status'] == 'pending':
+                    st_info['status'] = 'cutoff_partial'
+            self._persist_slot(root_state, slot_state)
+            self._log('warning', f'[VS] Cutoff reached for {slot_key}; uploading partial captures')
+            if active_stage is not None:
+                n_cnt = int(stages_dict[active_stage].get('count', 0))
+                stage_label = self._stage_progress_label(slot_state, active_stage)
+                self._notify_stage(
+                    slot_state,
+                    f"{stage_label} capture complete ({n_cnt} image(s)) (cutoff reached)",
+                )
+            self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+
+        sent_now = self._upload_pending_to_chat(root_state, slot_state)
+        slot_state['completed_at'] = self._now_jst().isoformat()
+        root_state['completed_slots'][slot_key] = {
+            'completed_at': slot_state['completed_at'],
+            'incomplete_due_to_cutoff': bool(slot_state.get('incomplete_due_to_cutoff', False)),
+            'counts': {k: v.get('count', 0) for k, v in slot_state.get('stages', {}).items()},
+        }
+        root_state['active_slot'] = None
+        self.state_store.save(root_state)
+
+        counts = {k: int(v.get('count', 0)) for k, v in slot_state.get('stages', {}).items()}
+        return {
+            'slot_name': slot_instance['slot_name'],
+            'slot_key': slot_key,
+            'is_test': bool(slot_state.get('is_test', False)),
+            'target_weekday': slot_state.get('target_weekday'),
+            'chat_name': self.cfg['chat_name'],
+            'status': 'cutoff_partial' if (cutoff_hit or slot_state.get('incomplete_due_to_cutoff')) else 'completed',
+            'counts': counts,
+            'images_captured': len(slot_state.get('images', [])),
+            'images_sent': sent_now,
+            'incomplete_due_to_cutoff': bool(slot_state.get('incomplete_due_to_cutoff', False)),
+        }

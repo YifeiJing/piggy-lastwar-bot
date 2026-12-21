@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """Regression tests for core/adb_driver.py and core/mumu_driver.py (fully mocked)."""
 import ctypes
+import os
 import subprocess
+import tempfile
 import threading
 import unittest
 from unittest.mock import MagicMock, patch
@@ -227,6 +229,105 @@ class TestMuMuDriver(unittest.TestCase):
             self.assertTrue(drv.tap(100, 200, jitter=-3, sleep_time=0))
         self.assertEqual(shell_cmds[0], ('input swipe 100 200 100 200 25',))
         self.assertEqual(shell_cmds[1], ('input tap 100 200',))
+
+    def test_input_text_no_backslash_escapes_for_parens_and_punctuation(self):
+        m = self._make_mumu()
+        ok_proc = MagicMock(returncode=0, stdout='{"errcode": 0}', stderr='')
+        msg = '[TEST] Start sending daily (Saturday) VS records, 2026-12-22 01:52:00 / [1/5]'
+        with patch('core.mumu_driver.subprocess.run', return_value=ok_proc) as mock_run, \
+             patch('core.mumu_driver.time.sleep'):
+            self.assertTrue(m.input_text(msg))
+        mock_run.assert_called_once()
+        cmd_list = mock_run.call_args.args[0]
+        self.assertEqual(cmd_list[:4], ['MuMuManager.exe', 'sh', '-v', '0'])
+        self.assertEqual(cmd_list[4], '--cmd')
+        expected_encoded = (
+            'input_text [TEST]%sStart%ssending%sdaily%s(Saturday)%sVS%srecords,%s'
+            '2026-12-22%s01:52:00%s/%s[1/5]'
+        )
+        self.assertEqual(cmd_list[5], expected_encoded)
+        self.assertNotIn('\\(', cmd_list[5])
+        self.assertNotIn('\\)', cmd_list[5])
+
+    def test_push_images_to_gallery_logs_shared_dir_and_scan_status(self):
+        m = self._make_mumu()
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = os.path.join(tmp, 'MuMuShared')
+            src1 = os.path.join(tmp, 'shot_01.png')
+            src2 = os.path.join(tmp, 'shot_02.png')
+            for p in (src1, src2):
+                with open(p, 'wb') as f:
+                    f.write(b'fake-png')
+            with patch.object(m, '_player_shell', return_value=True) as mock_sh, \
+                 patch('core.mumu_driver.logger.info') as mock_info:
+                pushed = m.push_images_to_gallery([src1, src2], gallery_subdir='vs_records', shared_dir=shared)
+            self.assertEqual(
+                pushed,
+                [
+                    '/sdcard/Pictures/vs_records/shot_01.png',
+                    '/sdcard/Pictures/vs_records/shot_02.png',
+                ],
+            )
+            dst1 = os.path.join(shared, 'Pictures', 'vs_records', 'shot_01.png')
+            dst2 = os.path.join(shared, 'Pictures', 'vs_records', 'shot_02.png')
+            self.assertTrue(os.path.isfile(dst1))
+            self.assertTrue(os.path.isfile(dst2))
+            self.assertGreaterEqual(os.path.getmtime(dst1) - os.path.getmtime(dst2), 1.9)
+            self.assertEqual(mock_sh.call_count, 2)
+            mock_info.assert_called_once()
+            log_line = mock_info.call_args.args[0]
+            self.assertIn('pushed=2', log_line)
+            self.assertIn('media_scan_ok=2/2', log_line)
+            self.assertIn('MuMuShared', log_line)
+
+    def test_clear_gallery_dir_purges_android15_mediastore_via_adb(self):
+        m = self._make_mumu()
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = os.path.join(tmp, 'MuMuShared')
+            vs_dir = os.path.join(shared, 'Pictures', 'vs_records')
+            os.makedirs(vs_dir, exist_ok=True)
+            stale = os.path.join(vs_dir, 'old_01.png')
+            with open(stale, 'wb') as f:
+                f.write(b'stale')
+            fake_adb = os.path.join(tmp, 'shell', 'adb.exe')
+            os.makedirs(os.path.dirname(fake_adb), exist_ok=True)
+            with open(fake_adb, 'wb') as f:
+                f.write(b'')
+            m._emu_root = tmp
+
+            def fake_subproc(cmd_list, **kw):
+                if cmd_list[:4] == ['MuMuManager.exe', 'info', '-v', '0']:
+                    return MagicMock(
+                        returncode=0,
+                        stdout='{"adb_host_ip": "127.0.0.1", "adb_port": 16384, "is_android_started": true}',
+                        stderr='',
+                    )
+                if cmd_list == [fake_adb, 'connect', '127.0.0.1:16384']:
+                    return MagicMock(returncode=0, stdout='connected to 127.0.0.1:16384', stderr='')
+                if cmd_list[:4] == [fake_adb, '-s', '127.0.0.1:16384', 'shell'] and 'content delete' in cmd_list[4]:
+                    return MagicMock(returncode=139, stdout='', stderr='Segmentation fault\n')
+                if cmd_list[:4] == [fake_adb, '-s', '127.0.0.1:16384', 'shell'] and 'scan_volume' in cmd_list[4]:
+                    return MagicMock(returncode=139, stdout='Result: Bundle[{}]\n', stderr='')
+                return MagicMock(returncode=0, stdout='{}', stderr='')
+
+            with patch('core.mumu_driver.subprocess.run', side_effect=fake_subproc) as mock_run, \
+                 patch.object(m, '_player_shell', return_value=True) as mock_sh, \
+                 patch('core.mumu_driver.logger.info') as mock_info:
+                ok = m.clear_gallery_dir(gallery_subdir='vs_records', shared_dir=shared, notify_android=True)
+
+            self.assertTrue(ok)
+            self.assertEqual(os.listdir(vs_dir), [])
+            sub_cmds = [c.args[0] for c in mock_run.call_args_list]
+            self.assertTrue(any('content delete' in c[-1] and '/storage/emulated/0/Pictures/vs_records/%' in c[-1] for c in sub_cmds))
+            self.assertTrue(any('scan_volume' in c[-1] for c in sub_cmds))
+            mock_sh.assert_any_call('rm -rf /sdcard/Pictures/vs_records/*')
+            mock_sh.assert_any_call(
+                'am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE '
+                '-d file:///sdcard/Pictures/vs_records'
+            )
+            mock_info.assert_called_once()
+            self.assertIn('delete_ok=True', mock_info.call_args.args[0])
+            self.assertIn('scan_volume_ok=True', mock_info.call_args.args[0])
 
 
 if __name__ == '__main__':
