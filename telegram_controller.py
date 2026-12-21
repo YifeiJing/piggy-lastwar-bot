@@ -39,12 +39,12 @@ def _reboot_alt_trigger_path() -> str:
     return os.path.join(BASE_DIR, 'logs_alt', '.reboot_alt')
 
 
-def _write_reboot_alt_trigger(path: str) -> None:
+def _write_reboot_alt_trigger(path: str, payload: str = 'reboot') -> None:
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
     with open(path, 'w', encoding='utf-8') as f:
-        f.write('reboot\n')
+        f.write(f'{payload}\n')
 
 
 def _encode_jpeg(img, quality: int = 80):
@@ -496,6 +496,7 @@ class TelegramController:
             '/setgather [monday|satpause|dailyrecall|squads|levels] ... — view or configure all gold gathering options\n'
             '/monday_gather [on|off] — shortcut for /setgather monday (Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall)\n'
             '/reboot [start|alt] — restart main.py (paused, or auto-start with start/-s; supervised mode also restarts alt_main.py 10m later), or restart alt_main.py independently (alt)\n'
+            '/join_DGET — launch alt_main.py to apply to alliance DGET (supervised only)\n'
             + user_cmds +
             '/help — this text'
         )
@@ -1015,6 +1016,24 @@ class TelegramController:
                     await msg.reply_text('⏹️ Monday Gather disabled.')
             else:
                 await msg.reply_text('Usage: /monday_gather <on|off>')
+        elif cmd == '/join_dget':
+            if self._get_accessible_users(chat_id) is not None:
+                await msg.reply_text('⛔ Admin access required for /join_DGET.')
+                return
+            if os.environ.get('BOT_SUPERVISED') != '1':
+                await msg.reply_text(
+                    '⚠️ /join_DGET requires running under supervisor.py (BOT_SUPERVISED=1).'
+                )
+                return
+            trigger_path = _reboot_alt_trigger_path()
+            try:
+                await asyncio.to_thread(_write_reboot_alt_trigger, trigger_path, 'join_dget')
+            except Exception as e:
+                await msg.reply_text(f'❌ Failed to request alt_main.py join DGET: {e}')
+                return
+            await msg.reply_text(
+                '🛡️ Launching alt_main.py to apply to alliance DGET (then continuing normal cycle).'
+            )
         elif cmd == '/reboot':
             if self._get_accessible_users(chat_id) is not None:
                 await msg.reply_text('⛔ Admin access required for /reboot.')

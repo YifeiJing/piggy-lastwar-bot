@@ -249,21 +249,45 @@ def _stop_child(child: _ChildState, clock_fn=time.monotonic) -> None:
     _terminate_and_kill([child], clock_fn=clock_fn)
 
 
-def _consume_reboot_flag(flag_path: str) -> bool:
-    """Return True and remove flag_path if it exists on disk."""
+def _consume_reboot_flag_payload(flag_path: str):
+    """Return trigger file text (stripped) and remove flag_path if it exists, else None."""
     try:
         if not os.path.isfile(flag_path):
-            return False
+            return None
     except OSError:
-        return False
+        return None
+    payload = ''
+    try:
+        with open(flag_path, 'r', encoding='utf-8') as f:
+            payload = f.read().strip()
+    except OSError:
+        payload = ''
     try:
         os.remove(flag_path)
     except FileNotFoundError:
-        return False
+        return None
     except OSError as exc:
         _log(f"[alt] Failed to remove trigger file {flag_path}: {exc}")
-        return False
-    return True
+        return None
+    return payload
+
+
+def _consume_reboot_flag(flag_path: str) -> bool:
+    """Return True and remove flag_path if it exists on disk."""
+    return _consume_reboot_flag_payload(flag_path) is not None
+
+
+def _parse_alt_trigger_args(payload: str) -> list:
+    """Translate logs_alt/.reboot_alt payload into alt_main.py CLI launch arguments."""
+    raw = str(payload or '').strip()
+    low = raw.lower()
+    if low == 'join_dget':
+        return ['--join-alliance', 'DGET']
+    if low.startswith('join_alliance:'):
+        target = raw.split(':', 1)[1].strip()
+        if target:
+            return ['--join-alliance', target]
+    return ['--share-location']
 
 
 def _is_finite_number(val) -> bool:
@@ -647,10 +671,16 @@ def run_supervisor(
                     if child.active and child.proc is None and child.wait_remaining > 0.0:
                         child.wait_remaining = max(0.0, child.wait_remaining - work_dt)
 
-            # 0. Check for independent /reboot alt trigger file
-            if _consume_reboot_flag(flag_path):
+            # 0. Check for independent /reboot alt or /join_DGET trigger file
+            trigger_payload = _consume_reboot_flag_payload(flag_path)
+            if trigger_payload is not None:
+                launch_args = _parse_alt_trigger_args(trigger_payload)
                 if alt_child is not None:
-                    _log('[alt] Reboot trigger detected (.reboot_alt) — restarting alt_main.py --share-location without touching main.')
+                    args_str = ' '.join(launch_args)
+                    _log(
+                        f"[alt] Reboot trigger detected (.reboot_alt) — restarting "
+                        f"alt_main.py {args_str} without touching main."
+                    )
                     removed_n, remaining_n = _prune_expired_scheduled_runs(
                         next_run_path, now_epoch_fn=now_epoch_fn
                     )
@@ -664,7 +694,7 @@ def run_supervisor(
                     alt_child.backoff = min_backoff
                     alt_child.wait_remaining = REBOOT_SETTLE_SECONDS
                     alt_child.scheduled_run_at = None
-                    alt_child.next_launch_args = ['--share-location']
+                    alt_child.next_launch_args = launch_args
                 else:
                     _log('[alt] Reboot trigger detected (.reboot_alt), but alt_main.py is not supervised — ignoring.')
 

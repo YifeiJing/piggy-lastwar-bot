@@ -1425,6 +1425,49 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
 
         asyncio.run(_verify())
 
+    def test_join_dget_command_supervised_unsupervised_and_iam(self):
+        import tempfile
+        from unittest import mock
+
+        engines = self._make_stub_engines()
+        ctrl = TelegramController(engines, {'acc_a': FakeDriver(), 'acc_b': FakeDriver()})
+        self.assertIn('/join_DGET', ctrl.help_text(100))
+
+        async def _verify():
+            with tempfile.TemporaryDirectory() as tmp:
+                trigger_path = os.path.join(tmp, 'logs_alt', '.reboot_alt')
+                with mock.patch.object(tg_mod, 'BASE_DIR', tmp):
+                    # 1. Non-admin denied
+                    with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}, clear=False):
+                        msg_denied = FakeMessage()
+                        await ctrl._dispatch('/join_dget', [], msg_denied, 200)
+                        self.assertEqual(msg_denied.replies, ['⛔ Admin access required for /join_DGET.'])
+                        self.assertFalse(os.path.exists(trigger_path))
+
+                    # 2. Admin when NOT supervised -> warning, no trigger file
+                    with mock.patch.dict(os.environ, {}, clear=False) as env_dict:
+                        env_dict.pop('BOT_SUPERVISED', None)
+                        msg_unsup = FakeMessage()
+                        await ctrl._dispatch('/join_dget', [], msg_unsup, 100)
+                        self.assertTrue(any('supervisor.py' in r for r in msg_unsup.replies), msg_unsup.replies)
+                        self.assertFalse(os.path.exists(trigger_path))
+
+                    # 3. Admin when supervised -> writes 'join_dget' to logs_alt/.reboot_alt without stopping main
+                    with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}, clear=False):
+                        ev = asyncio.Event()
+                        ctrl._stop_event = ev
+                        ctrl.exit_code = 0
+                        msg_ok = FakeMessage()
+                        await ctrl._dispatch('/join_dget', [], msg_ok, 100)
+                        self.assertTrue(os.path.isfile(trigger_path))
+                        with open(trigger_path, 'r', encoding='utf-8') as f:
+                            self.assertEqual(f.read().strip(), 'join_dget')
+                        self.assertEqual(ctrl.exit_code, 0)
+                        self.assertFalse(ev.is_set())
+                        self.assertTrue(any('DGET' in r for r in msg_ok.replies), msg_ok.replies)
+
+        asyncio.run(_verify())
+
     def test_reboot_wakes_run_cleanly_without_reconnect_and_returns_exit_code(self):
         for args, expected_code in (([], tg_mod.EXIT_REBOOT), (['start'], tg_mod.EXIT_REBOOT_START)):
             engines = self._make_stub_engines()

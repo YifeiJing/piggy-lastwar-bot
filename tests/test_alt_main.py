@@ -2438,6 +2438,198 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             self.assertTrue(ok_d)
             self.assertEqual(waits_d, [120.0])
 
+    def test_join_alliance_after_relocation_and_normal_cycle(self):
+        """join_alliance='DGET' runs after relocation+share, applies to DGET, returns to map, and continues normal cycle."""
+        f_home = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        f_reloc = np.full((1600, 900, 3), 2, dtype=np.uint8)
+        f_after_confirm = np.full((1600, 900, 3), 3, dtype=np.uint8)
+        f_chat_tabs = np.full((1600, 900, 3), 4, dtype=np.uint8)
+        f_chat_priv = np.full((1600, 900, 3), 5, dtype=np.uint8)
+        f_chat_room = np.full((1600, 900, 3), 6, dtype=np.uint8)
+        f_chat_plus = np.full((1600, 900, 3), 7, dtype=np.uint8)
+        f_chat_confirm = np.full((1600, 900, 3), 8, dtype=np.uint8)
+        f_world = np.full((1600, 900, 3), 9, dtype=np.uint8)
+        f_alliance_list = np.full((1600, 900, 3), 10, dtype=np.uint8)
+
+        class SeqDriver:
+            def __init__(self, frames):
+                self._frames = list(frames)
+                self._idx = 0
+                self.actions = []
+                self.closed_packages = []
+
+            def screenshot(self):
+                if self._idx < len(self._frames):
+                    f = self._frames[self._idx]
+                    self._idx += 1
+                    return f
+                return self._frames[-1]
+
+            def tap(self, x, y):
+                self.actions.append(('tap', x, y))
+
+            def swipe(self, x1, y1, x2, y2, dur=350):
+                self.actions.append(('swipe', x1, y1, x2, y2, dur))
+
+            def close_app(self, pkg):
+                self.closed_packages.append(pkg)
+                return True
+
+        class FrameMatcher:
+            def find_template(self, screen, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if screen is f_reloc and name == 'base_relocated_popup.png':
+                    return (450, 800)
+                if screen is f_chat_room and name == 'chat_plus_btn.png':
+                    return (840, 1500)
+                if screen is f_chat_plus and name == 'chat_share_location_btn.png':
+                    return (144, 1457)
+                if screen is f_chat_confirm and name == 'chat_send_confirm_btn.png':
+                    return (580, 1100)
+                if screen is f_world and name in ('base_btn.png', 'alliance_entry.png'):
+                    return (100, 200) if name == 'base_btn.png' else (760, 1520)
+                return None
+
+        class _OCRRes:
+            def __init__(self, txts, boxes):
+                self.txts = txts
+                self.boxes = boxes
+
+        class FrameOCR:
+            def _run_ocr(self, cropped):
+                val = int(cropped[0, 0, 0])
+                if val == 4:  # f_chat_tabs (crop off_x=0, off_y=115)
+                    return _OCRRes(['私聊'], [[[500, 20], [560, 20], [560, 60], [500, 60]]])
+                if val == 5:  # f_chat_priv (crop off_x=150, off_y=300)
+                    return _OCRRes(['Olivia小明'], [[[100, 100], [260, 100], [260, 140], [100, 140]]])
+                if val == 10:  # f_alliance_list (crop off_x=180, off_y=330)
+                    # [DGET] at full y=366..406 -> local y=36..76; 申请 at full x=690..777, y=468..521 -> local x=510..597, y=138..191
+                    return _OCRRes(
+                        ['[DGET]莫忘Dont forget', '申请', '[NNN]test', '申请'],
+                        [
+                            [[47, 36], [406, 36], [406, 76], [47, 76]],
+                            [[510, 138], [597, 138], [597, 191], [510, 191]],
+                            [[46, 491], [347, 491], [347, 533], [46, 533]],
+                            [[511, 593], [596, 593], [596, 647], [511, 647]],
+                        ],
+                    )
+                return _OCRRes([], [])
+
+            def extract_texts(self, screen, scan_area=None):
+                return []
+
+        class FakeLaunchTask:
+            just_launched = False
+
+            def __init__(self, driver, **kwargs):
+                pass
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        gather_calls = []
+
+        class RecordingGatherTask:
+            def __init__(self, driver, **kwargs):
+                self.dispatched_squad = None
+                self.last_gather_info = None
+                self.last_badge_diag = {}
+
+            def run(self, available_squads=None):
+                gather_calls.append(list(available_squads or []))
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['relocate_notify_target'] = 'Olivia小明'
+            cfg.ACCOUNTS[1]['post_gather_wait'] = 0.0
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2]
+            for asset_name in (
+                'base_relocated_popup.png',
+                'chat_plus_btn.png',
+                'chat_share_location_btn.png',
+                'chat_send_confirm_btn.png',
+                'alliance_entry.png',
+                'base_btn.png',
+                'world_btn.png',
+                'go_back_btn.png',
+            ):
+                p = os.path.join(cfg.ASSETS_DIR, asset_name)
+                if not os.path.exists(p):
+                    cv2.imwrite(p, np.zeros((10, 10, 3), dtype=np.uint8))
+
+            driver = SeqDriver([
+                f_home,          # initial screenshot
+                f_reloc,         # relocation check
+                f_after_confirm, # after tapping 确定
+                f_after_confirm, # chat check (not open yet)
+                f_chat_tabs,     # poll 私聊
+                f_chat_priv,     # poll Olivia小明
+                f_chat_room,     # poll chat_plus_btn
+                f_chat_plus,     # poll chat_share_location_btn
+                f_chat_confirm,  # poll chat_send_confirm_btn
+                f_world,         # _return_to_world_map after chat
+                f_world,         # _join_alliance poll alliance_entry.png
+                f_alliance_list, # _join_alliance OCR DGET + 申请
+                f_world,         # _return_to_world_map after join_alliance
+                f_world,         # pre-gather check
+                f_world,         # timer scan
+                f_world,         # base_btn tap
+            ])
+            reports = []
+            with mock.patch.object(alt_main, '_interruptible_sleep', return_value=False):
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=FrameMatcher(),
+                    ocr_engine=FrameOCR(),
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=RecordingGatherTask,
+                    join_alliance='DGET',
+                    report_fn=reports.append,
+                )
+
+            self.assertTrue(ok)
+            # Relocation -> chat share -> alliance_entry -> DGET 申请 -> gather -> base_btn -> gold_mine
+            self.assertIn(('tap', 449, 888), driver.actions)
+            self.assertIn(('tap', 760, 1520), driver.actions)
+            self.assertIn(('tap', 733, 494), driver.actions)
+            idx_share = driver.actions.index(('tap', 580, 1100))
+            idx_alliance = driver.actions.index(('tap', 760, 1520))
+            idx_apply = driver.actions.index(('tap', 733, 494))
+            idx_base = driver.actions.index(('tap', 100, 200))
+            self.assertLess(idx_share, idx_alliance)
+            self.assertLess(idx_alliance, idx_apply)
+            self.assertLess(idx_apply, idx_base)
+            self.assertEqual(gather_calls, [[2]])
+            self.assertEqual(driver.closed_packages, ['com.fun.lastwar.gp'])
+            self.assertIn('Join Alliance (DGET): Applied', reports[0])
+
+    def test_parse_args_and_run_loop_join_alliance_first_cycle_only(self):
+        args = alt_main.parse_args(['--join-alliance', 'DGET'])
+        self.assertEqual(args.join_alliance, 'DGET')
+        self.assertFalse(args.share_location)
+
+        seen_join = []
+
+        def fake_cycle(driver, cfg, account, activity_logger, stop_event, join_alliance='', **kwargs):
+            seen_join.append(join_alliance)
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            rc = alt_main.run_loop(
+                driver=_FakeDriver([]),
+                cfg=cfg,
+                sleep_fn=lambda _: None,
+                cycle_fn=fake_cycle,
+                max_cycles=2,
+                join_alliance_first_cycle='DGET',
+                supervised=False,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_join, ['DGET', ''])
+
 
 if __name__ == '__main__':
     unittest.main()

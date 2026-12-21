@@ -78,6 +78,14 @@ BASE_RELOCATED_POPUP_TEMPLATE = 'base_relocated_popup.png'
 CHAT_PLUS_BTN_TEMPLATE = 'chat_plus_btn.png'
 CHAT_SHARE_LOCATION_BTN_TEMPLATE = 'chat_share_location_btn.png'
 CHAT_SEND_CONFIRM_BTN_TEMPLATE = 'chat_send_confirm_btn.png'
+ALLIANCE_ENTRY_TEMPLATE = 'alliance_entry.png'
+ALLIANCE_LIST_AREA = (180, 330, 880, 1420)
+ALLIANCE_HEADER_AREA = (0, 110, 900, 320)
+ALLIANCE_CARD_ROW_HEIGHT = 210
+ALLIANCE_APPLY_MIN_X = 600
+ALLIANCE_APPLY_BUTTON_TEXTS = ('申请', '加入')
+ALLIANCE_SCROLL_SWIPE = (450, 1150, 450, 550, 400)
+ALLIANCE_MAX_SCROLLS = 5
 ALT_LOG_FILENAME = 'alt_bot.log'
 ALT_NEXT_RUN_FILENAME = '.next_run'
 SQUAD_TEMPLATE_MIN_STD = 25.0
@@ -611,6 +619,172 @@ def _handle_base_relocated(
         print(f"[-] [alt] Base relocation handler error: {e}")
         print(traceback.format_exc())
         return False
+
+
+def _find_alliance_apply_pos(
+    ocr_engine,
+    screen,
+    target_alliance: str,
+    scan_area=ALLIANCE_LIST_AREA,
+) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int, int, int]]]:
+    """Locate target_alliance in the join-alliance list and its paired 申请/加入 button.
+
+    Returns (apply_center_or_None, target_box_xyxy_or_None) in full-screen coordinates.
+    """
+    if screen is None or not target_alliance or ocr_engine is None:
+        return None, None
+    needle = str(target_alliance).strip().lower()
+    if not needle:
+        return None, None
+
+    run_ocr = getattr(ocr_engine, '_run_ocr', None)
+    if not callable(run_ocr):
+        return None, None
+
+    cropped, off_x, off_y = _crop_image(screen, scan_area)
+    if cropped is None:
+        return None, None
+
+    try:
+        res = run_ocr(cropped)
+    except Exception as exc:
+        print(f"[-] [alt] Alliance list OCR failed: {exc}")
+        return None, None
+
+    txts = getattr(res, 'txts', None) if res is not None else None
+    boxes = getattr(res, 'boxes', None) if res is not None else None
+    if txts is None or boxes is None:
+        return None, None
+
+    entries = []
+    for text, box in zip(txts, boxes):
+        xyxy = _box_to_xyxy(box, off_x, off_y)
+        if xyxy is not None:
+            entries.append((str(text).strip(), xyxy))
+
+    target_box = None
+    for text, xyxy in entries:
+        if needle in text.lower():
+            target_box = xyxy
+            break
+
+    if target_box is None:
+        return None, None
+
+    ty1 = target_box[1]
+    best_btn = None
+    best_dy = None
+    for text, xyxy in entries:
+        if not any(btn_kw in text for btn_kw in ALLIANCE_APPLY_BUTTON_TEXTS):
+            continue
+        cx = (xyxy[0] + xyxy[2]) // 2
+        cy = (xyxy[1] + xyxy[3]) // 2
+        if cx < ALLIANCE_APPLY_MIN_X:
+            continue
+        if (ty1 - 10) <= cy <= (ty1 + ALLIANCE_CARD_ROW_HEIGHT):
+            dy = abs(cy - (ty1 + 125))
+            if best_dy is None or dy < best_dy:
+                best_dy = dy
+                best_btn = (cx, cy)
+
+    return best_btn, target_box
+
+
+def _is_join_alliance_screen(ocr_engine, screen) -> bool:
+    """Return True if the Join Alliance header/search UI is visible."""
+    if screen is None or ocr_engine is None:
+        return False
+    return (
+        _find_ocr_target_center(ocr_engine, screen, '加入', scan_area=ALLIANCE_HEADER_AREA) is not None
+        or _find_ocr_target_center(ocr_engine, screen, '搜索同盟', scan_area=ALLIANCE_HEADER_AREA) is not None
+    )
+
+
+def _join_alliance(
+    driver,
+    target_alliance: str,
+    assets_dir: str,
+    matcher: TemplateMatcher,
+    ocr_engine,
+    stop_event: Optional[threading.Event],
+    stuck_task_cls=ExitStuckStateTask,
+) -> Tuple[bool, str]:
+    """Open alliance menu, find target_alliance, tap Apply, and return to World Map."""
+    target = str(target_alliance or '').strip()
+    if not target:
+        return False, 'No target alliance'
+
+    try:
+        print(f"[*] [alt] Opening alliance menu to apply to {target!r}...")
+        entry_path = os.path.join(assets_dir, ALLIANCE_ENTRY_TEMPLATE)
+        entry_pos = _poll_template_pos(
+            driver, matcher, entry_path,
+            timeout=4.0, threshold=0.80, interval=0.4, stop_event=stop_event,
+        )
+        if entry_pos is None:
+            print(f"[-] [alt] {ALLIANCE_ENTRY_TEMPLATE} not found — skipping join {target!r}.")
+            return False, 'Entry button not found'
+
+        driver.tap(entry_pos[0], entry_pos[1])
+        if _interruptible_sleep(1.5, stop_event):
+            raise TaskKilled('alt cycle stopped opening alliance menu')
+
+        for scroll_idx in range(ALLIANCE_MAX_SCROLLS + 1):
+            if stop_event is not None and stop_event.is_set():
+                raise TaskKilled('alt cycle stopped while searching alliance list')
+            screen = driver.screenshot()
+            if screen is None:
+                print('[-] [alt] Screenshot failed inside alliance menu.')
+                return False, 'Screenshot failed'
+
+            apply_pos, target_box = _find_alliance_apply_pos(ocr_engine, screen, target)
+            if apply_pos is not None:
+                print(f"[*] [alt] Found {target!r} (box={target_box}) — tapping 申请 at {apply_pos}...")
+                driver.tap(apply_pos[0], apply_pos[1])
+                if _interruptible_sleep(1.5, stop_event):
+                    raise TaskKilled('alt cycle stopped after tapping alliance apply')
+                print(f"[*] [alt] Applied to alliance {target!r}.")
+                return True, 'Applied'
+
+            if target_box is not None:
+                if target_box[1] > 1180 and scroll_idx < ALLIANCE_MAX_SCROLLS and hasattr(driver, 'swipe'):
+                    print(f"[*] [alt] Found {target!r} near bottom edge ({target_box}) — scrolling slightly...")
+                    driver.swipe(450, 1200, 450, 800, 350)
+                    if _interruptible_sleep(1.0, stop_event):
+                        raise TaskKilled('alt cycle stopped scrolling alliance card into view')
+                    continue
+                print(
+                    f"[-] [alt] Found {target!r} at {target_box}, but no 申请 button "
+                    '(already applied or requirements not met).'
+                )
+                return False, 'Apply button not found'
+
+            if scroll_idx == 0 and not _is_join_alliance_screen(ocr_engine, screen):
+                print(
+                    f"[-] [alt] Join Alliance screen not detected (already in an alliance?) "
+                    f"— skipping join {target!r}."
+                )
+                return False, 'Not on join screen'
+
+            if scroll_idx < ALLIANCE_MAX_SCROLLS and hasattr(driver, 'swipe'):
+                x1, y1, x2, y2, dur = ALLIANCE_SCROLL_SWIPE
+                print(f"[*] [alt] {target!r} not visible yet — scrolling alliance list ({scroll_idx + 1}/{ALLIANCE_MAX_SCROLLS})...")
+                driver.swipe(x1, y1, x2, y2, dur)
+                if _interruptible_sleep(1.0, stop_event):
+                    raise TaskKilled('alt cycle stopped scrolling alliance list')
+
+        print(f"[-] [alt] Alliance {target!r} not found after scrolling.")
+        return False, 'Alliance not found'
+    except TaskKilled:
+        raise
+    except Exception as e:
+        print(f"[-] [alt] Join alliance error ({target!r}): {e}")
+        print(traceback.format_exc())
+        return False, f'Error: {e}'
+    finally:
+        _return_to_world_map(
+            driver, assets_dir, matcher, stop_event, stuck_task_cls=stuck_task_cls
+        )
 
 
 def _tap_base_and_gold_mine(
@@ -1359,6 +1533,13 @@ def format_cycle_report(summary: dict) -> str:
             detail = 'Failed'
         lines.append(f"Location Share: {detail}")
 
+    join_target = str(summary.get('join_alliance_target') or '').strip()
+    if join_target:
+        join_status = summary.get('join_alliance_status') or (
+            'Applied' if summary.get('join_alliance_ok') else 'Failed'
+        )
+        lines.append(f"Join Alliance ({join_target}): {join_status}")
+
     dispatched = summary.get('gather_dispatched') or []
     if dispatched:
         lines.append(f"Gather ({len(dispatched)}): {'; '.join(str(x) for x in dispatched)}")
@@ -1428,6 +1609,7 @@ def run_cycle(
     stuck_task_cls=ExitStuckStateTask,
     now_fn: Optional[Callable[[], datetime]] = None,
     force_share_location: bool = False,
+    join_alliance: str = '',
     report_fn: Optional[Callable[[str], object]] = None,
     schedule_out: Optional[dict] = None,
 ) -> bool:
@@ -1462,6 +1644,9 @@ def run_cycle(
         'forced_share': False,
         'location_shared': False,
         'relocate_target': str(acc.get('relocate_notify_target') or '').strip(),
+        'join_alliance_target': str(join_alliance or '').strip(),
+        'join_alliance_ok': False,
+        'join_alliance_status': '',
         'gather_dispatched': [],
         'gather_status': '',
         'gather_remaining_seconds': [],
@@ -1558,6 +1743,20 @@ def run_cycle(
                         stuck_task_cls=stuck_task_cls,
                     )
                 )
+
+            join_target = str(join_alliance or '').strip()
+            if join_target:
+                join_ok, join_status = _join_alliance(
+                    driver=driver,
+                    target_alliance=join_target,
+                    assets_dir=assets_dir,
+                    matcher=tm,
+                    ocr_engine=ocr,
+                    stop_event=stop_event,
+                    stuck_task_cls=stuck_task_cls,
+                )
+                summary['join_alliance_ok'] = bool(join_ok)
+                summary['join_alliance_status'] = join_status
 
             # Step 2: Run existing gather functionality for all idle configured squads.
             gp = acc.get('gather_preference') or {}
@@ -1825,6 +2024,7 @@ def run_loop(
     entries: Optional[List[Tuple[dict, object, object]]] = None,
     clock_fn: Callable[[], float] = time.monotonic,
     force_share_first_cycle: bool = False,
+    join_alliance_first_cycle: str = '',
     supervised: Optional[bool] = None,
     now_epoch_fn: Callable[[], float] = time.time,
 ) -> int:
@@ -1860,16 +2060,22 @@ def run_loop(
             'force_share_location' in csig.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
         )
+        accepts_join_alliance = (
+            'join_alliance' in csig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
+        )
         accepts_schedule_out = (
             'schedule_out' in csig.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
         )
     except (TypeError, ValueError):
         accepts_force_share = False
+        accepts_join_alliance = False
         accepts_schedule_out = False
 
     next_due = [0.0 for _ in entries]
     shared_once = [False for _ in entries]
+    joined_once = [False for _ in entries]
     cycles = 0
     virtual_elapsed = 0.0
 
@@ -1888,9 +2094,17 @@ def run_loop(
                 ran_any = True
                 should_force_share = bool(force_share_first_cycle and not shared_once[idx])
                 shared_once[idx] = True
+                target_alliance = (
+                    str(join_alliance_first_cycle or '').strip()
+                    if not joined_once[idx]
+                    else ''
+                )
+                joined_once[idx] = True
                 extra_kwargs = {}
                 if accepts_force_share:
                     extra_kwargs['force_share_location'] = should_force_share
+                if accepts_join_alliance and target_alliance:
+                    extra_kwargs['join_alliance'] = target_alliance
                 cycle_schedule = {}
                 if accepts_schedule_out:
                     extra_kwargs['schedule_out'] = cycle_schedule
@@ -2030,6 +2244,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         action='store_true',
         help='Force sharing base location in private chat on the first cycle.',
     )
+    parser.add_argument(
+        '--join-alliance',
+        default='',
+        help='Open alliance menu and apply to the specified alliance (e.g. DGET) on the first cycle.',
+    )
     return parser.parse_args(argv)
 
 
@@ -2107,6 +2326,7 @@ def main(
             sleep_fn=sleep_fn,
             max_cycles=max_cycles,
             force_share_first_cycle=bool(args.share_location),
+            join_alliance_first_cycle=str(args.join_alliance or '').strip(),
         )
     finally:
         _restore_signal_handlers(prev_handlers)

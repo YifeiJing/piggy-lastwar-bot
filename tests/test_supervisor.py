@@ -1263,6 +1263,56 @@ class TestSupervisor(unittest.TestCase):
             # /reboot alt at t=1550 pruned [1520] -> kept [2500]
             self.assertEqual(seen_on_launch, [[1600.0, 2500.0], [2500.0]])
 
+    def test_join_dget_trigger_launches_alt_with_join_alliance_arg_once(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        main_script = os.path.join(repo_root, 'main.py')
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        now = [0.0]
+        main_schedule = [(30.0, 0)]
+        # alt: run 1 launched at t=6s with --join-alliance DGET -> crashes 1 at t=10s;
+        #      run 2 crash-restarted at t=15s WITHOUT --join-alliance -> exits 0 at t=20s
+        alt_schedule = [(4.0, 1), (5.0, 0)]
+        launches = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            created = [False]
+
+            def fake_sleep(dt):
+                now[0] += dt
+                if now[0] >= 5.0 and not created[0]:
+                    created[0] = True
+                    with open(flag_path, 'w', encoding='utf-8') as f:
+                        f.write('join_dget\n')
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append((script, list(cmd), now[0]))
+                dur, code = (main_schedule if script == 'main.py' else alt_schedule).pop(0)
+                return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['-s', '--min-backoff', '5']),
+                spawn_fn=fake_spawn,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: now[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_flag_path=flag_path,
+            )
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(flag_path))
+
+        alt_launches = [(cmd, t) for s, cmd, t in launches if s == 'alt_main.py']
+        self.assertEqual(alt_launches, [
+            ([sys.executable, alt_script, '--join-alliance', 'DGET'], 6.0),
+            ([sys.executable, alt_script], 15.0),
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()
