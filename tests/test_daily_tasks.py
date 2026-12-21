@@ -2651,6 +2651,21 @@ class TestMondayGatherTask(unittest.TestCase):
         self.assertEqual((gather_s, march_s), (7 * 3600 + 47 * 60 + 32, 136))
         self.assertEqual(dt_mod.extract_dispatch_durations(['04:00:00']), (14400, 0))
         self.assertEqual(dt_mod.extract_dispatch_durations(['預計於2026-12-19 10:06結束']), (None, 0))
+        # Rejects invalid MM/SS and guards against upside-down OCR durations (e.g. 97:00:00)
+        self.assertIsNone(dt_mod.parse_hms_seconds('00:65:00'))
+        self.assertIsNone(dt_mod.parse_hms_seconds('00:05:75'))
+        self.assertEqual(
+            dt_mod.extract_dispatch_durations(['採集時間', '00:52:39', '出征', '97:00:00']),
+            (3159, 0),
+        )
+        self.assertEqual(
+            dt_mod.extract_dispatch_durations(['採集時間', '07:47:32', '出征', '67:10:00']),
+            (7 * 3600 + 47 * 60 + 32, 0),
+        )
+        self.assertEqual(
+            dt_mod.extract_dispatch_durations(['採集時間', '97:00:00', '出征', '00:00:46']),
+            (None, 0),
+        )
 
         # Sidebar timer ROI right of avatar center (cx=58, cy=450) -> widened (95, 408, 255, 498)
         screen = np.zeros((1600, 900, 3), dtype=np.uint8)

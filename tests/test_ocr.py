@@ -17,11 +17,13 @@ class FakeResult:
 
 class FakeRapidOCR:
     instances = 0
+    last_params = None
     last_image_shape = None
     next_result = None
 
-    def __init__(self):
+    def __init__(self, params=None, **kwargs):
         FakeRapidOCR.instances += 1
+        FakeRapidOCR.last_params = params
 
     def __call__(self, image):
         FakeRapidOCR.last_image_shape = getattr(image, 'shape', None)
@@ -37,6 +39,7 @@ class TestOCREngine(unittest.TestCase):
         OCREngine._instance = None
         ocr_mod.RapidOCR = FakeRapidOCR
         FakeRapidOCR.instances = 0
+        FakeRapidOCR.last_params = None
         FakeRapidOCR.last_image_shape = None
         FakeRapidOCR.next_result = None
 
@@ -57,6 +60,7 @@ class TestOCREngine(unittest.TestCase):
         engine.extract_texts(self._img())
         engine.extract_texts(self._img())
         self.assertEqual(FakeRapidOCR.instances, 1)
+        self.assertEqual(FakeRapidOCR.last_params, {'Global.use_cls': False})
 
     def test_extract_texts(self):
         engine = OCREngine()

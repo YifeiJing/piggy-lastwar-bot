@@ -86,7 +86,9 @@ class OCREngine:
         if self._ocr is None:
             with self._load_lock:
                 if self._ocr is None:
-                    self._ocr = RapidOCR()
+                    # Game UI text is always upright; disable 180-deg angle cls
+                    # so short timers like "00:00:46" aren't flipped to "97:00:00".
+                    self._ocr = RapidOCR(params={'Global.use_cls': False})
         return self._ocr
 
     def _run_ocr(self, image):

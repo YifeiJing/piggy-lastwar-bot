@@ -2476,6 +2476,10 @@ class LearnSquadsTask(GatherGoldTask):
                 self._cleanup_gather_ui()
 
 
+MAX_DISPATCH_GATHER_SECONDS = 24 * 3600  # 24h: no gold mine gather lasts > 24h
+MAX_DISPATCH_MARCH_SECONDS = 3600        # 1h: gold mine march is seconds to a few minutes
+
+
 def parse_hms_seconds(text: str):
     """Parse an HH:MM:SS duration string into total seconds, or return None."""
     if not text:
@@ -2483,24 +2487,40 @@ def parse_hms_seconds(text: str):
     m = re.search(r'(\d{1,2})\s*:\s*(\d{2})\s*:\s*(\d{2})', str(text))
     if not m:
         return None
-    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    h, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if mm >= 60 or ss >= 60:
+        return None
+    return h * 3600 + mm * 60 + ss
 
 
 def extract_dispatch_durations(txts):
     """Parse (gather_seconds, march_seconds) from Dispatch screen OCR texts.
 
-    Collects HH:MM:SS matches in order (ignoring YYYY-MM-DD HH:MM timestamps
-    which only contain one colon). Returns (None, 0) if no HH:MM:SS found."""
+    Collects valid HH:MM:SS matches in order (ignoring YYYY-MM-DD HH:MM timestamps
+    which only contain one colon). Returns (None, 0) if no valid gather duration
+    is found or if gather duration exceeds MAX_DISPATCH_GATHER_SECONDS. Anomalous
+    march durations (> MAX_DISPATCH_MARCH_SECONDS, e.g. upside-down OCR like
+    '97:00:00') are discarded as 0 so they never inflate projected finish time."""
     durations = []
     for txt in (txts or []):
         for m in re.finditer(r'(\d{1,2})\s*:\s*(\d{2})\s*:\s*(\d{2})', str(txt)):
-            durations.append(
-                int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
-            )
+            h, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if mm >= 60 or ss >= 60:
+                continue
+            durations.append(h * 3600 + mm * 60 + ss)
     if not durations:
         return None, 0
+    gather_sec = durations[0]
+    if gather_sec > MAX_DISPATCH_GATHER_SECONDS:
+        return None, 0
     march_sec = durations[1] if len(durations) >= 2 else 0
-    return durations[0], march_sec
+    if march_sec > MAX_DISPATCH_MARCH_SECONDS:
+        print(
+            f"[MondayGather] Warning: ignoring implausible march duration {march_sec}s "
+            f"(>{MAX_DISPATCH_MARCH_SECONDS}s) from OCR={txts}"
+        )
+        march_sec = 0
+    return gather_sec, march_sec
 
 
 def read_sidebar_status_and_remaining(screen, avatar_pos, ocr_engine):
