@@ -268,13 +268,13 @@ class ExitStuckStateTask(BaseTask):
             self.driver.tap(close_btn_pos[0], close_btn_pos[1])
             return True
 
-        share_close_pos = self.matcher.find_template(
-            screen, os.path.join(ASSETS_DIR, 'share_location_close_btn.png'),
+        general_close_pos = self.matcher.find_template(
+            screen, os.path.join(ASSETS_DIR, 'general_close_btn.png'),
             threshold=0.8, scan_area=(776, 252, 874, 354)
         )
-        if share_close_pos:
+        if general_close_pos:
             print("[*] Starting: Exit stuck state... [share_location]")
-            self.driver.tap(share_close_pos[0], share_close_pos[1])
+            self.driver.tap(general_close_pos[0], general_close_pos[1])
             return True
 
         lucky_exit_pos = self.matcher.find_template(
@@ -977,12 +977,12 @@ class DigTask(BaseTask):
                 self._sleep(0.3)
                 continue
 
-            share_location_close_btn_pos = self.matcher.find_template(
-                img, os.path.join(ASSETS_DIR, 'share_location_close_btn.png'),
+            general_close_btn_pos = self.matcher.find_template(
+                img, os.path.join(ASSETS_DIR, 'general_close_btn.png'),
                 threshold=0.8, scan_area=(776, 252, 874, 354)
             )
-            if share_location_close_btn_pos is not None:
-                self.driver.tap(share_location_close_btn_pos[0], share_location_close_btn_pos[1], jitter=1, sleep_time=0.1)
+            if general_close_btn_pos is not None:
+                self.driver.tap(general_close_btn_pos[0], general_close_btn_pos[1], jitter=1, sleep_time=0.1)
                 self._sleep(0.3)
                 continue
             break

@@ -282,7 +282,7 @@ class TestExitStuckStateTask(unittest.TestCase):
     def test_modal_close_buttons_dismissed_even_when_dimmed_base_btn_matches(self):
         for tmpl, coord in (
             ('dig_result_page_close_btn.png', (845, 213)),
-            ('share_location_close_btn.png', (830, 306)),
+            ('general_close_btn.png', (830, 306)),
             ('lucky_gift_list_exit.jpg', (829, 190)),
         ):
             with self.subTest(template=tmpl):
@@ -1218,7 +1218,7 @@ class TestDigTaskRegressions(unittest.TestCase):
             def find_template(self, screen, path, threshold=0.8, scan_area=None):
                 name = os.path.basename(path)
                 val = int(screen[0, 0, 0])
-                if val in (20, 30, 40) and name == 'share_location_close_btn.png':
+                if val in (20, 30, 40) and name == 'general_close_btn.png':
                     return (830, 306)
                 return None
 
@@ -1241,7 +1241,7 @@ class TestDigTaskRegressions(unittest.TestCase):
 
         driver = FakeDriver()
         task = self._make_dig(driver=driver, strategy='pre_tap')
-        task.matcher = FakeMatcherByTemplate({'share_location_close_btn.png': (830, 306)})
+        task.matcher = FakeMatcherByTemplate({'general_close_btn.png': (830, 306)})
         task._try_rescue_gift = lambda img=None, timeout=1.5: False
 
         def kill_on_first_tap(x, y, jitter=3, sleep_time=0.5):

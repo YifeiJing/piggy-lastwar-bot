@@ -3889,5 +3889,433 @@ class TestAltDynamicRescheduling(unittest.TestCase):
         self.assertEqual(called_with[0]['reason'], 'exit code 1')
 
 
+class TestAltAllianceTechAndGifts(unittest.TestCase):
+    def test_parse_alliance_tech_donations(self):
+        self.assertEqual(alt_main._parse_alliance_tech_donations(['捐献次数:14/30']), (14, 30))
+        self.assertEqual(alt_main._parse_alliance_tech_donations(['捐献次数: 0 / 30']), (0, 30))
+        self.assertEqual(alt_main._parse_alliance_tech_donations(['捐獻次數:5/20']), (5, 20))
+        self.assertEqual(alt_main._parse_alliance_tech_donations(['捐献次数', '8']), (8, None))
+        self.assertEqual(alt_main._parse_alliance_tech_donations(['次数：无限']), (None, None))
+        self.assertEqual(alt_main._parse_alliance_tech_donations(['14/999']), (None, None))
+        self.assertEqual(alt_main._parse_alliance_tech_donations([]), (None, None))
+
+    def test_full_alliance_tech_and_gifts_flow_before_exit(self):
+        call_log = []
+        state = {'screen': 'base'}
+
+        def _frame_for(tag):
+            code = {
+                'base': 1,
+                'alliance_menu': 2,
+                'tech_page': 3,
+                'tech_detail': 4,
+                'gifts_normal': 5,
+                'gifts_normal_after_claim': 6,
+                'gifts_advanced': 7,
+                'gifts_done': 8,
+                'menu_after_gifts': 9,
+                'base_after_alliance': 10,
+            }[tag]
+            return np.full((1600, 900, 3), code, dtype=np.uint8)
+
+        class StateDriver:
+            def screenshot(self):
+                return _frame_for(state['screen'])
+
+            def tap(self, x, y, jitter=4, sleep_time=0.4):
+                pt = (int(x), int(y))
+                call_log.append(('tap', pt[0], pt[1]))
+                if pt == (817, 1138) and state['screen'] == 'base':
+                    state['screen'] = 'alliance_menu'
+                elif pt == (650, 1067) and state['screen'] == 'alliance_menu':
+                    state['screen'] = 'tech_page'
+                elif pt == (342, 699) and state['screen'] == 'tech_page':
+                    state['screen'] = 'tech_detail'
+                elif pt == (830, 278) and state['screen'] == 'tech_detail':
+                    state['screen'] = 'tech_page'
+                elif pt == (833, 194) and state['screen'] == 'tech_page':
+                    state['screen'] = 'alliance_menu'
+                elif pt == (232, 927) and state['screen'] == 'alliance_menu':
+                    state['screen'] = 'gifts_normal'
+                elif pt == (446, 1488) and state['screen'] == 'gifts_normal':
+                    state['screen'] = 'gifts_normal_after_claim'
+                elif pt == (665, 391) and state['screen'] == 'gifts_normal_after_claim':
+                    state['screen'] = 'gifts_advanced'
+                elif pt == (719, 1487) and state['screen'] == 'gifts_advanced':
+                    state['screen'] = 'gifts_done'
+                elif pt == (70, 1513) and state['screen'] == 'gifts_done':
+                    state['screen'] = 'menu_after_gifts'
+                elif pt == (73, 1491) and state['screen'] == 'menu_after_gifts':
+                    state['screen'] = 'base_after_alliance'
+                return True
+
+            def close_app(self, pkg):
+                call_log.append(('close_app', pkg))
+                return True
+
+        class StateMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                code = int(screen[0, 0, 0])
+                if code == 1 and name == 'base_btn.png':
+                    return (111, 222)
+                if code == 1 and name == 'alliance_entry.png':
+                    return (817, 1138)
+                if code == 3 and name == 'alliance_tech_like_icon.png':
+                    return (342, 699)
+                if code == 4 and name == 'contribute_btn.png':
+                    if scan_area == alt_main.ALLIANCE_TECH_CONTRIBUTE_BTN_AREA:
+                        return (630, 1182)
+                if code == 4 and name == 'general_close_btn.png':
+                    if scan_area == alt_main.ALLIANCE_TECH_DETAIL_CLOSE_AREA:
+                        return (830, 278)
+                if code == 3 and name == 'general_close_btn.png':
+                    if scan_area == alt_main.ALLIANCE_TECH_PAGE_CLOSE_AREA:
+                        return (833, 194)
+                if code == 5 and name == 'alliance_gift_claim_all_btn.png':
+                    return (446, 1488)
+                if code == 6 and name == 'alliance_gift_advanced_tab.png':
+                    return (665, 391)
+                if code == 7 and name == 'alliance_gift_claim_all_advanced_btn.png':
+                    if scan_area == alt_main.ALLIANCE_GIFT_ADVANCED_CLAIM_AREA:
+                        return (719, 1487)
+                if code == 8 and name == 'go_back_btn.png':
+                    return (70, 1513)
+                if code == 9 and name == 'go_back_btn.png':
+                    return (73, 1491)
+                if code == 10 and name == 'world_btn.png':
+                    return (806, 1529)
+                if code == 10 and name == 'help_btn.png' and scan_area == alt_main.HELP_BTN_SCAN_AREA:
+                    return (760, 1120)
+                return None
+
+        class StateOCR:
+            def get_text_position(self, image, target_text, scan_area=None):
+                code = int(image[0, 0, 0])
+                if code == 2 and scan_area == alt_main.ALLIANCE_MENU_BUTTONS_AREA:
+                    if target_text == '同盟科技':
+                        return [565, 1038, 735, 1096]
+                    if target_text == '同盟礼物':
+                        return [150, 901, 315, 953]
+                return None
+
+            def extract_texts(self, image, scan_area=None):
+                code = int(image[0, 0, 0])
+                if code == 4 and scan_area == alt_main.ALLIANCE_TECH_COUNT_OCR_AREA:
+                    return ['捐献次数:3/30']
+                return []
+
+        class FakeLaunchTask:
+            def __init__(self, driver, launch_timeout=90.0, kill_event=None):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class FakeGatherTask:
+            def __init__(self, driver, **kwargs):
+                self.last_gather_info = None
+                self.dispatched_squad = None
+
+            def run(self, available_squads=None):
+                return False
+
+        reports = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = []
+            with mock.patch.object(
+                alt_main, '_interruptible_sleep', side_effect=lambda *a, **kw: False
+            ):
+                ok = alt_main.run_cycle(
+                    driver=StateDriver(),
+                    cfg=cfg,
+                    matcher=StateMatcher(),
+                    ocr_engine=StateOCR(),
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=FakeGatherTask,
+                    report_fn=reports.append,
+                )
+
+        self.assertTrue(ok)
+        self.assertEqual(
+            call_log,
+            [
+                ('tap', 111, 222),   # base_btn
+                ('tap', 512, 678),   # gold_mine_pos
+                ('tap', 817, 1138),  # alliance_entry
+                ('tap', 650, 1067),  # 同盟科技 (OCR)
+                ('tap', 342, 699),   # alliance_tech_like_icon
+                ('tap', 630, 1182),  # contribute_btn #1
+                ('tap', 630, 1182),  # contribute_btn #2
+                ('tap', 630, 1182),  # contribute_btn #3
+                ('tap', 830, 278),   # general_close_btn (detail)
+                ('tap', 833, 194),   # general_close_btn (tech page)
+                ('tap', 232, 927),   # 同盟礼物 (OCR)
+                ('tap', 446, 1488),  # 一键领取 (normal)
+                ('tap', 450, 800),   # center tap after normal claim
+                ('tap', 665, 391),   # 高级 tab
+                ('tap', 719, 1487),  # 全部领取 (advanced)
+                ('tap', 450, 800),   # center tap after advanced claim
+                ('tap', 70, 1513),   # go_back_btn (gifts -> alliance menu)
+                ('tap', 73, 1491),   # go_back_btn (alliance menu -> base)
+                ('tap', 760, 1120),  # help_btn before exit
+                ('close_app', 'com.fun.lastwar.gp'),
+            ],
+        )
+        self.assertIn('Alliance Tech: donated 3/30', reports[0])
+        self.assertIn('Alliance Gifts: normal+advanced', reports[0])
+        self.assertIn('Alliance Help: Tapped', reports[0])
+
+    def test_alliance_routine_exits_immediately_when_tech_ocr_not_found(self):
+        taps = []
+        frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+
+        class Driver:
+            def screenshot(self):
+                return frame
+
+            def tap(self, x, y):
+                taps.append((int(x), int(y)))
+                return True
+
+        class EmptyOCR:
+            def get_text_position(self, image, target_text, scan_area=None):
+                return None
+
+            def extract_texts(self, image, scan_area=None):
+                return []
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        assets_dir = os.path.join(repo_root, 'assets')
+        matcher = _FakeMatcher({'alliance_entry.png': (817, 1138)})
+        fake_clock = [0.0]
+
+        def advance_sleep(sec, stop_event=None):
+            fake_clock[0] += max(0.5, float(sec))
+            return False
+
+        with (
+            mock.patch.object(alt_main, '_interruptible_sleep', side_effect=advance_sleep),
+            mock.patch.object(alt_main.time, 'monotonic', side_effect=lambda: fake_clock[0]),
+        ):
+            res = alt_main._run_alliance_tech_and_gifts(
+                driver=Driver(),
+                assets_dir=assets_dir,
+                matcher=matcher,
+                ocr_engine=EmptyOCR(),
+                stop_event=None,
+            )
+
+        self.assertTrue(res['entered'])
+        self.assertFalse(res['tech_found'])
+        self.assertEqual(res['tech_donated'], 0)
+        self.assertFalse(res['gifts_opened'])
+        self.assertEqual(taps, [(817, 1138)])
+
+    def test_alliance_routine_zero_donations_skips_normal_claim_and_claims_advanced_template(self):
+        taps = []
+        state = {'screen': 'base'}
+
+        def _frame(code):
+            return np.full((1600, 900, 3), code, dtype=np.uint8)
+
+        code_map = {
+            'base': 1,
+            'menu': 2,
+            'tech': 3,
+            'detail': 4,
+            'gifts_norm': 5,
+            'gifts_adv': 6,
+            'gifts_done': 7,
+        }
+
+        class Driver:
+            def screenshot(self):
+                return _frame(code_map[state['screen']])
+
+            def tap(self, x, y):
+                pt = (int(x), int(y))
+                taps.append(pt)
+                if pt == (817, 1138):
+                    state['screen'] = 'menu'
+                elif pt == (650, 1067):
+                    state['screen'] = 'tech'
+                elif pt == (342, 699):
+                    state['screen'] = 'detail'
+                elif pt == (830, 278):
+                    state['screen'] = 'tech'
+                elif pt == (833, 194):
+                    state['screen'] = 'menu'
+                elif pt == (232, 927):
+                    state['screen'] = 'gifts_norm'
+                elif pt == (665, 391):
+                    state['screen'] = 'gifts_adv'
+                elif pt == (719, 1487):
+                    state['screen'] = 'gifts_done'
+                return True
+
+        class Matcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                code = int(screen[0, 0, 0])
+                if code == 1 and name == 'alliance_entry.png':
+                    return (817, 1138)
+                if code == 3 and name == 'alliance_tech_like_icon.png':
+                    return (342, 699)
+                if code == 4 and name == 'contribute_btn.png':
+                    return (630, 1182)
+                if code == 4 and name == 'general_close_btn.png' and scan_area == alt_main.ALLIANCE_TECH_DETAIL_CLOSE_AREA:
+                    return (830, 278)
+                if code == 3 and name == 'general_close_btn.png' and scan_area == alt_main.ALLIANCE_TECH_PAGE_CLOSE_AREA:
+                    return (833, 194)
+                if code == 5 and name == 'alliance_gift_advanced_tab.png':
+                    return (665, 391)
+                if code == 6 and name == 'alliance_gift_claim_all_advanced_btn.png' and scan_area == alt_main.ALLIANCE_GIFT_ADVANCED_CLAIM_AREA:
+                    return (719, 1487)
+                return None
+
+        class OCR:
+            def get_text_position(self, image, target_text, scan_area=None):
+                code = int(image[0, 0, 0])
+                if code == 2 and target_text == '同盟科技':
+                    return [565, 1038, 735, 1096]
+                if code == 2 and target_text == '同盟礼物':
+                    return [150, 901, 315, 953]
+                return None
+
+            def extract_texts(self, image, scan_area=None):
+                if int(image[0, 0, 0]) == 4:
+                    return ['捐献次数:0/30']
+                return []
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        assets_dir = os.path.join(repo_root, 'assets')
+        fake_clock = [0.0]
+
+        def advance_sleep(sec, stop_event=None):
+            fake_clock[0] += max(0.5, float(sec))
+            return False
+
+        with (
+            mock.patch.object(alt_main, '_interruptible_sleep', side_effect=advance_sleep),
+            mock.patch.object(alt_main.time, 'monotonic', side_effect=lambda: fake_clock[0]),
+        ):
+            res = alt_main._run_alliance_tech_and_gifts(
+                driver=Driver(),
+                assets_dir=assets_dir,
+                matcher=Matcher(),
+                ocr_engine=OCR(),
+                stop_event=None,
+            )
+
+        self.assertTrue(res['tech_found'])
+        self.assertEqual(res['tech_remaining_before'], 0)
+        self.assertEqual(res['tech_donated'], 0)
+        self.assertNotIn((630, 1182), taps)
+        self.assertFalse(res['gifts_normal_claimed'])
+        self.assertTrue(res['gifts_advanced_claimed'])
+        # No center tap for skipped normal claim; one center tap after advanced claim
+        self.assertEqual(taps.count((450, 800)), 1)
+        self.assertEqual(taps[-2:], [(719, 1487), (450, 800)])
+
+    def test_alliance_routine_no_like_icon_closes_tech_page_once_and_continues_to_gifts(self):
+        taps = []
+        state = {'screen': 'base'}
+        code_map = {
+            'base': 1,
+            'menu': 2,
+            'tech': 3,
+            'gifts_norm': 4,
+            'gifts_adv': 5,
+            'gifts_done': 6,
+        }
+
+        class Driver:
+            def screenshot(self):
+                return np.full((1600, 900, 3), code_map[state['screen']], dtype=np.uint8)
+
+            def tap(self, x, y):
+                pt = (int(x), int(y))
+                taps.append(pt)
+                if pt == (817, 1138):
+                    state['screen'] = 'menu'
+                elif pt == (650, 1067):
+                    state['screen'] = 'tech'
+                elif pt == (833, 194):
+                    state['screen'] = 'menu'
+                elif pt == (232, 927):
+                    state['screen'] = 'gifts_norm'
+                elif pt == (665, 391):
+                    state['screen'] = 'gifts_adv'
+                elif pt == (719, 1487):
+                    state['screen'] = 'gifts_done'
+                return True
+
+        class Matcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                code = int(screen[0, 0, 0])
+                if code == 1 and name == 'alliance_entry.png':
+                    return (817, 1138)
+                # No alliance_tech_like_icon.png on tech page (code == 3)
+                if code == 3 and name == 'general_close_btn.png' and scan_area == alt_main.ALLIANCE_TECH_PAGE_CLOSE_AREA:
+                    return (833, 194)
+                if code == 4 and name == 'alliance_gift_advanced_tab.png':
+                    return (665, 391)
+                if code == 5 and name == 'alliance_gift_claim_all_advanced_btn.png' and scan_area == alt_main.ALLIANCE_GIFT_ADVANCED_CLAIM_AREA:
+                    return (719, 1487)
+                return None
+
+        class OCR:
+            def get_text_position(self, image, target_text, scan_area=None):
+                code = int(image[0, 0, 0])
+                if code == 2 and target_text == '同盟科技':
+                    return [565, 1038, 735, 1096]
+                if code == 2 and target_text == '同盟礼物':
+                    return [150, 901, 315, 953]
+                return None
+
+            def extract_texts(self, image, scan_area=None):
+                return []
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        assets_dir = os.path.join(repo_root, 'assets')
+        fake_clock = [0.0]
+
+        def advance_sleep(sec, stop_event=None):
+            fake_clock[0] += max(0.5, float(sec))
+            return False
+
+        with (
+            mock.patch.object(alt_main, '_interruptible_sleep', side_effect=advance_sleep),
+            mock.patch.object(alt_main.time, 'monotonic', side_effect=lambda: fake_clock[0]),
+        ):
+            res = alt_main._run_alliance_tech_and_gifts(
+                driver=Driver(),
+                assets_dir=assets_dir,
+                matcher=Matcher(),
+                ocr_engine=OCR(),
+                stop_event=None,
+            )
+
+        self.assertTrue(res['tech_found'])
+        self.assertEqual(res['tech_donated'], 0)
+        self.assertTrue(res['gifts_opened'])
+        self.assertTrue(res['gifts_advanced_claimed'])
+        self.assertEqual(
+            taps,
+            [
+                (817, 1138),  # alliance_entry
+                (650, 1067),  # 同盟科技
+                (833, 194),   # general_close_btn clicked once to exit tech page
+                (232, 927),   # 同盟礼物
+                (665, 391),   # 高级
+                (719, 1487),  # 全部领取
+                (450, 800),   # center tap
+            ],
+        )
+
+
 if __name__ == '__main__':
     unittest.main()
