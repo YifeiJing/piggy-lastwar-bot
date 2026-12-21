@@ -1515,7 +1515,8 @@ class TestAltTelegramReporting(unittest.TestCase):
         self.assertIn('Base Gold Mine: Tapped (512, 678)', reports[0])
         self.assertIn('App Closed: Yes', reports[0])
         self.assertIn('\nDuration: ', reports[0])
-        self.assertIn('\nNext: 5h 0m (JST ', reports[0])
+        self.assertIn('\nSchedule (JST): ', reports[0])
+        self.assertNotIn('\nNext: ', reports[0])
 
         # Error case: report still sent after close_app
         err_reports = []
@@ -1875,7 +1876,8 @@ class TestAltDynamicRescheduling(unittest.TestCase):
         )
         self.assertEqual(len(reports), 1)
         self.assertIn('Gather Timers: 2h 12m, 4h 0m (min=2h 12m)', reports[0])
-        self.assertIn('\nNext: 2h 14m (JST ', reports[0])
+        self.assertIn('\nSchedule (JST): ', reports[0])
+        self.assertNotIn('\nNext: ', reports[0])
         self.assertNotIn('(min Xi=', reports[0])
 
     def test_saturday_pause_skips_post_gather_wait_and_uses_config_interval(self):
@@ -2211,6 +2213,62 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             self.assertIn('Xi expected=3 (fallback=configured squads [2, 3, 4])', logs2)
             self.assertIn('Xi from avatars=0, from ROI=3, expected=3', logs2)
 
+            # 3. Returning squads have (idle=False, busy=False) on Dispatch badge diag;
+            #    they must still be included in expected_xi and never truncated from Xi!
+            class ReturningSquadsGatherTask:
+                def __init__(self, driver, **kwargs):
+                    self.dispatched_squad = None
+                    self.last_gather_info = None
+                    self.last_badge_diag = {}
+
+                def run(self, available_squads=None):
+                    self.last_badge_diag = {
+                        1: (False, True),
+                        2: (False, False),
+                        3: (False, False),
+                        4: (False, False),
+                    }
+                    return False
+
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [1, 2, 3, 4]
+            for sid, marker in ((1, 10), (2, 20), (3, 30), (4, 40)):
+                img_t = np.full((40, 58, 3), marker, dtype=np.uint8)
+                cv2.imwrite(os.path.join(paths['log_dir'], f'squad_alt_test_{sid}.png'), img_t)
+
+            class FourAvatarMatcher:
+                def find_template_img(self, img, tmpl, threshold=0.8, scan_area=None):
+                    marker = int(tmpl[0, 0, 0])
+                    y_map = {10: 388, 20: 487, 30: 586, 40: 685}
+                    y = y_map.get(marker)
+                    return (59, y) if y is not None else None
+
+                def find_template(self, img, path, threshold=0.8, scan_area=None):
+                    return None
+
+            row_map_ret = {
+                (95, 346, 255, 436): ['采集中 01:43:28'],
+                (95, 445, 255, 535): ['返回 00:05:06'],
+                (95, 544, 255, 634): ['返回 00:04:53'],
+                (95, 643, 255, 733): ['返回 00:04:54'],
+            }
+            ocr3 = SpyOCR(row_map_ret, [])
+            sched3 = {}
+            ok3 = alt_main.run_cycle(
+                driver=_FakeDriver([]),
+                cfg=cfg,
+                matcher=FourAvatarMatcher(),
+                ocr_engine=ocr3,
+                launch_task_cls=FakeLaunchTask,
+                gather_task_cls=ReturningSquadsGatherTask,
+                schedule_out=sched3,
+            )
+            self.assertTrue(ok3)
+            self.assertEqual(
+                sched3['gather_remaining_seconds'],
+                [6208.0, 306.0, 293.0, 294.0],
+            )
+            self.assertEqual(sched3['min_remaining_seconds'], 293.0)
+
     def test_format_cycle_report_timers_and_jst_same_day_vs_rollover(self):
         jst = timezone(timedelta(hours=9))
 
@@ -2233,7 +2291,8 @@ class TestAltDynamicRescheduling(unittest.TestCase):
         lines_same = txt_same.splitlines()
         self.assertIn('Gather Timers: 3h 19m, 4h 5m, 2h 39m (min=2h 39m)', lines_same)
         self.assertIn('Duration: 152.3s', lines_same)
-        self.assertIn('Next: 2h 0m (JST 22:32)', lines_same)
+        self.assertIn('Schedule (JST): 22:32', lines_same)
+        self.assertNotIn('Next:', txt_same)
         self.assertNotIn('(min Xi=', txt_same)
 
         # 2. JST calendar date rollover -> MM-DD HH:MM + no timers -> Gather Timers: none
@@ -2251,7 +2310,31 @@ class TestAltDynamicRescheduling(unittest.TestCase):
         })
         lines_roll = txt_roll.splitlines()
         self.assertIn('Gather Timers: none', lines_roll)
-        self.assertIn('Next: 2h 0m (JST 12-21 00:05)', lines_roll)
+        self.assertIn('Schedule (JST): 12-21 00:05', lines_roll)
+
+        # 3. Upcoming schedule list renders merged launch times in JST (same-day + rollover)
+        base_dt = datetime(2026, 12, 21, 19, 20, tzinfo=jst)
+        t0 = base_dt.timestamp()
+        txt_sched = alt_main.format_cycle_report({
+            'user_id': 'alt1',
+            'outcome': 'success',
+            'launch_ok': True,
+            'gather_remaining_seconds': [306.0, 293.0, 6208.0, 18000.0],
+            'min_remaining_seconds': 293.0,
+            'next_delay_seconds': 426.0,
+            'ended_at_epoch': t0,
+            'scheduled_runs': [
+                t0 + 413.0,    # 19:26:53 (anchor 1)
+                t0 + 426.0,    # 19:27:06 (+13s < 15m -> merged to 19:27)
+                t0 + 6328.0,   # 21:05:28 (anchor 2 -> 21:05)
+                t0 + 18120.0,  # 12-22 00:22 (anchor 3 -> 12-22 00:22)
+            ],
+            'schedule_merge_gap_seconds': 900.0,
+            'base_gold_mine_tapped': True,
+            'app_closed': True,
+            'duration_s': 45.0,
+        })
+        self.assertIn('Schedule (JST): 19:27, 21:05, 12-22 00:22', txt_sched.splitlines())
 
     def test_pre_gather_sidebar_skip_and_zero_dispatch_skip_post_gather_wait(self):
         import cv2
@@ -2316,7 +2399,8 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             self.assertEqual(driver.taps, [(100, 200), (512, 678)])
             self.assertEqual(driver.closed_packages, ['com.fun.lastwar.gp'])
             self.assertIn('Gather Timers: 3h 0m, 2h 0m, 4h 0m, 3h 30m (min=2h 0m)', reports[0])
-            self.assertIn('\nNext: 2h 2m (JST ', reports[0])
+            self.assertIn('\nSchedule (JST): ', reports[0])
+            self.assertNotIn('\nNext: ', reports[0])
 
         # (a2) Configured subset confirmed by avatar matching -> also skips GatherGoldTask
         with tempfile.TemporaryDirectory() as tmp:

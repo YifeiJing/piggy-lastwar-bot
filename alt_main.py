@@ -1209,7 +1209,7 @@ def _scan_sidebar_gather_remaining(
             print(f"[-] [alt] Sidebar timer ROI OCR error: {e}")
 
     durations = avatar_durations + roi_added
-    if expected > 0:
+    if expected > 0 and len(avatar_durations) < expected:
         durations = durations[:expected]
 
     print(
@@ -1288,6 +1288,34 @@ def _is_finite_number(val) -> bool:
     except (TypeError, ValueError):
         return False
     return f == f and f != float('inf') and f != float('-inf')
+
+
+def compute_merged_schedule_timestamps(
+    runs: List[float],
+    merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
+) -> List[float]:
+    """Group sorted timestamps into anchor-based launch windows and return each launch time.
+
+    Repeatedly takes the earliest remaining timestamp as the window anchor, merges
+    all timestamps within `[anchor, anchor + merge_gap_seconds)` into the latest
+    timestamp in that window, and continues with the next unmerged timestamp.
+    """
+    valid = sorted(float(x) for x in (runs or []) if _is_finite_number(x))
+    if not valid:
+        return []
+    gap = max(0.0, float(merge_gap_seconds))
+    launches: List[float] = []
+    idx = 0
+    n = len(valid)
+    while idx < n:
+        anchor = valid[idx]
+        chosen = anchor
+        idx += 1
+        while idx < n and (valid[idx] - anchor) < gap:
+            chosen = valid[idx]
+            idx += 1
+        launches.append(chosen)
+    return launches
 
 
 def select_next_run_timestamp(
@@ -1589,22 +1617,39 @@ def format_cycle_report(summary: dict) -> str:
     dur_str = f"{float(dur):.1f}s" if dur is not None else '?'
     lines.append(f"Duration: {dur_str}")
 
-    next_delay = summary.get('next_delay_seconds')
-    if next_delay is None and interval_h is not None:
-        next_delay = max(0.0, float(interval_h) * 3600.0)
-    if next_delay is not None:
-        end_epoch = summary.get('ended_at_epoch')
-        if end_epoch is None:
-            end_epoch = time.time()
-        end_jst = datetime.fromtimestamp(float(end_epoch), tz=JST)
-        next_jst = end_jst + timedelta(seconds=max(0.0, float(next_delay)))
-        if next_jst.date() != end_jst.date():
-            jst_label = next_jst.strftime('%m-%d %H:%M')
-        else:
-            jst_label = next_jst.strftime('%H:%M')
-        lines.append(f"Next: {format_duration_hm(next_delay)} (JST {jst_label})")
+    end_epoch = summary.get('ended_at_epoch')
+    if end_epoch is None:
+        end_epoch = time.time()
+    end_jst = datetime.fromtimestamp(float(end_epoch), tz=JST)
+
+    def _fmt_jst_ts(ts: float) -> str:
+        dt = datetime.fromtimestamp(float(ts), tz=JST)
+        if dt.date() != end_jst.date():
+            return dt.strftime('%m-%d %H:%M')
+        return dt.strftime('%H:%M')
+
+    raw_scheduled = summary.get('scheduled_runs') or []
+    merged_launches: List[float] = []
+    if raw_scheduled:
+        merge_gap_s = summary.get('schedule_merge_gap_seconds', SCHEDULE_MERGE_GAP_SECONDS)
+        if not _is_finite_number(merge_gap_s):
+            merge_gap_s = SCHEDULE_MERGE_GAP_SECONDS
+        merged_launches = compute_merged_schedule_timestamps(
+            raw_scheduled,
+            merge_gap_seconds=float(merge_gap_s),
+        )
     else:
-        lines.append('Next: ?')
+        next_delay = summary.get('next_delay_seconds')
+        if next_delay is None and interval_h is not None:
+            next_delay = max(0.0, float(interval_h) * 3600.0)
+        if next_delay is not None:
+            merged_launches = [float(end_epoch) + max(0.0, float(next_delay))]
+
+    if merged_launches:
+        sched_str = ', '.join(_fmt_jst_ts(ts) for ts in merged_launches)
+        lines.append(f"Schedule (JST): {sched_str}")
+    else:
+        lines.append('Schedule (JST): ?')
     return '\n'.join(lines)
 
 
@@ -1864,10 +1909,12 @@ def run_cycle(
                         else:
                             gather_ok = bool(gather_task.run())
 
-                        for sid, (_idle, is_busy) in (
+                        for sid, (is_idle, is_busy) in (
                             getattr(gather_task, 'last_badge_diag', None) or {}
                         ).items():
-                            if is_busy:
+                            # Include returning/marching squads whose Dispatch badge is neither
+                            # idle (zz) nor gathering-arrow (busy=True).
+                            if is_busy or not is_idle:
                                 busy_squads.add(int(sid))
 
                         if not gather_ok:
@@ -2004,12 +2051,37 @@ def run_cycle(
                 print(f"[-] [alt] Failed to close {game_package}: {e}")
 
     summary['duration_s'] = max(0.0, time.monotonic() - t0)
-    summary['ended_at_epoch'] = time.time()
+    end_ep = time.time()
+    summary['ended_at_epoch'] = end_ep
+
+    raw_merge_min = acc.get('schedule_merge_minutes', SCHEDULE_MERGE_GAP_SECONDS / 60.0)
+    merge_gap_s = (
+        max(0.0, float(raw_merge_min) * 60.0)
+        if _is_finite_number(raw_merge_min)
+        else SCHEDULE_MERGE_GAP_SECONDS
+    )
+    cycle_delays = list(summary.get('scheduled_delays') or [summary['next_delay_seconds']])
+    existing_runs = (
+        []
+        if summary.get('timers_scanned', False)
+        else load_scheduled_runs(paths['next_run_path'])
+    )
+    upcoming_runs = merge_scheduled_runs(
+        existing_runs,
+        [end_ep + max(0.0, float(d)) for d in cycle_delays if _is_finite_number(d)],
+        now_epoch=end_ep,
+        merge_gap_seconds=1.0,
+    )
+    summary['scheduled_runs'] = upcoming_runs
+    summary['schedule_merge_gap_seconds'] = merge_gap_s
+    merged_first = select_next_run_timestamp(upcoming_runs, merge_gap_seconds=merge_gap_s)
+    if merged_first is not None:
+        summary['next_delay_seconds'] = max(0.0, merged_first - end_ep)
+
     if schedule_out is not None:
         schedule_out['next_delay'] = summary['next_delay_seconds']
-        schedule_out['scheduled_delays'] = list(
-            summary.get('scheduled_delays') or [summary['next_delay_seconds']]
-        )
+        schedule_out['scheduled_delays'] = cycle_delays
+        schedule_out['scheduled_runs'] = list(upcoming_runs)
         schedule_out['timers_scanned'] = bool(summary.get('timers_scanned', False))
         schedule_out['gather_remaining_seconds'] = list(summary['gather_remaining_seconds'])
         schedule_out['min_remaining_seconds'] = summary['min_remaining_seconds']
