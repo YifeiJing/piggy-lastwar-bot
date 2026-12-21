@@ -2776,6 +2776,684 @@ class TestAltDynamicRescheduling(unittest.TestCase):
         self.assertIn('Base Gold Mine: Tapped (115, 456)', report_without)
         self.assertNotIn('Base Purple Mine', report_without)
 
+    def test_parse_crystal_boss_remaining_attacks(self):
+        self.assertEqual(
+            alt_main._parse_crystal_boss_remaining_attacks(['今日剩余攻击次数3/3']),
+            (3, 3),
+        )
+        self.assertEqual(
+            alt_main._parse_crystal_boss_remaining_attacks(['今日剩餘攻擊次數 0/3']),
+            (0, 3),
+        )
+        self.assertEqual(
+            alt_main._parse_crystal_boss_remaining_attacks(['今日剩余攻击次数', '2 / 3']),
+            (2, 3),
+        )
+        self.assertEqual(
+            alt_main._parse_crystal_boss_remaining_attacks(['今日剩余攻击次数 1']),
+            (1, None),
+        )
+        self.assertEqual(
+            alt_main._parse_crystal_boss_remaining_attacks([]),
+            (None, None),
+        )
+        self.assertEqual(
+            alt_main._parse_crystal_boss_remaining_attacks(['无关文字']),
+            (None, None),
+        )
+
+    def test_crystal_boss_full_3_attacks_before_gather_and_report(self):
+        call_log = []
+        sleeps = []
+
+        # Distinct tagged frames so stateful fake driver & matcher model every screen cleanly.
+        f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        f_event = np.full((1600, 900, 3), 2, dtype=np.uint8)
+        f_boss_map = np.full((1600, 900, 3), 3, dtype=np.uint8)
+        f_boss_selected = np.full((1600, 900, 3), 4, dtype=np.uint8)
+        f_dispatch = np.full((1600, 900, 3), 5, dtype=np.uint8)
+
+        class StateDriver:
+            def __init__(self):
+                self.state = 'world'
+                self.taps = []
+                self.closed_packages = []
+
+            def screenshot(self):
+                return {
+                    'world': f_world,
+                    'event': f_event,
+                    'boss_map': f_boss_map,
+                    'boss_selected': f_boss_selected,
+                    'dispatch': f_dispatch,
+                }[self.state]
+
+            def tap(self, x, y, jitter=4, sleep_time=0.4):
+                pt = (int(x), int(y))
+                self.taps.append(pt)
+                call_log.append(('tap', pt[0], pt[1]))
+                if pt == (381, 1252):
+                    self.state = 'event'
+                elif pt == (449, 1465):
+                    self.state = 'boss_map'
+                elif pt == (450, 750):
+                    self.state = 'boss_selected'
+                elif pt == (447, 966):
+                    self.state = 'dispatch'
+                elif pt == (450, 1400):
+                    self.state = 'boss_map'
+                return True
+
+            def press_back(self):
+                call_log.append('press_back')
+                self.state = 'world'
+                return True
+
+            def close_app(self, pkg):
+                call_log.append(('close_app', pkg))
+                self.closed_packages.append(pkg)
+                return True
+
+        class StateMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                tag = int(screen[0, 0, 0])
+                name = os.path.basename(template_path)
+                if tag == 1:  # world
+                    if name == 'base_btn.png':
+                        return (810, 1520)
+                    if name == 'crystal_boss_entry.png':
+                        return (381, 1252)
+                elif tag == 2:  # event
+                    if name == 'crystal_boss_goto_btn.png':
+                        return (449, 1465)
+                    if name == 'go_back_btn.png':
+                        return (80, 1490)
+                elif tag == 3:  # boss_map (world map centered on boss)
+                    if name == 'base_btn.png':
+                        return (810, 1520)
+                elif tag == 4:  # boss_selected
+                    if name == 'crystal_boss_attack_btn.png':
+                        return (447, 966)
+                elif tag == 5:  # dispatch (Squad 1 busy, Squad 2 idle)
+                    if name == 'send_out_btn.png':
+                        return (450, 1400)
+                    if name == 'squad_busy_arrow.png':
+                        if scan_area == alt_main.DISPATCH_BADGES_AREA or (
+                            scan_area is not None and scan_area[0] < 150
+                        ):
+                            return (110, 1410)
+                    if name == 'squad_idle_zz.png':
+                        if scan_area == alt_main.DISPATCH_BADGES_AREA or (
+                            scan_area is not None and 250 <= scan_area[0] <= 310
+                        ):
+                            return (300, 1410)
+                return None
+
+        class FakeOCR:
+            def extract_texts(self, screen, scan_area=None):
+                tag = int(screen[0, 0, 0])
+                if tag == 1 and scan_area == alt_main.SIDEBAR_TIMER_SCAN_AREA:
+                    return ['00:09:08']  # 1/4 busy -> idle squads exist!
+                if tag == 2 and scan_area == alt_main.CRYSTAL_BOSS_ATTEMPTS_OCR_AREA:
+                    return ['今日剩余攻击次数3/3']
+                return []
+
+        class FakeLaunchTask:
+            def __init__(self, driver, **kwargs):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                call_log.append('launch')
+                return True
+
+        class FakeGatherTask:
+            def __init__(self, driver, **kwargs):
+                self.dispatched_squad = None
+                self.last_gather_info = None
+                self.last_badge_diag = {}
+                self._done = False
+
+            def run(self, available_squads=None):
+                if self._done:
+                    return False
+                self._done = True
+                call_log.append('gather')
+                self.dispatched_squad = 2
+                self.last_gather_info = 'Squad 2 -> Gold Lv.9'
+                return True
+
+        reports = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [1, 2, 3, 4]
+            cfg.ACCOUNTS[1]['dispatch_settle_delay'] = 0.0
+            drv = StateDriver()
+            with mock.patch.object(
+                alt_main,
+                '_interruptible_sleep',
+                side_effect=lambda sec, *a, **kw: (sleeps.append(sec), False)[1],
+            ):
+                ok = alt_main.run_cycle(
+                    driver=drv,
+                    cfg=cfg,
+                    matcher=StateMatcher(),
+                    ocr_engine=FakeOCR(),
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=FakeGatherTask,
+                    report_fn=reports.append,
+                )
+
+        self.assertTrue(ok)
+        # Verify exact sequence: launch -> entry -> goto -> 3x (boss -> attack -> select S2 -> send_out) -> gather -> base -> gold mine -> close
+        expected_attack_seq = [
+            ('tap', 450, 750),   # tap boss
+            ('tap', 447, 966),   # tap red crossed-swords attack button
+            ('tap', 357, 1445),  # select idle Squad 2 (Squad 1 was busy)
+            ('tap', 450, 1400),  # tap send_out_btn
+        ]
+        self.assertEqual(
+            call_log,
+            [
+                'launch',
+                ('tap', 381, 1252),  # crystal_boss_entry
+                ('tap', 449, 1465),  # 前往
+                *expected_attack_seq,
+                *expected_attack_seq,
+                *expected_attack_seq,
+                'gather',
+                ('tap', 810, 1520),  # base_btn
+                ('tap', 512, 678),   # gold_mine_pos
+                ('close_app', 'com.fun.lastwar.gp'),
+            ],
+        )
+        # 30.0s squad return wait occurred 3 times
+        self.assertEqual(sleeps.count(30.0), 3)
+        self.assertEqual(len(reports), 1)
+        self.assertIn('Crystal Boss: 3/3 attacks', reports[0])
+
+    def test_crystal_boss_skipped_when_zero_remaining_or_all_4_squads_busy(self):
+        # Part 1: 0/3 attacks remaining -> taps entry, reads 0/3, taps blue chest, dismisses reward popup, exits without tapping 前往, then gathers
+        f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        f_event = np.full((1600, 900, 3), 2, dtype=np.uint8)
+        f_reward = np.full((1600, 900, 3), 3, dtype=np.uint8)
+
+        class ZeroRemainDriver:
+            def __init__(self):
+                self.state = 'world'
+                self.taps = []
+
+            def screenshot(self):
+                return {'world': f_world, 'event': f_event, 'reward': f_reward}[self.state]
+
+            def tap(self, x, y, jitter=4, sleep_time=0.4):
+                pt = (int(x), int(y))
+                self.taps.append(pt)
+                if pt == (381, 1252):
+                    self.state = 'event'
+                elif pt == (818, 632):
+                    self.state = 'reward'
+                elif pt == (450, 200):
+                    self.state = 'event'
+                elif pt == (80, 1490):
+                    self.state = 'world'
+                return True
+
+            def close_app(self, pkg):
+                return True
+
+        class ZeroRemainMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                tag = int(screen[0, 0, 0])
+                name = os.path.basename(template_path)
+                if tag == 1:
+                    if name == 'base_btn.png':
+                        return (810, 1520)
+                    if name == 'crystal_boss_entry.png':
+                        return (381, 1252)
+                elif tag == 2:
+                    if name == 'crystal_boss_goto_btn.png':
+                        return (449, 1465)
+                    if name == 'crystal_boss_chest_btn.png':
+                        return (818, 632)
+                    if name == 'go_back_btn.png':
+                        return (80, 1490)
+                return None
+
+        class ZeroRemainOCR:
+            def extract_texts(self, screen, scan_area=None):
+                tag = int(screen[0, 0, 0])
+                if tag == 1 and scan_area == alt_main.SIDEBAR_TIMER_SCAN_AREA:
+                    return ['01:00:00']
+                if tag == 2 and scan_area == alt_main.CRYSTAL_BOSS_ATTEMPTS_OCR_AREA:
+                    return ['今日剩余攻击次数0/3']
+                return []
+
+        class FakeLaunchTask:
+            def __init__(self, driver, **kwargs):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        gather_called = []
+
+        class FakeGatherTask:
+            def __init__(self, driver, **kwargs):
+                self.dispatched_squad = None
+                self.last_gather_info = None
+
+            def run(self, available_squads=None):
+                gather_called.append(True)
+                return False
+
+        reports = []
+        sleeps = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            drv = ZeroRemainDriver()
+            with mock.patch.object(
+                alt_main,
+                '_interruptible_sleep',
+                side_effect=lambda sec, *a, **kw: (sleeps.append(sec), False)[1],
+            ):
+                ok = alt_main.run_cycle(
+                    driver=drv,
+                    cfg=cfg,
+                    matcher=ZeroRemainMatcher(),
+                    ocr_engine=ZeroRemainOCR(),
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=FakeGatherTask,
+                    report_fn=reports.append,
+                )
+        self.assertTrue(ok)
+        self.assertNotIn((449, 1465), drv.taps)  # 前往 NOT tapped
+        self.assertNotIn(30.0, sleeps)
+        self.assertEqual(
+            drv.taps,
+            [(381, 1252), (818, 632), (450, 200), (80, 1490), (810, 1520), (512, 678)],
+        )
+        self.assertEqual(gather_called, [True])
+        self.assertIn('Crystal Boss: 0/3 remaining (chest tapped)', reports[0])
+
+        # Part 2: All 4 squads busy on sidebar -> entry button is NEVER tapped even if visible
+        class AllBusyOCR:
+            def extract_texts(self, screen, scan_area=None):
+                if scan_area == alt_main.SIDEBAR_TIMER_SCAN_AREA:
+                    return ['01:00:00', '02:00:00', '03:00:00', '04:00:00']
+                return []
+
+        gather_called.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            drv2 = ZeroRemainDriver()
+            with mock.patch.object(
+                alt_main,
+                '_interruptible_sleep',
+                side_effect=AssertionError('must not sleep when all 4 squads busy'),
+            ):
+                ok2 = alt_main.run_cycle(
+                    driver=drv2,
+                    cfg=cfg,
+                    matcher=ZeroRemainMatcher(),
+                    ocr_engine=AllBusyOCR(),
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=FakeGatherTask,
+                )
+        self.assertTrue(ok2)
+        self.assertEqual(drv2.taps, [(810, 1520), (512, 678)])
+        self.assertEqual(gather_called, [])
+
+    def test_crystal_boss_runs_on_saturday_pause_when_entry_present_and_idle(self):
+        f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        f_event = np.full((1600, 900, 3), 2, dtype=np.uint8)
+        f_boss = np.full((1600, 900, 3), 3, dtype=np.uint8)
+        f_atk = np.full((1600, 900, 3), 4, dtype=np.uint8)
+        f_disp = np.full((1600, 900, 3), 5, dtype=np.uint8)
+
+        class SatDriver:
+            def __init__(self):
+                self.state = 'world'
+                self.taps = []
+
+            def screenshot(self):
+                return {
+                    'world': f_world,
+                    'event': f_event,
+                    'boss': f_boss,
+                    'atk': f_atk,
+                    'disp': f_disp,
+                }[self.state]
+
+            def tap(self, x, y, jitter=4, sleep_time=0.4):
+                pt = (int(x), int(y))
+                self.taps.append(pt)
+                if pt == (381, 1252):
+                    self.state = 'event'
+                elif pt == (449, 1465):
+                    self.state = 'boss'
+                elif pt == (450, 750):
+                    self.state = 'atk'
+                elif pt == (447, 966):
+                    self.state = 'disp'
+                elif pt == (450, 1400):
+                    self.state = 'boss'
+                return True
+
+            def close_app(self, pkg):
+                return True
+
+        class SatMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                tag = int(screen[0, 0, 0])
+                name = os.path.basename(template_path)
+                if tag == 1:
+                    return {'base_btn.png': (810, 1520), 'crystal_boss_entry.png': (381, 1252)}.get(name)
+                if tag == 2:
+                    return {'crystal_boss_goto_btn.png': (449, 1465)}.get(name)
+                if tag == 3:
+                    return {'base_btn.png': (810, 1520)}.get(name)
+                if tag == 4:
+                    return {'crystal_boss_attack_btn.png': (447, 966)}.get(name)
+                if tag == 5:
+                    return {'send_out_btn.png': (450, 1400), 'squad_idle_zz.png': (110, 1410)}.get(name)
+                return None
+
+        class SatOCR:
+            def extract_texts(self, screen, scan_area=None):
+                tag = int(screen[0, 0, 0])
+                if tag == 2 and scan_area == alt_main.CRYSTAL_BOSS_ATTEMPTS_OCR_AREA:
+                    return ['今日剩余攻击次数1/3']
+                return []
+
+        class FakeLaunchTask:
+            def __init__(self, driver, **kwargs):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class NeverGatherTask:
+            def __init__(self, *args, **kwargs):
+                raise AssertionError('GatherGoldTask must not run during Saturday pause')
+
+        reports = []
+        sat_evening = datetime(2026, 4, 18, 15, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['pause_sat'] = True
+            drv = SatDriver()
+            with mock.patch.object(
+                alt_main, '_interruptible_sleep', side_effect=lambda *a, **kw: False
+            ):
+                ok = alt_main.run_cycle(
+                    driver=drv,
+                    cfg=cfg,
+                    matcher=SatMatcher(),
+                    ocr_engine=SatOCR(),
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=NeverGatherTask,
+                    now_fn=lambda: sat_evening,
+                    report_fn=reports.append,
+                )
+        self.assertTrue(ok)
+        self.assertIn((447, 966), drv.taps)
+        self.assertIn((450, 1400), drv.taps)
+        self.assertIn('Crystal Boss: 1/1 attacks', reports[0])
+
+    def test_crystal_boss_templates_exist_and_readable(self):
+        import cv2
+
+        assets_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'assets')
+        for tmpl_name in (
+            alt_main.CRYSTAL_BOSS_ENTRY_TEMPLATE,
+            alt_main.CRYSTAL_BOSS_GOTO_TEMPLATE,
+            alt_main.CRYSTAL_BOSS_ATTACK_TEMPLATE,
+            alt_main.CRYSTAL_BOSS_CHEST_TEMPLATE,
+            alt_main.CRYSTAL_BOSS_RECORD_CONFIRM_TEMPLATE,
+        ):
+            tmpl_path = os.path.join(assets_dir, tmpl_name)
+            self.assertTrue(os.path.isfile(tmpl_path), f"Missing template: {tmpl_name}")
+            img = cv2.imread(tmpl_path)
+            self.assertIsNotNone(img, f"Unreadable template: {tmpl_name}")
+            self.assertGreater(img.shape[0], 0)
+            self.assertGreater(img.shape[1], 0)
+
+    def test_crystal_boss_dismisses_record_confirm_popup_after_attack_return(self):
+        f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        f_event = np.full((1600, 900, 3), 2, dtype=np.uint8)
+        f_boss = np.full((1600, 900, 3), 3, dtype=np.uint8)
+        f_atk = np.full((1600, 900, 3), 4, dtype=np.uint8)
+        f_disp = np.full((1600, 900, 3), 5, dtype=np.uint8)
+        f_record = np.full((1600, 900, 3), 6, dtype=np.uint8)
+
+        class RecordPopupDriver:
+            def __init__(self):
+                self.state = 'world'
+                self.taps = []
+                self.dispatches = 0
+
+            def screenshot(self):
+                return {
+                    'world': f_world,
+                    'event': f_event,
+                    'boss': f_boss,
+                    'atk': f_atk,
+                    'disp': f_disp,
+                    'record': f_record,
+                }[self.state]
+
+            def tap(self, x, y, jitter=4, sleep_time=0.4):
+                pt = (int(x), int(y))
+                self.taps.append(pt)
+                if pt == (381, 1252):
+                    self.state = 'event'
+                elif pt == (449, 1465):
+                    self.state = 'boss'
+                elif pt == (450, 750) and self.state == 'boss':
+                    self.state = 'atk'
+                elif pt == (447, 966):
+                    self.state = 'disp'
+                elif pt == (450, 1400):
+                    self.dispatches += 1
+                    # After attack 1 returns, new-record popup appears!
+                    self.state = 'record' if self.dispatches == 1 else 'boss'
+                elif pt == (449, 1153):
+                    self.state = 'boss'
+                return True
+
+        class RecordPopupMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                tag = int(screen[0, 0, 0])
+                name = os.path.basename(template_path)
+                if tag == 1:
+                    return {'base_btn.png': (810, 1520), 'crystal_boss_entry.png': (381, 1252)}.get(name)
+                if tag == 2:
+                    return {'crystal_boss_goto_btn.png': (449, 1465)}.get(name)
+                if tag == 3:
+                    return {'base_btn.png': (810, 1520)}.get(name)
+                if tag == 4:
+                    return {'crystal_boss_attack_btn.png': (447, 966)}.get(name)
+                if tag == 5:
+                    return {'send_out_btn.png': (450, 1400), 'squad_idle_zz.png': (110, 1410)}.get(name)
+                if tag == 6:
+                    return {'crystal_boss_record_confirm_btn.png': (449, 1153)}.get(name)
+                return None
+
+        class RecordOCR:
+            def extract_texts(self, screen, scan_area=None):
+                if int(screen[0, 0, 0]) == 2 and scan_area == alt_main.CRYSTAL_BOSS_ATTEMPTS_OCR_AREA:
+                    return ['今日剩余攻击次数2/3']
+                return []
+
+        repo_assets = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'assets')
+        drv = RecordPopupDriver()
+        acc = alt_main.resolve_alt_account({'user_id': 'alt1', 'crystal_boss_return_wait': 30.0})
+        with mock.patch.object(alt_main, '_interruptible_sleep', side_effect=lambda *a, **kw: False):
+            res = alt_main._attack_crystal_boss(
+                driver=drv,
+                acc=acc,
+                assets_dir=repo_assets,
+                matcher=RecordPopupMatcher(),
+                ocr_engine=RecordOCR(),
+                stop_event=None,
+                pre_screen=f_world,
+            )
+
+        self.assertEqual(res['attacks_dispatched'], 2)
+        self.assertEqual(res['status'], 'completed')
+        self.assertEqual(
+            drv.taps,
+            [
+                (381, 1252),  # entry
+                (449, 1465),  # 前往
+                (450, 750),   # boss (attack 1)
+                (447, 966),   # attack btn
+                (171, 1445),  # select Squad 1
+                (450, 1400),  # send_out
+                (449, 1153),  # 确定 on 历史新高 popup after attack 1 returns
+                (450, 750),   # boss (attack 2)
+                (447, 966),   # attack btn
+                (171, 1445),  # select Squad 1
+                (450, 1400),  # send_out
+            ],
+        )
+
+    def test_send_telegram_photo_posts_multipart_and_swallows_errors(self):
+        img = np.full((60, 40, 3), 123, dtype=np.uint8)
+        posted = []
+
+        class _DummyResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=15):
+            posted.append((req.full_url, req.get_header('Content-type'), req.data, timeout))
+            return _DummyResp()
+
+        cfg = types.SimpleNamespace(
+            TELEGRAM_BOT_TOKEN='tok123',
+            TELEGRAM_CHAT_ACCESS={101: 'admin', 202: ['alt1'], 303: ['other']},
+            TELEGRAM_ALLOWED_CHATS=[],
+        )
+        sent = alt_main.send_telegram_photo(
+            img,
+            caption='[AltBot: alt1] Error screenshot: timeout',
+            cfg=cfg,
+            user_id='alt1',
+            urlopen_fn=fake_urlopen,
+        )
+        self.assertEqual(sent, 2)
+        self.assertEqual(len(posted), 2)
+        for url, ctype, body, _ in posted:
+            self.assertEqual(url, 'https://api.telegram.org/bottok123/sendPhoto')
+            self.assertTrue(ctype.startswith('multipart/form-data; boundary='))
+            self.assertIn(b'name="photo"; filename="alt_error.jpg"', body)
+            self.assertIn(b'Content-Type: image/jpeg', body)
+            self.assertIn(b'\xff\xd8', body)  # valid JPEG SOI marker
+            self.assertIn(b'Error screenshot: timeout', body)
+
+        # Missing token or empty image returns 0 without network call
+        self.assertEqual(alt_main.send_telegram_photo(None, cfg=cfg, urlopen_fn=fake_urlopen), 0)
+        cfg_no_tok = types.SimpleNamespace(TELEGRAM_BOT_TOKEN='', TELEGRAM_CHAT_ACCESS={101: 'admin'})
+        self.assertEqual(alt_main.send_telegram_photo(img, cfg=cfg_no_tok, urlopen_fn=fake_urlopen), 0)
+
+        # Network errors are swallowed
+        def failing_urlopen(req, timeout=15):
+            raise RuntimeError('network down')
+
+        self.assertEqual(
+            alt_main.send_telegram_photo(img, cfg=cfg, user_id='alt1', urlopen_fn=failing_urlopen),
+            0,
+        )
+
+    def test_error_captures_screenshot_before_close_sends_after_report_and_exits_45(self):
+        call_log = []
+        reports = []
+        photos = []
+        err_frame = np.full((1600, 900, 3), 77, dtype=np.uint8)
+        closed_frame = np.full((1600, 900, 3), 11, dtype=np.uint8)
+
+        class ErrorCaptureDriver:
+            def __init__(self):
+                self.is_closed = False
+
+            def screenshot(self):
+                frame = closed_frame if self.is_closed else err_frame
+                call_log.append(('screenshot', int(frame[0, 0, 0])))
+                return frame
+
+            def close_app(self, pkg):
+                self.is_closed = True
+                call_log.append(('close_app', pkg))
+                return True
+
+        class FailingLaunchTask:
+            def __init__(self, driver, launch_timeout=90.0, kill_event=None):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                call_log.append('launch_failed')
+                return False
+
+            def is_on_launcher(self, screen):
+                return True
+
+        sched = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            drv = ErrorCaptureDriver()
+            ok = alt_main.run_cycle(
+                driver=drv,
+                cfg=cfg,
+                matcher=_FakeMatcher({}),
+                launch_task_cls=FailingLaunchTask,
+                report_fn=lambda txt: (call_log.append('report'), reports.append(txt)),
+                photo_report_fn=lambda img, cap: (call_log.append('photo'), photos.append((img, cap))),
+                schedule_out=sched,
+            )
+
+        self.assertFalse(ok)
+        self.assertEqual(sched['outcome'], 'error')
+        self.assertEqual(sched['error_msg'], 'Game launch or home screen timeout')
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(len(photos), 1)
+        # Error screenshot must be captured BEFORE close_app (tag 77, not 11)
+        self.assertEqual(int(photos[0][0][0, 0, 0]), 77)
+        self.assertIn('Game launch or home screen timeout', photos[0][1])
+        # Exact ordering: close_app -> report -> photo
+        idx_close = call_log.index(('close_app', 'com.fun.lastwar.gp'))
+        idx_report = call_log.index('report')
+        idx_photo = call_log.index('photo')
+        self.assertLess(idx_close, idx_report)
+        self.assertLess(idx_report, idx_photo)
+
+        # Supervised run_loop returns EXIT_ALT_ERROR_RETRY (45) when cycle outcome is 'error'
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            paths = alt_main.resolve_alt_paths(cfg)
+
+            def error_cycle(driver, cfg, account=None, activity_logger=None, stop_event=None, schedule_out=None):
+                if schedule_out is not None:
+                    schedule_out['next_delay'] = 7200.0
+                    schedule_out['outcome'] = 'error'
+                    schedule_out['error_msg'] = 'Game launch or home screen timeout'
+                return False
+
+            rc = alt_main.run_loop(
+                driver=_FakeDriver([]),
+                cfg=cfg,
+                cycle_fn=error_cycle,
+                supervised=True,
+                clock_fn=lambda: 10.0,
+                now_epoch_fn=lambda: 1000.0,
+            )
+            self.assertEqual(rc, alt_main.EXIT_ALT_ERROR_RETRY)
+            self.assertEqual(rc, 45)
+            self.assertTrue(os.path.isfile(paths['next_run_path']))
+
 
 if __name__ == '__main__':
     unittest.main()

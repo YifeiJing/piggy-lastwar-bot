@@ -43,6 +43,8 @@ from core.logger import (
     setup_file_logging,
 )
 from tasks.daily_tasks import (
+    DISPATCH_BADGES_AREA,
+    DISPATCH_SQUAD_SLOTS,
     ExitStuckStateTask,
     GameLaunchTask,
     GatherGoldTask,
@@ -54,6 +56,7 @@ from vision.ocr import OCREngine, _box_to_xyxy, _crop_image
 
 
 EXIT_ALT_RESCHEDULE = 44
+EXIT_ALT_ERROR_RETRY = 45
 DEFAULT_ALT_SIMULATOR_INDEX = 2
 DEFAULT_ALT_DRIVER = 'mumu'
 DEFAULT_ALT_GAME_PACKAGE = 'com.fun.lastwar.gp'
@@ -86,6 +89,20 @@ ALLIANCE_APPLY_MIN_X = 600
 ALLIANCE_APPLY_BUTTON_TEXTS = ('申请', '加入')
 ALLIANCE_SCROLL_SWIPE = (450, 1150, 450, 550, 400)
 ALLIANCE_MAX_SCROLLS = 5
+CRYSTAL_BOSS_ENTRY_TEMPLATE = 'crystal_boss_entry.png'
+CRYSTAL_BOSS_GOTO_TEMPLATE = 'crystal_boss_goto_btn.png'
+CRYSTAL_BOSS_ATTACK_TEMPLATE = 'crystal_boss_attack_btn.png'
+CRYSTAL_BOSS_CHEST_TEMPLATE = 'crystal_boss_chest_btn.png'
+CRYSTAL_BOSS_RECORD_CONFIRM_TEMPLATE = 'crystal_boss_record_confirm_btn.png'
+CRYSTAL_BOSS_ENTRY_SCAN_AREA = (50, 1170, 820, 1350)
+CRYSTAL_BOSS_GOTO_SCAN_AREA = (250, 1380, 650, 1540)
+CRYSTAL_BOSS_CHEST_SCAN_AREA = (720, 560, 900, 740)
+CRYSTAL_BOSS_RECORD_CONFIRM_SCAN_AREA = (240, 1020, 660, 1280)
+CRYSTAL_BOSS_TAB_OCR_AREA = (520, 180, 820, 290)
+CRYSTAL_BOSS_ATTEMPTS_OCR_AREA = (180, 1510, 720, 1595)
+CRYSTAL_BOSS_TAP_POS = (450, 750)
+CRYSTAL_BOSS_ATTACK_SCAN_AREA = (250, 700, 650, 1250)
+DEFAULT_CRYSTAL_BOSS_RETURN_WAIT = 30.0
 ALT_LOG_FILENAME = 'alt_bot.log'
 ALT_NEXT_RUN_FILENAME = '.next_run'
 SQUAD_TEMPLATE_MIN_STD = 25.0
@@ -138,6 +155,8 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
     acc.setdefault('schedule_merge_minutes', SCHEDULE_MERGE_GAP_SECONDS / 60.0)
     acc.setdefault('relocate_notify_target', '')
     acc.setdefault('base_relocated_confirm_pos', DEFAULT_BASE_RELOCATED_CONFIRM_POS)
+    acc.setdefault('crystal_boss_return_wait', DEFAULT_CRYSTAL_BOSS_RETURN_WAIT)
+    acc.setdefault('crystal_boss_pos', CRYSTAL_BOSS_TAP_POS)
     if acc.get('gold_mine_pos') is None and acc.get('gold_mine_fallback_pos') is not None:
         acc['gold_mine_pos'] = acc['gold_mine_fallback_pos']
     else:
@@ -788,6 +807,534 @@ def _join_alliance(
         )
 
 
+def _parse_crystal_boss_remaining_attacks(texts) -> Tuple[Optional[int], Optional[int]]:
+    """Parse remaining/total daily attacks (e.g. '今日剩余攻击次数3/3') from OCR texts.
+
+    Returns (remaining, total) where either may be None if not recognized.
+    """
+    if not texts:
+        return None, None
+    candidates = [str(t) for t in texts if t is not None]
+    joined = ' '.join(candidates)
+    for text in candidates + [joined]:
+        m = re.search(r'(\d+)\s*/\s*(\d+)', text)
+        if m:
+            rem = int(m.group(1))
+            tot = int(m.group(2))
+            if 0 < tot <= 20 and 0 <= rem <= tot:
+                return rem, tot
+    for text in candidates + [joined]:
+        m = re.search(r'(?:剩余攻击次数|剩餘攻擊次數|攻击次数|攻擊次數|次数|次數)\D*(\d+)', text)
+        if m:
+            rem = int(m.group(1))
+            if 0 <= rem <= 20:
+                return rem, None
+    return None, None
+
+
+def _poll_template_with_screen(
+    driver,
+    matcher: TemplateMatcher,
+    template_path: str,
+    timeout: float = 4.0,
+    threshold: float = 0.80,
+    scan_area=None,
+    interval: float = 0.4,
+    stop_event: Optional[threading.Event] = None,
+) -> Tuple[Optional[Tuple[int, int]], object]:
+    """Poll until template_path matches, returning (pos, screen) or (None, last_screen)."""
+    if not template_path or not os.path.isfile(template_path):
+        return None, None
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    last_screen = None
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise TaskKilled('alt cycle stopped while polling template')
+        screen = driver.screenshot()
+        if screen is not None:
+            last_screen = screen
+            pos = matcher.find_template(
+                screen, template_path, threshold=threshold, scan_area=scan_area
+            )
+            if pos is not None:
+                return pos, screen
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, last_screen
+        if _interruptible_sleep(min(interval, remaining), stop_event):
+            raise TaskKilled('alt cycle stopped while polling template')
+
+
+def _wait_for_crystal_boss_dispatch_screen(
+    driver,
+    matcher: TemplateMatcher,
+    assets_dir: str,
+    stop_event: Optional[threading.Event],
+    timeout: float = 4.0,
+    badge_settle_timeout: float = 0.8,
+):
+    """Poll until the Dispatch screen (send_out_btn or squad badges) is visible."""
+    send_out_path = os.path.join(assets_dir, 'send_out_btn.png')
+    idle_path = os.path.join(assets_dir, 'squad_idle_zz.png')
+    busy_path = os.path.join(assets_dir, 'squad_busy_arrow.png')
+
+    def _has_badges(frame) -> bool:
+        if frame is None:
+            return False
+        return (
+            matcher.find_template(
+                frame, idle_path, threshold=0.78, scan_area=DISPATCH_BADGES_AREA
+            )
+            is not None
+            or matcher.find_template(
+                frame, busy_path, threshold=0.78, scan_area=DISPATCH_BADGES_AREA
+            )
+            is not None
+        )
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise TaskKilled('alt cycle stopped waiting for crystal boss dispatch screen')
+        disp = driver.screenshot()
+        if disp is not None:
+            has_send = matcher.find_template(disp, send_out_path, threshold=0.80) is not None
+            has_badges = _has_badges(disp)
+            if has_send or has_badges:
+                if has_badges:
+                    return disp
+                settle_deadline = min(
+                    deadline, time.monotonic() + max(0.0, float(badge_settle_timeout))
+                )
+                latest = disp
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        raise TaskKilled('alt cycle stopped settling dispatch badges')
+                    rem_settle = settle_deadline - time.monotonic()
+                    if rem_settle <= 0:
+                        return latest
+                    if _interruptible_sleep(min(0.15, rem_settle), stop_event):
+                        raise TaskKilled('alt cycle stopped settling dispatch badges')
+                    fresh = driver.screenshot()
+                    if fresh is not None:
+                        latest = fresh
+                        if _has_badges(fresh):
+                            return fresh
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        if _interruptible_sleep(min(0.3, remaining), stop_event):
+            raise TaskKilled('alt cycle stopped waiting for crystal boss dispatch screen')
+
+
+def _dispatch_idle_squad_to_crystal_boss(
+    driver,
+    matcher: TemplateMatcher,
+    assets_dir: str,
+    stop_event: Optional[threading.Event],
+) -> str:
+    """Select an idle squad on the Dispatch screen and tap send_out_btn.
+
+    Returns one of: 'dispatched', 'all_busy', 'no_dispatch_screen', 'send_failed'.
+    """
+    disp = _wait_for_crystal_boss_dispatch_screen(
+        driver=driver,
+        matcher=matcher,
+        assets_dir=assets_dir,
+        stop_event=stop_event,
+        timeout=4.0,
+    )
+    if disp is None:
+        return 'no_dispatch_screen'
+
+    idle_path = os.path.join(assets_dir, 'squad_idle_zz.png')
+    busy_path = os.path.join(assets_dir, 'squad_busy_arrow.png')
+    send_out_path = os.path.join(assets_dir, 'send_out_btn.png')
+
+    selected_squad = None
+    saw_busy = False
+    for squad_id in (1, 2, 3, 4):
+        slot = DISPATCH_SQUAD_SLOTS.get(squad_id)
+        if slot is None:
+            continue
+        sx1, cx = slot
+        badge_roi = (sx1 - 6, 1388, sx1 + 56, 1452)
+        is_idle = matcher.find_template(
+            disp, idle_path, threshold=0.78, scan_area=badge_roi
+        ) is not None
+        is_busy = matcher.find_template(
+            disp, busy_path, threshold=0.78, scan_area=badge_roi
+        ) is not None
+        if is_busy:
+            saw_busy = True
+        if is_idle and not is_busy:
+            selected_squad = (squad_id, cx)
+            break
+
+    if selected_squad is not None:
+        squad_id, cx = selected_squad
+        print(f"[*] [alt] Crystal Boss: selecting idle Squad {squad_id} at ({cx}, 1445)...")
+        driver.tap(cx, 1445)
+        if _interruptible_sleep(0.3, stop_event):
+            raise TaskKilled('alt cycle stopped after selecting crystal boss squad')
+        send_pos = _poll_template_pos(
+            driver, matcher, send_out_path, timeout=3.0, threshold=0.80, interval=0.3,
+            stop_event=stop_event,
+        )
+        if send_pos is None:
+            return 'send_failed'
+        driver.tap(send_pos[0], send_pos[1])
+        if _interruptible_sleep(0.5, stop_event):
+            raise TaskKilled('alt cycle stopped after dispatching crystal boss squad')
+        return 'dispatched'
+
+    if saw_busy:
+        if hasattr(driver, 'press_back'):
+            driver.press_back()
+            if _interruptible_sleep(0.4, stop_event):
+                raise TaskKilled('alt cycle stopped closing busy dispatch screen')
+        return 'all_busy'
+
+    send_pos = matcher.find_template(disp, send_out_path, threshold=0.80)
+    if send_pos is None:
+        send_pos = _poll_template_pos(
+            driver, matcher, send_out_path, timeout=2.0, threshold=0.80, interval=0.3,
+            stop_event=stop_event,
+        )
+    if send_pos is None:
+        return 'send_failed'
+    driver.tap(send_pos[0], send_pos[1])
+    if _interruptible_sleep(0.5, stop_event):
+        raise TaskKilled('alt cycle stopped after dispatching crystal boss squad')
+    return 'dispatched'
+
+
+def _attack_crystal_boss(
+    driver,
+    acc: dict,
+    assets_dir: str,
+    matcher: TemplateMatcher,
+    ocr_engine,
+    stop_event: Optional[threading.Event],
+    stuck_task_cls=ExitStuckStateTask,
+    pre_screen=None,
+) -> dict:
+    """Detect Crystal Boss entry icon, check remaining attacks, jump to Boss, and attack.
+
+    Returns a dict: {'detected': bool, 'attacks_dispatched': int,
+                     'remaining_before': Optional[int], 'total': Optional[int], 'status': str}.
+    """
+    result = {
+        'detected': False,
+        'attacks_dispatched': 0,
+        'remaining_before': None,
+        'total': None,
+        'chest_tapped': False,
+        'status': 'not_found',
+    }
+
+    entry_path = os.path.join(assets_dir, CRYSTAL_BOSS_ENTRY_TEMPLATE)
+    if not os.path.isfile(entry_path):
+        return result
+
+    screen = pre_screen if pre_screen is not None else driver.screenshot()
+    if screen is None:
+        return result
+
+    entry_pos = matcher.find_template(
+        screen, entry_path, threshold=0.80, scan_area=CRYSTAL_BOSS_ENTRY_SCAN_AREA
+    )
+    if entry_pos is None:
+        return result
+
+    result['detected'] = True
+    goto_path = os.path.join(assets_dir, CRYSTAL_BOSS_GOTO_TEMPLATE)
+    attack_path = os.path.join(assets_dir, CRYSTAL_BOSS_ATTACK_TEMPLATE)
+    boss_pos = acc.get('crystal_boss_pos', CRYSTAL_BOSS_TAP_POS)
+    if not isinstance(boss_pos, (tuple, list)) or len(boss_pos) != 2:
+        boss_pos = CRYSTAL_BOSS_TAP_POS
+    boss_xy = (int(boss_pos[0]), int(boss_pos[1]))
+    return_wait = max(
+        0.0, float(acc.get('crystal_boss_return_wait', DEFAULT_CRYSTAL_BOSS_RETURN_WAIT))
+    )
+
+    def _open_event_and_find_goto():
+        if _interruptible_sleep(0.8, stop_event):
+            raise TaskKilled('alt cycle stopped opening crystal boss event')
+        g_pos, ev_screen = _poll_template_with_screen(
+            driver,
+            matcher,
+            goto_path,
+            timeout=2.4,
+            threshold=0.80,
+            scan_area=CRYSTAL_BOSS_GOTO_SCAN_AREA,
+            interval=0.4,
+            stop_event=stop_event,
+        )
+        if g_pos is None and ev_screen is not None:
+            boss_tab_pos = _find_ocr_target_center(
+                ocr_engine, ev_screen, '首领', scan_area=CRYSTAL_BOSS_TAB_OCR_AREA
+            ) or _find_ocr_target_center(
+                ocr_engine, ev_screen, '首領', scan_area=CRYSTAL_BOSS_TAB_OCR_AREA
+            )
+            if boss_tab_pos is not None:
+                print(f"[*] [alt] Crystal Boss: switching to 首领 tab at {boss_tab_pos}...")
+                driver.tap(boss_tab_pos[0], boss_tab_pos[1])
+                if _interruptible_sleep(0.6, stop_event):
+                    raise TaskKilled('alt cycle stopped switching to crystal boss tab')
+                g_pos, ev_screen = _poll_template_with_screen(
+                    driver,
+                    matcher,
+                    goto_path,
+                    timeout=2.4,
+                    threshold=0.80,
+                    scan_area=CRYSTAL_BOSS_GOTO_SCAN_AREA,
+                    interval=0.4,
+                    stop_event=stop_event,
+                )
+        return g_pos, ev_screen
+
+    def _dismiss_record_popup_if_present() -> bool:
+        confirm_path = os.path.join(assets_dir, CRYSTAL_BOSS_RECORD_CONFIRM_TEMPLATE)
+        if not os.path.isfile(confirm_path):
+            return False
+        cur = driver.screenshot()
+        if cur is None:
+            return False
+        confirm_pos = matcher.find_template(
+            cur,
+            confirm_path,
+            threshold=0.80,
+            scan_area=CRYSTAL_BOSS_RECORD_CONFIRM_SCAN_AREA,
+        )
+        if confirm_pos is None:
+            return False
+        print(
+            f"[*] [alt] Crystal Boss: new record popup detected — "
+            f"tapping 确定 at {confirm_pos}..."
+        )
+        driver.tap(confirm_pos[0], confirm_pos[1])
+        if _interruptible_sleep(0.6, stop_event):
+            raise TaskKilled('alt cycle stopped dismissing crystal boss record popup')
+        return True
+
+    def _find_attack_btn_on_boss(allow_recenter: bool = False) -> Optional[Tuple[int, int]]:
+        cur = driver.screenshot()
+        if cur is not None:
+            atk = matcher.find_template(
+                cur, attack_path, threshold=0.78, scan_area=CRYSTAL_BOSS_ATTACK_SCAN_AREA
+            )
+            if atk is not None:
+                return atk
+
+        for tap_attempt in range(2):
+            print(
+                f"[*] [alt] Crystal Boss: tapping boss at {boss_xy} "
+                f"(attempt {tap_attempt + 1}/2)..."
+            )
+            driver.tap(boss_xy[0], boss_xy[1])
+            atk = _poll_template_pos(
+                driver,
+                matcher,
+                attack_path,
+                timeout=3.0 if tap_attempt == 0 else 2.5,
+                threshold=0.78,
+                scan_area=CRYSTAL_BOSS_ATTACK_SCAN_AREA,
+                interval=0.4,
+                stop_event=stop_event,
+            )
+            if atk is not None:
+                return atk
+
+        if allow_recenter:
+            cur2 = driver.screenshot()
+            re_entry = (
+                matcher.find_template(
+                    cur2, entry_path, threshold=0.80, scan_area=CRYSTAL_BOSS_ENTRY_SCAN_AREA
+                )
+                if cur2 is not None
+                else None
+            )
+            if re_entry is not None:
+                print(f"[*] [alt] Crystal Boss: re-centering on boss via entry at {re_entry}...")
+                driver.tap(re_entry[0], re_entry[1])
+                re_goto, _ = _open_event_and_find_goto()
+                if re_goto is not None:
+                    driver.tap(re_goto[0], re_goto[1])
+                    if _interruptible_sleep(1.8, stop_event):
+                        raise TaskKilled('alt cycle stopped re-centering on crystal boss')
+                    driver.tap(boss_xy[0], boss_xy[1])
+                    return _poll_template_pos(
+                        driver,
+                        matcher,
+                        attack_path,
+                        timeout=3.0,
+                        threshold=0.78,
+                        scan_area=CRYSTAL_BOSS_ATTACK_SCAN_AREA,
+                        interval=0.4,
+                        stop_event=stop_event,
+                    )
+        return None
+
+    try:
+        print(f"[*] [alt] Crystal Boss entry icon detected at {entry_pos} — tapping...")
+        driver.tap(entry_pos[0], entry_pos[1])
+        goto_pos, event_screen = _open_event_and_find_goto()
+        if event_screen is None:
+            print('[-] [alt] Crystal Boss event screen unavailable — skipping.')
+            result['status'] = 'goto_not_found'
+            return result
+
+        txts = []
+        if ocr_engine is not None and hasattr(ocr_engine, 'extract_texts'):
+            try:
+                txts = ocr_engine.extract_texts(event_screen, CRYSTAL_BOSS_ATTEMPTS_OCR_AREA) or []
+            except Exception as e:
+                print(f"[-] [alt] Crystal Boss remaining attacks OCR error: {e}")
+        remaining, total = _parse_crystal_boss_remaining_attacks(txts)
+        result['remaining_before'] = remaining
+        result['total'] = total
+        print(
+            f"[*] [alt] Crystal Boss remaining attacks OCR={txts!r} -> "
+            f"{remaining}/{total if total is not None else '?'}"
+        )
+
+        if remaining is not None and remaining <= 0:
+            chest_path = os.path.join(assets_dir, CRYSTAL_BOSS_CHEST_TEMPLATE)
+            chest_pos = (
+                matcher.find_template(
+                    event_screen,
+                    chest_path,
+                    threshold=0.72,
+                    scan_area=CRYSTAL_BOSS_CHEST_SCAN_AREA,
+                )
+                if os.path.isfile(chest_path)
+                else None
+            )
+            if chest_pos is not None:
+                print(
+                    f"[*] [alt] Crystal Boss has 0 attacks remaining — "
+                    f"tapping blue chest at {chest_pos} before exiting..."
+                )
+                driver.tap(chest_pos[0], chest_pos[1])
+                result['chest_tapped'] = True
+                if _interruptible_sleep(1.0, stop_event):
+                    raise TaskKilled('alt cycle stopped after tapping crystal boss chest')
+                post_chest = driver.screenshot()
+                if post_chest is not None and (
+                    matcher.find_template(
+                        post_chest, os.path.join(assets_dir, 'go_back_btn.png'), threshold=0.80
+                    )
+                    is None
+                    and matcher.find_template(
+                        post_chest, os.path.join(assets_dir, 'base_btn.png'), threshold=0.82
+                    )
+                    is None
+                    and matcher.find_template(
+                        post_chest, os.path.join(assets_dir, 'world_btn.png'), threshold=0.82
+                    )
+                    is None
+                ):
+                    driver.tap(450, 200)
+                    if _interruptible_sleep(0.6, stop_event):
+                        raise TaskKilled('alt cycle stopped dismissing crystal boss chest reward')
+            else:
+                print(
+                    '[*] [alt] Crystal Boss has 0 attacks remaining today '
+                    '(blue chest not matched) — exiting.'
+                )
+            result['status'] = 'no_attacks_left'
+            return result
+        if goto_pos is None:
+            print('[-] [alt] Crystal Boss 前往 button not found — skipping.')
+            result['status'] = 'goto_not_found'
+            return result
+        if remaining is None:
+            print('[-] [alt] Could not parse Crystal Boss remaining attack count — skipping.')
+            result['status'] = 'count_unreadable'
+            return result
+
+        print(f"[*] [alt] Tapping Crystal Boss 前往 at {goto_pos}...")
+        driver.tap(goto_pos[0], goto_pos[1])
+        if _interruptible_sleep(1.8, stop_event):
+            raise TaskKilled('alt cycle stopped jumping to crystal boss')
+
+        dispatched = 0
+        for idx in range(remaining):
+            if stop_event is not None and stop_event.is_set():
+                raise TaskKilled('alt cycle stopped during crystal boss attack loop')
+
+            attack_done = False
+            max_busy_retries = 1 if idx > 0 else 0
+            for busy_try in range(max_busy_retries + 1):
+                atk_pos = _find_attack_btn_on_boss(allow_recenter=(idx > 0 or busy_try > 0))
+                if atk_pos is None:
+                    print(
+                        f"[-] [alt] Crystal Boss attack button not found "
+                        f"(attack {idx + 1}/{remaining}) — stopping."
+                    )
+                    break
+
+                print(f"[*] [alt] Crystal Boss: tapping attack button at {atk_pos}...")
+                driver.tap(atk_pos[0], atk_pos[1])
+                status = _dispatch_idle_squad_to_crystal_boss(
+                    driver=driver,
+                    matcher=matcher,
+                    assets_dir=assets_dir,
+                    stop_event=stop_event,
+                )
+                if status == 'dispatched':
+                    attack_done = True
+                    break
+                if status == 'all_busy' and busy_try < max_busy_retries:
+                    extra_wait = min(15.0, return_wait) if return_wait > 0 else 0.0
+                    print(
+                        f"[*] [alt] Crystal Boss: squads still busy after return wait — "
+                        f"waiting extra {extra_wait:.0f}s before retrying attack {idx + 1}/{remaining}..."
+                    )
+                    if extra_wait > 0 and _interruptible_sleep(extra_wait, stop_event):
+                        raise TaskKilled('alt cycle stopped waiting for returning boss squad')
+                    _dismiss_record_popup_if_present()
+                    continue
+                print(
+                    f"[-] [alt] Crystal Boss dispatch failed ({status}) "
+                    f"on attack {idx + 1}/{remaining} — stopping."
+                )
+                break
+
+            if not attack_done:
+                break
+
+            dispatched += 1
+            result['attacks_dispatched'] = dispatched
+            print(
+                f"[*] [alt] Crystal Boss attack {dispatched}/{remaining} dispatched — "
+                f"waiting {return_wait:.0f}s for squad to return..."
+            )
+            if return_wait > 0:
+                if _interruptible_sleep(return_wait, stop_event):
+                    raise TaskKilled('alt cycle stopped waiting for crystal boss squad return')
+            _dismiss_record_popup_if_present()
+
+        result['status'] = (
+            'completed' if dispatched >= remaining else (
+                'partial' if dispatched > 0 else 'dispatch_failed'
+            )
+        )
+        return result
+    except TaskKilled:
+        raise
+    except Exception as e:
+        print(f"[-] [alt] Crystal Boss error: {e}")
+        print(traceback.format_exc())
+        result['status'] = f'error: {e}'
+        return result
+    finally:
+        _return_to_world_map(
+            driver, assets_dir, matcher, stop_event, stuck_task_cls=stuck_task_cls
+        )
+
+
 def _tap_base_and_gold_mine(
     driver,
     acc: dict,
@@ -954,6 +1501,100 @@ def send_telegram_report(
             sent += 1
         except Exception as e:
             print(f"[-] [alt] Failed to send Telegram report to chat {cid}: {e}")
+    return sent
+
+
+def _build_multipart_photo_body(
+    chat_id: int,
+    jpeg_bytes: bytes,
+    caption: str = '',
+    filename: str = 'alt_error.jpg',
+) -> Tuple[bytes, str]:
+    """Encode a Telegram sendPhoto multipart/form-data request body and boundary."""
+    boundary = f"----AltBotBoundary{os.urandom(12).hex()}"
+    parts: List[bytes] = []
+    b_bound = boundary.encode('ascii')
+
+    parts.append(
+        b'--' + b_bound + b'\r\n'
+        b'Content-Disposition: form-data; name="chat_id"\r\n\r\n'
+        + str(chat_id).encode('utf-8')
+        + b'\r\n'
+    )
+    cap = str(caption or '').strip()
+    if cap:
+        if len(cap) > 1024:
+            cap = cap[:1021] + '...'
+        parts.append(
+            b'--' + b_bound + b'\r\n'
+            b'Content-Disposition: form-data; name="caption"\r\n\r\n'
+            + cap.encode('utf-8')
+            + b'\r\n'
+        )
+    parts.append(
+        b'--' + b_bound + b'\r\n'
+        + f'Content-Disposition: form-data; name="photo"; filename="{filename}"\r\n'.encode('utf-8')
+        + b'Content-Type: image/jpeg\r\n\r\n'
+        + bytes(jpeg_bytes)
+        + b'\r\n'
+    )
+    parts.append(b'--' + b_bound + b'--\r\n')
+    return b''.join(parts), boundary
+
+
+def send_telegram_photo(
+    image,
+    caption: str = '',
+    cfg=config,
+    user_id: str = 'alt1',
+    urlopen_fn: Optional[Callable] = None,
+    quality: int = 80,
+) -> int:
+    """Send an outbound-only Telegram Bot API photo (OpenCV BGR image) without polling.
+
+    Returns the number of chats successfully notified. Errors are logged and
+    never propagated so the alt loop cannot crash.
+    """
+    if image is None or getattr(image, 'size', 0) == 0:
+        return 0
+
+    token = str(getattr(cfg, 'TELEGRAM_BOT_TOKEN', '') or '').strip()
+    if not token:
+        return 0
+
+    chats = _resolve_telegram_report_chats(cfg, user_id)
+    if not chats:
+        return 0
+
+    try:
+        ok, buf = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+    except Exception as e:
+        print(f"[-] [alt] Failed to encode Telegram error screenshot: {e}")
+        return 0
+    if not ok or buf is None:
+        print('[-] [alt] Failed to encode Telegram error screenshot (imencode returned False).')
+        return 0
+    jpeg_bytes = buf.tobytes()
+
+    opener = urlopen_fn or urllib.request.urlopen
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    sent = 0
+    for cid in chats:
+        body, boundary = _build_multipart_photo_body(cid, jpeg_bytes, caption=caption)
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={'Content-Type': f'multipart/form-data; boundary={boundary}'},
+            method='POST',
+        )
+        try:
+            resp = opener(req, timeout=15)
+            if hasattr(resp, '__enter__') and hasattr(resp, '__exit__'):
+                with resp:
+                    pass
+            sent += 1
+        except Exception as e:
+            print(f"[-] [alt] Failed to send Telegram error screenshot to chat {cid}: {e}")
     return sent
 
 
@@ -1577,6 +2218,20 @@ def format_cycle_report(summary: dict) -> str:
         )
         lines.append(f"Join Alliance ({join_target}): {join_status}")
 
+    if summary.get('crystal_boss_detected'):
+        cb_done = int(summary.get('crystal_boss_attacks', 0) or 0)
+        cb_rem = summary.get('crystal_boss_remaining_before')
+        cb_tot = summary.get('crystal_boss_total')
+        if cb_done > 0:
+            denom = cb_rem if cb_rem is not None else cb_done
+            lines.append(f"Crystal Boss: {cb_done}/{denom} attacks")
+        elif cb_rem == 0:
+            tot_s = f"/{cb_tot}" if cb_tot is not None else ''
+            suffix = 'chest tapped' if summary.get('crystal_boss_chest_tapped') else 'done'
+            lines.append(f"Crystal Boss: 0{tot_s} remaining ({suffix})")
+        else:
+            lines.append(f"Crystal Boss: {summary.get('crystal_boss_status') or 'skipped'}")
+
     dispatched = summary.get('gather_dispatched') or []
     if dispatched:
         lines.append(f"Gather ({len(dispatched)}): {'; '.join(str(x) for x in dispatched)}")
@@ -1668,6 +2323,7 @@ def run_cycle(
     force_share_location: bool = False,
     join_alliance: str = '',
     report_fn: Optional[Callable[[str], object]] = None,
+    photo_report_fn: Optional[Callable[[object, str], object]] = None,
     schedule_out: Optional[dict] = None,
 ) -> bool:
     """Execute one alt-account cycle inside try/finally so the game is always closed."""
@@ -1704,6 +2360,12 @@ def run_cycle(
         'join_alliance_target': str(join_alliance or '').strip(),
         'join_alliance_ok': False,
         'join_alliance_status': '',
+        'crystal_boss_detected': False,
+        'crystal_boss_attacks': 0,
+        'crystal_boss_remaining_before': None,
+        'crystal_boss_total': None,
+        'crystal_boss_chest_tapped': False,
+        'crystal_boss_status': '',
         'gather_dispatched': [],
         'gather_status': '',
         'gather_remaining_seconds': [],
@@ -1720,6 +2382,7 @@ def run_cycle(
     }
     was_killed = False
     cycle_ok = False
+    error_screenshot = None
 
     print(f"[*] [alt] Starting cycle for {uid} (pkg={game_package})...")
     try:
@@ -1830,14 +2493,74 @@ def run_cycle(
                 acc.get('dispatch_settle_delay', DEFAULT_ALT_DISPATCH_SETTLE_DELAY)
             )
 
+            def _record_crystal_boss(cb_res: dict) -> None:
+                if not isinstance(cb_res, dict) or not cb_res.get('detected'):
+                    return
+                summary['crystal_boss_detected'] = True
+                summary['crystal_boss_attacks'] = int(cb_res.get('attacks_dispatched', 0) or 0)
+                summary['crystal_boss_remaining_before'] = cb_res.get('remaining_before')
+                summary['crystal_boss_total'] = cb_res.get('total')
+                summary['crystal_boss_chest_tapped'] = bool(cb_res.get('chest_tapped', False))
+                summary['crystal_boss_status'] = str(cb_res.get('status') or '')
+
+            def _maybe_run_crystal_boss_when_gather_skipped() -> None:
+                entry_path = os.path.join(assets_dir, CRYSTAL_BOSS_ENTRY_TEMPLATE)
+                if not os.path.isfile(entry_path):
+                    return
+                cb_screen = driver.screenshot()
+                if cb_screen is None:
+                    return
+                if (
+                    tm.find_template(
+                        cb_screen,
+                        entry_path,
+                        threshold=0.80,
+                        scan_area=CRYSTAL_BOSS_ENTRY_SCAN_AREA,
+                    )
+                    is None
+                ):
+                    return
+                base_btn_p = os.path.join(assets_dir, 'base_btn.png')
+                if tm.find_template(cb_screen, base_btn_p, threshold=0.82) is not None:
+                    cb_durations, _ = _scan_sidebar_gather_remaining(
+                        screen=cb_screen,
+                        ocr_engine=ocr,
+                        alt_log_dir=alt_log_dir,
+                        user_id=uid,
+                        matcher=tm,
+                        assets_dir=assets_dir,
+                        expected_count=4,
+                        return_matched_sids=True,
+                    )
+                    if len(cb_durations) >= 4:
+                        print(
+                            '[*] [alt] All 4 squads busy on sidebar — skipping Crystal Boss.'
+                        )
+                        return
+                _record_crystal_boss(
+                    _attack_crystal_boss(
+                        driver=driver,
+                        acc=acc,
+                        assets_dir=assets_dir,
+                        matcher=tm,
+                        ocr_engine=ocr,
+                        stop_event=stop_event,
+                        stuck_task_cls=stuck_task_cls,
+                        pre_screen=cb_screen,
+                    )
+                )
+
             if not gather_squads:
+                _maybe_run_crystal_boss_when_gather_skipped()
                 print('[*] [alt] No gather squads configured — skipping GatherGoldTask.')
                 summary['gather_status'] = 'no squads configured'
             elif pause_sat and _is_saturday_gather_pause(now_fn() if now_fn else None):
+                _maybe_run_crystal_boss_when_gather_skipped()
                 print('[*] [alt] Saturday gather pause active — skipping GatherGoldTask.')
                 summary['gather_status'] = 'Saturday pause'
             else:
                 skip_gather = False
+                all_squads_busy = False
                 xi_list: List[float] = []
                 base_btn_path = os.path.join(assets_dir, 'base_btn.png')
                 pre_screen = driver.screenshot()
@@ -1855,7 +2578,8 @@ def run_cycle(
                         expected_count=4,
                         return_matched_sids=True,
                     )
-                    if len(pre_durations) >= 4 or set(gather_squads).issubset(matched_sids):
+                    all_squads_busy = len(pre_durations) >= 4
+                    if all_squads_busy or set(gather_squads).issubset(matched_sids):
                         skip_gather = True
                         xi_list = list(pre_durations)
                         summary['gather_status'] = 'all busy / skipped gather'
@@ -1863,6 +2587,20 @@ def run_cycle(
                             '[*] [alt] All configured squads already active on sidebar '
                             '— skipping GatherGoldTask and 120s wait.'
                         )
+
+                if not all_squads_busy:
+                    _record_crystal_boss(
+                        _attack_crystal_boss(
+                            driver=driver,
+                            acc=acc,
+                            assets_dir=assets_dir,
+                            matcher=tm,
+                            ocr_engine=ocr,
+                            stop_event=stop_event,
+                            stuck_task_cls=stuck_task_cls,
+                            pre_screen=pre_screen,
+                        )
+                    )
 
                 if not skip_gather:
                     def _on_avatar(sid, tmpl):
@@ -2042,6 +2780,11 @@ def run_cycle(
         print(traceback.format_exc())
         cycle_ok = False
     finally:
+        if summary.get('outcome') == 'error' and error_screenshot is None and driver is not None:
+            try:
+                error_screenshot = driver.screenshot()
+            except Exception as e:
+                print(f"[-] [alt] Failed to capture error screenshot before closing app: {e}")
         if driver is not None and hasattr(driver, 'close_app') and game_package:
             try:
                 closed = driver.close_app(game_package)
@@ -2085,6 +2828,8 @@ def run_cycle(
         schedule_out['timers_scanned'] = bool(summary.get('timers_scanned', False))
         schedule_out['gather_remaining_seconds'] = list(summary['gather_remaining_seconds'])
         schedule_out['min_remaining_seconds'] = summary['min_remaining_seconds']
+        schedule_out['outcome'] = summary['outcome']
+        schedule_out['error_msg'] = summary['error_msg']
     if not was_killed:
         try:
             report_text = format_cycle_report(summary)
@@ -2094,6 +2839,21 @@ def run_cycle(
                 send_telegram_report(report_text, cfg=cfg, user_id=uid)
         except Exception as e:
             print(f"[-] [alt] Cycle report delivery failed: {e}")
+        if summary.get('outcome') == 'error' and error_screenshot is not None:
+            err_detail = str(summary.get('error_msg') or 'Unknown error').strip()
+            photo_caption = f"[AltBot: {uid}] Error screenshot: {err_detail}"
+            try:
+                if photo_report_fn is not None:
+                    photo_report_fn(error_screenshot, photo_caption)
+                else:
+                    send_telegram_photo(
+                        error_screenshot,
+                        caption=photo_caption,
+                        cfg=cfg,
+                        user_id=uid,
+                    )
+            except Exception as e:
+                print(f"[-] [alt] Error screenshot delivery failed: {e}")
 
     return cycle_ok
 
@@ -2170,6 +2930,8 @@ def run_loop(
             ran_any = False
             cycle_new_run_timestamps: List[float] = []
             cycle_scanned_flags: List[bool] = []
+            cycle_had_error = False
+            cycle_error_msgs: List[str] = []
             for idx, (acc, drv, act_log) in enumerate(entries):
                 if stop_ev.is_set():
                     break
@@ -2203,8 +2965,16 @@ def run_loop(
                         **extra_kwargs,
                     )
                 except Exception as e:
+                    cycle_had_error = True
+                    cycle_error_msgs.append(str(e))
                     print(f"[-] [alt] Unhandled cycle wrapper error ({acc.get('user_id')}): {e}")
                     print(traceback.format_exc())
+
+                if cycle_schedule.get('outcome') == 'error':
+                    cycle_had_error = True
+                    err_m = str(cycle_schedule.get('error_msg') or '').strip()
+                    if err_m:
+                        cycle_error_msgs.append(err_m)
 
                 interval_hours = float(acc.get('interval_hours', DEFAULT_ALT_INTERVAL_HOURS))
                 raw_delays = cycle_schedule.get('scheduled_delays')
@@ -2265,6 +3035,15 @@ def run_loop(
                     datetime.fromtimestamp(ts).strftime('%H:%M:%S')
                     for ts in merged_runs
                 )
+                if cycle_had_error:
+                    err_summary = '; '.join(cycle_error_msgs) if cycle_error_msgs else 'cycle error'
+                    print(
+                        f"[*] [alt] Supervised error exit ({err_summary}): signaling supervisor "
+                        f"for one-time retry via exit {EXIT_ALT_ERROR_RETRY} "
+                        f"(fallback next run in {format_duration_human(effective_wait)}, "
+                        f"queue ({len(merged_runs)}): [{queue_fmt}])."
+                    )
+                    return EXIT_ALT_ERROR_RETRY
                 print(
                     f"[*] [alt] Supervised reschedule: next run in "
                     f"{format_duration_human(effective_wait)} ({effective_wait:.0f}s) "

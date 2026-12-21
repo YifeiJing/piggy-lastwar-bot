@@ -19,6 +19,9 @@ Runs main.py (and optionally alt_main.py concurrently) with BOT_SUPERVISED=1:
       latest such slot so alt does not run twice back-to-back
     - Exit code 44 (EXIT_ALT_RESCHEDULE): clean cycle end; reads delay_seconds
       from logs_alt/.next_run and schedules next launch without crash backoff
+    - Exit code 45 (EXIT_ALT_ERROR_RETRY): cycle ended with error; retries
+      alt_main.py once after ALT_ERROR_RETRY_DELAY_SECONDS, then falls back to
+      logs_alt/.next_run schedule if the retry also fails
     - Exit code 0:                      clean shutdown (do not restart alt_main.py)
     - Any non-zero exit code:           crash recovery with independent exponential
                                         backoff (42/43 are treated as normal crashes)
@@ -41,8 +44,11 @@ import time
 EXIT_REBOOT = 42
 EXIT_REBOOT_START = 43
 EXIT_ALT_RESCHEDULE = 44
+EXIT_ALT_ERROR_RETRY = 45
 REBOOT_SETTLE_SECONDS = 1.0
 ALT_REBOOT_DELAY_SECONDS = 600.0
+ALT_ERROR_RETRY_DELAY_SECONDS = 5.0
+ALT_ERROR_MAX_RETRIES = 1
 ALT_SCHEDULE_MERGE_GAP_SECONDS = 900.0
 POLL_INTERVAL_SECONDS = 0.25
 CLEAN_EXIT_TIMEOUT = 10.0
@@ -148,6 +154,7 @@ class _ChildState:
         self.wait_remaining = 0.0
         self.scheduled_run_at = None
         self.next_launch_args = []
+        self.error_retry_count = 0
 
     def build_cmd(self):
         cmd = [sys.executable, self.script_path]
@@ -631,6 +638,7 @@ def run_supervisor(
     alt_reboot_delay: float = None,
     alt_reboot_flag_path: str = None,
     alt_next_run_path: str = None,
+    alt_error_retry_delay: float = ALT_ERROR_RETRY_DELAY_SECONDS,
     now_epoch_fn=time.time,
 ) -> int:
     if spawn_fn is None:
@@ -653,6 +661,7 @@ def run_supervisor(
     max_backoff = max(min_backoff, float(args.max_backoff))
     stable_seconds = max(0.0, float(args.stable_seconds))
     poll_step = max(0.01, float(poll_interval))
+    error_retry_delay = max(0.0, float(alt_error_retry_delay))
     if alt_reboot_delay is None:
         alt_delay = max(0.0, float(getattr(args, 'alt_reboot_delay', ALT_REBOOT_DELAY_SECONDS)))
     else:
@@ -772,6 +781,7 @@ def run_supervisor(
                     alt_child.wait_remaining = REBOOT_SETTLE_SECONDS
                     alt_child.scheduled_run_at = None
                     alt_child.next_launch_args = launch_args
+                    alt_child.error_retry_count = 0
                 else:
                     _log('[alt] Reboot trigger detected (.reboot_alt), but alt_main.py is not supervised — ignoring.')
 
@@ -855,6 +865,7 @@ def run_supervisor(
                         alt_child.wait_remaining = eff_wait
                         alt_child.scheduled_run_at = merged_run_at
                         alt_child.next_launch_args = []
+                        alt_child.error_retry_count = 0
                         if merged_run_at is not None:
                             merged_ts_str = datetime.fromtimestamp(merged_run_at).strftime('%H:%M:%S')
                             _log(
@@ -871,6 +882,7 @@ def run_supervisor(
                     continue
 
                 if (not child.handles_reboot_codes) and rc == EXIT_ALT_RESCHEDULE:
+                    child.error_retry_count = 0
                     scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
                         next_run_path,
                         now_epoch_fn=now_epoch_fn,
@@ -886,6 +898,39 @@ def run_supervisor(
                         f"[{child.name}] {script_name} completed cycle (code={rc}, uptime={uptime:.1f}s) — "
                         f"next run scheduled in {delay:.0f}s ({_format_duration(delay)}{queue_note})."
                     )
+                    continue
+
+                if (not child.handles_reboot_codes) and rc == EXIT_ALT_ERROR_RETRY:
+                    if child.error_retry_count < ALT_ERROR_MAX_RETRIES:
+                        child.error_retry_count += 1
+                        child.active = True
+                        child.backoff = min_backoff
+                        child.wait_remaining = error_retry_delay
+                        child.scheduled_run_at = None
+                        _log(
+                            f"[{child.name}] {script_name} exited with error (code={rc}, uptime={uptime:.1f}s) — "
+                            f"retrying ({child.error_retry_count}/{ALT_ERROR_MAX_RETRIES}) "
+                            f"in {error_retry_delay:.1f}s."
+                        )
+                    else:
+                        child.error_retry_count = 0
+                        scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
+                            next_run_path,
+                            now_epoch_fn=now_epoch_fn,
+                            merge_gap_seconds=_load_alt_merge_gap_seconds(config_path),
+                        )
+                        delay = min_backoff if scheduled_delay is None else scheduled_delay
+                        child.active = True
+                        child.backoff = min_backoff
+                        child.wait_remaining = delay
+                        child.scheduled_run_at = next_run_at
+                        queue_note = f", {queue_len} queued" if queue_len > 1 else ''
+                        _log(
+                            f"[{child.name}] {script_name} exited with error again "
+                            f"(code={rc}, uptime={uptime:.1f}s; retry "
+                            f"{ALT_ERROR_MAX_RETRIES}/{ALT_ERROR_MAX_RETRIES} exhausted) — "
+                            f"next run scheduled in {delay:.0f}s ({_format_duration(delay)}{queue_note})."
+                        )
                     continue
 
                 if args.no_crash_restart:

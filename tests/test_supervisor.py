@@ -1489,6 +1489,73 @@ class TestSupervisor(unittest.TestCase):
             self.assertIn('Linked reboot with main — relaunching in 890s', buf.getvalue())
             self.assertIn('merged with nearby .next_run slot', buf.getvalue())
 
+    def test_alt_exit_45_retries_once_then_falls_back_to_next_run_and_resets(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            now = [1000.0]
+
+            # Sequence of alt runs:
+            # 1) t=1000..1010 -> exit 45 (error #1) -> retry 1/1 in 5s at t=1015
+            # 2) t=1015..1025 -> exit 45 (retry exhausted) -> fallback to .next_run (+300s -> t=1325)
+            # 3) t=1325..1335 -> exit 45 (fresh budget!) -> retry 1/1 in 5s at t=1340
+            # 4) t=1340..1350 -> exit 44 (success, resets retry budget) -> next_run (+200s -> t=1550)
+            # 5) t=1550..1560 -> exit 0 (clean stop)
+            alt_schedule = [
+                (10.0, supervisor.EXIT_ALT_ERROR_RETRY, 300.0),
+                (10.0, supervisor.EXIT_ALT_ERROR_RETRY, 300.0),
+                (10.0, supervisor.EXIT_ALT_ERROR_RETRY, 400.0),
+                (10.0, supervisor.EXIT_ALT_RESCHEDULE, 200.0),
+                (10.0, 0, None),
+            ]
+            launches = []
+
+            def fake_sleep(dt):
+                now[0] += dt
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                launches.append(now[0])
+                dur, code, next_delay = alt_schedule.pop(0)
+                if next_delay is not None:
+                    finish_ep = now[0] + dur
+                    with open(next_run_path, 'w', encoding='utf-8') as f:
+                        json.dump(
+                            {
+                                'delay_seconds': next_delay,
+                                'run_at': finish_ep + next_delay,
+                                'scheduled_runs': [finish_ep + next_delay],
+                            },
+                            f,
+                        )
+                return _FakeProc(script, now[0] + dur, code, lambda: now[0])
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = supervisor.run_supervisor(
+                    supervisor.parse_args(['--alt-only']),
+                    spawn_fn=fake_spawn,
+                    sleep_fn=fake_sleep,
+                    clock_fn=lambda: now[0],
+                    now_epoch_fn=lambda: now[0],
+                    exists_fn=lambda p: p in (alt_script, config_path),
+                    has_alt_fn=lambda _: True,
+                    poll_interval=1.0,
+                    alt_reboot_flag_path=flag_path,
+                    alt_next_run_path=next_run_path,
+                    alt_error_retry_delay=5.0,
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(launches, [1000.0, 1015.0, 1325.0, 1340.0, 1550.0])
+            out = buf.getvalue()
+            self.assertIn('retrying (1/1) in 5.0s', out)
+            self.assertIn('retry 1/1 exhausted', out)
+
 
 if __name__ == '__main__':
     unittest.main()
