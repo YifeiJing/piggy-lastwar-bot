@@ -43,6 +43,7 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 
 JST = timezone(timedelta(hours=9))
 
@@ -61,11 +62,95 @@ POLL_INTERVAL_SECONDS = 0.25
 CLEAN_EXIT_TIMEOUT = 10.0
 TERMINATE_TIMEOUT = 5.0
 KILL_TIMEOUT = 2.0
+SUPERVISOR_LOG_MAX_BYTES = 5 * 1024 * 1024
+SUPERVISOR_LOG_BACKUP_COUNT = 5
+SUPERVISOR_LOG_RETENTION_DAYS = 30
+SUPERVISOR_LOG_CLEANUP_INTERVAL_SECONDS = 86400.0
+
+
+_LOG_FILE_PATH = None
+
+
+def _rotate_supervisor_log_if_needed(
+    log_path: str,
+    max_bytes: int = SUPERVISOR_LOG_MAX_BYTES,
+    backup_count: int = SUPERVISOR_LOG_BACKUP_COUNT,
+) -> bool:
+    """Rotate `log_path` -> `log_path.1` .. `log_path.<backup_count>` when size >= max_bytes."""
+    if not log_path or max_bytes <= 0:
+        return False
+    try:
+        if not os.path.isfile(log_path) or os.path.getsize(log_path) < max_bytes:
+            return False
+        count = max(0, int(backup_count))
+        if count == 0:
+            os.remove(log_path)
+            return True
+        oldest = f"{log_path}.{count}"
+        if os.path.exists(oldest):
+            os.remove(oldest)
+        for idx in range(count - 1, 0, -1):
+            src = f"{log_path}.{idx}"
+            dst = f"{log_path}.{idx + 1}"
+            if os.path.exists(src):
+                os.replace(src, dst)
+        os.replace(log_path, f"{log_path}.1")
+        return True
+    except OSError:
+        return False
+
+
+def _cleanup_old_supervisor_logs(
+    log_path: str,
+    retention_days: float = SUPERVISOR_LOG_RETENTION_DAYS,
+    now: float = None,
+) -> int:
+    """Delete rotated supervisor log backups (`<name>.<N>`) older than `retention_days`."""
+    if not log_path or retention_days <= 0:
+        return 0
+    log_dir = os.path.dirname(log_path) or '.'
+    base_name = os.path.basename(log_path)
+    prefix = base_name + '.'
+    cutoff = (time.time() if now is None else float(now)) - float(retention_days) * 86400.0
+    removed = 0
+    try:
+        if not os.path.isdir(log_dir):
+            return 0
+        with os.scandir(log_dir) as entries:
+            for entry in entries:
+                if not entry.name.startswith(prefix):
+                    continue
+                suffix = entry.name[len(prefix):]
+                if not suffix.isdigit():
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        os.remove(entry.path)
+                        removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        return removed
+    return removed
 
 
 def _log(msg: str) -> None:
     ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    print(f"[{ts}] [supervisor] {msg}", flush=True)
+    line = f"[{ts}] [supervisor] {msg}"
+    print(line, flush=True)
+    log_path = _LOG_FILE_PATH
+    if log_path:
+        try:
+            parent = os.path.dirname(log_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            _rotate_supervisor_log_if_needed(log_path)
+            with open(log_path, 'a', encoding='utf-8') as f:
+                f.write(line + '\n')
+        except OSError:
+            pass
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -826,7 +911,9 @@ def run_supervisor(
     now_epoch_fn=time.time,
     alt_crash_report_fn=None,
     alt_run_vs_flag_path: str = None,
+    log_path: str = None,
 ) -> int:
+    global _LOG_FILE_PATH
     is_mocked_spawn = (spawn_fn is not None) or (runner is not None)
     if spawn_fn is None:
         if runner is not None:
@@ -838,12 +925,71 @@ def run_supervisor(
         spawn_child = spawn_fn
 
     repo_root = os.path.dirname(os.path.abspath(__file__))
+    prev_log_path = _LOG_FILE_PATH
+    if log_path is not None:
+        _LOG_FILE_PATH = log_path or None
+    elif not is_mocked_spawn:
+        _LOG_FILE_PATH = os.path.join(repo_root, 'logs', 'supervisor.log')
+    else:
+        _LOG_FILE_PATH = None
+
+    try:
+        return _run_supervisor_inner(
+            args=args,
+            spawn_child=spawn_child,
+            is_mocked_spawn=is_mocked_spawn,
+            repo_root=repo_root,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+            exists_fn=exists_fn,
+            has_alt_fn=has_alt_fn,
+            poll_interval=poll_interval,
+            alt_reboot_delay=alt_reboot_delay,
+            alt_reboot_flag_path=alt_reboot_flag_path,
+            alt_next_run_path=alt_next_run_path,
+            alt_error_retry_delay=alt_error_retry_delay,
+            now_epoch_fn=now_epoch_fn,
+            alt_crash_report_fn=alt_crash_report_fn,
+            alt_run_vs_flag_path=alt_run_vs_flag_path,
+        )
+    finally:
+        _LOG_FILE_PATH = prev_log_path
+
+
+def _run_supervisor_inner(
+    args: argparse.Namespace,
+    spawn_child,
+    is_mocked_spawn: bool,
+    repo_root: str,
+    sleep_fn=time.sleep,
+    clock_fn=time.monotonic,
+    exists_fn=os.path.isfile,
+    has_alt_fn=None,
+    poll_interval: float = POLL_INTERVAL_SECONDS,
+    alt_reboot_delay: float = None,
+    alt_reboot_flag_path: str = None,
+    alt_next_run_path: str = None,
+    alt_error_retry_delay: float = ALT_ERROR_RETRY_DELAY_SECONDS,
+    now_epoch_fn=time.time,
+    alt_crash_report_fn=None,
+    alt_run_vs_flag_path: str = None,
+) -> int:
+    if _LOG_FILE_PATH:
+        removed_logs = _cleanup_old_supervisor_logs(_LOG_FILE_PATH, now=now_epoch_fn())
+        if removed_logs > 0:
+            _log(
+                f"Cleanup: removed {removed_logs} rotated supervisor log(s) older than "
+                f"{int(SUPERVISOR_LOG_RETENTION_DAYS)} days."
+            )
+    _log(f"Supervisor started (pid={os.getpid()}, start={bool(getattr(args, 'start', False))}, no_alt={bool(getattr(args, 'no_alt', False))}, alt_only={bool(getattr(args, 'alt_only', False))}).")
+    last_log_cleanup_epoch = float(now_epoch_fn())
     main_script = os.path.join(repo_root, 'main.py')
     alt_script = os.path.join(repo_root, 'alt_main.py')
     config_path = os.path.join(repo_root, 'config.py')
-    flag_path = alt_reboot_flag_path or os.path.join(repo_root, 'logs_alt', '.reboot_alt')
-    run_vs_flag_path = alt_run_vs_flag_path or os.path.join(repo_root, 'logs_alt', '.run_vs_records')
-    next_run_path = alt_next_run_path or os.path.join(repo_root, 'logs_alt', '.next_run')
+    default_alt_dir = None if is_mocked_spawn else os.path.join(repo_root, 'logs_alt')
+    flag_path = alt_reboot_flag_path or (os.path.join(default_alt_dir, '.reboot_alt') if default_alt_dir else '')
+    run_vs_flag_path = alt_run_vs_flag_path or (os.path.join(default_alt_dir, '.run_vs_records') if default_alt_dir else '')
+    next_run_path = alt_next_run_path or (os.path.join(default_alt_dir, '.next_run') if default_alt_dir else '')
 
     min_backoff = max(0.0, float(args.min_backoff))
     max_backoff = max(min_backoff, float(args.max_backoff))
@@ -955,6 +1101,17 @@ def run_supervisor(
                 for child in children:
                     if child.active and child.proc is None and child.wait_remaining > 0.0:
                         child.wait_remaining = max(0.0, child.wait_remaining - work_dt)
+
+            if _LOG_FILE_PATH:
+                cur_ep = float(now_epoch_fn())
+                if cur_ep - last_log_cleanup_epoch >= SUPERVISOR_LOG_CLEANUP_INTERVAL_SECONDS:
+                    last_log_cleanup_epoch = cur_ep
+                    removed_logs = _cleanup_old_supervisor_logs(_LOG_FILE_PATH, now=cur_ep)
+                    if removed_logs > 0:
+                        _log(
+                            f"Cleanup: removed {removed_logs} rotated supervisor log(s) older than "
+                            f"{int(SUPERVISOR_LOG_RETENTION_DAYS)} days."
+                        )
 
             # 0. Check for independent /reboot alt, /join_DGET, or /record_vs_* trigger files
             trigger_payload = _consume_reboot_flag_payload(flag_path)
@@ -1264,6 +1421,10 @@ def run_supervisor(
         _terminate_children(children, clock_fn=clock_fn)
         _log('Interrupted — exiting supervisor cleanly.')
         return 0
+    except Exception as exc:
+        _log(f"Supervisor crashed with unhandled exception: {exc}\n{traceback.format_exc().rstrip()}")
+        _terminate_and_kill(children, clock_fn=clock_fn)
+        return 1
 
 
 if __name__ == '__main__':

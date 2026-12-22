@@ -19,7 +19,8 @@ param(
     [Alias('Bg')]
     [switch]$Background,
     [switch]$StopOnly,
-    [switch]$NoAutoStart
+    [switch]$NoAutoStart,
+    [string]$Reason = 'manual'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +28,59 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = $PSScriptRoot
 $PythonExe = Join-Path $RepoRoot 'venv\Scripts\python.exe'
 $SupervisorScript = Join-Path $RepoRoot 'supervisor.py'
+$SupervisorLogDir = Join-Path $RepoRoot 'logs'
+$SupervisorLogPath = Join-Path $SupervisorLogDir 'supervisor.log'
+$SupervisorLogMaxBytes = 5MB
+$SupervisorLogBackupCount = 5
+$SupervisorLogRetentionDays = 30
+
+function Invoke-SupervisorLogHousekeeping {
+    try {
+        if (-not (Test-Path $SupervisorLogDir)) {
+            return
+        }
+        if (Test-Path $SupervisorLogPath) {
+            $item = Get-Item $SupervisorLogPath -ErrorAction SilentlyContinue
+            if ($null -ne $item -and $item.Length -ge $SupervisorLogMaxBytes) {
+                $oldest = "$SupervisorLogPath.$SupervisorLogBackupCount"
+                if (Test-Path $oldest) {
+                    Remove-Item $oldest -Force -ErrorAction SilentlyContinue
+                }
+                for ($i = $SupervisorLogBackupCount - 1; $i -ge 1; $i--) {
+                    $src = "$SupervisorLogPath.$i"
+                    $dst = "$SupervisorLogPath.$($i + 1)"
+                    if (Test-Path $src) {
+                        Move-Item $src $dst -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                Move-Item $SupervisorLogPath "$SupervisorLogPath.1" -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $cutoff = (Get-Date).AddDays(-$SupervisorLogRetentionDays)
+        Get-ChildItem -Path $SupervisorLogDir -Filter 'supervisor.log.*' -File -ErrorAction SilentlyContinue |
+            Where-Object { ($_.Name -match '^supervisor\.log\.\d+$') -and ($_.LastWriteTime -lt $cutoff) } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    } catch {
+        Write-Warning "Failed supervisor log housekeeping: $_"
+    }
+}
+
+function Write-RebootLog {
+    param([string]$Message)
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $line = "[$ts] [reboot] $Message"
+    Write-Host "[reboot] $Message"
+    try {
+        if (-not (Test-Path $SupervisorLogDir)) {
+            New-Item -ItemType Directory -Path $SupervisorLogDir -Force | Out-Null
+        }
+        Invoke-SupervisorLogHousekeeping
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::AppendAllText($SupervisorLogPath, "$line$([Environment]::NewLine)", $utf8NoBom)
+    } catch {
+        Write-Warning "Failed to append reboot log to ${SupervisorLogPath}: $_"
+    }
+}
 
 if (-not (Test-Path $PythonExe)) {
     throw "Python venv not found: $PythonExe"
@@ -49,16 +103,20 @@ function Get-BotProcesses {
 }
 
 function Stop-BotProcesses {
+    param([string]$ModeLabel)
     $existing = Get-BotProcesses -Pattern $AllPattern
     if ($existing.Count -eq 0) {
-        Write-Host '[reboot] No existing bot processes found.'
+        Write-RebootLog "No existing bot processes found (mode=$ModeLabel, reason=$Reason)."
         return
     }
 
-    Write-Host "[reboot] Stopping $($existing.Count) existing bot process(es)..."
+    $supProcs = Get-BotProcesses -Pattern $SupervisorPattern
+    $childProcs = Get-BotProcesses -Pattern $ChildPattern
+    $supPids = ($supProcs | ForEach-Object { $_.ProcessId }) -join ','
+    $childPids = ($childProcs | ForEach-Object { $_.ProcessId }) -join ','
+    Write-RebootLog "Intentional stop of $($existing.Count) existing bot process(es) (mode=$ModeLabel, reason=$Reason, supervisor_pids=[$supPids], child_pids=[$childPids])."
 
     # Stop supervisor.py first so it does not respawn children.
-    $supProcs = Get-BotProcesses -Pattern $SupervisorPattern
     foreach ($p in $supProcs) {
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }
@@ -84,16 +142,20 @@ function Stop-BotProcesses {
 
     $leftover = Get-BotProcesses -Pattern $AllPattern
     if ($leftover.Count -gt 0) {
+        $leftPids = ($leftover | ForEach-Object { $_.ProcessId }) -join ','
+        Write-RebootLog "ERROR: Failed to stop $($leftover.Count) leftover bot process(es) (pids=[$leftPids])."
         $leftover | Select-Object ProcessId, Name, CommandLine | Format-Table -AutoSize -Wrap
         throw "Failed to stop $($leftover.Count) leftover bot process(es)."
     }
 
-    Write-Host '[reboot] All old bot processes stopped cleanly.'
+    Write-RebootLog 'All old bot processes stopped cleanly.'
 }
+
+$ModeLabel = if ($StopOnly) { 'StopOnly' } elseif ($Background) { 'Background' } else { 'Foreground' }
 
 Push-Location $RepoRoot
 try {
-    Stop-BotProcesses
+    Stop-BotProcesses -ModeLabel $ModeLabel
 
     if ($StopOnly) {
         return
@@ -105,12 +167,16 @@ try {
     }
 
     if ($Background) {
-        Write-Host "[reboot] Launching in background: $PythonExe $($supArgs -join ' ')"
+        Write-RebootLog "Launching in background: $PythonExe $($supArgs -join ' ') (reason=$Reason)"
         Start-Process -FilePath $PythonExe -ArgumentList $supArgs -WorkingDirectory $RepoRoot -WindowStyle Minimized | Out-Null
         Start-Sleep -Seconds 5
 
+        $running = Get-BotProcesses -Pattern $AllPattern
+        $newSupPids = ($running | Where-Object { $_.CommandLine -match $SupervisorPattern } | ForEach-Object { $_.ProcessId }) -join ','
+        Write-RebootLog "Background launch verified (supervisor_pids=[$newSupPids], total_procs=$($running.Count))."
+
         Write-Host "`n--- Running bot processes ---"
-        Get-BotProcesses -Pattern $AllPattern | Select-Object ProcessId, CommandLine | Format-Table -AutoSize -Wrap
+        $running | Select-Object ProcessId, CommandLine | Format-Table -AutoSize -Wrap
 
         $botLog = Join-Path $RepoRoot 'logs\bot.log'
         if (Test-Path $botLog) {
@@ -123,7 +189,7 @@ try {
             Get-Content $altLog -Tail 10 -Encoding UTF8
         }
     } else {
-        Write-Host "[reboot] Starting in foreground (Ctrl+C to stop): $PythonExe $($supArgs -join ' ')"
+        Write-RebootLog "Starting in foreground (Ctrl+C to stop): $PythonExe $($supArgs -join ' ') (reason=$Reason)"
         & $PythonExe @supArgs
     }
 } finally {

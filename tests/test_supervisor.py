@@ -71,7 +71,7 @@ class TestSupervisor(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported.add(node.module.split('.')[0])
 
-        allowed_stdlib = {'argparse', 'datetime', 'importlib', 'json', 'os', 'subprocess', 'sys', 'time'}
+        allowed_stdlib = {'argparse', 'datetime', 'importlib', 'json', 'os', 'subprocess', 'sys', 'time', 'traceback'}
         forbidden_heavy = {'cv2', 'numpy', 'rapidocr', 'telegram', 'main', 'alt_main', 'telegram_controller'}
         self.assertTrue(imported.issubset(allowed_stdlib), f'Unexpected imports: {imported - allowed_stdlib}')
         self.assertTrue(imported.isdisjoint(forbidden_heavy), f'Heavy imports found: {imported & forbidden_heavy}')
@@ -2317,6 +2317,99 @@ class TestSupervisor(unittest.TestCase):
                         self.assertIn(f'Preserving VS args (--run-vs-records {slot_name}) for retry #1.', out)
                     else:
                         self.assertIn(f'Dropping VS args (--run-vs-records {slot_name}) on retry #1', out)
+
+    def test_supervisor_writes_lifecycle_and_crash_traceback_to_log_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = os.path.join(tmp, 'supervisor.log')
+            now = [0.0]
+
+            rc_ok = supervisor.run_supervisor(
+                supervisor.parse_args(['-s', '--no-alt']),
+                runner=lambda cmd, cwd, env: 0,
+                sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+                clock_fn=lambda: now[0],
+                log_path=log_file,
+            )
+            self.assertEqual(rc_ok, 0)
+            with open(log_file, 'r', encoding='utf-8') as f:
+                content = f.read()
+            self.assertIn('Supervisor started (pid=', content)
+            self.assertIn('All supervised children stopped — supervisor exiting (code=0).', content)
+
+            def exploding_spawn(cmd, cwd, env):
+                raise RuntimeError('simulated supervisor crash')
+
+            rc_crash = supervisor.run_supervisor(
+                supervisor.parse_args(['-s', '--no-alt']),
+                spawn_fn=exploding_spawn,
+                sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+                clock_fn=lambda: now[0],
+                log_path=log_file,
+            )
+            self.assertEqual(rc_crash, 1)
+            with open(log_file, 'r', encoding='utf-8') as f:
+                content = f.read()
+            self.assertIn('Supervisor crashed with unhandled exception: simulated supervisor crash', content)
+            self.assertIn('RuntimeError: simulated supervisor crash', content)
+
+    def test_supervisor_log_rotation_and_periodic_retention_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = os.path.join(tmp, 'supervisor.log')
+            with open(log_file, 'w', encoding='utf-8') as f:
+                f.write('A' * 128)
+            rotated = supervisor._rotate_supervisor_log_if_needed(
+                log_file, max_bytes=64, backup_count=2
+            )
+            self.assertTrue(rotated)
+            self.assertFalse(os.path.exists(log_file))
+            self.assertTrue(os.path.isfile(log_file + '.1'))
+
+            with open(log_file, 'w', encoding='utf-8') as f:
+                f.write('B' * 128)
+            self.assertTrue(
+                supervisor._rotate_supervisor_log_if_needed(log_file, max_bytes=64, backup_count=2)
+            )
+            self.assertTrue(os.path.isfile(log_file + '.1'))
+            self.assertTrue(os.path.isfile(log_file + '.2'))
+            with open(log_file + '.2', 'r', encoding='utf-8') as f:
+                self.assertEqual(f.read(), 'A' * 128)
+
+            # Startup + periodic 24h cleanup removes rotated backups older than 30 days
+            now_ep = [1_700_000_000.0]
+            old_mtime = now_ep[0] - 31 * 86400.0
+            fresh_mtime = now_ep[0] - 2 * 86400.0
+            os.utime(log_file + '.2', (old_mtime, old_mtime))
+            os.utime(log_file + '.1', (fresh_mtime, fresh_mtime))
+            # Create a third backup that becomes >30d old after 24h passes
+            aging_backup = log_file + '.3'
+            with open(aging_backup, 'w', encoding='utf-8') as f:
+                f.write('aging')
+            almost_old = now_ep[0] - 29.5 * 86400.0
+            os.utime(aging_backup, (almost_old, almost_old))
+
+            mono = [0.0]
+
+            def fake_spawn(cmd, cwd, env):
+                return _FakeProc('main.py', mono[0] + 90000.0, 0, lambda: mono[0])
+
+            def fake_sleep(dt):
+                mono[0] += dt
+                now_ep[0] += dt
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['-s', '--no-alt']),
+                spawn_fn=fake_spawn,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: mono[0],
+                now_epoch_fn=lambda: now_ep[0],
+                poll_interval=30000.0,
+                log_path=log_file,
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(log_file + '.2'))
+            self.assertFalse(os.path.exists(aging_backup))
+            self.assertTrue(os.path.isfile(log_file + '.1'))
+            self.assertTrue(os.path.isfile(log_file))
 
 
 if __name__ == '__main__':

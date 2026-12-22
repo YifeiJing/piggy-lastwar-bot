@@ -4859,6 +4859,163 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
                 )
             self.assertEqual(seen_flags, [True, False])
 
+    def test_ensure_world_map_screen_switches_from_base_and_dismisses_modal_for_crystal_boss(self):
+        f_modal = np.full((1600, 900, 3), 10, dtype=np.uint8)
+        f_base = np.full((1600, 900, 3), 20, dtype=np.uint8)
+        f_world = np.full((1600, 900, 3), 30, dtype=np.uint8)
+
+        class ModalToWorldMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                if screen is f_modal and name == 'general_close_btn.png':
+                    return (830, 278)
+                if screen is f_base and name == 'world_btn.png':
+                    return (806, 1529)
+                if screen is f_world and name == 'base_btn.png':
+                    return (802, 1530)
+                if screen is f_world and name == 'crystal_boss_entry.png':
+                    return (483, 1252)
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            assets_dir = alt_main.resolve_alt_paths(cfg)['assets_dir']
+            call_log = []
+            drv = _FakeDriver(call_log, frames=[f_modal, f_base, f_world, f_world])
+            with mock.patch.object(alt_main, '_interruptible_sleep', return_value=False):
+                out = alt_main._ensure_world_map_screen(
+                    driver=drv,
+                    assets_dir=assets_dir,
+                    matcher=ModalToWorldMatcher(),
+                    stop_event=None,
+                    world_switch_timeout=1.0,
+                    settle_delay=0.1,
+                )
+            self.assertIs(out, f_world)
+            self.assertEqual(drv.taps, [(830, 278), (806, 1529)])
+
+    def test_cycle_switches_base_to_world_before_crystal_boss_and_pre_gather_scan(self):
+        f_base = np.full((1600, 900, 3), 20, dtype=np.uint8)
+        f_world = np.full((1600, 900, 3), 30, dtype=np.uint8)
+        captured_pre_screens = []
+
+        class BaseThenWorldMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                if screen is f_base and name == 'world_btn.png':
+                    return (806, 1529)
+                if screen is f_world and name == 'base_btn.png':
+                    return (802, 1530)
+                if screen is f_world and name == 'crystal_boss_entry.png':
+                    return (483, 1252)
+                return None
+
+        class FakeLaunch:
+            def __init__(self, driver, **kw):
+                self.just_launched = True
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class FakeGather:
+            def __init__(self, driver, **kw):
+                self.dispatched_squad = None
+
+            def run(self, available_squads=None):
+                return False
+
+        def fake_attack_cb(**kw):
+            captured_pre_screens.append(kw.get('pre_screen'))
+            return {
+                'detected': True,
+                'attacks_dispatched': 3,
+                'remaining_before': 3,
+                'total': 3,
+                'chest_tapped': True,
+                'status': 'completed',
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            # Frame sequence:
+            # 1) initial screenshot before launch -> f_base
+            # 2) reloc check -> f_base
+            # 3) _ensure_world_map_screen initial check -> f_base (taps world_btn)
+            # 4) _ensure_world_map_screen poll base_btn -> f_world
+            # 5) _ensure_world_map_screen post-settle -> f_world
+            # 6+) rest of cycle -> f_world
+            drv = _FakeDriver([], frames=[f_base, f_base, f_base, f_world, f_world, f_world])
+            reports = []
+            with mock.patch.object(alt_main, '_interruptible_sleep', return_value=False), \
+                 mock.patch.object(alt_main, '_attack_crystal_boss', side_effect=fake_attack_cb):
+                ok = alt_main.run_cycle(
+                    driver=drv,
+                    cfg=cfg,
+                    matcher=BaseThenWorldMatcher(),
+                    launch_task_cls=FakeLaunch,
+                    gather_task_cls=FakeGather,
+                    report_fn=lambda msg: reports.append(msg) or True,
+                )
+            self.assertTrue(ok)
+            self.assertEqual(len(captured_pre_screens), 1)
+            self.assertIs(captured_pre_screens[0], f_world)
+            self.assertIn((806, 1529), drv.taps)
+            self.assertTrue(any('Crystal Boss: 3/3 attacks (chest tapped)' in r for r in reports))
+
+    def test_saturday_pause_switches_base_to_world_before_crystal_boss(self):
+        f_base = np.full((1600, 900, 3), 20, dtype=np.uint8)
+        f_world = np.full((1600, 900, 3), 30, dtype=np.uint8)
+        captured_pre_screens = []
+
+        class BaseThenWorldMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                if screen is f_base and name == 'world_btn.png':
+                    return (806, 1529)
+                if screen is f_world and name == 'base_btn.png':
+                    return (802, 1530)
+                if screen is f_world and name == 'crystal_boss_entry.png':
+                    return (483, 1252)
+                return None
+
+        class FakeLaunch:
+            def __init__(self, driver, **kw):
+                self.just_launched = True
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        def fake_attack_cb(**kw):
+            captured_pre_screens.append(kw.get('pre_screen'))
+            return {
+                'detected': True,
+                'attacks_dispatched': 3,
+                'remaining_before': 3,
+                'total': 3,
+                'chest_tapped': False,
+                'status': 'completed',
+            }
+
+        sat = datetime(2026, 12, 26, 14, 0, tzinfo=timezone(timedelta(hours=9)))
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['pause_sat'] = True
+            drv = _FakeDriver([], frames=[f_base, f_base, f_base, f_world, f_world, f_world])
+            with mock.patch.object(alt_main, '_interruptible_sleep', return_value=False), \
+                 mock.patch.object(alt_main, '_attack_crystal_boss', side_effect=fake_attack_cb):
+                ok = alt_main.run_cycle(
+                    driver=drv,
+                    cfg=cfg,
+                    matcher=BaseThenWorldMatcher(),
+                    launch_task_cls=FakeLaunch,
+                    now_fn=lambda: sat,
+                    report_fn=lambda _m: True,
+                )
+            self.assertTrue(ok)
+            self.assertEqual(len(captured_pre_screens), 1)
+            self.assertIs(captured_pre_screens[0], f_world)
+            self.assertIn((806, 1529), drv.taps)
+
 
 if __name__ == '__main__':
     unittest.main()

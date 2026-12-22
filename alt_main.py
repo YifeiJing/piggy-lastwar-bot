@@ -529,6 +529,79 @@ def _return_to_world_map(
     return False
 
 
+def _ensure_world_map_screen(
+    driver,
+    assets_dir: str,
+    matcher: TemplateMatcher,
+    stop_event: Optional[threading.Event],
+    max_attempts: int = 3,
+    world_switch_timeout: float = 4.0,
+    settle_delay: float = 0.5,
+):
+    """Ensure World Map is visible before pre-gather/Crystal Boss checks and return a screenshot.
+
+    Last War launches into Base view (world_btn.png visible, base_btn.png absent), possibly with
+    a dismissible startup modal. Switching to World Map here ensures both the sidebar gather scan
+    and Crystal Boss entry icon detection see the World Map HUD.
+    """
+    base_btn_path = os.path.join(assets_dir, 'base_btn.png')
+    world_btn_path = os.path.join(assets_dir, 'world_btn.png')
+    close_btn_path = os.path.join(assets_dir, GENERAL_CLOSE_BTN_TEMPLATE)
+    has_close_tpl = os.path.isfile(close_btn_path)
+
+    last_screen = None
+    for _ in range(max(1, int(max_attempts))):
+        if stop_event is not None and stop_event.is_set():
+            raise TaskKilled('alt cycle stopped while ensuring world map')
+        screen = driver.screenshot()
+        if screen is None:
+            return last_screen
+        last_screen = screen
+
+        if has_close_tpl:
+            close_pos = matcher.find_template(screen, close_btn_path, threshold=0.80)
+            if close_pos is not None:
+                print(
+                    f"[*] [alt] Dismissing startup modal via {GENERAL_CLOSE_BTN_TEMPLATE} "
+                    f"at {close_pos}..."
+                )
+                driver.tap(close_pos[0], close_pos[1])
+                if _interruptible_sleep(0.6, stop_event):
+                    raise TaskKilled('alt cycle stopped dismissing startup modal')
+                continue
+
+        if matcher.find_template(screen, base_btn_path, threshold=0.82) is not None:
+            return screen
+
+        world_pos = matcher.find_template(screen, world_btn_path, threshold=0.82)
+        if world_pos is None:
+            return screen
+
+        print(f"[*] [alt] Switching from Base to World Map via world_btn at {world_pos}...")
+        driver.tap(world_pos[0], world_pos[1])
+        base_pos, switched_screen = _poll_template_with_screen(
+            driver=driver,
+            matcher=matcher,
+            template_path=base_btn_path,
+            timeout=world_switch_timeout,
+            threshold=0.82,
+            interval=0.4,
+            stop_event=stop_event,
+        )
+        if switched_screen is not None:
+            last_screen = switched_screen
+        if base_pos is not None:
+            if settle_delay > 0:
+                if _interruptible_sleep(settle_delay, stop_event):
+                    raise TaskKilled('alt cycle stopped settling on world map')
+                settled = driver.screenshot()
+                if settled is not None:
+                    return settled
+            return last_screen
+
+    return last_screen
+
+
 def _share_location_via_chat(
     driver,
     acc: dict,
@@ -3398,11 +3471,17 @@ def run_cycle(
                             except Exception:
                                 pass
 
-            def _maybe_run_crystal_boss_when_gather_skipped() -> None:
+            def _maybe_run_crystal_boss_when_gather_skipped(cb_screen=None) -> None:
                 entry_path = os.path.join(assets_dir, CRYSTAL_BOSS_ENTRY_TEMPLATE)
                 if not os.path.isfile(entry_path):
                     return
-                cb_screen = driver.screenshot()
+                if cb_screen is None:
+                    cb_screen = _ensure_world_map_screen(
+                        driver=driver,
+                        assets_dir=assets_dir,
+                        matcher=tm,
+                        stop_event=stop_event,
+                    )
                 if cb_screen is None:
                     return
                 if (
@@ -3471,7 +3550,12 @@ def run_cycle(
                 all_squads_busy = False
                 xi_list: List[float] = []
                 base_btn_path = os.path.join(assets_dir, 'base_btn.png')
-                pre_screen = driver.screenshot()
+                pre_screen = _ensure_world_map_screen(
+                    driver=driver,
+                    assets_dir=assets_dir,
+                    matcher=tm,
+                    stop_event=stop_event,
+                )
                 if (
                     pre_screen is not None
                     and tm.find_template(pre_screen, base_btn_path, threshold=0.82) is not None

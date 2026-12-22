@@ -26,10 +26,10 @@ Cleanly restart `supervisor.py -s` (which supervises `main.py -s` and, when conf
 
 ### 2. Stop any remaining bot processes across all sessions/terminals
 
-Run the workspace script with `-StopOnly` (stops `supervisor.py` first, then any leftover `main.py` / `alt_main.py`, and verifies zero leftovers):
+Run the workspace script with `-StopOnly -Reason "agent reboot_lastwar_bot"` (writes an intentional-stop marker with PIDs to `logs/supervisor.log`, stops `supervisor.py` first, then any leftover `main.py` / `alt_main.py`, and verifies zero leftovers):
 
 ```powershell
-.\reboot_lastwar_bot.ps1 -StopOnly
+.\reboot_lastwar_bot.ps1 -StopOnly -Reason "agent reboot_lastwar_bot"
 ```
 
 ### 3. Start `supervisor.py -s` as a daemon
@@ -46,6 +46,8 @@ Run a verification check to confirm child processes are alive and inspect the la
 
 ```powershell
 Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -match '(^|[\s"\\/])(supervisor|main|alt_main)\.py($|[\s"])' } | Select-Object ProcessId, CommandLine | Format-Table -AutoSize -Wrap
+Write-Output "--- logs/supervisor.log ---"
+if (Test-Path logs\supervisor.log) { Get-Content logs\supervisor.log -Tail 12 -Encoding UTF8 }
 Write-Output "--- logs/bot.log ---"
 if (Test-Path logs\bot.log) { Get-Content logs\bot.log -Tail 12 -Encoding UTF8 }
 Write-Output "--- logs_alt/alt_bot.log ---"
@@ -57,4 +59,18 @@ if (Test-Path logs_alt\alt_bot.log) { Get-Content logs_alt\alt_bot.log -Tail 12 
 Summarize concisely:
 - Whether old processes were cleanly stopped with no leftovers.
 - That `supervisor.py -s` is running as a background daemon, with `main.py -s` (and `alt_main.py` if configured) active.
-- Key startup status observed in `logs/bot.log` (and `logs_alt/alt_bot.log` if present), highlighting any connection or startup errors immediately.
+- Key startup status observed in `logs/supervisor.log`, `logs/bot.log` (and `logs_alt/alt_bot.log` if present), highlighting any connection or startup errors immediately.
+
+## Handling `supervisor.py` Daemon Exit Notifications (Agent Watchdog)
+
+When an agent is running `supervisor.py -s` as a background daemon (`IsDaemon: true`) and receives a notification that the daemon task has exited:
+
+1. **Check `logs/supervisor.log` and running processes** before taking any action:
+   - Inspect the last ~20 lines of `logs/supervisor.log` and check if any `supervisor.py` process is currently running.
+2. **Intentional stop/restart (do NOT restart)**:
+   - If `logs/supervisor.log` has a recent `[reboot] Intentional stop ...` entry matching the exit timestamp/PID, **or** a newer `supervisor.py` process is already running, the exit was an intentional restart/stop (e.g., by the user or another session). Do **not** kill or restart the new supervisor; optionally note it briefly if relevant.
+3. **Unexpected crash (investigate & restart)**:
+   - If there is **no** matching `[reboot]` entry and no `supervisor.py` process is running, treat it as an unexpected crash:
+     1. Inspect `logs/supervisor.log`, the exited daemon task log, `logs/bot.log`, and `logs_alt/alt_bot.log` to identify the root cause.
+     2. Report the root cause clearly to the user.
+     3. Cleanly restart `supervisor.py -s` following Steps 1–5 above (with `-Reason "agent crash recovery"`).
