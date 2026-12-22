@@ -269,6 +269,7 @@ class BotEngine:
     DAILY_DE_END_HOUR = 12
     DAILY_DE_END_MINUTE = 30
     DAILY_DE_DEFAULT_TARGET = 40
+    DAILY_DS_DEFAULT_TARGET = 0
     SQUAD_IDS = (1, 2, 3, 4)
     SQUAD_SCAN_AREA = (10, 340, 115, 760)
     SQUAD_TEMPLATE_MIN_STD = 25.0
@@ -294,6 +295,7 @@ class BotEngine:
                  daily_dw_enabled: Optional[bool] = None,
                  daily_de_enabled: Optional[bool] = None,
                  daily_de_target: Optional[int] = None,
+                 daily_ds_target: Optional[int] = None,
                  settings_path: Optional[str] = None):
         self.user_id = user_id
         # JSON file where settings changed at runtime (Telegram) are saved so a
@@ -361,6 +363,7 @@ class BotEngine:
         self._daily_de_active_date: Optional[str] = None
         self._daily_de_restore_gather = False
         self._daily_de_joined_count = 0
+        self._daily_ds_target = self.DAILY_DS_DEFAULT_TARGET
         self._consecutive_screenshot_failures = 0
         self._consecutive_errors = 0
         self._consecutive_stuck = 0
@@ -454,6 +457,28 @@ class BotEngine:
         else:
             self._daily_de_target = self.DAILY_DE_DEFAULT_TARGET
 
+        ds_cfg = next(
+            (p for p in self._rally_preference if str(p.get('name', '')).strip().upper() == 'DS'),
+            None,
+        )
+        raw_ds_target = (
+            daily_ds_target
+            if daily_ds_target is not None
+            else (
+                ds_cfg.get('daily_target')
+                if (ds_cfg is not None and ds_cfg.get('daily_target') is not None)
+                else (
+                    ds_cfg.get('daily_limit')
+                    if (ds_cfg is not None and ds_cfg.get('daily_limit') is not None)
+                    else (matched_acc.get('daily_ds_target') if matched_acc else None)
+                )
+            )
+        )
+        if isinstance(raw_ds_target, int) and not isinstance(raw_ds_target, bool) and raw_ds_target >= 0:
+            self._daily_ds_target = int(raw_ds_target)
+        else:
+            self._daily_ds_target = self.DAILY_DS_DEFAULT_TARGET
+
         raw_gather_squads = (
             gather_squads
             if gather_squads is not None
@@ -534,6 +559,7 @@ class BotEngine:
                 'daily_dw_enabled': bool(self._daily_dw_enabled),
                 'daily_de_enabled': bool(self._daily_de_enabled),
                 'daily_de_target': int(self._daily_de_target),
+                'daily_ds_target': int(self._daily_ds_target),
             }
 
     def _save_settings(self):
@@ -629,6 +655,14 @@ class BotEngine:
         ):
             self._daily_de_target = raw_saved_de_target
             applied.append('daily_de_target')
+        raw_saved_ds_target = data.get('daily_ds_target')
+        if (
+            isinstance(raw_saved_ds_target, int)
+            and not isinstance(raw_saved_ds_target, bool)
+            and raw_saved_ds_target >= 0
+        ):
+            self._daily_ds_target = raw_saved_ds_target
+            applied.append('daily_ds_target')
         if applied:
             print(f"[*] Loaded saved settings from {path}: {', '.join(applied)}")
 
@@ -938,7 +972,13 @@ class BotEngine:
             return False
 
         effective_enabled = bool(enabled)
+        limit_blocked = False
+        today_ds = self._get_today_ds_count()
         with self._config_lock:
+            ds_limit = int(self._daily_ds_target)
+            if effective_enabled and ds_limit > 0 and today_ds >= ds_limit:
+                effective_enabled = False
+                limit_blocked = True
             was_rally_active = (
                 'rally' in self.enabled_tasks
                 and any(p.get('enabled', False) for p in self._rally_preference)
@@ -966,6 +1006,12 @@ class BotEngine:
                 self.enabled_tasks.discard('rally')
             if 'rally' in self._task_instances:
                 self._task_instances['rally']._rally_preference = self._rally_preference
+        if limit_blocked:
+            self._notify(
+                f"ℹ️ Rally preference updated: DS - Level: {lv_desc}, but today's DS limit "
+                f"({today_ds}/{ds_limit}, 11:00–10:59) is already reached — DS kept disabled."
+            )
+            return True
         self._notify(f"Rally preference updated: DS - Enabled: {effective_enabled}, Level: {lv_desc}")
         if effective_enabled and not was_rally_active:
             gather_was_on, _ = self._activate_rally_master()
@@ -1534,12 +1580,45 @@ class BotEngine:
             f"Daily auto-DE (after DW -> gather): {auto_str}"
         )
 
+    @property
+    def daily_ds_target(self) -> int:
+        with self._config_lock:
+            return self._daily_ds_target
+
+    @_persist_settings_after
+    def set_daily_ds(self, target: int) -> bool:
+        if isinstance(target, bool) or not isinstance(target, int) or target < 0:
+            self._notify('❌ Invalid daily DS limit. Must be a non-negative integer (0 = off, e.g. 20).')
+            return False
+        today_ds = self._get_today_ds_count()
+        with self._config_lock:
+            self._daily_ds_target = int(target)
+            for pref in self._rally_preference:
+                if str(pref.get('name', '')).strip().upper() == 'DS':
+                    pref['daily_target'] = int(self._daily_ds_target)
+                    break
+            cur_target = self._daily_ds_target
+        if cur_target > 0:
+            self._notify(f'⚔️ Daily DS limit set to {cur_target} joins (11:00–10:59).')
+            if today_ds >= cur_target:
+                self._disable_ds_for_daily_limit(today_ds, cur_target)
+        else:
+            self._notify('⏸️ Daily DS limit disabled (unlimited).')
+        return True
+
+    def _get_today_ds_count(self) -> int:
+        """Return today's (11:00–10:59) DS rally join count after checking rollover."""
+        self.stats._rollover_if_new_day()
+        return int(self.stats.today_rally_ds_count)
+
     def format_ds_status(self) -> str:
+        joined = self._get_today_ds_count()
         with self._config_lock:
             ds_pref = next(
                 (p for p in self._rally_preference if str(p.get('name', '')).strip().upper() == 'DS'),
                 None,
             )
+            target = self._daily_ds_target
             rally_on = 'rally' in self.enabled_tasks
         ds_on = bool(rally_on and ds_pref and ds_pref.get('enabled', False))
         icon = '✅' if ds_on else '❌'
@@ -1548,9 +1627,11 @@ class BotEngine:
         sq_str = ','.join(str(s) for s in sq_tuple)
         wl = (ds_pref or {}).get('whitelist') or []
         wl_str = ', '.join(wl) if wl else 'none'
+        limit_str = f'{joined}/{target} (11:00–10:59)' if target > 0 else f'OFF (today {joined})'
         return (
             f"{icon} DS ({get_rally_ds_name()}): {'enabled' if ds_on else 'disabled'}\n"
-            f"Level: {lv_str} | Squads: {sq_str} | Whitelist: {wl_str}"
+            f"Level: {lv_str} | Squads: {sq_str} | Whitelist: {wl_str}\n"
+            f"Daily limit: {limit_str}"
         )
 
     @classmethod
@@ -1596,6 +1677,14 @@ class BotEngine:
         if hasattr(monster_type, 'name') and str(monster_type.name).upper() == 'DE':
             return True
         return str(monster_type).strip().upper() == 'DE'
+
+    @staticmethod
+    def _is_ds_monster(monster_type) -> bool:
+        if monster_type is None:
+            return False
+        if hasattr(monster_type, 'name') and str(monster_type.name).upper() == 'DS':
+            return True
+        return str(monster_type).strip().upper() == 'DS'
 
     @property
     def pause_gather_sat(self) -> bool:
@@ -1736,7 +1825,9 @@ class BotEngine:
             daily_de = self._daily_de_enabled
             daily_de_target = self._daily_de_target
             daily_de_active = self._daily_de_active_date
+            daily_ds_target = self._daily_ds_target
         daily_de_joined = self._get_today_de_count()
+        daily_ds_joined = self._get_today_ds_count()
 
         now_fmt = self._now_fn()
         today_fmt = now_fmt.date().isoformat()
@@ -1768,6 +1859,11 @@ class BotEngine:
                         desc += ' [daily 11:00 auto-DW]'
                     elif daily_de_active == today_fmt:
                         desc += f' [daily DE {daily_de_joined}/{daily_de_target}, ≤12:30]'
+                    if daily_ds_target > 0 and any(
+                        str(p.get('name', '')).strip().upper() == 'DS' and p.get('enabled', False)
+                        for p in rally_snapshot
+                    ):
+                        desc += f' [daily DS {daily_ds_joined}/{daily_ds_target}]'
                 else:
                     icon = '❌'
                     if name in enabled_snapshot:
@@ -1920,6 +2016,16 @@ class BotEngine:
                     self._notify(
                         f"ℹ️ Today's DE limit already reached ({today_de}/{de_limit}, 11:00–10:59) — "
                         "DE not enabled (raise limit via /setde daily <count> or /clearstats today)."
+                    )
+                    return
+            elif monster == 'DS':
+                today_ds = self._get_today_ds_count()
+                with self._config_lock:
+                    ds_limit = int(self._daily_ds_target)
+                if ds_limit > 0 and today_ds >= ds_limit:
+                    self._notify(
+                        f"ℹ️ Today's DS limit already reached ({today_ds}/{ds_limit}, 11:00–10:59) — "
+                        "DS not enabled (raise/disable limit via /setds daily <count|off> or /clearstats today)."
                     )
                     return
             with self._config_lock:
@@ -3163,6 +3269,38 @@ class BotEngine:
             )
         return True
 
+    def _disable_ds_for_daily_limit(self, today_ds: int, target: int) -> bool:
+        """Auto-disable DS once today's (11:00–10:59) DS total reaches target,
+        and switch to gather if no other rally sub-tasks remain enabled."""
+        with self._config_lock:
+            ds_pref = next(
+                (p for p in self._rally_preference if str(p.get('name', '')).strip().upper() == 'DS'),
+                None,
+            )
+            if ds_pref is None or not ds_pref.get('enabled', False) or 'rally' not in self.enabled_tasks:
+                return False
+            ds_pref['enabled'] = False
+            other_rally_active = any(p.get('enabled', False) for p in self._rally_preference)
+            resumed_gather = False
+            if not other_rally_active:
+                self.enabled_tasks.discard('rally')
+                self.enabled_tasks.add('gather')
+                self._gather_cooldown_until = 0.0
+                self._pending_recall_gathering = False
+                resumed_gather = True
+            if 'rally' in self._task_instances:
+                self._task_instances['rally']._rally_preference = self._rally_preference
+        self._save_settings()
+        if resumed_gather:
+            self._notify(
+                f"✅ Today's DS limit reached ({today_ds}/{target}, 11:00–10:59) — disabled DS and enabled gather."
+            )
+        else:
+            self._notify(
+                f"✅ Today's DS limit reached ({today_ds}/{target}, 11:00–10:59) — disabled DS."
+            )
+        return True
+
     def _finish_daily_de(self, reason: str):
         """End the active daily auto-DE session (target reached or 12:30 cutoff) and restore gather."""
         now = self._now_fn()
@@ -3296,6 +3434,14 @@ class BotEngine:
                     self._finish_daily_de(reason='completed')
                 else:
                     self._disable_de_for_daily_limit(today_de, target)
+            return
+
+        if self._is_ds_monster(joined_type):
+            today_ds = self._get_today_ds_count()
+            with self._config_lock:
+                target = int(self._daily_ds_target)
+            if target > 0 and today_ds >= target:
+                self._disable_ds_for_daily_limit(today_ds, target)
 
     def _run_daily_dw_check(self):
         """Daily 11:00 auto-DW -> auto-DE -> gather lifecycle check and today's DE cap guard.
@@ -3312,6 +3458,7 @@ class BotEngine:
         now = self._now_fn()
         today_key = now.date().isoformat()
         today_de = self._get_today_de_count()
+        today_ds = self._get_today_ds_count()
         with self._config_lock:
             daily_dw_on = self._daily_dw_enabled
             daily_de_on = self._daily_de_enabled
@@ -3321,8 +3468,13 @@ class BotEngine:
             de_active_date = self._daily_de_active_date
             de_triggered_date = self._daily_de_triggered_date
             de_target = int(self._daily_de_target)
+            ds_target = int(self._daily_ds_target)
             de_pref_now = next(
                 (p for p in self._rally_preference if str(p.get('name', '')).strip().upper() == 'DE'),
+                None,
+            )
+            ds_pref_now = next(
+                (p for p in self._rally_preference if str(p.get('name', '')).strip().upper() == 'DS'),
                 None,
             )
             manual_de_enabled = bool(
@@ -3331,6 +3483,15 @@ class BotEngine:
                 and de_pref_now is not None
                 and de_pref_now.get('enabled', False)
             )
+            manual_ds_enabled = bool(
+                'rally' in self.enabled_tasks
+                and ds_pref_now is not None
+                and ds_pref_now.get('enabled', False)
+            )
+
+        # Manual DS cap guard (applies anytime during the 11:00–10:59 game day).
+        if manual_ds_enabled and ds_target > 0 and today_ds >= ds_target:
+            self._disable_ds_for_daily_limit(today_ds, ds_target)
 
         # Stage 2 active: check today's DE total target reached or 12:30 cutoff.
         if de_active_date is not None:

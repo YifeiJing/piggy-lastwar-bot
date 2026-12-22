@@ -1107,26 +1107,62 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
 
     def test_setds_command_view_and_update(self):
         ds_calls = []
+        ds_daily_calls = []
 
         class DSEngine(RecordingEngine):
             def format_ds_status(self):
-                return '❌ DS (鐵血戰車): disabled\nLevel: Lv 30-30 | Squads: 2,3 | Whitelist: none'
+                return (
+                    '❌ DS (鐵血戰車): disabled\n'
+                    'Level: Lv 30-30 | Squads: 2,3 | Whitelist: none\n'
+                    'Daily limit: OFF (today 0)'
+                )
 
             def set_DS_preference(self, enabled, min_lv, max_lv=None):
                 ds_calls.append((enabled, min_lv, max_lv))
                 return True
+
+            def set_daily_ds(self, target):
+                ds_daily_calls.append(target)
+                return isinstance(target, int) and not isinstance(target, bool) and target >= 0
 
         eng = DSEngine(self.logger)
         ctrl = TelegramController({'a': eng}, {'a': FakeDriver()})
 
         msg_view = FakeMessage()
         self._run(ctrl._dispatch('/setds', [], msg_view, 100))
-        self.assertTrue(any('DS (鐵血戰車)' in r and 'Usage: /setds' in r for r in msg_view.replies), msg_view.replies)
+        self.assertTrue(
+            any('DS (鐵血戰車)' in r and 'Usage: /setds' in r and '/setds daily <count|off>' in r for r in msg_view.replies),
+            msg_view.replies,
+        )
 
         msg_set = FakeMessage()
         self._run(ctrl._dispatch('/setds', ['yes', '15,30'], msg_set, 100))
         self.assertEqual(ds_calls, [(True, 15, 30)])
         self.assertTrue(any('enabled=True, level=15-30' in r for r in msg_set.replies), msg_set.replies)
+
+        # /setds daily <count|off|0>
+        msg_daily_num = FakeMessage()
+        self._run(ctrl._dispatch('/setds', ['daily', '20'], msg_daily_num, 100))
+        self.assertEqual(ds_daily_calls[-1], 20)
+        self.assertTrue(any('Daily DS limit set to 20' in r for r in msg_daily_num.replies), msg_daily_num.replies)
+
+        msg_daily_off = FakeMessage()
+        self._run(ctrl._dispatch('/setds', ['daily', 'off'], msg_daily_off, 100))
+        self.assertEqual(ds_daily_calls[-1], 0)
+        self.assertTrue(any('Daily DS limit disabled' in r for r in msg_daily_off.replies), msg_daily_off.replies)
+
+        msg_daily_zero = FakeMessage()
+        self._run(ctrl._dispatch('/setds', ['daily', '0'], msg_daily_zero, 100))
+        self.assertEqual(ds_daily_calls[-1], 0)
+
+        before = len(ds_daily_calls)
+        for bad in (['daily'], ['daily', '-5'], ['daily', 'abc'], ['daily', '10', '20']):
+            msg_bad = FakeMessage()
+            self._run(ctrl._dispatch('/setds', bad, msg_bad, 100))
+            self.assertTrue(any('Usage: /setds daily' in r for r in msg_bad.replies), (bad, msg_bad.replies))
+        self.assertEqual(len(ds_daily_calls), before)
+
+        self.assertIn('/setds <enabled> <min,max> | squads <2,3> | daily <count|off>', ctrl.help_text())
 
     def test_setde_setdw_setzb_squads_subcommand_dedup_and_help_text(self):
         squad_calls = []

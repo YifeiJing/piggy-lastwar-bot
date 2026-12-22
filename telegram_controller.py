@@ -525,7 +525,7 @@ class TelegramController:
             '/back — Android back button\n'
             '/resetstats [today] (or /clearstats) — reset stats counters (all, or today only)\n'
             '/setde <enabled> <min,max> | squads <2,3> | daily <on|off|count> — view or configure Doom Elite preference & daily auto-DE (default Squads 2/3, e.g. /setde yes 15,30, /setde daily 40)\n'
-            f'/setds <enabled> <min,max> | squads <2,3> — view or configure DS ({get_rally_ds_name()}) preference (default Squads 2/3, e.g. /setds yes 15,30)\n'
+            f'/setds <enabled> <min,max> | squads <2,3> | daily <count|off> — view or configure DS ({get_rally_ds_name()}) preference & daily limit (default Squads 2/3, e.g. /setds yes 15,30, /setds daily 20)\n'
             '/setdw <enabled> <min,max> | squads <1> | daily <on|off> — view or configure Doom Walker preference & daily 11:00 auto-DW (e.g. /setdw yes 210,220)\n'
             '/setzb <enabled> <level> | squads <1> | any <60> — set Zombie Boss preference\n'
             '/setzbwhitelist <on|off|add|remove> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
@@ -812,6 +812,32 @@ class TelegramController:
                     )
                 else:
                     await msg.reply_text(f"✅ Daily auto-DE set to {'on' if enabled_arg else 'off'}.")
+        elif cmd == '/setds' and args and args[0].lower() in ('daily', 'limit'):
+            ds_daily_usage = 'Usage: /setds daily <count|off> (0 = off, e.g. /setds daily 20, /setds daily off)'
+            if len(args) != 2:
+                await msg.reply_text(ds_daily_usage)
+                return
+            arg1_low = args[1].strip().lower()
+            if arg1_low in ('off', 'no', 'false'):
+                target_arg = 0
+            else:
+                try:
+                    target_arg = int(args[1])
+                except ValueError:
+                    await msg.reply_text(ds_daily_usage)
+                    return
+                if target_arg < 0:
+                    await msg.reply_text(ds_daily_usage)
+                    return
+            ok = engine.set_daily_ds(target_arg)
+            if ok is False:
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f'❌ Invalid daily DS limit. {ds_daily_usage}')
+            elif not getattr(engine, '_notifier', None):
+                if target_arg > 0:
+                    await msg.reply_text(f'✅ Daily DS limit set to {target_arg} joins (11:00–10:59).')
+                else:
+                    await msg.reply_text('✅ Daily DS limit disabled (unlimited).')
         elif cmd == '/setdw' and args and args[0].lower() in ('daily', 'auto'):
             daily_usage = 'Usage: /setdw daily <on|off>'
             if len(args) < 2:
@@ -837,7 +863,7 @@ class TelegramController:
                 label = get_rally_ds_name()
                 usage = (
                     'Usage: /setds <enabled> <min,max>\nExample: /setds yes 15,30\n'
-                    'Also: /setds squads <2,3>'
+                    'Also: /setds squads <2,3> | /setds daily <count|off>'
                 )
             else:
                 label = 'Doom Walker'

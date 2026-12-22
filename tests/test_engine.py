@@ -4338,6 +4338,136 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
         self.assertEqual(e.stats.today_rally_ds_count, 1)
         self.assertIn('Rallies Joined (Today): 1 (DE: 0, DS: 1, DW: 0, ZB: 0)', e.stats.format_stats())
 
+    def test_ds_daily_limit_enforcement_and_persistence(self):
+        from datetime import datetime
+        from tasks.daily_tasks import MonsterType
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        with tempfile.TemporaryDirectory() as td:
+            sp = os.path.join(td, 'ds_settings.json')
+            e = BotEngine(
+                drv, cycle_interval=0.1, logger=self.logger,
+                user_id='manual_ds_cap', enabled_tasks={'gather'},
+                gather_squads=[2, 3, 4], gather_levels=[10, 9, 8, 7],
+                pause_gather_sat=False,
+                daily_gather_recall=False, daily_dw_enabled=False,
+                daily_de_enabled=False, daily_ds_target=2,
+                settings_path=sp,
+            )
+            e._rally_preference = [
+                {'name': 'DS', 'enabled': False, 'level': [30, 30], 'squads': [2, 3], 'daily_target': 2, 'whitelist': []},
+            ]
+            e._task_instances['rally']._rally_preference = e._rally_preference
+            e._sleep = lambda _s: None
+            msgs = []
+            e.set_notifier(msgs.append)
+            e.stop_event.clear()
+            e._update_squad_state = lambda _scr: None
+            engine_mod.GameLaunchTask = make_task_class(True)
+            engine_mod.ExitStuckStateTask = make_task_class(True)
+
+            class CapMatcher:
+                def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                    name = os.path.basename(path)
+                    if name == 'party_notification_btn.png':
+                        return (810, 1020)
+                    if name == 'search_btn.png':
+                        return (65, 1245)
+                    return None
+
+                def find_template_img(self, *a, **kw):
+                    return None
+
+            e.matcher = CapMatcher()
+
+            class SpyDS:
+                def __init__(self):
+                    self._rally_preference = e._rally_preference
+                    self.dispatched_squad = 2
+                    self.last_joined_type = None
+                    self.last_join_info = None
+
+                def run(self, trigger_pos=None, available_squads=None, returning_squads=None):
+                    self.last_joined_type = MonsterType.DS
+                    self.last_join_info = '鐵血戰車 Lv.30'
+                    return (MonsterType.DS, 30, 'p', 'Lead')
+
+            e._task_instances['rally'] = SpyDS()
+
+            clock = {'now': datetime(2026, 12, 23, 18, 0, 0)}
+            e._now_fn = lambda: clock['now']
+            e.enable_task('ds')
+            self.assertIn('rally', e.enabled_tasks)
+            self.assertNotIn('gather', e.enabled_tasks)
+            self.assertIn('Daily limit: 0/2 (11:00–10:59)', e.format_ds_status())
+            self.assertIn('[daily DS 0/2]', e.format_tasks())
+
+            # 1st join -> still enabled
+            e.squad_states[2] = engine_mod.TeamState.IDLE
+            e._cycle_tasks()
+            self.assertEqual(e.stats.today_rally_ds_count, 1)
+            self.assertTrue(e._rally_preference[0]['enabled'])
+
+            # 2nd join hits limit (2/2) -> disables DS and enables gather
+            clock['now'] = datetime(2026, 12, 24, 9, 30, 0)
+            e.squad_states[2] = engine_mod.TeamState.IDLE
+            e._cycle_tasks()
+            self.assertEqual(e.stats.today_rally_ds_count, 2)
+            self.assertFalse(e._rally_preference[0]['enabled'])
+            self.assertNotIn('rally', e.enabled_tasks)
+            self.assertIn('gather', e.enabled_tasks)
+            self.assertTrue(any("Today's DS limit reached (2/2" in m and 'enabled gather' in m for m in msgs))
+
+            # Trying /enable ds or /setds yes 20,30 while at 2/2 keeps DS disabled
+            while not e.command_queue.empty():
+                e.command_queue.get_nowait()
+            e.enable_task('ds')
+            self.assertFalse(e._rally_preference[0]['enabled'])
+            self.assertIn('gather', e.enabled_tasks)
+            self.assertTrue(e.command_queue.empty())
+
+            e.set_DS_preference(True, 20, 30)
+            self.assertFalse(e._rally_preference[0]['enabled'])
+            self.assertEqual(e._rally_preference[0]['level'], [20, 30])
+            self.assertIn('gather', e.enabled_tasks)
+
+            # Invalid target rejected
+            self.assertFalse(e.set_daily_ds(-1))
+            self.assertFalse(e.set_daily_ds(True))
+            self.assertEqual(e.daily_ds_target, 2)
+
+            # Raising limit allows re-enabling DS, and lowering it back to <= today's count immediately disables DS
+            self.assertTrue(e.set_daily_ds(5))
+            self.assertEqual(e.daily_ds_target, 5)
+            e.enable_task('ds')
+            self.assertTrue(e._rally_preference[0]['enabled'])
+            self.assertTrue(e.set_daily_ds(2))
+            self.assertFalse(e._rally_preference[0]['enabled'])
+            self.assertIn('gather', e.enabled_tasks)
+
+            # Turning off daily limit (0) allows enabling DS even at 2 joins
+            self.assertTrue(e.set_daily_ds(0))
+            self.assertEqual(e.daily_ds_target, 0)
+            self.assertIn('Daily limit: OFF (today 2)', e.format_ds_status())
+            e.enable_task('ds')
+            self.assertTrue(e._rally_preference[0]['enabled'])
+
+            # Persist non-zero limit and verify reload
+            self.assertTrue(e.set_daily_ds(15))
+            e2 = BotEngine(
+                drv, cycle_interval=0.1, logger=self.logger,
+                user_id='manual_ds_cap', enabled_tasks={'gather'},
+                settings_path=sp,
+            )
+            self.assertEqual(e2.daily_ds_target, 15)
+
+            # After 11:00 AM rollover -> new game day (0/15), manual /enable ds works again
+            clock['now'] = datetime(2026, 12, 24, 11, 0, 0)
+            e.set_daily_ds(2)
+            e.enable_task('ds')
+            self.assertTrue(e._rally_preference[0]['enabled'])
+            self.assertEqual(e._get_today_ds_count(), 0)
+
 
 if __name__ == '__main__':
     unittest.main()

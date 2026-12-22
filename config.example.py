@@ -48,6 +48,7 @@ ACCOUNTS = [
         #         'enabled': False,
         #         'level': [30, 30],  # [min_level, max_level]
         #         'squads': [2, 3],   # Squad IDs (1..4) allowed to join DS rallies (same as DE, lower priority than DE)
+        #         'daily_target': 0,  # Optional daily DS join limit (0 = unlimited, 11:00-10:59)
         #         'whitelist': []
         #     },
         #     {
