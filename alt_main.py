@@ -139,6 +139,8 @@ HELP_BTN_TEMPLATE = 'help_btn.png'
 HELP_BTN_SCAN_AREA = (645, 1060, 960, 1190)
 ALT_LOG_FILENAME = 'alt_bot.log'
 ALT_NEXT_RUN_FILENAME = '.next_run'
+ALT_STATS_FILENAME = 'alt_stats.json'
+ALT_STATS_DAILY_RESET_HOUR = 11
 SQUAD_TEMPLATE_MIN_STD = 25.0
 GATHER_ERROR_REASONS = frozenset({
     'search_btn_not_found',
@@ -167,6 +169,9 @@ def resolve_alt_paths(cfg=config) -> dict:
     alt_next_run_path = getattr(
         cfg, 'ALT_NEXT_RUN_PATH', os.path.join(alt_log_dir, ALT_NEXT_RUN_FILENAME)
     )
+    alt_stats_path = getattr(
+        cfg, 'ALT_STATS_PATH', os.path.join(alt_log_dir, ALT_STATS_FILENAME)
+    )
     alt_dump_dir = getattr(cfg, 'ALT_DUMP_DIR', os.path.join(base_dir, 'dumps_alt'))
     alt_capture_dir = getattr(cfg, 'ALT_CAPTURE_DIR', os.path.join(alt_dump_dir, 'captures'))
     vs_output_dir = getattr(cfg, 'ALT_VS_OUTPUT_DIR', os.path.join(base_dir, 'vs_records'))
@@ -181,6 +186,7 @@ def resolve_alt_paths(cfg=config) -> dict:
         'log_path': alt_log_path,
         'log_db': alt_log_db,
         'next_run_path': alt_next_run_path,
+        'stats_path': alt_stats_path,
         'dump_dir': alt_dump_dir,
         'capture_dir': alt_capture_dir,
         'vs_output_dir': vs_output_dir,
@@ -3128,6 +3134,202 @@ def format_cycle_report(summary: dict) -> str:
     return '\n'.join(lines)
 
 
+def _alt_game_day_key(ts_epoch: Optional[float] = None) -> str:
+    """Return the game-day key (11:00–10:59 JST) matching core.engine.Stats."""
+    ep = time.time() if ts_epoch is None else float(ts_epoch)
+    dt = datetime.fromtimestamp(ep, tz=JST)
+    if dt.hour < ALT_STATS_DAILY_RESET_HOUR:
+        return (dt.date() - timedelta(days=1)).isoformat()
+    return dt.date().isoformat()
+
+
+def _format_alt_duration(seconds: float) -> str:
+    """Format a positive duration cleanly (e.g. '1h 25m', '12m', '< 1m')."""
+    secs = max(0.0, float(seconds))
+    if secs < 60.0:
+        return '< 1m'
+    total_mins = int(secs // 60)
+    days, rem_mins = divmod(total_mins, 1440)
+    hours, mins = divmod(rem_mins, 60)
+    if days > 0:
+        if mins > 0:
+            return f"{days}d {hours}h {mins}m"
+        if hours > 0:
+            return f"{days}d {hours}h"
+        return f"{days}d"
+    if hours > 0:
+        if mins > 0:
+            return f"{hours}h {mins}m"
+        return f"{hours}h"
+    return f"{mins}m"
+
+
+def _load_alt_stats_file(stats_path: str) -> Optional[dict]:
+    try:
+        if not stats_path or not os.path.isfile(stats_path):
+            return None
+        with open(stats_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def record_alt_cycle_stats(
+    stats_path: str,
+    user_id: str = '',
+    outcome: str = 'success',
+    ended_at_epoch: Optional[float] = None,
+) -> dict:
+    """Persist AltBot cycle counters atomically to logs_alt/alt_stats.json."""
+    abs_path = os.path.abspath(stats_path)
+    end_ep = time.time() if ended_at_epoch is None else float(ended_at_epoch)
+    day_key = _alt_game_day_key(end_ep)
+    existing = _load_alt_stats_file(abs_path) or {}
+
+    try:
+        prev_today = int(existing.get('today_cycles', 0) or 0)
+    except (TypeError, ValueError):
+        prev_today = 0
+    try:
+        prev_total = int(existing.get('total_cycles', 0) or 0)
+    except (TypeError, ValueError):
+        prev_total = 0
+
+    prev_key = str(existing.get('today_key') or '')
+    today_cycles = (prev_today if prev_key == day_key else 0) + 1
+    total_cycles = prev_total + 1
+
+    dt_jst = datetime.fromtimestamp(end_ep, tz=JST)
+    resolved_uid = str(user_id or existing.get('user_id') or '').strip()
+    outcome_label = 'OK' if str(outcome or '').strip().lower() == 'success' else 'ERROR'
+
+    payload = {
+        'user_id': resolved_uid,
+        'today_key': day_key,
+        'today_cycles': today_cycles,
+        'total_cycles': total_cycles,
+        'last_cycle_epoch': end_ep,
+        'last_cycle_at': dt_jst.strftime('%Y-%m-%d %H:%M:%S'),
+        'last_outcome': outcome_label,
+    }
+
+    parent = os.path.dirname(abs_path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='alt_stats_', suffix='.tmp', dir=parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    return payload
+
+
+def format_alt_stats_report(
+    cfg=None,
+    now_epoch: Optional[float] = None,
+    stats_path: Optional[str] = None,
+    next_run_path: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> str:
+    """Format AltBot cycle stats and upcoming schedule for Telegram `/stats alt`."""
+    effective_cfg = config if cfg is None else cfg
+    paths = resolve_alt_paths(effective_cfg)
+    resolved_stats_path = stats_path or paths['stats_path']
+    resolved_next_run_path = next_run_path or paths['next_run_path']
+
+    stats_data = _load_alt_stats_file(resolved_stats_path)
+
+    resolved_uid = str(user_id or '').strip()
+    if not resolved_uid:
+        try:
+            alt_accounts = get_alt_accounts(effective_cfg)
+            if alt_accounts:
+                resolved_uid = str(alt_accounts[0].get('user_id') or '').strip()
+        except Exception:
+            resolved_uid = ''
+    if not resolved_uid and stats_data:
+        resolved_uid = str(stats_data.get('user_id') or '').strip()
+    if not resolved_uid:
+        resolved_uid = 'alt'
+
+    now = time.time() if now_epoch is None else float(now_epoch)
+    current_day_key = _alt_game_day_key(now)
+
+    if stats_data is not None:
+        try:
+            total_cycles = int(stats_data.get('total_cycles', 0) or 0)
+        except (TypeError, ValueError):
+            total_cycles = 0
+        try:
+            raw_today = int(stats_data.get('today_cycles', 0) or 0)
+        except (TypeError, ValueError):
+            raw_today = 0
+        today_cycles = raw_today if str(stats_data.get('today_key') or '') == current_day_key else 0
+        last_cycle_at = str(stats_data.get('last_cycle_at') or '').strip()
+        last_outcome = str(stats_data.get('last_outcome') or '').strip()
+        if last_cycle_at:
+            last_cycle_line = f"Last Cycle: {last_cycle_at} ({last_outcome or 'OK'})"
+        else:
+            last_cycle_line = 'Last Cycle: none'
+    else:
+        today_cycles = 0
+        total_cycles = 0
+        last_cycle_line = 'Last Cycle: none'
+
+    lines = [
+        f"📊 Alt Stats ({resolved_uid})",
+        f"Cycles (Today, 11:00–10:59): {today_cycles}",
+        f"Cycles (Total): {total_cycles}",
+        last_cycle_line,
+        '',
+        '📅 Next Schedule:',
+    ]
+
+    raw_entries = load_scheduled_entries(resolved_next_run_path)
+    future_entries = [e for e in raw_entries if float(e['ts']) > now]
+    merge_gap_s = SCHEDULE_MERGE_GAP_SECONDS
+    try:
+        if resolved_next_run_path and os.path.isfile(resolved_next_run_path):
+            with open(resolved_next_run_path, 'r', encoding='utf-8') as f:
+                nr_data = json.load(f)
+            if isinstance(nr_data, dict) and _is_finite_number(nr_data.get('merge_gap_seconds')):
+                merge_gap_s = max(0.0, float(nr_data['merge_gap_seconds']))
+    except Exception:
+        pass
+
+    merged_entries = (
+        compute_merged_schedule_entries(future_entries, merge_gap_seconds=merge_gap_s)
+        if future_entries
+        else []
+    )
+
+    if not merged_entries:
+        lines.append('• Next run: none scheduled')
+    else:
+        first = merged_entries[0]
+        first_dt = datetime.fromtimestamp(float(first['ts']), tz=JST)
+        first_dur = _format_alt_duration(float(first['ts']) - now)
+        first_reason = str(first.get('reason') or '').strip() or 'Scheduled'
+        lines.append(
+            f"• Next run: {first_dt.strftime('%Y-%m-%d %H:%M:%S')} (in {first_dur}) — {first_reason}"
+        )
+        lines.append(f"• Upcoming queue ({len(merged_entries)}):")
+        for idx, entry in enumerate(merged_entries[:5], start=1):
+            entry_dt = datetime.fromtimestamp(float(entry['ts']), tz=JST)
+            entry_reason = str(entry.get('reason') or '').strip() or 'Scheduled'
+            lines.append(f"  {idx}. {entry_dt.strftime('%m-%d %H:%M:%S')} — {entry_reason}")
+        if len(merged_entries) > 5:
+            lines.append(f"  ... and {len(merged_entries) - 5} more")
+
+    return '\n'.join(lines)
+
+
 def run_cycle(
     driver,
     cfg=config,
@@ -3891,6 +4093,16 @@ def run_cycle(
     summary['duration_s'] = max(0.0, time.monotonic() - t0)
     end_ep = time.time()
     summary['ended_at_epoch'] = end_ep
+    if not was_killed:
+        try:
+            record_alt_cycle_stats(
+                paths['stats_path'],
+                user_id=uid,
+                outcome=summary.get('outcome', 'error'),
+                ended_at_epoch=end_ep,
+            )
+        except Exception as e:
+            print(f"[-] [alt] Failed to record alt stats: {e}")
 
     raw_merge_min = acc.get('schedule_merge_minutes', SCHEDULE_MERGE_GAP_SECONDS / 60.0)
     merge_gap_s = (

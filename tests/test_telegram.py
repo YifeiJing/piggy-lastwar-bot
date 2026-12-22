@@ -477,7 +477,10 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
 
         # 4. Updated help_text() entries
         help_txt = ctrl.help_text(100)
-        self.assertIn('/stats — today (11:00–10:59) & total counters', help_txt)
+        self.assertIn(
+            '/stats [alt] — today (11:00–10:59) & total counters (alt = AltBot cycles & next schedule)',
+            help_txt,
+        )
         self.assertIn('/resetstats [today] (or /clearstats)', help_txt)
 
     def test_setzb_any_squad_level_args_dedup_and_help(self):
@@ -1850,6 +1853,63 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
         # Driver closed ONLY for joined thread; hung thread's driver skipped to avoid native DLL crash
         self.assertEqual(closed_drivers, ['ok_acc'])
         self.assertEqual(closed_loggers, ['ok_acc', 'hung_acc'])
+
+
+class TestStatsAltCommand(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.logger = ActivityLogger(os.path.join(self._tmp.name, 'activity.db'))
+        self.eng = RecordingEngine(self.logger)
+        self.eng.stats = unittest.mock.Mock()
+        self.eng.stats.format_stats.return_value = '📊 Main Stats (today=5, total=100)'
+        self.orig_access = tg_mod.TELEGRAM_CHAT_ACCESS
+        self.orig_allowed = tg_mod.TELEGRAM_ALLOWED_CHATS
+        tg_mod.TELEGRAM_CHAT_ACCESS = {100: 'admin'}
+        tg_mod.TELEGRAM_ALLOWED_CHATS = []
+
+    def tearDown(self):
+        tg_mod.TELEGRAM_CHAT_ACCESS = self.orig_access
+        tg_mod.TELEGRAM_ALLOWED_CHATS = self.orig_allowed
+        self.logger.close()
+        self._tmp.cleanup()
+
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    def test_stats_alt_dispatches_to_format_alt_stats_and_handles_errors(self):
+        # Works even when multiple main engines exist and no /setuser is selected
+        eng_b = RecordingEngine(self.logger)
+        ctrl = TelegramController({'a': self.eng, 'b': eng_b}, {'a': FakeDriver(), 'b': FakeDriver()})
+
+        expected = '📊 Alt Stats (alt1)\nCycles (Today, 11:00–10:59): 3\nCycles (Total): 42'
+        msg = FakeMessage()
+        with unittest.mock.patch.object(ctrl, '_format_alt_stats', return_value=expected) as mock_fmt:
+            self._run(ctrl._dispatch('/stats', ['alt'], msg, 100))
+        mock_fmt.assert_called_once_with()
+        self.assertEqual(msg.replies, [expected])
+
+        # Case-insensitive 'ALT' and graceful error handling
+        msg_err = FakeMessage()
+        with unittest.mock.patch.object(ctrl, '_format_alt_stats', side_effect=RuntimeError('disk error')):
+            self._run(ctrl._dispatch('/stats', ['ALT'], msg_err, 100))
+        self.assertEqual(msg_err.replies, ['❌ Failed to load alt stats: disk error'])
+
+    def test_stats_no_args_returns_main_engine_stats(self):
+        ctrl = TelegramController({'a': self.eng}, {'a': FakeDriver()})
+        msg = FakeMessage()
+        self._run(ctrl._dispatch('/stats', [], msg, 100))
+        self.eng.stats.format_stats.assert_called_once_with()
+        self.assertEqual(msg.replies, ['📊 Main Stats (today=5, total=100)'])
+
+    def test_help_documents_stats_alt(self):
+        ctrl = TelegramController({'a': self.eng}, {'a': FakeDriver()})
+        msg = FakeMessage()
+        self._run(ctrl._dispatch('/help', [], msg, 100))
+        self.assertEqual(len(msg.replies), 1)
+        self.assertIn(
+            '/stats [alt] — today (11:00–10:59) & total counters (alt = AltBot cycles & next schedule)',
+            msg.replies[0],
+        )
 
 
 if __name__ == '__main__':

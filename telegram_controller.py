@@ -515,7 +515,7 @@ class TelegramController:
             '/disable <task> — disable a cycle task (rally disables all DE/DS/DW/ZB sub-tasks) or rally sub-task (de, ds, dw, zb)\n'
             '/stop — stop the auto loop\n'
             '/start — start/resume the auto loop\n'
-            '/stats — today (11:00–10:59) & total counters\n'
+            '/stats [alt] — today (11:00–10:59) & total counters (alt = AltBot cycles & next schedule)\n'
             '/report — stats + settings (text)\n'
             '/history [n] — last N records (text only)\n'
             '/record <id> — one record + its capture image\n'
@@ -540,6 +540,10 @@ class TelegramController:
             + user_cmds +
             '/help — this text'
         )
+
+    def _format_alt_stats(self) -> str:
+        import alt_main
+        return alt_main.format_alt_stats_report()
 
     # ---- message handling (async handlers, PTB v21) ----
 
@@ -580,7 +584,8 @@ class TelegramController:
         engine = self._get_engine(chat_id)
         driver = self._get_driver(chat_id)
 
-        if cmd in _engine_cmds and engine is None:
+        is_alt_stats = cmd == '/stats' and bool(args) and args[0].strip().lower() == 'alt'
+        if cmd in _engine_cmds and not is_alt_stats and engine is None:
             accessible = self._accessible_engine_uids(chat_id)
             if not accessible:
                 await msg.reply_text('⛔ You have no access to any account.')
@@ -653,7 +658,13 @@ class TelegramController:
             else:
                 await self._recognize_text(chat_id, engine, driver)
         elif cmd == '/stats':
-            await msg.reply_text(engine.stats.format_stats())
+            if args and args[0].strip().lower() == 'alt':
+                try:
+                    await msg.reply_text(self._format_alt_stats())
+                except Exception as e:
+                    await msg.reply_text(f'❌ Failed to load alt stats: {e}')
+            else:
+                await msg.reply_text(engine.stats.format_stats())
         elif cmd == '/report':
             await msg.reply_text(f'📊 Engine: {engine.status}\n{engine.stats.format_stats()}\n{engine.format_settings()}')
         elif cmd == '/history':

@@ -5249,6 +5249,189 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
             self.assertIs(captured_pre_screens[0], f_world)
             self.assertIn((806, 1529), drv.taps)
 
+    def test_record_alt_cycle_stats_increment_rollover_and_persistence(self):
+        jst = timezone(timedelta(hours=9))
+        with tempfile.TemporaryDirectory() as tmp:
+            stats_path = os.path.join(tmp, 'logs_alt', alt_main.ALT_STATS_FILENAME)
+
+            # Day 1 at 11:05 JST -> game day 2026-12-22
+            t1 = datetime(2026, 12, 22, 11, 5, 10, tzinfo=jst).timestamp()
+            r1 = alt_main.record_alt_cycle_stats(stats_path, user_id='alt1', outcome='success', ended_at_epoch=t1)
+            self.assertEqual(r1['today_key'], '2026-12-22')
+            self.assertEqual(r1['today_cycles'], 1)
+            self.assertEqual(r1['total_cycles'], 1)
+            self.assertEqual(r1['last_outcome'], 'OK')
+            self.assertEqual(r1['last_cycle_at'], '2026-12-22 11:05:10')
+            self.assertTrue(os.path.isfile(stats_path))
+
+            # Next calendar day at 10:59 JST -> still game day 2026-12-22 (no rollover)
+            t2 = datetime(2026, 12, 23, 10, 59, 0, tzinfo=jst).timestamp()
+            r2 = alt_main.record_alt_cycle_stats(stats_path, user_id='alt1', outcome='error', ended_at_epoch=t2)
+            self.assertEqual(r2['today_key'], '2026-12-22')
+            self.assertEqual(r2['today_cycles'], 2)
+            self.assertEqual(r2['total_cycles'], 2)
+            self.assertEqual(r2['last_outcome'], 'ERROR')
+            self.assertEqual(r2['last_cycle_at'], '2026-12-23 10:59:00')
+
+            # 11:00 JST -> rolls over to game day 2026-12-23
+            t3 = datetime(2026, 12, 23, 11, 0, 0, tzinfo=jst).timestamp()
+            r3 = alt_main.record_alt_cycle_stats(stats_path, user_id='alt1', outcome='success', ended_at_epoch=t3)
+            self.assertEqual(r3['today_key'], '2026-12-23')
+            self.assertEqual(r3['today_cycles'], 1)
+            self.assertEqual(r3['total_cycles'], 3)
+            self.assertEqual(r3['last_outcome'], 'OK')
+
+            with open(stats_path, 'r', encoding='utf-8') as f:
+                persisted = json.load(f)
+            self.assertEqual(persisted['total_cycles'], 3)
+            self.assertEqual(persisted['today_cycles'], 1)
+
+            # Corrupt file recovers safely
+            with open(stats_path, 'w', encoding='utf-8') as f:
+                f.write('{corrupt json')
+            r4 = alt_main.record_alt_cycle_stats(stats_path, user_id='alt1', outcome='success', ended_at_epoch=t3 + 60)
+            self.assertEqual(r4['today_cycles'], 1)
+            self.assertEqual(r4['total_cycles'], 1)
+
+    def test_run_cycle_records_alt_stats_when_not_killed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = []
+            paths = alt_main.resolve_alt_paths(cfg)
+            self.assertEqual(
+                paths['stats_path'],
+                os.path.join(paths['log_dir'], alt_main.ALT_STATS_FILENAME),
+            )
+            drv = _FakeDriver([])
+
+            class FakeLaunch:
+                def __init__(self, driver, **kw):
+                    self.just_launched = False
+
+                def run(self, screen=None, allow_launch=True):
+                    return True
+
+            ok = alt_main.run_cycle(
+                driver=drv,
+                cfg=cfg,
+                launch_task_cls=FakeLaunch,
+                matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                report_fn=lambda _m: True,
+            )
+            self.assertTrue(ok)
+            self.assertTrue(os.path.isfile(paths['stats_path']))
+            with open(paths['stats_path'], 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            self.assertEqual(data['user_id'], 'alt_test')
+            self.assertEqual(data['today_cycles'], 1)
+            self.assertEqual(data['total_cycles'], 1)
+            self.assertEqual(data['last_outcome'], 'OK')
+
+            # Killed cycle must NOT increment stats
+            stop_ev = threading.Event()
+            stop_ev.set()
+            ok_killed = alt_main.run_cycle(
+                driver=drv,
+                cfg=cfg,
+                launch_task_cls=FakeLaunch,
+                stop_event=stop_ev,
+                matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                report_fn=lambda _m: True,
+            )
+            self.assertFalse(ok_killed)
+            with open(paths['stats_path'], 'r', encoding='utf-8') as f:
+                data2 = json.load(f)
+            self.assertEqual(data2['total_cycles'], 1)
+
+    def test_format_alt_stats_report_variants(self):
+        jst = timezone(timedelta(hours=9))
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            paths = alt_main.resolve_alt_paths(cfg)
+            now_dt = datetime(2026, 12, 22, 13, 0, 0, tzinfo=jst)
+            now_ep = now_dt.timestamp()
+
+            # 1. Missing stats file & missing next_run file
+            rep_missing = alt_main.format_alt_stats_report(cfg=cfg, now_epoch=now_ep)
+            self.assertEqual(
+                rep_missing,
+                '\n'.join([
+                    '📊 Alt Stats (alt_test)',
+                    'Cycles (Today, 11:00–10:59): 0',
+                    'Cycles (Total): 0',
+                    'Last Cycle: none',
+                    '',
+                    '📅 Next Schedule:',
+                    '• Next run: none scheduled',
+                ]),
+            )
+
+            # 2. Normal queue with reasons + past entry filtered + merge window
+            t_last = datetime(2026, 12, 22, 12, 30, 0, tzinfo=jst).timestamp()
+            alt_main.record_alt_cycle_stats(
+                paths['stats_path'], user_id='alt_test', outcome='success', ended_at_epoch=t_last
+            )
+            os.makedirs(os.path.dirname(paths['next_run_path']), exist_ok=True)
+            t_past = now_ep - 600.0
+            t_q1 = now_ep + 5100.0  # 1h 25m -> 14:25:00
+            t_q2 = now_ep + 9000.0  # 2h 30m -> 15:30:00
+            with open(paths['next_run_path'], 'w', encoding='utf-8') as f:
+                json.dump({
+                    'merge_gap_seconds': 900.0,
+                    'scheduled_entries': [
+                        {'ts': t_past, 'reason': 'Expired', 'pin': False},
+                        {'ts': t_q1, 'reason': 'Gather', 'pin': False},
+                        {'ts': t_q2, 'reason': 'VS daily', 'pin': True},
+                    ],
+                }, f)
+            rep_normal = alt_main.format_alt_stats_report(cfg=cfg, now_epoch=now_ep)
+            self.assertEqual(
+                rep_normal,
+                '\n'.join([
+                    '📊 Alt Stats (alt_test)',
+                    'Cycles (Today, 11:00–10:59): 1',
+                    'Cycles (Total): 1',
+                    'Last Cycle: 2026-12-22 12:30:00 (OK)',
+                    '',
+                    '📅 Next Schedule:',
+                    '• Next run: 2026-12-22 14:25:00 (in 1h 25m) — Gather',
+                    '• Upcoming queue (2):',
+                    '  1. 12-22 14:25:00 — Gather',
+                    '  2. 12-22 15:30:00 — VS daily',
+                ]),
+            )
+
+            # 3. > 5 queue truncation + < 1m duration + next game day rollover display
+            next_day_now = datetime(2026, 12, 23, 11, 5, 0, tzinfo=jst).timestamp()
+            many_entries = [
+                {'ts': next_day_now + 30.0, 'reason': 'Gather', 'pin': False},
+                {'ts': next_day_now + 3600.0, 'reason': 'VS daily', 'pin': True},
+                {'ts': next_day_now + 7200.0, 'reason': 'Gather', 'pin': False},
+                {'ts': next_day_now + 10800.0, 'reason': 'Cycle', 'pin': False},
+                {'ts': next_day_now + 14400.0, 'reason': 'Gather', 'pin': False},
+                {'ts': next_day_now + 18000.0, 'reason': 'Gather', 'pin': False},
+                {'ts': next_day_now + 21600.0, 'reason': 'VS daily', 'pin': True},
+            ]
+            with open(paths['next_run_path'], 'w', encoding='utf-8') as f:
+                json.dump({'merge_gap_seconds': 60.0, 'scheduled_entries': many_entries}, f)
+            rep_many = alt_main.format_alt_stats_report(cfg=cfg, now_epoch=next_day_now)
+            rep_many_lines = rep_many.splitlines()
+            self.assertIn('Cycles (Today, 11:00–10:59): 0', rep_many_lines)
+            self.assertIn('Cycles (Total): 1', rep_many_lines)
+            self.assertIn('• Next run: 2026-12-23 11:05:30 (in < 1m) — Gather', rep_many_lines)
+            self.assertIn('• Upcoming queue (7):', rep_many_lines)
+            self.assertIn('  ... and 2 more', rep_many_lines)
+
+            # 4. Legacy .next_run without reason (scheduled_runs only) -> fallback to 'Scheduled', 12m duration
+            with open(paths['next_run_path'], 'w', encoding='utf-8') as f:
+                json.dump({'scheduled_runs': [now_ep + 720.0]}, f)
+            rep_legacy = alt_main.format_alt_stats_report(cfg=cfg, now_epoch=now_ep)
+            self.assertIn(
+                '• Next run: 2026-12-22 13:12:00 (in 12m) — Scheduled',
+                rep_legacy.splitlines(),
+            )
+            self.assertIn('  1. 12-22 13:12:00 — Scheduled', rep_legacy.splitlines())
+
 
 if __name__ == '__main__':
     unittest.main()
