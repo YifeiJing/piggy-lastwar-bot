@@ -4433,6 +4433,143 @@ class TestAltAllianceTechAndGifts(unittest.TestCase):
             ],
         )
 
+    def test_alliance_routine_loops_contribute_btn_rmd_20_times_after_donations(self):
+        taps = []
+        rmd_calls = [0]
+        match_on_calls = {1, 3, 5, 10, 20}
+        state = {'screen': 'base'}
+        code_map = {
+            'base': 1,
+            'menu': 2,
+            'tech': 3,
+            'detail': 4,
+        }
+
+        class Driver:
+            def screenshot(self):
+                return np.full((1600, 900, 3), code_map[state['screen']], dtype=np.uint8)
+
+            def tap(self, x, y):
+                pt = (int(x), int(y))
+                taps.append(pt)
+                if pt == (817, 1138):
+                    state['screen'] = 'menu'
+                elif pt == (650, 1067):
+                    state['screen'] = 'tech'
+                elif pt == (342, 699):
+                    state['screen'] = 'detail'
+                elif pt == (830, 278):
+                    state['screen'] = 'tech'
+                elif pt == (833, 194):
+                    state['screen'] = 'menu'
+                return True
+
+        class Matcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                code = int(screen[0, 0, 0])
+                if code == 1 and name == 'alliance_entry.png':
+                    return (817, 1138)
+                if code == 3 and name == 'alliance_tech_like_icon.png':
+                    return (342, 699)
+                if code == 4 and name == 'contribute_btn.png' and scan_area == alt_main.ALLIANCE_TECH_CONTRIBUTE_BTN_AREA:
+                    return (630, 1182)
+                if code == 4 and name == 'general_close_btn.png' and scan_area == alt_main.ALLIANCE_TECH_DETAIL_CLOSE_AREA:
+                    return (830, 278)
+                if code == 3 and name == 'general_close_btn.png' and scan_area == alt_main.ALLIANCE_TECH_PAGE_CLOSE_AREA:
+                    return (833, 194)
+                return None
+
+            def find_template_color(self, screen, template_path, threshold=0.82, scan_area=None, scale=1.0):
+                name = os.path.basename(template_path)
+                code = int(screen[0, 0, 0])
+                if code == 4 and name == 'contribute_btn_rmd.png':
+                    rmd_calls[0] += 1
+                    if rmd_calls[0] in match_on_calls:
+                        return (630, 1185)
+                return None
+
+        class OCR:
+            def get_text_position(self, image, target_text, scan_area=None):
+                code = int(image[0, 0, 0])
+                if code == 2 and target_text == '同盟科技':
+                    return [565, 1038, 735, 1096]
+                return None
+
+            def extract_texts(self, image, scan_area=None):
+                if int(image[0, 0, 0]) == 4:
+                    return ['捐献次数:3/30']
+                return []
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        assets_dir = os.path.join(repo_root, 'assets')
+        fake_clock = [0.0]
+
+        def advance_sleep(sec, stop_event=None):
+            fake_clock[0] += max(0.5, float(sec))
+            return False
+
+        with (
+            mock.patch.object(alt_main, '_interruptible_sleep', side_effect=advance_sleep),
+            mock.patch.object(alt_main.time, 'monotonic', side_effect=lambda: fake_clock[0]),
+        ):
+            res = alt_main._run_alliance_tech_and_gifts(
+                driver=Driver(),
+                assets_dir=assets_dir,
+                matcher=Matcher(),
+                ocr_engine=OCR(),
+                stop_event=None,
+            )
+
+        self.assertEqual(rmd_calls[0], 20)
+        self.assertEqual(res['tech_donated'], 3)
+        self.assertEqual(res['tech_rmd_tapped'], 5)
+        self.assertEqual(
+            taps,
+            [
+                (817, 1138),  # alliance_entry
+                (650, 1067),  # 同盟科技
+                (342, 699),   # alliance_tech_like_icon
+                (630, 1182),  # contribute_btn #1
+                (630, 1182),  # contribute_btn #2
+                (630, 1182),  # contribute_btn #3
+                (630, 1185),  # contribute_btn_rmd #1
+                (630, 1185),  # contribute_btn_rmd #2
+                (630, 1185),  # contribute_btn_rmd #3
+                (630, 1185),  # contribute_btn_rmd #4
+                (630, 1185),  # contribute_btn_rmd #5
+                (830, 278),   # general_close_btn (detail)
+                (833, 194),   # general_close_btn (tech page)
+            ],
+        )
+
+    def test_find_template_color_distinguishes_contribute_btn_and_rmd(self):
+        import cv2
+        from vision.matcher import TemplateMatcher
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        btn_path = os.path.join(repo_root, 'assets', 'contribute_btn.png')
+        rmd_path = os.path.join(repo_root, 'assets', 'contribute_btn_rmd.png')
+        btn_img = cv2.imread(btn_path)
+        rmd_img = cv2.imread(rmd_path)
+        self.assertIsNotNone(btn_img)
+        self.assertIsNotNone(rmd_img)
+
+        # Canvas with only green contribute_btn -> must NOT match yellow contribute_btn_rmd
+        green_canvas = np.zeros((1600, 900, 3), dtype=np.uint8)
+        gh, gw = btn_img.shape[:2]
+        green_canvas[1150:1150 + gh, 500:500 + gw] = btn_img
+        self.assertIsNone(
+            TemplateMatcher.find_template_color(green_canvas, rmd_path, threshold=0.85)
+        )
+
+        # Canvas with yellow contribute_btn_rmd -> must match at expected center
+        rmd_canvas = np.zeros((1600, 900, 3), dtype=np.uint8)
+        rh, rw = rmd_img.shape[:2]
+        rmd_canvas[1150:1150 + rh, 500:500 + rw] = rmd_img
+        pos = TemplateMatcher.find_template_color(rmd_canvas, rmd_path, threshold=0.85)
+        self.assertEqual(pos, (500 + rw // 2, 1150 + rh // 2))
+
 
 class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
     def test_pinned_vs_entries_never_skipped_or_pushed_forward(self):

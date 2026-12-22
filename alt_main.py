@@ -120,6 +120,7 @@ CRYSTAL_BOSS_ATTACK_SCAN_AREA = (250, 700, 650, 1250)
 DEFAULT_CRYSTAL_BOSS_RETURN_WAIT = 30.0
 GENERAL_CLOSE_BTN_TEMPLATE = 'general_close_btn.png'
 CONTRIBUTE_BTN_TEMPLATE = 'contribute_btn.png'
+CONTRIBUTE_BTN_RMD_TEMPLATE = 'contribute_btn_rmd.png'
 ALLIANCE_TECH_LIKE_ICON_TEMPLATE = 'alliance_tech_like_icon.png'
 ALLIANCE_GIFT_CLAIM_ALL_TEMPLATE = 'alliance_gift_claim_all_btn.png'
 ALLIANCE_GIFT_CLAIM_ALL_ADVANCED_TEMPLATE = 'alliance_gift_claim_all_advanced_btn.png'
@@ -135,6 +136,7 @@ ALLIANCE_GIFT_ADVANCED_CLAIM_AREA = (520, 1400, 900, 1580)
 ALLIANCE_GIFT_ADVANCED_TAB_AREA = (450, 330, 880, 445)
 ALLIANCE_GIFT_CENTER_TAP_POS = (450, 800)
 ALLIANCE_TECH_MAX_DONATIONS = 50
+ALLIANCE_TECH_RMD_MATCH_ATTEMPTS = 20
 HELP_BTN_TEMPLATE = 'help_btn.png'
 HELP_BTN_SCAN_AREA = (645, 1060, 960, 1190)
 ALT_LOG_FILENAME = 'alt_bot.log'
@@ -1690,6 +1692,7 @@ def _run_alliance_tech_and_gifts(
         'entered': False,
         'tech_found': False,
         'tech_donated': 0,
+        'tech_rmd_tapped': 0,
         'tech_remaining_before': None,
         'tech_total': None,
         'gifts_opened': False,
@@ -1737,6 +1740,7 @@ def _run_alliance_tech_and_gifts(
 
         like_path = os.path.join(assets_dir, ALLIANCE_TECH_LIKE_ICON_TEMPLATE)
         contribute_path = os.path.join(assets_dir, CONTRIBUTE_BTN_TEMPLATE)
+        contribute_rmd_path = os.path.join(assets_dir, CONTRIBUTE_BTN_RMD_TEMPLATE)
         close_path = os.path.join(assets_dir, GENERAL_CLOSE_BTN_TEMPLATE)
 
         like_pos = _poll_template_pos(
@@ -1794,6 +1798,39 @@ def _run_alliance_tech_and_gifts(
                         raise TaskKilled('alt cycle stopped during alliance tech donations')
                 if _interruptible_sleep(0.5, stop_event):
                     raise TaskKilled('alt cycle stopped after alliance tech donations')
+
+                if os.path.isfile(contribute_rmd_path):
+                    rmd_taps = 0
+                    for _ in range(ALLIANCE_TECH_RMD_MATCH_ATTEMPTS):
+                        if stop_event is not None and stop_event.is_set():
+                            raise TaskKilled('alt cycle stopped during alliance tech rmd donations')
+                        rmd_screen = driver.screenshot()
+                        if rmd_screen is not None:
+                            if hasattr(matcher, 'find_template_color'):
+                                rmd_pos = matcher.find_template_color(
+                                    rmd_screen,
+                                    contribute_rmd_path,
+                                    threshold=0.85,
+                                )
+                            else:
+                                rmd_pos = matcher.find_template(
+                                    rmd_screen,
+                                    contribute_rmd_path,
+                                    threshold=0.85,
+                                )
+                            if rmd_pos is not None:
+                                driver.tap(rmd_pos[0], rmd_pos[1])
+                                rmd_taps += 1
+                        if _interruptible_sleep(0.15, stop_event):
+                            raise TaskKilled('alt cycle stopped during alliance tech rmd donations')
+                    result['tech_rmd_tapped'] = rmd_taps
+                    if rmd_taps > 0:
+                        print(
+                            f"[*] [alt] Alliance Tech: matched & tapped contribute_btn_rmd "
+                            f"x{rmd_taps}/{ALLIANCE_TECH_RMD_MATCH_ATTEMPTS}."
+                        )
+                        if _interruptible_sleep(0.5, stop_event):
+                            raise TaskKilled('alt cycle stopped after alliance tech rmd donations')
             elif remaining is not None and remaining > 0 and contribute_pos is None:
                 print('[-] [alt] Alliance Tech: contribute_btn.png not matched — skipping donations.')
 
