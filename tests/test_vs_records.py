@@ -20,6 +20,7 @@ from tasks.vs_records_task import (
     VSRecordsTask,
     cleanup_old_vs_records,
     compute_next_vs_entries,
+    format_vs_score_millions,
     is_in_vs_gather_guard,
     normalize_vs_config,
     parse_rank_number,
@@ -367,9 +368,12 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     'Starting VS daily (Monday) records capture',
                     'Start sending daily (Monday) VS records, captured time 2026-12-22 12:01:00 JST',
                     'Finished sending daily (Monday) screenshots (2/2)',
-                    'VS daily (Monday) Summary (< 7.2M):\n- None (all >= 7.2M)',
+                    'VS daily (Monday) Summary (< 7.2M):\n(no rows extracted)',
                 ],
             )
+            self.assertFalse(res['daily_all_reached'])
+            self.assertEqual(res['daily_below_count'], 0)
+            self.assertEqual(res['threshold_label'], '7.2M')
             store = VSRecordsStateStore(state_path)
             self.assertTrue(store.is_slot_completed('daily:2026-12-22'))
             self.assertFalse(store.has_pending_uploads())
@@ -832,7 +836,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     ('TEXT', 'Start sending daily (Saturday) VS records, captured time 2026-12-27 10:50:00 JST'),
                     'IMAGE',
                     ('TEXT', 'Finished sending daily (Saturday) screenshots (1/1)'),
-                    ('TEXT', 'VS daily (Saturday) Summary (< 7.2M):\n- None (all >= 7.2M)'),
+                    ('TEXT', 'VS daily (Saturday) Summary (< 7.2M):\n(no rows extracted)'),
                     ('TEXT', 'Start sending weekly Top 30 (end of Saturday) VS records, captured time 2026-12-27 10:50:00 JST'),
                     'IMAGE',
                     ('TEXT', 'Finished sending weekly Top 30 (end of Saturday) screenshots (1/1)'),
@@ -902,7 +906,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     '[TEST] Starting VS daily (Monday) records capture',
                     '[TEST] Start sending daily (Monday) VS records, captured time 2026-12-22 12:01:00 JST',
                     '[TEST] Finished sending daily (Monday) screenshots (1/1)',
-                    '[TEST] VS daily (Monday) Summary (< 7.2M):\n- None (all >= 7.2M)',
+                    '[TEST] VS daily (Monday) Summary (< 7.2M):\n(no rows extracted)',
                 ],
             )
             self.assertTrue(os.path.isfile(os.path.join(out_dir, 'week_2026-12-21_test', 'daily_mon_01.png')))
@@ -949,7 +953,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                 drv_resume.texts,
                 [
                     'Finished sending daily (Monday) screenshots (1/1)',
-                    'VS daily (Monday) Summary (< 7.2M):\n- None (all >= 7.2M)',
+                    'VS daily (Monday) Summary (< 7.2M):\n(no rows extracted)',
                 ],
             )
             self.assertFalse(resume_store.has_pending_uploads())
@@ -1540,14 +1544,18 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             self.assertIn('[TEST] Finished sending weekly Top 100 (end of Saturday) screenshots (1/1)', drv.texts)
             self.assertIn('[TEST] Finished sending alliance contribute Top 50 screenshots (1/1)', drv.texts)
 
-            # Verify summaries sent to in-game group chat (sorted descending for daily) and NOT Telegram notify_fn
+            # Verify summaries sent to in-game group chat (sorted descending for daily, rounded x.xxM) and daily count TG log
             self.assertIn(
-                '[TEST] VS daily (Saturday) Summary (< 7.2M):\n- 玩家甲: 6,500,000\n- PlayerB: 4,120,000',
+                '[TEST] VS daily (Saturday) Summary (< 7.2M, 2 members):\n- 玩家甲: 6.50M\n- PlayerB: 4.12M',
+                drv.texts,
+            )
+            self.assertIn(
+                '[TEST] VS Weekly Merged (< 7.2M, Sat, 2 members):\n- PlayerB: 星期六\n- 玩家甲: 星期六',
                 drv.texts,
             )
             self.assertIn(
                 '[TEST] VS weekly Top 100 (end of Saturday) Summary:\n'
-                '1: Riverblue柄\n2: Elbo1971\n3: VAN\n4: MCa',
+                '1: Riverblue柄 62.03M\n2: Elbo1971 60.76M\n3: VAN 58.17M\n4: MCa 54.44M',
                 drv.texts,
             )
             self.assertIn(
@@ -1555,7 +1563,27 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                 '1: LeaderOne\n2: HelperTwo',
                 drv.texts,
             )
-            self.assertFalse(any('Summary' in e for e in events))
+            self.assertIn(
+                '[AltBot: alt1] [TEST] VS daily (Saturday) summary sent: 2 member(s) < 7.2M (week-to-date: 2 unique)',
+                events,
+            )
+            # Verify all 3 local JSON files written under week_2026-12-21_test/
+            test_week_dir = os.path.join(out_dir, 'week_2026-12-21_test')
+            with open(os.path.join(test_week_dir, 'daily_below_threshold.json'), 'r', encoding='utf-8') as f:
+                daily_json = json.load(f)
+            self.assertEqual(daily_json['days']['6']['members'][0], {'name': '玩家甲', 'score': 6500000, 'score_fmt': '6.50M'})
+            with open(os.path.join(test_week_dir, 'weekly_ranking.json'), 'r', encoding='utf-8') as f:
+                weekly_json = json.load(f)
+            self.assertEqual(
+                weekly_json['snapshots']['6']['members'][0],
+                {'rank': 1, 'name': 'Riverblue柄', 'score': 62030320, 'score_fmt': '62.03M'},
+            )
+            with open(os.path.join(test_week_dir, 'contribute_ranking.json'), 'r', encoding='utf-8') as f:
+                contrib_json = json.load(f)
+            self.assertEqual(
+                contrib_json['snapshots']['6']['members'],
+                [{'rank': 1, 'name': 'LeaderOne'}, {'rank': 2, 'name': 'HelperTwo'}],
+            )
 
             # Verify idempotency: calling _send_stage_summary again does NOT duplicate chat summary
             texts_before = len(drv.texts)
@@ -1755,6 +1783,344 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     t5b.run(slot_daily)
             self.assertIn('relocated', str(ctx5.exception))
             open_mock.assert_called_once()
+
+    def test_format_vs_score_millions_rounding_and_threshold_edge_cases(self):
+        # Standard daily rounding (< 7.2M)
+        self.assertEqual(format_vs_score_millions(6_501_200, 7_200_000), '6.50M')
+        self.assertEqual(format_vs_score_millions(4_123_000, 7_200_000), '4.12M')
+        self.assertEqual(format_vs_score_millions(850_000, 7_200_000), '0.85M')
+        self.assertEqual(format_vs_score_millions(0, 7_200_000), '0.00M')
+        # Near-threshold edge cases must never round up to 7.20M
+        self.assertEqual(format_vs_score_millions(7_194_999, 7_200_000), '7.19M')
+        self.assertEqual(format_vs_score_millions(7_195_000, 7_200_000), '7.195M')
+        self.assertEqual(format_vs_score_millions(7_196_000, 7_200_000), '7.196M')
+        self.assertEqual(format_vs_score_millions(7_198_500, 7_200_000), '7.199M')
+        self.assertEqual(format_vs_score_millions(7_199_500, 7_200_000), '7.1995M')
+        self.assertEqual(format_vs_score_millions(7_199_950, 7_200_000), '7.19995M')
+        self.assertEqual(format_vs_score_millions(7_199_999, 7_200_000), '7.199999M')
+        # Weekly (no threshold edge case)
+        self.assertEqual(format_vs_score_millions(35_421_800), '35.42M')
+        self.assertEqual(format_vs_score_millions(7_198_500), '7.20M')
+        self.assertEqual(format_vs_score_millions(850_000), '0.85M')
+
+    def test_daily_all_members_reached_7_2m_both_paths_and_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'vs_state.json')
+            out_dir = os.path.join(tmp, 'vs_records')
+            screens = {
+                name: np.full((1600, 900, 3), idx, dtype=np.uint8)
+                for idx, name in enumerate([
+                    'world', 'vs_main', 'daily_all_pass', 'chat_list', 'chat_room',
+                ], start=1)
+            }
+
+            def on_tap(drv, pt):
+                if drv.state == 'world' and pt == (800, 400):
+                    drv.state = 'vs_main'
+                elif drv.state == 'world' and pt == (400, 1500):
+                    drv.state = 'chat_list'
+                elif drv.state == 'vs_main' and pt == (750, 300):
+                    drv.state = 'daily_all_pass'
+                elif drv.state == 'daily_all_pass' and pt == (60, 1500):
+                    drv.state = 'world'
+                elif drv.state == 'chat_list' and pt == (550, 720):
+                    drv.state = 'chat_room'
+                elif drv.state == 'chat_room' and pt == (60, 1500):
+                    drv.state = 'world'
+
+            def match_fn(screen, tpl, scan_area):
+                code = int(screen[0, 0, 0])
+                if code == 1 and tpl == 'base_btn.png':
+                    return (830, 1520)
+                if code == 1 and tpl == 'vs_entry_normal.png':
+                    return (800, 400)
+                if code == 2 and tpl == 'vs_rank_entry.png':
+                    return (750, 300)
+                if code == 3 and tpl == 'vs_my_alliance_checked.png':
+                    return (825, 1480)
+                if code in (3, 5) and tpl == 'go_back_btn.png':
+                    return (60, 1500)
+                if code == 5 and tpl == 'chat_input_box.png':
+                    return (280, 1290)
+                if code == 5 and tpl == 'send_msg_btn.png':
+                    return (810, 1290)
+                return None
+
+            def boxes_fn(cropped):
+                code = int(cropped[0, 0, 0])
+                if code == 3 and cropped.shape[0] < 150:
+                    return [_box(30, 10, 140, 50)], ['星期一']
+                if code == 3:
+                    return [_box(690, 60, 830, 90), _box(690, 260, 830, 290)], ['8,500,000', '7,200,000']
+                if code == 4:
+                    if cropped.shape[0] > 200:
+                        return [_box(350, 470, 550, 530)], ['VS Records']
+                    return [_box(620, 40, 740, 80)], ['私聊']
+                if code == 5:
+                    return [_box(350, 20, 550, 60)], ['VS Records']
+                return [], []
+
+            # Pre-seed stale Monday entry to verify all_reached clears it to []
+            week_dir = os.path.join(out_dir, 'week_2026-12-21')
+            os.makedirs(week_dir, exist_ok=True)
+            daily_json_path = os.path.join(week_dir, 'daily_below_threshold.json')
+            with open(daily_json_path, 'w', encoding='utf-8') as f:
+                json.dump({'week': '2026-12-21', 'days': {'1': {'members': [{'name': 'Stale', 'score': 1000}]}}}, f)
+
+            events = []
+            drv = _DummyVSDriver(screens, on_tap=on_tap)
+            cfg = normalize_vs_config({'enabled': True})
+            tue = datetime(2026, 12, 22, 12, 1, tzinfo=JST)
+            slot = resolve_due_vs_slot(tue, cfg)
+            task = VSRecordsTask(
+                driver=drv, vs_cfg=cfg, assets_dir=tmp, vs_output_dir=out_dir,
+                state_path=state_path, matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn), sleep_fn=lambda _s: False,
+                now_fn=lambda: tue, user_id='alt1', notify_fn=events.append,
+            )
+            res = task.run(slot)
+            self.assertEqual(res['status'], 'completed')
+            self.assertTrue(res['daily_all_reached'])
+            self.assertEqual(res['daily_below_count'], 0)
+            self.assertEqual(res['threshold_label'], '7.2M')
+            self.assertEqual(res['images_captured'], 0)
+            self.assertEqual(res['images_sent'], 0)
+            self.assertEqual(drv.pushed, [])
+            # Only pre-capture notice + single all-reached message in chat
+            self.assertEqual(
+                drv.texts,
+                [
+                    'Starting VS daily (Monday) records capture',
+                    'VS daily (Monday): All members reached 7.2M!',
+                ],
+            )
+            # Only Starting capture + single all-reached notification in TG (no capture complete / sending / sent)
+            self.assertEqual(
+                events,
+                [
+                    '[AltBot: alt1] Starting VS daily (Monday) capture...',
+                    '[AltBot: alt1] VS daily (Monday): All members reached 7.2M!',
+                ],
+            )
+            with open(daily_json_path, 'r', encoding='utf-8') as f:
+                daily_data = json.load(f)
+            self.assertEqual(daily_data['days']['1']['members'], [])
+
+            # Path B: Screenshot was captured, OCR parses >=1 row and all are >= 7.2M -> skip upload & send single notice
+            img_p = os.path.join(week_dir, 'daily_tue_01.png')
+            cv2.imwrite(img_p, np.full((1600, 900, 3), 33, dtype=np.uint8))
+
+            def boxes_fn_post(cropped):
+                code = int(cropped[0, 0, 0])
+                if code == 33:
+                    return (
+                        [_box(295, 37, 450, 70), _box(680, 64, 840, 95)],
+                        ['StrongPlayer', '7,200,000'],
+                    )
+                return boxes_fn(cropped)
+
+            events2 = []
+            drv2 = _DummyVSDriver(screens, on_tap=on_tap)
+            st2_path = os.path.join(tmp, 'vs_state_post.json')
+            store2 = VSRecordsStateStore(st2_path)
+            store2.save({
+                'version': 1,
+                'active_slot': {
+                    'slot_key': 'daily:2026-12-23',
+                    'slot_name': 'daily',
+                    'is_test': False,
+                    'slot_weekday': 3,
+                    'week': '2026-12-21',
+                    'target_weekday': 2,
+                    'target_date': '2026-12-22',
+                    'stages': {'daily': {'status': 'done', 'count': 1, 'captured_at': '2026-12-23T12:01:00+09:00'}},
+                    'images': [{'index': 1, 'stage': 'daily', 'path': img_p, 'sent': False, 'sent_at': None}],
+                    'parsed_rows': {},
+                    'text_messages': {'capture_start_sent': True},
+                },
+                'completed_slots': {},
+            })
+            self.assertTrue(store2.has_pending_uploads())
+            task2 = VSRecordsTask(
+                driver=drv2, vs_cfg=cfg, assets_dir=tmp, vs_output_dir=out_dir,
+                state_path=st2_path, matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn_post), sleep_fn=lambda _s: False,
+                now_fn=lambda: datetime(2026, 12, 23, 12, 1, tzinfo=JST),
+                user_id='alt1', notify_fn=events2.append,
+            )
+            res2 = task2.flush_pending_uploads()
+            self.assertTrue(res2['daily_all_reached'])
+            self.assertEqual(res2['daily_below_count'], 0)
+            self.assertEqual(res2['images_captured'], 0)
+            self.assertEqual(res2['images_sent'], 0)
+            self.assertEqual(drv2.pushed, [])
+            self.assertEqual(drv2.texts, ['VS daily (Tuesday): All members reached 7.2M!'])
+            self.assertEqual(events2, ['[AltBot: alt1] VS daily (Tuesday): All members reached 7.2M!'])
+            self.assertFalse(store2.has_pending_uploads())
+
+            # Path C: Resume when all_reached=True with 0 images and daily_all_reached_sent=False
+            st3_path = os.path.join(tmp, 'vs_state_all_resume.json')
+            store3 = VSRecordsStateStore(st3_path)
+            store3.save({
+                'version': 1,
+                'active_slot': {
+                    'slot_key': 'daily:2026-12-24',
+                    'slot_name': 'daily',
+                    'is_test': False,
+                    'slot_weekday': 4,
+                    'week': '2026-12-21',
+                    'target_weekday': 3,
+                    'target_date': '2026-12-23',
+                    'stages': {'daily': {'status': 'done', 'count': 0, 'all_reached': True}},
+                    'images': [],
+                    'parsed_rows': {},
+                    'text_messages': {'capture_start_sent': True, 'daily_all_reached_sent': False},
+                },
+                'completed_slots': {},
+            })
+            self.assertTrue(store3.has_pending_uploads())
+            drv3 = _DummyVSDriver(screens, on_tap=on_tap)
+            task3 = VSRecordsTask(
+                driver=drv3, vs_cfg=cfg, assets_dir=tmp, vs_output_dir=out_dir,
+                state_path=st3_path, matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn), sleep_fn=lambda _s: False,
+                now_fn=lambda: datetime(2026, 12, 24, 12, 1, tzinfo=JST),
+                user_id='alt1',
+            )
+            res3 = task3.flush_pending_uploads()
+            self.assertTrue(res3['daily_all_reached'])
+            self.assertEqual(res3['daily_below_count'], 0)
+            self.assertEqual(drv3.texts, ['VS daily (Wednesday): All members reached 7.2M!'])
+            self.assertFalse(store3.has_pending_uploads())
+
+    def test_multi_day_merged_summary_sorting_chunking_and_json_snapshots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'vs_state.json')
+            out_dir = os.path.join(tmp, 'vs_records')
+            screens = {'chat_room': np.full((1600, 900, 3), 2, dtype=np.uint8)}
+            drv = _DummyVSDriver(screens)
+            drv.state = 'chat_room'
+
+            def match_fn(screen, tpl, scan_area):
+                if tpl == 'chat_input_box.png':
+                    return (280, 1290)
+                if tpl == 'send_msg_btn.png':
+                    return (810, 1290)
+                return None
+
+            events = []
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=normalize_vs_config({'enabled': True}),
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(lambda _c: ([], [])),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: datetime(2026, 12, 24, 12, 5, tzinfo=JST),
+                user_id='alt1',
+                notify_fn=events.append,
+            )
+
+            # Seed Monday & Tuesday into week_2026-12-21/daily_below_threshold.json
+            week_dir = os.path.join(out_dir, 'week_2026-12-21')
+            os.makedirs(week_dir, exist_ok=True)
+            with open(os.path.join(week_dir, 'daily_below_threshold.json'), 'w', encoding='utf-8') as f:
+                json.dump({
+                    'week': '2026-12-21',
+                    'threshold': 7200000,
+                    'days': {
+                        '1': {
+                            'weekday_en': 'Monday', 'weekday_zh': '星期一',
+                            'members': [
+                                {'name': '玩家A', 'score': 6500000, 'score_fmt': '6.50M'},
+                                {'name': '玩家B', 'score': 4120000, 'score_fmt': '4.12M'},
+                            ],
+                        },
+                        '2': {
+                            'weekday_en': 'Tuesday', 'weekday_zh': '星期二',
+                            'members': [
+                                {'name': '玩家B', 'score': 5000000, 'score_fmt': '5.00M'},
+                                {'name': '玩家D', 'score': 3000000, 'score_fmt': '3.00M'},
+                            ],
+                        },
+                    },
+                }, f, ensure_ascii=False)
+
+            # Wednesday summary runs with 玩家A (7,198,500 -> 7.199M), 玩家B (6,500,000 -> 6.50M), 玩家C (850,000 -> 0.85M)
+            slot_wed = {
+                'slot_key': 'daily:2026-12-24',
+                'is_test': False,
+                'week': '2026-12-21',
+                'target_weekday': 3,
+                'target_date': '2026-12-23',
+                'stages': {'daily': {'status': 'done', 'count': 1, 'captured_at': '2026-12-24T12:00:00+09:00'}},
+                'parsed_rows': {
+                    'daily': [
+                        {'name': '玩家C', 'score': 850000.0, 'score_str': '850,000'},
+                        {'name': '玩家A', 'score': 7198500.0, 'score_str': '7,198,500'},
+                        {'name': '玩家B', 'score': 6500000.0, 'score_str': '6,500,000'},
+                    ],
+                },
+                'text_messages': {'daily_summary_sent': False, 'daily_merged_summary_sent': False},
+            }
+            root_s = {'version': 1, 'active_slot': slot_wed, 'completed_slots': {}}
+            task._send_stage_summary(root_s, slot_wed, 'daily')
+
+            self.assertEqual(
+                drv.texts,
+                [
+                    'VS daily (Wednesday) Summary (< 7.2M, 3 members):\n'
+                    '- 玩家A: 7.199M\n'
+                    '- 玩家B: 6.50M\n'
+                    '- 玩家C: 0.85M',
+                    'VS Weekly Merged (< 7.2M, Mon-Wed, 4 members):\n'
+                    '- 玩家B: 星期一, 星期二, 星期三\n'
+                    '- 玩家A: 星期一, 星期三\n'
+                    '- 玩家D: 星期二\n'
+                    '- 玩家C: 星期三',
+                ],
+            )
+            self.assertEqual(
+                events,
+                ['[AltBot: alt1] VS daily (Wednesday) summary sent: 3 member(s) < 7.2M (week-to-date: 4 unique)'],
+            )
+
+            # Verify weekly_ranking.json and contribute_ranking.json support multiple snapshots ("5" and "6")
+            for wd_num, target_d in ((5, '2026-12-25'), (6, '2026-12-26')):
+                s_snap = {
+                    'slot_key': f'snap:{wd_num}',
+                    'is_test': False,
+                    'week': '2026-12-21',
+                    'target_weekday': wd_num,
+                    'target_date': target_d,
+                    'stages': {
+                        'weekly': {'status': 'done', 'count': 1, 'captured_at': '2026-12-26T10:50:00+09:00'},
+                        'contribute': {'status': 'done', 'count': 1, 'captured_at': '2026-12-26T10:51:00+09:00'},
+                    },
+                    'parsed_rows': {
+                        'weekly': [{'rank': 1, 'name': f'Top_{wd_num}', 'score': 35_421_800.0, 'score_str': '35,421,800'}],
+                        'contribute': [{'rank': 1, 'name': f'Contrib_{wd_num}', 'score': 120_000.0, 'score_str': '120,000'}],
+                    },
+                    'text_messages': {'weekly_summary_sent': False, 'contribute_summary_sent': False},
+                }
+                task._send_stage_summary({'version': 1, 'active_slot': s_snap, 'completed_slots': {}}, s_snap, 'weekly')
+                task._send_stage_summary({'version': 1, 'active_slot': s_snap, 'completed_slots': {}}, s_snap, 'contribute')
+
+            with open(os.path.join(week_dir, 'weekly_ranking.json'), 'r', encoding='utf-8') as f:
+                w_data = json.load(f)
+            self.assertEqual(sorted(w_data['snapshots'].keys()), ['5', '6'])
+            self.assertEqual(w_data['snapshots']['5']['members'][0]['score_fmt'], '35.42M')
+
+            with open(os.path.join(week_dir, 'contribute_ranking.json'), 'r', encoding='utf-8') as f:
+                c_data = json.load(f)
+            self.assertEqual(sorted(c_data['snapshots'].keys()), ['5', '6'])
+            self.assertEqual(c_data['snapshots']['6']['members'][0], {'rank': 1, 'name': 'Contrib_6', 'score': 120000})
+            # Contribute chat summary still omits score
+            self.assertIn('Alliance contribute Top 30 Summary:\n1: Contrib_6', drv.texts)
+            # Weekly chat summary includes rounded score
+            self.assertIn('VS weekly Top 30 (end of Saturday) Summary:\n1: Top_6 35.42M', drv.texts)
 
 
 if __name__ == '__main__':

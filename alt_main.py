@@ -2939,6 +2939,15 @@ def format_cycle_report(summary: dict) -> str:
             vs_total = int(vs_total or 0)
         chat_name = str(summary.get('vs_records_chat_name') or 'VS Records')
         test_prefix = '[TEST] ' if summary.get('vs_records_is_test') else ''
+        daily_all_reached = bool(summary.get('vs_records_daily_all_reached'))
+        raw_below = summary.get('vs_records_daily_below_count')
+        daily_below_count = None
+        if raw_below is not None:
+            try:
+                daily_below_count = int(raw_below)
+            except (TypeError, ValueError):
+                daily_below_count = None
+        threshold_label = str(summary.get('vs_records_threshold_label') or '7.2M')
 
         raw_wd = summary.get('vs_records_target_weekday')
         wd_name = None
@@ -2948,32 +2957,49 @@ def format_cycle_report(summary: dict) -> str:
             except (TypeError, ValueError):
                 wd_name = None
 
-        if wd_name and vs_slot == 'sat_weekly':
-            slot_label = f"{test_prefix}{vs_slot} (end of {wd_name})"
-        elif wd_name:
-            slot_label = f"{test_prefix}{vs_slot} ({wd_name})"
+        if wd_name:
+            prefix = f"{test_prefix}VS Records ({wd_name})"
         else:
-            slot_label = f"{test_prefix}{vs_slot}"
+            prefix = f"{test_prefix}VS Records: {vs_slot}"
 
         count_labels = {'daily': 'Daily', 'weekly': 'Weekly', 'contribute': 'Contribute'}
-        counts_s = ', '.join(
-            f"{count_labels.get(k, k)} {int(v or 0)}" for k, v in vs_counts.items()
-        )
+        count_parts = []
+        daily_rendered = False
+        for k, v in vs_counts.items():
+            if k == 'daily' and daily_all_reached:
+                count_parts.append(f"Daily: all >= {threshold_label}")
+                daily_rendered = True
+            else:
+                count_parts.append(f"{count_labels.get(k, k)} {int(v or 0)}")
+        if daily_all_reached and not daily_rendered:
+            count_parts.insert(0, f"Daily: all >= {threshold_label}")
+        counts_s = ', '.join(count_parts)
         sent_part = f"{vs_sent}/{vs_total} sent to {chat_name}"
 
+        detail_parts = []
+        if not daily_all_reached and daily_below_count is not None and daily_below_count > 0:
+            detail_parts.append(f"{daily_below_count} < {threshold_label}")
+        if not (daily_all_reached and vs_total == 0 and vs_sent == 0):
+            detail_parts.append(sent_part)
+
         if vs_status == 'failed':
-            lines.append(f"VS Records: {slot_label} (failed)")
+            lines.append(f"{prefix} (failed)")
         elif vs_status == 'uploaded_resume':
-            lines.append(f"VS Records: {slot_label} — resumed ({sent_part})")
+            lines.append(f"{prefix} — resumed ({sent_part})")
         elif vs_status == 'cutoff_partial':
+            partial_details = list(detail_parts) + ['partial - cutoff']
             if counts_s:
-                lines.append(f"VS Records: {slot_label} — {counts_s} ({sent_part}, partial - cutoff)")
+                lines.append(f"{prefix} — {counts_s} ({', '.join(partial_details)})")
             else:
-                lines.append(f"VS Records: {slot_label} ({sent_part}, partial - cutoff)")
+                lines.append(f"{prefix} ({', '.join(partial_details)})")
+        elif counts_s and detail_parts:
+            lines.append(f"{prefix} — {counts_s} ({', '.join(detail_parts)})")
         elif counts_s:
-            lines.append(f"VS Records: {slot_label} — {counts_s} ({sent_part})")
+            lines.append(f"{prefix} — {counts_s}")
+        elif detail_parts:
+            lines.append(f"{prefix} ({', '.join(detail_parts)})")
         else:
-            lines.append(f"VS Records: {slot_label} ({sent_part})")
+            lines.append(prefix)
 
     if summary.get('crystal_boss_detected'):
         cb_done = int(summary.get('crystal_boss_attacks', 0) or 0)
@@ -3167,6 +3193,9 @@ def run_cycle(
         'vs_records_target_weekday': None,
         'vs_records_chat_name': '',
         'vs_records_is_test': bool(vs_test),
+        'vs_records_daily_all_reached': False,
+        'vs_records_daily_below_count': None,
+        'vs_records_threshold_label': '7.2M',
         'crystal_boss_detected': False,
         'crystal_boss_attacks': 0,
         'crystal_boss_remaining_before': None,
@@ -3399,6 +3428,15 @@ def run_cycle(
                         if vs_res.get('chat_name'):
                             summary['vs_records_chat_name'] = str(vs_res['chat_name'])
                         summary['vs_records_is_test'] = bool(vs_res.get('is_test', vs_test))
+                        if 'daily_all_reached' in vs_res:
+                            summary['vs_records_daily_all_reached'] = bool(vs_res.get('daily_all_reached'))
+                        if 'daily_below_count' in vs_res:
+                            raw_below = vs_res.get('daily_below_count')
+                            summary['vs_records_daily_below_count'] = (
+                                int(raw_below) if raw_below is not None else None
+                            )
+                        if vs_res.get('threshold_label'):
+                            summary['vs_records_threshold_label'] = str(vs_res['threshold_label'])
                 except TaskKilled:
                     raise
                 except (VSBaseRelocatedError, VSRecordsError, Exception) as vs_exc:

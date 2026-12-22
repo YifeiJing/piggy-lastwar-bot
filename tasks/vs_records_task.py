@@ -2,6 +2,7 @@
 """Automated VS Records capture and in-game group chat upload task."""
 from copy import deepcopy
 from datetime import date, datetime, time as dt_time, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 import json
 import os
 import re
@@ -118,6 +119,16 @@ WEEKDAY_NAMES_EN = {
     5: 'Friday',
     6: 'Saturday',
     7: 'Sunday',
+}
+
+WEEKDAY_SHORT_EN = {
+    1: 'Mon',
+    2: 'Tue',
+    3: 'Wed',
+    4: 'Thu',
+    5: 'Fri',
+    6: 'Sat',
+    7: 'Sun',
 }
 
 STAGE_PROGRESS_LABELS = {
@@ -281,6 +292,62 @@ def parse_rank_number(text: str) -> Optional[int]:
     return val if val >= 1 else None
 
 
+def format_vs_score_millions(score: float, threshold: Optional[float] = None) -> str:
+    """Format a numeric VS score in millions (`x.xxM`) with ROUND_HALF_UP.
+
+    When `threshold` is provided and `score < threshold`, increases decimal
+    precision (up to 6 digits) until the rounded value stays strictly below
+    `threshold` so values like 7,198,500 never display as `7.20M`.
+    """
+    val_int = int(round(float(score)))
+    val_m = Decimal(val_int) / Decimal(1_000_000)
+    decimals = 2
+    if threshold is not None:
+        thresh_int = int(round(float(threshold)))
+        if val_int < thresh_int:
+            thresh_m = Decimal(thresh_int) / Decimal(1_000_000)
+            while decimals < 6:
+                q = Decimal(10) ** (-decimals)
+                if val_m.quantize(q, rounding=ROUND_HALF_UP) < thresh_m:
+                    break
+                decimals += 1
+    q = Decimal(10) ** (-decimals)
+    rounded = val_m.quantize(q, rounding=ROUND_HALF_UP)
+    return f'{rounded:.{decimals}f}M'
+
+
+def _atomic_write_json(path: str, payload: dict) -> None:
+    """Write JSON atomically via temporary file + fsync + os.replace."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix='.vs_json_', suffix='.tmp', dir=parent)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _load_json_dict(path: str) -> dict:
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 class VSRecordsStateStore:
     """Atomic JSON persistence for VS Records capture/upload progress."""
 
@@ -338,11 +405,18 @@ class VSRecordsStateStore:
         for st_name in ('daily', 'weekly', 'contribute'):
             if st_name not in stages:
                 continue
+            st_info = stages.get(st_name) or {}
+            if st_name == 'daily' and st_info.get('all_reached'):
+                if not txt.get('daily_all_reached_sent', False):
+                    return True
+                continue
             if not any(img.get('stage') == st_name for img in images):
                 continue
             if not txt.get(f'{st_name}_start_sent', False) or not txt.get(f'{st_name}_finish_sent', False):
                 return True
             if not txt.get(f'{st_name}_summary_sent', True):
+                return True
+            if st_name == 'daily' and not txt.get('daily_merged_summary_sent', True):
                 return True
         return False
 
@@ -881,12 +955,12 @@ class VSRecordsTask:
         img: np.ndarray,
         list_area: Tuple[int, int, int, int],
         ocr_engine,
-    ) -> List[Tuple[int, str]]:
-        """Extract [(rank, name), ...] from WEEKLY_LIST_AREA or CONTRIBUTE_LIST_AREA, inferring medal ranks 1..3."""
+    ) -> List[Tuple[int, str, Optional[float], Optional[str]]]:
+        """Extract [(rank, name, score_val, raw_score_str), ...] from WEEKLY/CONTRIBUTE_LIST_AREA."""
         header_words = {'排名', '指挥官', '积分', '贡献', '未上榜', '我的同盟', '当日排名', '本周排名'}
         items = cls._ocr_items_for_engine(img, list_area, ocr_engine)
         rank_items: List[Tuple[float, int]] = []
-        score_ys: List[float] = []
+        score_items: List[list] = []
         names: List[list] = []
         for xyxy, txt, _sc in items:
             s = txt.strip()
@@ -899,8 +973,9 @@ class VSRecordsTask:
                 if r is not None:
                     rank_items.append((ym, int(r)))
             elif xc >= 600:
-                if parse_vs_score(s) is not None:
-                    score_ys.append(ym)
+                val = parse_vs_score(s)
+                if val is not None:
+                    score_items.append([ym, float(val), s, False])
             else:
                 if s in header_words or s.startswith('['):
                     continue
@@ -926,14 +1001,14 @@ class VSRecordsTask:
             if idx in paired_ranks:
                 row_records.append([nym, paired_ranks[idx], ntxt])
                 continue
-            has_score = any(nym - 20 <= sym <= nym + 60 for sym in score_ys)
+            has_score = any(nym - 20 <= sc[0] <= nym + 60 for sc in score_items)
             below_claimed = any(
                 (names[j][0] < nym) and (30 <= nym - names[j][0] <= 75)
                 for j in range(idx)
             )
             if below_claimed:
                 continue
-            if has_score or not score_ys:
+            if has_score or not score_items:
                 row_records.append([nym, None, ntxt])
 
         row_records.sort(key=lambda rec: rec[0])
@@ -956,7 +1031,28 @@ class VSRecordsTask:
             for i in range(len(row_records)):
                 row_records[i][1] = i + 1
 
-        return [(int(r), n) for _ym, r, n in row_records if r is not None]
+        results: List[Tuple[int, str, Optional[float], Optional[str]]] = []
+        for nym, r, n in row_records:
+            if r is None:
+                continue
+            best_sc_idx = None
+            best_sc_dist = None
+            for sc_idx, (sym, _sval, _sraw, sc_used) in enumerate(score_items):
+                if sc_used or not (nym - 20 <= sym <= nym + 60):
+                    continue
+                dist = abs((sym - 25) - nym)
+                if best_sc_dist is None or dist < best_sc_dist:
+                    best_sc_dist = dist
+                    best_sc_idx = sc_idx
+            if best_sc_idx is not None:
+                score_items[best_sc_idx][3] = True
+                sval = float(score_items[best_sc_idx][1])
+                sraw = str(score_items[best_sc_idx][2])
+            else:
+                sval = None
+                sraw = None
+            results.append((int(r), n, sval, sraw))
+        return results
 
     def _ocr_boxes_with_retry(
         self,
@@ -1098,6 +1194,11 @@ class VSRecordsTask:
         ):
             raise VSRecordsError('Failed to check 我的同盟 filter box')
 
+    def _week_dir(self, slot_state: dict) -> str:
+        week_suffix = '_test' if slot_state.get('is_test') else ''
+        week_str = slot_state.get('week') or get_week_monday_date(self._now_jst()).isoformat()
+        return os.path.join(self.vs_output_dir, f'week_{week_str}{week_suffix}')
+
     def _save_stage_image(
         self,
         slot_state: dict,
@@ -1105,8 +1206,7 @@ class VSRecordsTask:
         filename: str,
         image: np.ndarray,
     ) -> str:
-        week_suffix = '_test' if slot_state.get('is_test') else ''
-        week_dir = os.path.join(self.vs_output_dir, f"week_{slot_state['week']}{week_suffix}")
+        week_dir = self._week_dir(slot_state)
         os.makedirs(week_dir, exist_ok=True)
         out_path = os.path.join(week_dir, filename)
         ok = cv2.imwrite(out_path, image)
@@ -1263,11 +1363,14 @@ class VSRecordsTask:
         score_max = float(self.cfg['alliance_score_max'])
         page_idx = 0
         stable_top_count = 0
+        saw_valid_scores = False
         cur_screen = prev
 
         for _ in range(15):
             cur_screen = self._check_safety(cur_screen, cutoff_dt, check_cutoff=True)
             cur_screen, scores = self._extract_scores_in_list(cur_screen, DAILY_LIST_AREA, cutoff_dt)
+            if scores:
+                saw_valid_scores = True
             should_save = (not scores) or any(s < score_max for s in scores)
             if should_save:
                 page_idx += 1
@@ -1294,6 +1397,7 @@ class VSRecordsTask:
                 stable_top_count = 0
             cur_screen = next_screen
 
+        slot_state['stages'][stage]['all_reached'] = bool(page_idx == 0 and saw_valid_scores)
         slot_state['stages'][stage]['status'] = 'done'
         self._persist_slot(root_state, slot_state)
 
@@ -1553,6 +1657,180 @@ class VSRecordsTask:
         except Exception:
             return None
 
+    def _save_daily_below_threshold_json(
+        self,
+        slot_state: dict,
+        sorted_rows: List[dict],
+    ) -> dict:
+        """Atomically update week_<YYYY-MM-DD>[_test]/daily_below_threshold.json for this weekday."""
+        week_dir = self._week_dir(slot_state)
+        path = os.path.join(week_dir, 'daily_below_threshold.json')
+        data = _load_json_dict(path)
+        score_max = float(self.cfg['alliance_score_max'])
+        wd_num = int(slot_state.get('target_weekday') or 1)
+        wd_key = str(wd_num)
+        days = data.get('days') if isinstance(data.get('days'), dict) else {}
+        st_info = (slot_state.get('stages') or {}).get('daily') or {}
+        members = [
+            {
+                'name': str(r['name']),
+                'score': int(round(float(r['score']))),
+                'score_fmt': format_vs_score_millions(float(r['score']), score_max),
+            }
+            for r in sorted_rows
+        ]
+        days[wd_key] = {
+            'weekday_en': WEEKDAY_NAMES_EN.get(wd_num, 'Monday'),
+            'weekday_zh': WEEKDAY_TAB_TEXTS.get(wd_num, '星期一'),
+            'target_date': slot_state.get('target_date'),
+            'captured_at': st_info.get('captured_at'),
+            'members': members,
+        }
+        payload = {
+            'week': slot_state.get('week') or get_week_monday_date(self._now_jst()).isoformat(),
+            'threshold': int(round(score_max)),
+            'updated_at': self._now_jst().isoformat(),
+            'days': {k: days[k] for k in sorted(days.keys(), key=lambda x: int(x) if str(x).isdigit() else 99)},
+        }
+        _atomic_write_json(path, payload)
+        return payload
+
+    def _save_ranking_snapshot_json(
+        self,
+        slot_state: dict,
+        stage_name: str,
+        sorted_rows: List[dict],
+    ) -> dict:
+        """Atomically update weekly_ranking.json or contribute_ranking.json for this weekday."""
+        filename = 'weekly_ranking.json' if stage_name == 'weekly' else 'contribute_ranking.json'
+        top_rank = int(
+            self.cfg['weekly_top_rank'] if stage_name == 'weekly' else self.cfg['contribute_top_rank']
+        )
+        week_dir = self._week_dir(slot_state)
+        path = os.path.join(week_dir, filename)
+        data = _load_json_dict(path)
+        wd_num = int(slot_state.get('target_weekday') or 1)
+        wd_key = str(wd_num)
+        snapshots = data.get('snapshots') if isinstance(data.get('snapshots'), dict) else {}
+        st_info = (slot_state.get('stages') or {}).get(stage_name) or {}
+
+        members = []
+        for r in sorted_rows:
+            sc_val = r.get('score')
+            if stage_name == 'weekly':
+                members.append({
+                    'rank': int(r['rank']),
+                    'name': str(r['name']),
+                    'score': int(round(float(sc_val))) if sc_val is not None else None,
+                    'score_fmt': format_vs_score_millions(float(sc_val)) if sc_val is not None else None,
+                })
+            else:
+                entry = {
+                    'rank': int(r['rank']),
+                    'name': str(r['name']),
+                }
+                if sc_val is not None:
+                    entry['score'] = int(round(float(sc_val)))
+                members.append(entry)
+
+        snapshots[wd_key] = {
+            'weekday_en': WEEKDAY_NAMES_EN.get(wd_num, 'Monday'),
+            'weekday_zh': WEEKDAY_TAB_TEXTS.get(wd_num, '星期一'),
+            'target_date': slot_state.get('target_date'),
+            'captured_at': st_info.get('captured_at'),
+            'top_rank': top_rank,
+            'members': members,
+        }
+        payload = {
+            'week': slot_state.get('week') or get_week_monday_date(self._now_jst()).isoformat(),
+            'updated_at': self._now_jst().isoformat(),
+            'snapshots': {
+                k: snapshots[k]
+                for k in sorted(snapshots.keys(), key=lambda x: int(x) if str(x).isdigit() else 99)
+            },
+        }
+        _atomic_write_json(path, payload)
+        return payload
+
+    @staticmethod
+    def _build_merged_daily_summary(
+        daily_json: dict,
+        thresh_label: str,
+        test_prefix: str = '',
+    ) -> Tuple[Optional[str], List[str], int]:
+        """Build (header, lines, unique_count) for week-to-date merged below-threshold members."""
+        days = daily_json.get('days') if isinstance(daily_json, dict) else None
+        if not isinstance(days, dict):
+            return None, [], 0
+
+        member_wds: Dict[str, List[int]] = {}
+        recorded_wds: List[int] = []
+        for wd_key in sorted(days.keys(), key=lambda x: int(x) if str(x).isdigit() else 99):
+            try:
+                wd_num = int(wd_key)
+            except (TypeError, ValueError):
+                continue
+            day_entry = days.get(wd_key)
+            if not isinstance(day_entry, dict):
+                continue
+            recorded_wds.append(wd_num)
+            for m in day_entry.get('members') or []:
+                if not isinstance(m, dict):
+                    continue
+                name = str(m.get('name') or '').strip()
+                if not name:
+                    continue
+                wlist = member_wds.setdefault(name, [])
+                if wd_num not in wlist:
+                    wlist.append(wd_num)
+
+        if not member_wds:
+            return None, [], 0
+
+        min_wd, max_wd = min(recorded_wds), max(recorded_wds)
+        if min_wd == max_wd:
+            range_label = WEEKDAY_SHORT_EN.get(min_wd, f'D{min_wd}')
+        else:
+            range_label = f"{WEEKDAY_SHORT_EN.get(min_wd, f'D{min_wd}')}-{WEEKDAY_SHORT_EN.get(max_wd, f'D{max_wd}')}"
+
+        sorted_members = sorted(
+            member_wds.items(),
+            key=lambda kv: (-len(kv[1]), kv[1][0], kv[0]),
+        )
+        n_unique = len(sorted_members)
+        count_label = '1 member' if n_unique == 1 else f'{n_unique} members'
+        header = f'{test_prefix}VS Weekly Merged (< {thresh_label}, {range_label}, {count_label}):'
+        lines = [
+            f"- {name}: {', '.join(WEEKDAY_TAB_TEXTS.get(w, str(w)) for w in wds)}"
+            for name, wds in sorted_members
+        ]
+        return header, lines, n_unique
+
+    def _send_chunked_chat_summary(self, header: str, lines: List[str], max_chars: int = 160) -> None:
+        """Send a header + list of lines to VS Records chat, chunked to <= max_chars."""
+        reserve_len = len(header) + len(' (99/99)')
+        raw_chunks: List[List[str]] = []
+        cur_lines: List[str] = []
+        cur_len = len(header)
+        for line in lines:
+            add_len = 1 + len(line)
+            if cur_lines and cur_len + add_len > max_chars:
+                raw_chunks.append(cur_lines)
+                cur_lines = [line]
+                cur_len = reserve_len + 1 + len(line)
+            else:
+                cur_lines.append(line)
+                cur_len += add_len
+        if cur_lines or not raw_chunks:
+            raw_chunks.append(cur_lines)
+
+        total_chunks = len(raw_chunks)
+        base_hdr = header.rstrip(':')
+        colon = ':' if header.endswith(':') else ''
+        for idx, chunk_lines in enumerate(raw_chunks, start=1):
+            hdr = header if idx == 1 else f'{base_hdr} ({idx}/{total_chunks}){colon}'
+            self._send_chat_text('\n'.join([hdr] + chunk_lines))
+
     def _filter_and_parse_stage_images(
         self,
         root_state: dict,
@@ -1566,6 +1844,7 @@ class VSRecordsTask:
         seen_names = {str(r.get('name')) for r in stage_rows if r.get('name')}
         seen_ranks = {int(r.get('rank')) for r in stage_rows if r.get('rank') is not None}
 
+        saw_any_daily_ocr_row = False
         to_upload: List[dict] = []
         for img in stage_unsent:
             shot = self._read_image_file(img.get('path', ''))
@@ -1576,6 +1855,8 @@ class VSRecordsTask:
             if stage_name == 'daily':
                 score_max = float(self.cfg['alliance_score_max'])
                 extracted = self._extract_daily_rows(shot, self.ocr_engine)
+                if extracted:
+                    saw_any_daily_ocr_row = True
                 relevant = [(n, s_val, s_raw) for n, s_val, s_raw in extracted if s_val < score_max]
                 extracted_names = [n for n, _s_val, _s_raw in relevant]
             else:
@@ -1586,8 +1867,8 @@ class VSRecordsTask:
                     else int(self.cfg['contribute_top_rank'])
                 )
                 extracted = self._extract_ranked_rows(shot, area, self.ocr_engine)
-                relevant = [(r, n) for r, n in extracted if 1 <= r <= top_rank]
-                extracted_names = [n for _r, n in relevant]
+                relevant = [(r, n, s_val, s_raw) for r, n, s_val, s_raw in extracted if 1 <= r <= top_rank]
+                extracted_names = [n for _r, n, _sv, _sr in relevant]
 
             if relevant and all(name in seen_names for name in extracted_names):
                 img['sent'] = True
@@ -1612,80 +1893,127 @@ class VSRecordsTask:
                         })
                         seen_names.add(name)
             else:
-                for rank, name in relevant:
+                for rank, name, s_val, s_raw in relevant:
                     if name not in seen_names and int(rank) not in seen_ranks:
-                        stage_rows.append({'rank': int(rank), 'name': name})
+                        row_entry = {'rank': int(rank), 'name': name}
+                        if s_val is not None:
+                            row_entry['score'] = float(s_val)
+                            row_entry['score_str'] = s_raw
+                        stage_rows.append(row_entry)
                         seen_names.add(name)
                         seen_ranks.add(int(rank))
 
             self._persist_slot(root_state, slot_state)
             to_upload.append(img)
+
+        # If daily screenshots were captured, OCR extracted >=1 member row, and ZERO members were < threshold
+        # (and nothing was uploaded/started yet), treat as all_reached and skip uploading images.
+        if stage_name == 'daily' and saw_any_daily_ocr_row and not stage_rows:
+            all_daily_imgs = [img for img in slot_state.get('images', []) if img.get('stage') == 'daily']
+            txt_flags = slot_state.get('text_messages') or {}
+            if (
+                not txt_flags.get('daily_start_sent', False)
+                and not any(img.get('sent', False) for img in all_daily_imgs)
+            ):
+                now_iso = self._now_jst().isoformat()
+                for img in to_upload:
+                    img['sent'] = True
+                    img['skipped_all_reached'] = True
+                    img['sent_at'] = now_iso
+                slot_state['stages']['daily']['all_reached'] = True
+                self._persist_slot(root_state, slot_state)
+                return []
+
         return to_upload
 
     def _send_stage_summary(self, root_state: dict, slot_state: dict, stage_name: str) -> None:
         """Send per-stage CJK-friendly summary to in-game VS Records group chat, chunked to <= 160 chars."""
         txt_flags = slot_state.setdefault('text_messages', {})
-        if txt_flags.get(f'{stage_name}_summary_sent', False):
+        need_summary = not txt_flags.get(f'{stage_name}_summary_sent', False)
+        need_merged = (
+            stage_name == 'daily'
+            and not txt_flags.get('daily_merged_summary_sent', False)
+        )
+        if not need_summary and not need_merged:
             return
 
         test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
         wd = self._stage_weekday_name(slot_state)
         stage_rows = (slot_state.get('parsed_rows') or {}).get(stage_name) or []
+
         if stage_name == 'daily':
-            thresh = self._format_threshold_label(float(self.cfg['alliance_score_max']))
-            header = f'{test_prefix}VS daily ({wd}) Summary (< {thresh}):'
+            score_max = float(self.cfg['alliance_score_max'])
+            thresh = self._format_threshold_label(score_max)
             sorted_rows = sorted(
                 stage_rows,
                 key=lambda r: (-float(r.get('score', 0.0)), str(r.get('name') or '')),
             )
-            lines = (
-                [f"- {r['name']}: {r['score_str']}" for r in sorted_rows]
-                if sorted_rows
-                else [f'- None (all >= {thresh})']
-            )
-        elif stage_name == 'weekly':
+            daily_cnt = len(sorted_rows)
+            daily_json = None
+            if sorted_rows:
+                daily_json = self._save_daily_below_threshold_json(slot_state, sorted_rows)
+
+            if need_summary:
+                if sorted_rows:
+                    count_label = '1 member' if daily_cnt == 1 else f'{daily_cnt} members'
+                    header = f'{test_prefix}VS daily ({wd}) Summary (< {thresh}, {count_label}):'
+                    lines = [
+                        f"- {r['name']}: {format_vs_score_millions(float(r['score']), score_max)}"
+                        for r in sorted_rows
+                    ]
+                else:
+                    header = f'{test_prefix}VS daily ({wd}) Summary (< {thresh}):'
+                    lines = ['(no rows extracted)']
+                self._send_chunked_chat_summary(header, lines)
+                txt_flags['daily_summary_sent'] = True
+                self._persist_slot(root_state, slot_state)
+
+            if need_merged:
+                merged_cnt = 0
+                if sorted_rows and daily_json is not None:
+                    m_header, m_lines, merged_cnt = self._build_merged_daily_summary(
+                        daily_json, thresh, test_prefix=test_prefix
+                    )
+                    if m_header and m_lines:
+                        self._send_chunked_chat_summary(m_header, m_lines)
+                txt_flags['daily_merged_summary_sent'] = True
+                self._persist_slot(root_state, slot_state)
+                if sorted_rows:
+                    stage_label = self._stage_progress_label(slot_state, 'daily')
+                    self._notify_stage(
+                        slot_state,
+                        f'{stage_label} summary sent: {daily_cnt} member(s) < {thresh} '
+                        f'(week-to-date: {merged_cnt} unique)',
+                    )
+            return
+
+        if stage_name == 'weekly':
             top_n = int(self.cfg['weekly_top_rank'])
             header = f'{test_prefix}VS weekly Top {top_n} (end of {wd}) Summary:'
             sorted_rows = sorted(stage_rows, key=lambda r: int(r.get('rank', 999999)))
-            lines = (
-                [f"{int(r['rank'])}: {r['name']}" for r in sorted_rows]
-                if sorted_rows
-                else ['(no rows extracted)']
-            )
+            if sorted_rows:
+                self._save_ranking_snapshot_json(slot_state, 'weekly', sorted_rows)
+                lines = [
+                    (
+                        f"{int(r['rank'])}: {r['name']} {format_vs_score_millions(float(r['score']))}"
+                        if r.get('score') is not None
+                        else f"{int(r['rank'])}: {r['name']}"
+                    )
+                    for r in sorted_rows
+                ]
+            else:
+                lines = ['(no rows extracted)']
         else:
             top_n = int(self.cfg['contribute_top_rank'])
             header = f'{test_prefix}Alliance contribute Top {top_n} Summary:'
             sorted_rows = sorted(stage_rows, key=lambda r: int(r.get('rank', 999999)))
-            lines = (
-                [f"{int(r['rank'])}: {r['name']}" for r in sorted_rows]
-                if sorted_rows
-                else ['(no rows extracted)']
-            )
-
-        max_chars = 160
-        reserve_len = len(header) + len(' (99/99)')
-        raw_chunks: List[List[str]] = []
-        cur_lines: List[str] = []
-        cur_len = len(header)
-        for line in lines:
-            add_len = 1 + len(line)
-            if cur_lines and cur_len + add_len > max_chars:
-                raw_chunks.append(cur_lines)
-                cur_lines = [line]
-                cur_len = reserve_len + 1 + len(line)
+            if sorted_rows:
+                self._save_ranking_snapshot_json(slot_state, 'contribute', sorted_rows)
+                lines = [f"{int(r['rank'])}: {r['name']}" for r in sorted_rows]
             else:
-                cur_lines.append(line)
-                cur_len += add_len
-        if cur_lines or not raw_chunks:
-            raw_chunks.append(cur_lines)
+                lines = ['(no rows extracted)']
 
-        total_chunks = len(raw_chunks)
-        base_hdr = header.rstrip(':')
-        colon = ':' if header.endswith(':') else ''
-        for idx, chunk_lines in enumerate(raw_chunks, start=1):
-            hdr = header if idx == 1 else f'{base_hdr} ({idx}/{total_chunks}){colon}'
-            self._send_chat_text('\n'.join([hdr] + chunk_lines))
-
+        self._send_chunked_chat_summary(header, lines)
         txt_flags[f'{stage_name}_summary_sent'] = True
         self._persist_slot(root_state, slot_state)
 
@@ -1699,21 +2027,61 @@ class VSRecordsTask:
         album_idx_start: int,
     ) -> Tuple[int, int]:
         """Upload one stage ('daily', 'weekly', 'contribute') as start text -> unique images -> finish text -> summary."""
+        st_info = (slot_state.get('stages') or {}).get(stage_name) or {}
+        txt_flags = slot_state.setdefault('text_messages', {})
         all_stage_imgs = [img for img in slot_state.get('images', []) if img.get('stage') == stage_name]
+        stage_unsent_raw = [img for img in unsent_all if img.get('stage') == stage_name]
+
+        if stage_name == 'daily' and st_info.get('all_reached'):
+            if not txt_flags.get('daily_all_reached_sent', False):
+                self._save_daily_below_threshold_json(slot_state, [])
+                test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
+                wd = self._stage_weekday_name(slot_state)
+                thresh = self._format_threshold_label(float(self.cfg['alliance_score_max']))
+                msg = f'VS daily ({wd}): All members reached {thresh}!'
+                self._send_chat_text(f'{test_prefix}{msg}')
+                self._notify_stage(slot_state, msg)
+                txt_flags['daily_all_reached_sent'] = True
+                txt_flags['daily_start_sent'] = True
+                txt_flags['daily_finish_sent'] = True
+                txt_flags['daily_summary_sent'] = True
+                txt_flags['daily_merged_summary_sent'] = True
+                self._persist_slot(root_state, slot_state)
+            return 0, album_idx_start
+
         if not all_stage_imgs:
             return 0, album_idx_start
 
-        stage_unsent_raw = [img for img in unsent_all if img.get('stage') == stage_name]
-        txt_flags = slot_state.setdefault('text_messages', {})
         need_start = not txt_flags.get(f'{stage_name}_start_sent', False)
         need_finish = not txt_flags.get(f'{stage_name}_finish_sent', False)
         need_summary = not txt_flags.get(f'{stage_name}_summary_sent', False)
-        if not stage_unsent_raw and not need_start and not need_finish and not need_summary:
+        need_merged = (
+            stage_name == 'daily'
+            and not txt_flags.get('daily_merged_summary_sent', False)
+        )
+        if not stage_unsent_raw and not need_start and not need_finish and not need_summary and not need_merged:
             return 0, album_idx_start
 
         stage_unsent = self._filter_and_parse_stage_images(
             root_state, slot_state, stage_name, stage_unsent_raw
         )
+
+        if stage_name == 'daily' and st_info.get('all_reached'):
+            if not txt_flags.get('daily_all_reached_sent', False):
+                self._save_daily_below_threshold_json(slot_state, [])
+                test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
+                wd = self._stage_weekday_name(slot_state)
+                thresh = self._format_threshold_label(float(self.cfg['alliance_score_max']))
+                msg = f'VS daily ({wd}): All members reached {thresh}!'
+                self._send_chat_text(f'{test_prefix}{msg}')
+                self._notify_stage(slot_state, msg)
+                txt_flags['daily_all_reached_sent'] = True
+                txt_flags['daily_start_sent'] = True
+                txt_flags['daily_finish_sent'] = True
+                txt_flags['daily_summary_sent'] = True
+                txt_flags['daily_merged_summary_sent'] = True
+                self._persist_slot(root_state, slot_state)
+            return 0, album_idx_start
 
         stage_label = self._stage_progress_label(slot_state, stage_name)
         record_label, shot_label = self._stage_chat_labels(slot_state, stage_name)
@@ -1726,7 +2094,6 @@ class VSRecordsTask:
             )
 
         if need_start:
-            st_info = (slot_state.get('stages') or {}).get(stage_name) or {}
             cap_str = self._format_captured_at_ascii(st_info.get('captured_at'))
             cutoff_suffix = ' (cutoff)' if st_info.get('status') == 'cutoff_partial' else ''
             start_msg = f"{test_prefix}Start sending {record_label}, captured time {cap_str}{cutoff_suffix}"
@@ -1796,7 +2163,10 @@ class VSRecordsTask:
                 sent_now += 1
                 self._persist_slot(root_state, slot_state)
 
-        active_stage_imgs = [img for img in all_stage_imgs if not img.get('skipped_duplicate')]
+        active_stage_imgs = [
+            img for img in all_stage_imgs
+            if not img.get('skipped_duplicate') and not img.get('skipped_all_reached')
+        ]
         total_sent = sum(1 for img in active_stage_imgs if img.get('sent'))
         stage_total = len(active_stage_imgs)
         if need_finish:
@@ -1814,17 +2184,24 @@ class VSRecordsTask:
         return sent_now, album_idx
 
     def _stage_has_pending_upload(self, slot_state: dict, stage_name: str) -> bool:
+        st_info = (slot_state.get('stages') or {}).get(stage_name) or {}
+        txt = slot_state.get('text_messages') or {}
+        if stage_name == 'daily' and st_info.get('all_reached'):
+            return not txt.get('daily_all_reached_sent', False)
         imgs = [img for img in slot_state.get('images', []) if img.get('stage') == stage_name]
         if not imgs:
             return False
         if any(not img.get('sent', False) for img in imgs):
             return True
-        txt = slot_state.get('text_messages') or {}
-        return (
+        if (
             not txt.get(f'{stage_name}_start_sent', False)
             or not txt.get(f'{stage_name}_finish_sent', False)
             or not txt.get(f'{stage_name}_summary_sent', True)
-        )
+        ):
+            return True
+        if stage_name == 'daily' and not txt.get('daily_merged_summary_sent', True):
+            return True
+        return False
 
     def _upload_pending_to_chat(self, root_state: dict, slot_state: dict) -> int:
         stages_dict = slot_state.get('stages') or {}
@@ -1894,6 +2271,8 @@ class VSRecordsTask:
                 'daily_start_sent': False,
                 'daily_finish_sent': False,
                 'daily_summary_sent': False,
+                'daily_merged_summary_sent': False,
+                'daily_all_reached_sent': False,
                 'weekly_start_sent': False,
                 'weekly_finish_sent': False,
                 'weekly_summary_sent': False,
@@ -1901,6 +2280,22 @@ class VSRecordsTask:
                 'contribute_finish_sent': False,
                 'contribute_summary_sent': False,
             },
+        }
+
+    def _daily_result_fields(self, slot_state: dict) -> dict:
+        stages = slot_state.get('stages') or {}
+        has_daily = 'daily' in stages
+        daily_all_reached = bool(has_daily and (stages['daily'] or {}).get('all_reached') is True)
+        if daily_all_reached:
+            daily_below_count: Optional[int] = 0
+        elif has_daily:
+            daily_below_count = len((slot_state.get('parsed_rows') or {}).get('daily') or [])
+        else:
+            daily_below_count = None
+        return {
+            'daily_all_reached': daily_all_reached,
+            'daily_below_count': daily_below_count,
+            'threshold_label': self._format_threshold_label(float(self.cfg['alliance_score_max'])),
         }
 
     def flush_pending_uploads(self) -> Optional[dict]:
@@ -1918,17 +2313,21 @@ class VSRecordsTask:
         }
         root_state['active_slot'] = None
         self.state_store.save(root_state)
-        return {
+        result = {
             'slot_name': active.get('slot_name', ''),
             'slot_key': active.get('slot_key', ''),
             'is_test': bool(active.get('is_test', False)),
             'target_weekday': active.get('target_weekday'),
             'chat_name': self.cfg['chat_name'],
             'status': 'cutoff_partial' if active.get('incomplete_due_to_cutoff') else 'uploaded_resume',
-            'images_captured': len(active.get('images', [])),
+            'images_captured': sum(
+                1 for img in active.get('images', []) if not img.get('skipped_all_reached')
+            ),
             'images_sent': sent,
             'incomplete_due_to_cutoff': bool(active.get('incomplete_due_to_cutoff', False)),
         }
+        result.update(self._daily_result_fields(active))
+        return result
 
     def _send_error_notice_to_chat(
         self,
@@ -2023,10 +2422,11 @@ class VSRecordsTask:
                     self._notify_stage(slot_state, f"Starting {stage_label} capture...")
                     st_fn(root_state, slot_state, cutoff_dt)
                     n_cnt = int(stages_dict[st_name].get('count', 0))
-                    self._notify_stage(
-                        slot_state,
-                        f"{stage_label} capture complete ({n_cnt} image(s))",
-                    )
+                    if not (st_name == 'daily' and stages_dict[st_name].get('all_reached')):
+                        self._notify_stage(
+                            slot_state,
+                            f"{stage_label} capture complete ({n_cnt} image(s))",
+                        )
                 if captured_any_stage and active_stage != 'contribute':
                     self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
             except VSCutoffReached:
@@ -2070,7 +2470,7 @@ class VSRecordsTask:
         self.state_store.save(root_state)
 
         counts = {k: int(v.get('count', 0)) for k, v in slot_state.get('stages', {}).items()}
-        return {
+        result = {
             'slot_name': slot_instance['slot_name'],
             'slot_key': slot_key,
             'is_test': bool(slot_state.get('is_test', False)),
@@ -2078,7 +2478,11 @@ class VSRecordsTask:
             'chat_name': self.cfg['chat_name'],
             'status': 'cutoff_partial' if (cutoff_hit or slot_state.get('incomplete_due_to_cutoff')) else 'completed',
             'counts': counts,
-            'images_captured': len(slot_state.get('images', [])),
+            'images_captured': sum(
+                1 for img in slot_state.get('images', []) if not img.get('skipped_all_reached')
+            ),
             'images_sent': sent_now,
             'incomplete_due_to_cutoff': bool(slot_state.get('incomplete_due_to_cutoff', False)),
         }
+        result.update(self._daily_result_fields(slot_state))
+        return result

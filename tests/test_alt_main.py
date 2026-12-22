@@ -4525,7 +4525,7 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
         })
         lines = rep.splitlines()
         join_idx = lines.index('Join Alliance (DGET): Applied')
-        vs_idx = lines.index('VS Records: sun_close (Saturday) — Daily 2, Weekly 1 (3/3 sent to VS Records, partial - cutoff)')
+        vs_idx = lines.index('VS Records (Saturday) — Daily 2, Weekly 1 (3/3 sent to VS Records, partial - cutoff)')
         cb_idx = lines.index('Crystal Boss: 1/1 attacks')
         self.assertLess(join_idx, vs_idx)
         self.assertLess(vs_idx, cb_idx)
@@ -4586,7 +4586,7 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
                 call_log.index('launch_home'),
             )
             self.assertIn(('vs_run', 'sat_weekly'), call_log)
-            self.assertIn('VS Records: sat_weekly (end of Friday) — Weekly 1 (1/1 sent to VS Records, partial - cutoff)', reports[0])
+            self.assertIn('VS Records (Friday) — Weekly 1 (1/1 sent to VS Records, partial - cutoff)', reports[0])
 
     def test_saturday_gather_pause_uses_explicit_jst(self):
         utc_sat_0205 = datetime(2026, 12, 19, 2, 5, tzinfo=timezone.utc)  # 11:05 JST Saturday
@@ -4691,7 +4691,7 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
             self.assertTrue(seen_slots[0]['is_test'])
             self.assertTrue(seen_slots[0]['slot_key'].startswith('test:daily:'))
             self.assertIsNone(seen_slots[0]['cutoff_dt'])
-            self.assertIn('VS Records: [TEST] daily (Monday) — Daily 1 (1/1 sent to VS Records)', reports[0])
+            self.assertIn('[TEST] VS Records (Monday) — Daily 1 (1/1 sent to VS Records)', reports[0])
 
     def test_vs_error_unwinds_back_to_world_map_before_gather(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4733,7 +4733,240 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
                 )
             self.assertFalse(ok)
             self.assertIn('unwind_world', call_log)
-            self.assertIn('VS Records: sat_weekly (end of Friday) (failed)', reports[0])
+            self.assertIn('VS Records (Friday) (failed)', reports[0])
+
+    def test_format_cycle_report_vs_records_all_variants(self):
+        base = {
+            'user_id': 'alt1',
+            'outcome': 'success',
+            'launch_ok': True,
+            'vs_records_ran': True,
+            'vs_records_chat_name': 'VS Records',
+        }
+
+        # 1. Single daily, all >= 7.2M (no other stages, 0 images)
+        rep_all_ok = alt_main.format_cycle_report({
+            **base,
+            'vs_records_slot': 'daily',
+            'vs_records_status': 'completed',
+            'vs_records_target_weekday': 1,
+            'vs_records_counts': {'daily': 0},
+            'vs_records_images_sent': 0,
+            'vs_records_images_total': 0,
+            'vs_records_daily_all_reached': True,
+            'vs_records_daily_below_count': 0,
+            'vs_records_threshold_label': '7.2M',
+        })
+        self.assertIn('VS Records (Monday) — Daily: all >= 7.2M', rep_all_ok.splitlines())
+
+        # 2. Single daily, some < 7.2M
+        rep_some_below = alt_main.format_cycle_report({
+            **base,
+            'vs_records_slot': 'daily',
+            'vs_records_status': 'completed',
+            'vs_records_target_weekday': 3,
+            'vs_records_counts': {'daily': 2},
+            'vs_records_images_sent': 2,
+            'vs_records_images_total': 2,
+            'vs_records_daily_all_reached': False,
+            'vs_records_daily_below_count': 3,
+            'vs_records_threshold_label': '7.2M',
+        })
+        self.assertIn(
+            'VS Records (Wednesday) — Daily 2 (3 < 7.2M, 2/2 sent to VS Records)',
+            rep_some_below.splitlines(),
+        )
+
+        # 3. Multi-stage without daily (sat_weekly, Friday)
+        rep_sat_weekly = alt_main.format_cycle_report({
+            **base,
+            'vs_records_slot': 'sat_weekly',
+            'vs_records_status': 'completed',
+            'vs_records_target_weekday': 5,
+            'vs_records_counts': {'weekly': 6, 'contribute': 6},
+            'vs_records_images_sent': 12,
+            'vs_records_images_total': 12,
+        })
+        self.assertIn(
+            'VS Records (Friday) — Weekly 6, Contribute 6 (12/12 sent to VS Records)',
+            rep_sat_weekly.splitlines(),
+        )
+
+        # 4. Multi-stage with daily all >= 7.2M (sun_close, Saturday)
+        rep_sun_all_ok = alt_main.format_cycle_report({
+            **base,
+            'vs_records_slot': 'sun_close',
+            'vs_records_status': 'completed',
+            'vs_records_target_weekday': 6,
+            'vs_records_counts': {'daily': 0, 'weekly': 6, 'contribute': 6},
+            'vs_records_images_sent': 12,
+            'vs_records_images_total': 12,
+            'vs_records_daily_all_reached': True,
+            'vs_records_daily_below_count': 0,
+            'vs_records_threshold_label': '7.2M',
+        })
+        self.assertIn(
+            'VS Records (Saturday) — Daily: all >= 7.2M, Weekly 6, Contribute 6 (12/12 sent to VS Records)',
+            rep_sun_all_ok.splitlines(),
+        )
+
+        # 5. Multi-stage with daily some < 7.2M (sun_close, Saturday)
+        rep_sun_some = alt_main.format_cycle_report({
+            **base,
+            'vs_records_slot': 'sun_close',
+            'vs_records_status': 'completed',
+            'vs_records_target_weekday': 6,
+            'vs_records_counts': {'daily': 2, 'weekly': 6, 'contribute': 6},
+            'vs_records_images_sent': 14,
+            'vs_records_images_total': 14,
+            'vs_records_daily_all_reached': False,
+            'vs_records_daily_below_count': 3,
+            'vs_records_threshold_label': '7.2M',
+        })
+        self.assertIn(
+            'VS Records (Saturday) — Daily 2, Weekly 6, Contribute 6 (3 < 7.2M, 14/14 sent to VS Records)',
+            rep_sun_some.splitlines(),
+        )
+
+        # 6. Test mode prefix
+        rep_test = alt_main.format_cycle_report({
+            **base,
+            'vs_records_slot': 'sun_close',
+            'vs_records_status': 'completed',
+            'vs_records_target_weekday': 6,
+            'vs_records_counts': {'daily': 0, 'weekly': 6, 'contribute': 6},
+            'vs_records_images_sent': 12,
+            'vs_records_images_total': 12,
+            'vs_records_daily_all_reached': True,
+            'vs_records_is_test': True,
+        })
+        self.assertIn(
+            '[TEST] VS Records (Saturday) — Daily: all >= 7.2M, Weekly 6, Contribute 6 (12/12 sent to VS Records)',
+            rep_test.splitlines(),
+        )
+
+        # 7. Missing weekday fallback + uploaded_resume + cutoff_partial with below count
+        rep_no_wd = alt_main.format_cycle_report({
+            **base,
+            'vs_records_slot': 'resume',
+            'vs_records_status': 'uploaded_resume',
+            'vs_records_target_weekday': None,
+            'vs_records_images_sent': 2,
+            'vs_records_images_total': 2,
+        })
+        self.assertIn(
+            'VS Records: resume — resumed (2/2 sent to VS Records)',
+            rep_no_wd.splitlines(),
+        )
+
+        rep_resume_wd = alt_main.format_cycle_report({
+            **base,
+            'vs_records_slot': 'daily',
+            'vs_records_status': 'uploaded_resume',
+            'vs_records_target_weekday': 3,
+            'vs_records_images_sent': 2,
+            'vs_records_images_total': 2,
+        })
+        self.assertIn(
+            'VS Records (Wednesday) — resumed (2/2 sent to VS Records)',
+            rep_resume_wd.splitlines(),
+        )
+
+        rep_cutoff_below = alt_main.format_cycle_report({
+            **base,
+            'vs_records_slot': 'sun_close',
+            'vs_records_status': 'cutoff_partial',
+            'vs_records_target_weekday': 6,
+            'vs_records_counts': {'daily': 2, 'weekly': 1},
+            'vs_records_images_sent': 3,
+            'vs_records_images_total': 3,
+            'vs_records_daily_below_count': 4,
+            'vs_records_threshold_label': '7.2M',
+        })
+        self.assertIn(
+            'VS Records (Saturday) — Daily 2, Weekly 1 (4 < 7.2M, 3/3 sent to VS Records, partial - cutoff)',
+            rep_cutoff_below.splitlines(),
+        )
+
+    def test_run_cycle_propagates_vs_daily_threshold_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = []
+            cfg.ACCOUNTS[1]['vs_records'] = {'enabled': True}
+            call_log = []
+            drv = _FakeDriver(call_log)
+
+            class FakeLaunch:
+                def __init__(self, driver, **kw):
+                    self.just_launched = False
+
+                def run(self, screen=None, allow_launch=True):
+                    return True
+
+            class FakeVSAllReached:
+                def __init__(self, driver, **kw):
+                    pass
+
+                def run(self, slot):
+                    return {
+                        'slot_name': slot['slot_name'],
+                        'status': 'completed',
+                        'counts': {'daily': 0},
+                        'images_sent': 0,
+                        'images_captured': 0,
+                        'target_weekday': 1,
+                        'daily_all_reached': True,
+                        'daily_below_count': 0,
+                        'threshold_label': '7.2M',
+                    }
+
+            tue_1201 = datetime(2026, 12, 22, 12, 1, tzinfo=timezone(timedelta(hours=9)))
+            reports = []
+            ok = alt_main.run_cycle(
+                driver=drv,
+                cfg=cfg,
+                launch_task_cls=FakeLaunch,
+                vs_task_cls=FakeVSAllReached,
+                now_fn=lambda: tue_1201,
+                matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                report_fn=reports.append,
+            )
+            self.assertTrue(ok)
+            self.assertIn('VS Records (Monday) — Daily: all >= 7.2M', reports[0].splitlines())
+
+            class FakeVSSomeBelow:
+                def __init__(self, driver, **kw):
+                    pass
+
+                def run(self, slot):
+                    return {
+                        'slot_name': slot['slot_name'],
+                        'status': 'completed',
+                        'counts': {'daily': 2},
+                        'images_sent': 2,
+                        'images_captured': 2,
+                        'target_weekday': 3,
+                        'daily_all_reached': False,
+                        'daily_below_count': 3,
+                        'threshold_label': '7.2M',
+                    }
+
+            thu_1201 = datetime(2026, 12, 24, 12, 1, tzinfo=timezone(timedelta(hours=9)))
+            reports2 = []
+            ok2 = alt_main.run_cycle(
+                driver=drv,
+                cfg=cfg,
+                launch_task_cls=FakeLaunch,
+                vs_task_cls=FakeVSSomeBelow,
+                now_fn=lambda: thu_1201,
+                matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                report_fn=reports2.append,
+            )
+            self.assertTrue(ok2)
+            self.assertIn(
+                'VS Records (Wednesday) — Daily 2 (3 < 7.2M, 2/2 sent to VS Records)',
+                reports2[0].splitlines(),
+            )
 
     def test_cleanup_alt_storage_isolates_from_main_and_runs_every_24h_in_loop(self):
         import sqlite3
