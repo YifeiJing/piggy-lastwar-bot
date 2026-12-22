@@ -611,6 +611,164 @@ class TestDigTaskRegressions(unittest.TestCase):
         self.assertFalse(task.go_to_dig(max_attempts=1, timeout=0.05))
         self.assertEqual(driver.taps, [(300, 400)])
 
+    def test_go_to_dig_polls_while_loading_and_handles_share_btn_or_timeout(self):
+        from unittest import mock
+
+        # Case 1: Map still loading at first, dig object renders at +2.0s -> detects and sends squad
+        now = [100.0]
+        detect_times = []
+
+        class DelayedDigDetector:
+            def detect(self, img):
+                detect_times.append(now[0])
+                if now[0] >= 102.0:
+                    return [{'class_id': 1, 'confidence': 0.92, 'box': [200, 300, 400, 500]}]
+                return []
+
+        driver = FakeDriver()
+        task = self._make_dig(driver=driver)
+        task.dig_detector = DelayedDigDetector()
+        task.matcher = FakeMatcherByTemplate({'dig_btn.png': (450, 900)})
+        task.wait_and_click = lambda path, timeout=7: path.endswith('send_out_btn.png')
+        task._sleep = lambda sec: now.__setitem__(0, now[0] + sec)
+
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            ok = task.go_to_dig(max_attempts=1, timeout=45.0, detect_timeout=6.0)
+
+        self.assertTrue(ok)
+        self.assertTrue(task.dig_site_present)
+        self.assertEqual(detect_times[-1], 102.0)
+        self.assertEqual(driver.taps[0], (300, 400))
+
+        # Case 2: share_btn present -> exits immediately without waiting detect_timeout
+        now2 = [200.0]
+        notices2 = []
+        task2 = self._make_dig(driver=FakeDriver(), detections=[])
+        task2.matcher = FakeMatcherByTemplate({'share_btn.png': (450, 900)})
+        task2._sleep = lambda sec: now2.__setitem__(0, now2[0] + sec)
+        task2._notify = lambda msg: notices2.append(msg)
+
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now2[0]):
+            ok2 = task2.go_to_dig(max_attempts=1, timeout=45.0, detect_timeout=6.0)
+
+        self.assertFalse(ok2)
+        self.assertEqual(now2[0], 200.0)
+        self.assertTrue(any('Already collected' in m for m in notices2))
+
+        # Case 3: Never appears -> polls up to detect_timeout (6.0s), notifies failure once
+        now3 = [300.0]
+        notices3 = []
+        img_notices3 = []
+        task3 = self._make_dig(driver=FakeDriver(), detections=[])
+        task3._sleep = lambda sec: now3.__setitem__(0, now3[0] + sec)
+        task3._notify = lambda msg: notices3.append(msg)
+        task3._image_notify = lambda title, img: img_notices3.append(title)
+
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now3[0]):
+            ok3 = task3.go_to_dig(max_attempts=1, timeout=45.0, detect_timeout=6.0)
+
+        self.assertFalse(ok3)
+        self.assertAlmostEqual(now3[0] - 300.0, 6.0, places=5)
+        self.assertTrue(any('No dig object found in go_to_dig' in m for m in notices3))
+        self.assertEqual(len(img_notices3), 1)
+
+    def test_dig_target_select_popup_handled_in_go_to_dig_pre_tap_and_determine_result(self):
+        from unittest import mock
+
+        # 1. go_to_dig: tapping dig object pops up '您想選擇?' -> taps Excavator option -> dig_btn appears -> succeeds
+        driver1 = FakeDriver()
+        task1 = self._make_dig(
+            driver=driver1,
+            detections=[{'class_id': 1, 'confidence': 0.95, 'box': [350, 650, 550, 850]}],
+        )
+        popup_cleared = [False]
+
+        class PopupThenDigBtnMatcher:
+            def find_template(self, img, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                if not popup_cleared[0]:
+                    if name == 'dig_select_popup_title.png':
+                        return (440, 718)
+                    if name == 'dig_select_option_excavator.png':
+                        popup_cleared[0] = True
+                        return (219, 796)
+                    return None
+                if name == 'dig_btn.png':
+                    return (450, 950)
+                return None
+
+        task1.matcher = PopupThenDigBtnMatcher()
+        task1.wait_and_click = lambda path, timeout=7: path.endswith('send_out_btn.png')
+        task1._sleep = lambda _sec: None
+        self.assertTrue(task1.go_to_dig(max_attempts=1, timeout=10.0))
+        # Tapped YOLO center (450, 750), then Excavator option (219+120=339, 796), then dig_btn (450, 950)
+        self.assertEqual(driver1.taps, [(450, 750), (339, 796), (450, 950)])
+
+        # 2. OCR fallback for Drone ('試飛故障') when icon template doesn't match
+        driver2 = FakeDriver()
+        task2 = self._make_dig(driver=driver2)
+        task2.matcher = FakeMatcherByTemplate({'dig_select_popup_title.png': (440, 718)})
+        ocr_queries = []
+
+        class DroneOCR:
+            def get_text_position(self, img, text):
+                ocr_queries.append(text)
+                if text == '試飛':
+                    return [80, 40, 220, 80]
+                return None
+
+        task2.ocr = DroneOCR()
+        dummy_screen = np.zeros((1600, 900, 3), dtype=np.uint8)
+        self.assertTrue(task2._handle_target_select_popup(dummy_screen, allow_ocr_fallback=True))
+        self.assertIn('試飛', ocr_queries)
+        # x = 170 + (80+220)//2 = 320, y = (718+20) + (40+80)//2 = 798
+        self.assertEqual(driver2.taps, [(320, 798)])
+
+        # 3. Fast path inside pre_tap (allow_ocr_fallback=False, fast_tap=True) never runs OCR, taps Row 1
+        driver3 = FakeDriver()
+        task3 = self._make_dig(driver=driver3)
+        task3.matcher = FakeMatcherByTemplate({'dig_select_popup_title.png': (440, 718)})
+        ocr_called = [False]
+
+        class ForbiddenOCR:
+            def get_text_position(self, img, text):
+                ocr_called[0] = True
+                return None
+
+        task3.ocr = ForbiddenOCR()
+        with mock.patch.object(dt_mod, 'save_capture') as mock_save:
+            self.assertTrue(
+                task3._handle_target_select_popup(dummy_screen, allow_ocr_fallback=False, fast_tap=True)
+            )
+            self.assertTrue(mock_save.called)
+        self.assertFalse(ocr_called[0])
+        self.assertEqual(driver3.taps, [(440, 796)])
+
+        # 4. determine_result handles '您想選擇?' and then detects reward popup
+        driver4 = FakeDriver()
+        task4 = self._make_dig(driver=driver4)
+        cleared4 = [False]
+
+        class PopupThenResultMatcher:
+            def find_template(self, img, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                if not cleared4[0]:
+                    if name == 'dig_select_popup_title.png':
+                        return (440, 718)
+                    if name == 'dig_select_option_excavator.png':
+                        cleared4[0] = True
+                        return (219, 796)
+                    return None
+                if name == 'dig_result_normal.png':
+                    return (450, 500)
+                return None
+
+        task4.matcher = PopupThenResultMatcher()
+        task4._sleep = lambda _sec: None
+        with mock.patch.object(dt_mod, 'save_capture', return_value='cap-1'):
+            self.assertTrue(task4.determine_result())
+        self.assertEqual(driver4.taps, [(339, 796)])
+
     def test_go_to_dig_and_wait_and_collect_respect_kill_and_deadline(self):
         task = self._make_dig(strategy='pre_tap')
         kill_event.set()

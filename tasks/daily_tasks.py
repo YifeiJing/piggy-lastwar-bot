@@ -375,6 +375,9 @@ class GameLaunchTask(BaseTask):
 
 DIG_RESULT_SCAN_AREA = (140, 380, 760, 600)
 DIG_SHARE_FRAME_TEMPLATES = ('dig_excavator_share_frame.png', 'dig_drone_share_frame.png')
+DIG_SELECT_TITLE_SCAN_AREA = (300, 500, 600, 1050)
+DIG_SELECT_ICON_SCAN_AREA = (170, 550, 300, 1150)
+DIG_SELECT_OCR_KEYWORDS = ('挖掘', '寶藏', '宝藏', '試飛', '试飞', '故障', '無人機', '无人机')
 CHAT_SHARE_SCAN_AREA = (120, 210, 880, 1440)
 
 
@@ -597,31 +600,52 @@ class DigTask(BaseTask):
         self.gather_captures()
         return False
 
-    def go_to_dig(self, max_attempts: int = 3, timeout: float = 45.0) -> bool:
+    def go_to_dig(
+        self,
+        max_attempts: int = 3,
+        timeout: float = 45.0,
+        detect_timeout: float = 6.0,
+    ) -> bool:
         """
         This function is expected to call after navigation to the excavator
         """
         self.dig_site_present = False
         deadline = time.monotonic() + timeout
+        share_btn_path = os.path.join(ASSETS_DIR, 'share_btn.png')
 
         for attempt in range(max_attempts):
             self._raise_if_killed()
             if time.monotonic() >= deadline:
                 break
 
-            img = self.driver.screenshot()
-            if img is None:
-                self._sleep(0.5)
-                continue
+            detect_deadline = min(deadline, time.monotonic() + max(0.0, float(detect_timeout)))
+            dig_type = DigType.UN
+            center = None
+            last_img = None
 
-            dig_type, center = self._detect_dig_object(img)
+            while True:
+                self._raise_if_killed()
+                img = self.driver.screenshot()
+                if img is not None:
+                    last_img = img
+                    dig_type, center = self._detect_dig_object(img)
+                    if dig_type != DigType.UN:
+                        break
+                    if self.matcher.find_template(img, share_btn_path) is not None:
+                        self.dig_site_present = False
+                        self._notify('[Dig Task] Already collected for this task')
+                        return False
+
+                remaining = detect_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._sleep(min(0.5, remaining))
+
             if dig_type == DigType.UN:
                 self.dig_site_present = False
-                if self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'share_btn.png')) is not None:
-                    self._notify('[Dig Task] Already collected for this task')
-                    return False
                 self._notify('[Dig Task] No dig object found in go_to_dig')
-                self._image_notify('Failed screen', img)
+                if last_img is not None:
+                    self._image_notify('Failed screen', last_img)
                 return False
 
             self.dig_site_present = True
@@ -646,6 +670,9 @@ class DigTask(BaseTask):
                     )
                     if dig_btn_pos is not None:
                         break
+                    if self._handle_target_select_popup(img, allow_ocr_fallback=True):
+                        self._sleep(0.3)
+                        continue
                 self._sleep(0.3)
 
             if dig_btn_pos is None:
@@ -759,6 +786,78 @@ class DigTask(BaseTask):
             self.matcher.find_template(img, double_path, scan_area=scan_area) is not None
             or self.matcher.find_template(img, normal_path, scan_area=scan_area) is not None
         )
+
+    def _handle_target_select_popup(
+        self,
+        img,
+        allow_ocr_fallback: bool = True,
+        fast_tap: bool = False,
+    ) -> bool:
+        """Dismiss the overlapping-target '您想選擇?' menu by tapping the dig option."""
+        if img is None:
+            return False
+
+        title_path = os.path.join(ASSETS_DIR, 'dig_select_popup_title.png')
+        title_pos = self.matcher.find_template(
+            img, title_path, threshold=0.78, scan_area=DIG_SELECT_TITLE_SCAN_AREA
+        )
+        if title_pos is None:
+            return False
+
+        def _do_tap(x: int, y: int):
+            if fast_tap:
+                self._fast_tap(x, y, jitter=4)
+            else:
+                self.driver.tap(x, y, jitter=4, sleep_time=0.3)
+
+        # Fast path (~1.6ms): opaque treasure map icon on the Excavator option row
+        icon_path = os.path.join(ASSETS_DIR, 'dig_select_option_excavator.png')
+        icon_pos = self.matcher.find_template(
+            img, icon_path, threshold=0.78, scan_area=DIG_SELECT_ICON_SCAN_AREA
+        )
+        if icon_pos is not None:
+            tap_x, tap_y = icon_pos[0] + 120, icon_pos[1]
+            print(f"[Dig Task] Target selection popup detected — tapping Excavator option at ({tap_x}, {tap_y})")
+            _do_tap(tap_x, tap_y)
+            return True
+
+        # OCR fallback (for Drone '試飛故障' or other wording) — disabled inside tight pre_tap loop
+        img_shape = getattr(img, 'shape', None)
+        img_h = int(img_shape[0]) if img_shape and len(img_shape) >= 2 else 1600
+        img_w = int(img_shape[1]) if img_shape and len(img_shape) >= 2 else 900
+        if allow_ocr_fallback and getattr(self, 'ocr', None) is not None and img_shape is not None:
+            y1 = max(0, min(img_h - 1, int(title_pos[1]) + 20))
+            y2 = max(y1 + 1, min(img_h, int(title_pos[1]) + 380))
+            x1 = max(0, min(img_w - 1, 170))
+            x2 = max(x1 + 1, min(img_w, 730))
+            crop = img[y1:y2, x1:x2]
+            if getattr(crop, 'size', 0) > 0:
+                for kw in DIG_SELECT_OCR_KEYWORDS:
+                    box = self.ocr.get_text_position(crop, kw)
+                    if box is not None and len(box) == 4:
+                        tap_x = x1 + int((box[0] + box[2]) // 2)
+                        tap_y = y1 + int((box[1] + box[3]) // 2)
+                        print(
+                            f"[Dig Task] Target selection popup detected — OCR matched '{kw}' "
+                            f"at ({tap_x}, {tap_y})"
+                        )
+                        _do_tap(tap_x, tap_y)
+                        return True
+
+        # Last-resort fast fallback (e.g. Drone inside 0.3s pre_tap window):
+        # save capture for future template tuning and tap Row 1 directly below title.
+        try:
+            save_capture(img, 'dig_select_unknown', self.capture_dump_dir)
+        except Exception:
+            pass
+        tap_x = int(title_pos[0])
+        tap_y = min(img_h - 1, int(title_pos[1]) + 78)
+        print(
+            f"[Dig Task] Target selection popup detected (unmatched icon) — "
+            f"tapping Row 1 at ({tap_x}, {tap_y})"
+        )
+        _do_tap(tap_x, tap_y)
+        return True
 
     def _fast_tap(self, x: int, y: int, jitter: int = 8):
         try:
@@ -888,6 +987,9 @@ class DigTask(BaseTask):
                                 early_stop = True
                                 print("[Dig Task] Reward popup detected during pre-tap — stopping burst early")
                                 break
+                            self._handle_target_select_popup(
+                                chk_img, allow_ocr_fallback=False, fast_tap=True
+                            )
                             gap = max(0.0, gap - (time.monotonic() - t_chk))
                         if gap > 0:
                             self._sleep(gap)
@@ -919,7 +1021,12 @@ class DigTask(BaseTask):
                     interval=0.07,
                     scan_area=gift_scan_area,
                 ):
-                    self._sleep(0.5)
+                    self._sleep(0.3)
+                    post_img = self.driver.screenshot()
+                    if self._handle_target_select_popup(post_img, allow_ocr_fallback=True):
+                        self._sleep(0.3)
+                    else:
+                        self._sleep(0.2)
                     return True
 
                 # Periodically check if others already collected the gift so we don't deadlock
@@ -943,6 +1050,11 @@ class DigTask(BaseTask):
         self._sleep(0.3)
         img = self.driver.screenshot()
         collected = self._has_dig_result(img)
+        if not collected:
+            if self._handle_target_select_popup(img, allow_ocr_fallback=True):
+                self._sleep(0.4)
+                img = self.driver.screenshot()
+                collected = self._has_dig_result(img)
         if not collected:
             if self._try_rescue_gift(img=img, timeout=1.5):
                 self._notify('[Dig Task] gift_available still present — tapped to collect')
