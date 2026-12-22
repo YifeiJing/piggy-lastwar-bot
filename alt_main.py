@@ -2609,6 +2609,56 @@ def _normalize_schedule_entries(items) -> List[dict]:
     return normalized
 
 
+def _combine_schedule_reasons(*reasons) -> str:
+    """Combine schedule reasons with ' + ', deduplicating case-insensitively in order."""
+    parts: List[str] = []
+    seen: set = set()
+    for raw in reasons:
+        text = str(raw or '').strip()
+        if not text:
+            continue
+        for token in text.split(' + '):
+            cleaned = token.strip()
+            if not cleaned:
+                continue
+            key = cleaned.lower()
+            if key not in seen:
+                seen.add(key)
+                parts.append(cleaned)
+    return ' + '.join(parts)
+
+
+def _has_reboot_reason(reason: str) -> bool:
+    return any(
+        tok.strip().lower() == 'reboot'
+        for tok in str(reason or '').split(' + ')
+        if tok.strip()
+    )
+
+
+def _strip_reboot_entries(entries: Sequence) -> List[dict]:
+    """Drop pure 'reboot' entries and strip 'reboot' from combined reasons."""
+    cleaned: List[dict] = []
+    for entry in _normalize_schedule_entries(entries):
+        raw_reason = str(entry.get('reason') or '').strip()
+        if not _has_reboot_reason(raw_reason):
+            cleaned.append(dict(entry))
+            continue
+        remaining = [
+            tok.strip()
+            for tok in raw_reason.split(' + ')
+            if tok.strip() and tok.strip().lower() != 'reboot'
+        ]
+        if not remaining:
+            continue
+        cleaned.append({
+            'ts': float(entry['ts']),
+            'reason': _combine_schedule_reasons(*remaining),
+            'pin': bool(entry.get('pin', False)),
+        })
+    return cleaned
+
+
 def compute_merged_schedule_entries(
     runs_or_entries: Sequence,
     merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
@@ -2616,9 +2666,11 @@ def compute_merged_schedule_entries(
     """Group sorted schedule entries honoring pin / anti-skip / anti-forward-merge rules.
 
     - Anchor at earliest remaining entry e0.
-    - If e0['pin'] is True: NEVER merge forward past e0['ts']; emit e0 alone.
+    - If e0['pin'] is True: NEVER merge forward past e0['ts']; emit e0 (combining
+      any exact same-timestamp entries).
     - Otherwise scan forward within [e0['ts'], e0['ts'] + merge_gap_seconds),
-      advancing `chosen` and stopping immediately if a `pin: True` entry is reached.
+      advancing `chosen` and stopping immediately if a `pin: True` entry is reached,
+      combining distinct reasons across all entries collapsed into the window.
     """
     valid = _normalize_schedule_entries(runs_or_entries)
     if not valid:
@@ -2630,17 +2682,31 @@ def compute_merged_schedule_entries(
     while idx < n:
         anchor = valid[idx]
         if anchor['pin']:
-            launches.append(dict(anchor))
+            group = [anchor]
             idx += 1
+            while idx < n and valid[idx]['ts'] == anchor['ts']:
+                group.append(valid[idx])
+                idx += 1
+            launches.append({
+                'ts': float(anchor['ts']),
+                'reason': _combine_schedule_reasons(*(e['reason'] for e in group)),
+                'pin': True,
+            })
             continue
+        group = [anchor]
         chosen = dict(anchor)
         idx += 1
         while idx < n and (valid[idx]['ts'] - anchor['ts']) < gap:
             chosen = dict(valid[idx])
+            group.append(chosen)
             idx += 1
             if chosen['pin']:
                 break
-        launches.append(chosen)
+        launches.append({
+            'ts': float(chosen['ts']),
+            'reason': _combine_schedule_reasons(*(e['reason'] for e in group)),
+            'pin': any(bool(e['pin']) for e in group),
+        })
     return launches
 
 
@@ -2687,14 +2753,12 @@ def merge_scheduled_entries(
         if merged and (entry['ts'] - merged[-1]['ts']) < gap:
             prev = merged[-1]
             keep_pin = bool(prev['pin'] or entry['pin'])
+            chosen_reason = _combine_schedule_reasons(prev['reason'], entry['reason'])
             if entry['pin'] and not prev['pin']:
-                chosen_reason = entry['reason'] or prev['reason']
                 chosen_ts = entry['ts']
             elif prev['pin'] and not entry['pin']:
-                chosen_reason = prev['reason'] or entry['reason']
                 chosen_ts = prev['ts']
             else:
-                chosen_reason = entry['reason'] or prev['reason']
                 chosen_ts = entry['ts']
             merged[-1] = {'ts': chosen_ts, 'reason': chosen_reason, 'pin': keep_pin}
         else:
@@ -2838,24 +2902,37 @@ def update_schedule_file(
     """Record all future squad/VS run entries into logs_alt/.next_run atomically."""
     now = float(now_epoch_fn())
     abs_path = os.path.abspath(path)
-    existing = [] if replace_existing else load_scheduled_entries(abs_path)
+    existing = [] if replace_existing else _strip_reboot_entries(load_scheduled_entries(abs_path))
     incoming = _normalize_schedule_entries(new_run_timestamps)
     if new_entries:
         incoming.extend(_normalize_schedule_entries(new_entries))
+    reboot_indices = [i for i, e in enumerate(incoming) if _has_reboot_reason(e.get('reason', ''))]
+    if len(reboot_indices) > 1:
+        newest_idx = max(reboot_indices, key=lambda i: incoming[i]['ts'])
+        deduped_incoming: List[dict] = []
+        for i, e in enumerate(incoming):
+            if i in reboot_indices and i != newest_idx:
+                deduped_incoming.extend(_strip_reboot_entries([e]))
+            else:
+                deduped_incoming.append(e)
+        incoming = deduped_incoming
     merged_entries = merge_scheduled_entries(
         existing,
         incoming,
         now_epoch=now,
         merge_gap_seconds=1.0,
     )
+    gap = max(0.0, float(merge_gap_seconds))
+    if merged_entries:
+        merged_entries = compute_merged_schedule_entries(
+            merged_entries,
+            merge_gap_seconds=gap,
+        )
     if not merged_entries:
         merged_entries = [{'ts': now, 'reason': '', 'pin': False}]
 
     merged_runs = [float(e['ts']) for e in merged_entries]
-    gap = max(0.0, float(merge_gap_seconds))
-    next_run_at = select_next_run_timestamp(merged_entries, merge_gap_seconds=gap)
-    if next_run_at is None:
-        next_run_at = float(merged_runs[0])
+    next_run_at = float(merged_runs[0])
     delay = max(0.0, next_run_at - now)
     payload = {
         'delay_seconds': delay,
@@ -4114,7 +4191,7 @@ def run_cycle(
     existing_entries = (
         []
         if summary.get('timers_scanned', False)
-        else load_scheduled_entries(paths['next_run_path'])
+        else _strip_reboot_entries(load_scheduled_entries(paths['next_run_path']))
     )
     gather_reason = 'Gather' if summary.get('gather_remaining_seconds') or summary.get('gather_dispatched') else 'Cycle'
     new_gather_entries = [
@@ -4136,6 +4213,10 @@ def run_cycle(
         new_gather_entries + vs_entries,
         now_epoch=end_ep,
         merge_gap_seconds=1.0,
+    )
+    upcoming_entries = compute_merged_schedule_entries(
+        upcoming_entries,
+        merge_gap_seconds=merge_gap_s,
     )
     upcoming_runs = [float(e['ts']) for e in upcoming_entries]
     summary['scheduled_entries'] = upcoming_entries

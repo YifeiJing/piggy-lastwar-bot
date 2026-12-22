@@ -1739,8 +1739,8 @@ class TestAltDynamicRescheduling(unittest.TestCase):
         self.assertEqual(alt_main.select_next_run_timestamp([60.0, 780.0, 1560.0]), 780.0)
         self.assertEqual(alt_main.select_next_run_timestamp([1560.0]), 1560.0)
 
-        # 4. update_schedule_file writes all distinct timestamps to scheduled_runs,
-        #    while run_at/delay_seconds reflect the 15-minute merged launch slot.
+        # 4. update_schedule_file writes post-merge launch timestamps to scheduled_runs,
+        #    and run_at/delay_seconds reflect the 15-minute merged launch slot.
         with tempfile.TemporaryDirectory() as tmp:
             sched_path = os.path.join(tmp, '.next_run')
             q1 = alt_main.update_schedule_file(
@@ -1748,22 +1748,22 @@ class TestAltDynamicRescheduling(unittest.TestCase):
                 [1300.0, 1900.0, 8166.0, 11872.0],
                 now_epoch_fn=lambda: 1000.0,
             )
-            self.assertEqual(q1, [1300.0, 1900.0, 8166.0, 11872.0])
+            self.assertEqual(q1, [1900.0, 8166.0, 11872.0])
             with open(sched_path, 'r', encoding='utf-8') as f:
                 data1 = json.load(f)
-            self.assertEqual(data1['scheduled_runs'], [1300.0, 1900.0, 8166.0, 11872.0])
+            self.assertEqual(data1['scheduled_runs'], [1900.0, 8166.0, 11872.0])
             self.assertEqual(data1['run_at'], 1900.0)
             self.assertAlmostEqual(data1['delay_seconds'], 900.0)
 
             # Next run at t=1905: if timers were NOT scanned (e.g. launch failed),
-            # existing future slots are preserved and merged with fallback.
+            # existing future slots are preserved and merged with fallback (8166 + 8220 -> 8220).
             q2 = alt_main.update_schedule_file(
                 sched_path,
                 [8220.0, 15000.0],
                 now_epoch_fn=lambda: 1905.0,
                 replace_existing=False,
             )
-            self.assertEqual(q2, [8166.0, 8220.0, 11872.0, 15000.0])
+            self.assertEqual(q2, [8220.0, 11872.0, 15000.0])
 
             # When a live sidebar scan succeeds (replace_existing=True), stale slots from
             # manual recalls/changes (like 8166 and 11872) are deleted and replaced cleanly.
@@ -4468,7 +4468,7 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
         merged3 = alt_main.compute_merged_schedule_entries(e3, 900.0)
         self.assertEqual([e['ts'] for e in merged3], [t1050, t1054])
 
-        # Persistence roundtrip preserves scheduled_entries + pin
+        # Persistence roundtrip stores ONLY post-merge entries with combined reasons + pin
         with tempfile.TemporaryDirectory() as tmp:
             nxt_path = os.path.join(tmp, '.next_run')
             alt_main.update_schedule_file(
@@ -4481,15 +4481,19 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
             with open(nxt_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             self.assertEqual(data['run_at'], t1050)
-            self.assertEqual(len(data['scheduled_entries']), 3)
-            self.assertTrue(data['scheduled_entries'][1]['pin'])
+            self.assertEqual(len(data['scheduled_entries']), 2)
+            self.assertEqual(data['scheduled_entries'][0]['ts'], t1050)
+            self.assertEqual(data['scheduled_entries'][0]['reason'], 'Gather + VS sun_close')
+            self.assertTrue(data['scheduled_entries'][0]['pin'])
+            self.assertEqual(data['scheduled_entries'][1]['ts'], t1054)
+            self.assertEqual(data['scheduled_entries'][1]['reason'], 'Gather')
 
             removed, remaining = alt_main.prune_expired_schedule_file(
                 nxt_path,
-                now_epoch_fn=lambda: t1042 + 60,
+                now_epoch_fn=lambda: t1050 + 60,
             )
             self.assertEqual(removed, 1)
-            self.assertEqual(remaining, [t1050, t1054])
+            self.assertEqual(remaining, [t1054])
 
     def test_format_cycle_report_vs_line_and_schedule_format(self):
         jst = timezone(timedelta(hours=9))
@@ -5431,6 +5435,123 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
                 rep_legacy.splitlines(),
             )
             self.assertIn('  1. 12-22 13:12:00 — Scheduled', rep_legacy.splitlines())
+
+    def test_schedule_merge_combines_reasons_and_strips_stale_reboot(self):
+        jst = timezone(timedelta(hours=9))
+        self.assertEqual(
+            alt_main._combine_schedule_reasons('Gather', 'VS daily', 'gather'),
+            'Gather + VS daily',
+        )
+        self.assertEqual(
+            alt_main._combine_schedule_reasons('reboot + Gather', 'Gather', 'VS daily'),
+            'reboot + Gather + VS daily',
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            paths = alt_main.resolve_alt_paths(cfg)
+            os.makedirs(os.path.dirname(paths['next_run_path']), exist_ok=True)
+            now_dt = datetime(2026, 12, 22, 15, 10, 0, tzinfo=jst)
+            now_ep = now_dt.timestamp()
+
+            # 1. Merged entries in .next_run store only the single merged timestamp with combined reasons
+            t_gather = datetime(2026, 12, 23, 11, 52, 0, tzinfo=jst).timestamp()
+            t_vs = datetime(2026, 12, 23, 12, 0, 0, tzinfo=jst).timestamp()
+            runs = alt_main.update_schedule_file(
+                paths['next_run_path'],
+                [],
+                now_epoch_fn=lambda: now_ep,
+                merge_gap_seconds=900.0,
+                new_entries=[
+                    {'ts': t_gather, 'reason': 'Gather', 'pin': False},
+                    {'ts': t_vs, 'reason': 'VS daily', 'pin': True},
+                ],
+            )
+            self.assertEqual(runs, [t_vs])
+            with open(paths['next_run_path'], 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            self.assertEqual(
+                data['scheduled_entries'],
+                [{'ts': t_vs, 'reason': 'Gather + VS daily', 'pin': True}],
+            )
+
+            # 2. format_alt_stats_report displays combined reasons cleanly (reboot + Gather, Gather + VS daily)
+            t_reboot = datetime(2026, 12, 22, 15, 19, 50, tzinfo=jst).timestamp()
+            with open(paths['next_run_path'], 'w', encoding='utf-8') as f:
+                json.dump({
+                    'merge_gap_seconds': 900.0,
+                    'scheduled_entries': [
+                        {'ts': t_reboot, 'reason': 'reboot + Gather', 'pin': True},
+                        {'ts': t_vs, 'reason': 'Gather + VS daily', 'pin': True},
+                    ],
+                }, f)
+            rep = alt_main.format_alt_stats_report(cfg=cfg, now_epoch=now_ep)
+            rep_lines = rep.splitlines()
+            self.assertIn('  1. 12-22 15:19:50 — reboot + Gather', rep_lines)
+            self.assertIn('  2. 12-23 12:00:00 — Gather + VS daily', rep_lines)
+
+            # 3. Stale 'reboot' entries are stripped when update_schedule_file writes fresh schedules
+            t_pure_reboot = datetime(2026, 12, 22, 16, 0, 0, tzinfo=jst).timestamp()
+            t_combined_reboot = datetime(2026, 12, 22, 18, 0, 0, tzinfo=jst).timestamp()
+            with open(paths['next_run_path'], 'w', encoding='utf-8') as f:
+                json.dump({
+                    'merge_gap_seconds': 900.0,
+                    'scheduled_entries': [
+                        {'ts': t_pure_reboot, 'reason': 'reboot', 'pin': True},
+                        {'ts': t_combined_reboot, 'reason': 'reboot + Gather', 'pin': True},
+                    ],
+                }, f)
+            alt_main.update_schedule_file(
+                paths['next_run_path'],
+                [],
+                now_epoch_fn=lambda: now_ep,
+                merge_gap_seconds=900.0,
+                replace_existing=False,
+                new_entries=[{'ts': t_vs, 'reason': 'VS daily', 'pin': True}],
+            )
+            with open(paths['next_run_path'], 'r', encoding='utf-8') as f:
+                cleaned_data = json.load(f)
+            self.assertEqual(
+                cleaned_data['scheduled_entries'],
+                [
+                    {'ts': t_combined_reboot, 'reason': 'Gather', 'pin': True},
+                    {'ts': t_vs, 'reason': 'VS daily', 'pin': True},
+                ],
+            )
+
+            # 4. Stale 'reboot' entries are stripped when run_cycle completes without scanning timers
+            with open(paths['next_run_path'], 'w', encoding='utf-8') as f:
+                json.dump({
+                    'merge_gap_seconds': 900.0,
+                    'scheduled_entries': [
+                        {'ts': now_ep + 3600.0, 'reason': 'reboot', 'pin': True},
+                        {'ts': now_ep + 7200.0, 'reason': 'reboot + Gather', 'pin': False},
+                    ],
+                }, f)
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = []
+            drv = _FakeDriver([])
+
+            class FakeLaunch:
+                def __init__(self, driver, **kw):
+                    self.just_launched = False
+
+                def run(self, screen=None, allow_launch=True):
+                    return True
+
+            sched_out = {}
+            with mock.patch.object(alt_main.time, 'time', return_value=now_ep):
+                ok = alt_main.run_cycle(
+                    driver=drv,
+                    cfg=cfg,
+                    launch_task_cls=FakeLaunch,
+                    matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                    schedule_out=sched_out,
+                    report_fn=lambda _m: True,
+                )
+            self.assertTrue(ok)
+            reasons = [e['reason'] for e in sched_out['scheduled_entries']]
+            self.assertFalse(any('reboot' in r.lower() for r in reasons), f"Stale reboot remained: {reasons}")
+            self.assertIn('Gather', reasons)
 
 
 if __name__ == '__main__':

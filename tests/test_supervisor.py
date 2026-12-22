@@ -2411,6 +2411,154 @@ class TestSupervisor(unittest.TestCase):
             self.assertTrue(os.path.isfile(log_file + '.1'))
             self.assertTrue(os.path.isfile(log_file))
 
+    def test_record_reboot_schedule_entry_absorbs_earlier_merges_nearby_and_dedupes_reboot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            next_run_path = os.path.join(tmp, '.next_run')
+            now_ep = 1_700_000_000.0
+            # Seed: earlier unpinned Gather (+200s), two later slots within 15m merge window (+3600s Gather, +4000s VS daily pin)
+            supervisor._write_schedule_queue(
+                next_run_path,
+                [
+                    {'ts': now_ep + 200.0, 'reason': 'Gather', 'pin': False},
+                    {'ts': now_ep + 3600.0, 'reason': 'Gather', 'pin': False},
+                    {'ts': now_ep + 4000.0, 'reason': 'VS daily', 'pin': True},
+                ],
+                now_ep,
+                merge_gap_seconds=900.0,
+            )
+
+            # 1. Reboot delay (+600s) absorbs earlier Gather (+200s) into 'reboot + Gather',
+            #    and collapses the later two slots (+3600s, +4000s) into one post-merge entry at +4000s!
+            target_ts = now_ep + 600.0
+            entries = supervisor._record_reboot_schedule_entry(
+                next_run_path,
+                target_ts=target_ts,
+                now_epoch=now_ep,
+                merge_gap_seconds=900.0,
+                base_delay=600.0,
+            )
+            self.assertEqual(
+                entries,
+                [
+                    {'ts': target_ts, 'reason': 'reboot + Gather', 'pin': True},
+                    {'ts': now_ep + 4000.0, 'reason': 'Gather + VS daily', 'pin': True},
+                ],
+            )
+            with open(next_run_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            self.assertEqual(data['scheduled_entries'], entries)
+            self.assertEqual(data['scheduled_runs'], [target_ts, now_ep + 4000.0])
+
+            # 2. Repeated restart never creates duplicate 'reboot' entries (always at most 1)
+            target_ts_2 = now_ep + 700.0
+            entries2 = supervisor._record_reboot_schedule_entry(
+                next_run_path,
+                target_ts=target_ts_2,
+                now_epoch=now_ep + 100.0,
+                merge_gap_seconds=900.0,
+                base_delay=600.0,
+            )
+            reboot_entries = [e for e in entries2 if 'reboot' in e['reason'].lower()]
+            self.assertEqual(len(reboot_entries), 1)
+            self.assertEqual(reboot_entries[0]['ts'], target_ts_2)
+
+            # 3. Reboot merging with a nearby future slot writes only the single merged timestamp with combined reasons
+            next_run_path2 = os.path.join(tmp, '.next_run_merge')
+            supervisor._write_schedule_queue(
+                next_run_path2,
+                [
+                    {'ts': now_ep + 800.0, 'reason': 'Gather', 'pin': False},
+                    {'ts': now_ep + 1100.0, 'reason': 'VS daily', 'pin': True},
+                    {'ts': now_ep + 5000.0, 'reason': 'Gather', 'pin': False},
+                ],
+                now_ep,
+                merge_gap_seconds=900.0,
+            )
+            eff_delay, merged_run_at = supervisor._resolve_alt_reboot_wait(
+                600.0, next_run_path2, now_epoch_fn=lambda: now_ep, merge_gap_seconds=900.0
+            )
+            self.assertEqual(merged_run_at, now_ep + 1100.0)
+            self.assertEqual(eff_delay, 1100.0)
+            merged_entries = supervisor._record_reboot_schedule_entry(
+                next_run_path2,
+                target_ts=merged_run_at,
+                now_epoch=now_ep,
+                merge_gap_seconds=900.0,
+                base_delay=600.0,
+            )
+            self.assertEqual(
+                merged_entries,
+                [
+                    {'ts': now_ep + 1100.0, 'reason': 'reboot + Gather + VS daily', 'pin': True},
+                    {'ts': now_ep + 5000.0, 'reason': 'Gather', 'pin': False},
+                ],
+            )
+
+            # 4. _pop_scheduled_run clears the 'reboot' entry cleanly and preserves future entries
+            rem = supervisor._pop_scheduled_run(
+                next_run_path2,
+                target_run_at=merged_run_at,
+                now_epoch_fn=lambda: merged_run_at,
+            )
+            self.assertEqual(rem, 1)
+            with open(next_run_path2, 'r', encoding='utf-8') as f:
+                after_pop = json.load(f)
+            self.assertEqual(
+                after_pop['scheduled_entries'],
+                [{'ts': now_ep + 5000.0, 'reason': 'Gather', 'pin': False}],
+            )
+
+    def test_startup_reboot_delay_writes_reboot_entry_and_pops_on_launch(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        base_ep = 1_700_000_000.0
+        now = [0.0]
+        seen_before_alt_launch = []
+        seen_at_alt_launch = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            next_run_path = os.path.join(tmp, '.next_run')
+            # Pre-seed an earlier unpinned Gather slot at +200s that will be absorbed by 600s startup delay
+            supervisor._write_schedule_queue(
+                next_run_path,
+                [{'ts': base_ep + 200.0, 'reason': 'Gather', 'pin': False}],
+                base_ep,
+                merge_gap_seconds=900.0,
+            )
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                if script == 'main.py':
+                    # Right after startup, .next_run must contain the single 'reboot + Gather' entry at base_ep + 600
+                    with open(next_run_path, 'r', encoding='utf-8') as f:
+                        seen_before_alt_launch.append(json.load(f)['scheduled_entries'])
+                    return _FakeProc(script, now[0] + 700.0, 0, lambda: now[0])
+                # At alt launch (t=600s), _pop_scheduled_run has already popped the 'reboot + Gather' entry
+                seen_at_alt_launch.append(os.path.exists(next_run_path))
+                return _FakeProc(script, now[0] + 10.0, 0, lambda: now[0])
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['-s']),
+                spawn_fn=fake_spawn,
+                sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+                clock_fn=lambda: now[0],
+                now_epoch_fn=lambda: base_ep + now[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_flag_path=os.path.join(tmp, '.reboot_alt'),
+                alt_next_run_path=next_run_path,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            seen_before_alt_launch,
+            [[{'ts': base_ep + 600.0, 'reason': 'reboot + Gather', 'pin': True}]],
+        )
+        self.assertEqual(seen_at_alt_launch, [False])
+
 
 if __name__ == '__main__':
     unittest.main()

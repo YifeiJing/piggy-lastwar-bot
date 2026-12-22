@@ -573,6 +573,76 @@ def _normalize_schedule_entries(entries_or_runs):
     return normalized
 
 
+def _combine_schedule_reasons(*reasons) -> str:
+    """Split reasons on ' + ', deduplicate case-insensitively preserving order, and join with ' + '."""
+    parts = []
+    seen = set()
+    for raw in reasons:
+        if raw is None:
+            continue
+        for piece in str(raw).split(' + '):
+            cleaned = piece.strip()
+            if not cleaned:
+                continue
+            key = cleaned.lower()
+            if key not in seen:
+                seen.add(key)
+                parts.append(cleaned)
+    return ' + '.join(parts)
+
+
+def _strip_reboot_from_entries(entries):
+    """Remove pure 'reboot' entries and strip 'reboot' from any combined reason."""
+    cleaned = []
+    for entry in _normalize_schedule_entries(entries):
+        raw_parts = [p.strip() for p in str(entry.get('reason', '')).split(' + ') if p.strip()]
+        non_reboot = [p for p in raw_parts if p.lower() != 'reboot']
+        if raw_parts and not non_reboot:
+            continue
+        new_entry = dict(entry)
+        if len(non_reboot) != len(raw_parts):
+            new_entry['reason'] = _combine_schedule_reasons(*non_reboot)
+        cleaned.append(new_entry)
+    return cleaned
+
+
+def _collapse_merged_entries(
+    entries_or_runs,
+    merge_gap_seconds: float = ALT_SCHEDULE_MERGE_GAP_SECONDS,
+):
+    """Collapse entries within each merge window into a single post-merge entry with combined reasons."""
+    entries = _normalize_schedule_entries(entries_or_runs)
+    if not entries:
+        return []
+    gap = max(0.0, float(merge_gap_seconds))
+    collapsed = []
+    i = 0
+    n = len(entries)
+    while i < n:
+        anchor = entries[i]
+        anchor_ts = anchor['ts']
+        group = [anchor]
+        j = i + 1
+        if not anchor['pin']:
+            while j < n and (entries[j]['ts'] - anchor_ts) < gap:
+                group.append(entries[j])
+                if entries[j]['pin']:
+                    j += 1
+                    break
+                j += 1
+        else:
+            while j < n and abs(entries[j]['ts'] - anchor_ts) < 1.0:
+                group.append(entries[j])
+                j += 1
+        collapsed.append({
+            'ts': group[-1]['ts'],
+            'reason': _combine_schedule_reasons(*(e['reason'] for e in group)),
+            'pin': any(e['pin'] for e in group),
+        })
+        i = j
+    return collapsed
+
+
 def _extract_schedule_entries_from_data(data):
     """Extract normalized schedule entries from a parsed .next_run payload.
 
@@ -758,6 +828,7 @@ def _pop_scheduled_run(next_run_path: str, target_run_at=None, now_epoch_fn=time
     if len(remaining) == len(entries) and target_run_at is not None:
         # Fallback: drop the earliest entry if clock skew left it slightly above cutoff.
         remaining = entries[1:]
+    remaining = _strip_reboot_from_entries(remaining)
 
     file_gap = data.get('merge_gap_seconds')
     eff_gap = (
@@ -769,13 +840,16 @@ def _pop_scheduled_run(next_run_path: str, target_run_at=None, now_epoch_fn=time
     return len(remaining)
 
 
-def _prune_expired_scheduled_runs(next_run_path: str, now_epoch_fn=time.time):
+def _prune_expired_scheduled_runs(next_run_path: str, now_epoch_fn=time.time, strip_reboot: bool = False):
     """Inspect logs_alt/.next_run, drop expired timestamps (<= now), and preserve future ones.
 
     Preserves `scheduled_entries` metadata (`reason`, `pin`) on remaining entries.
+    When `strip_reboot=True`, also strips any pending `'reboot'` entry/marker.
     Legacy single-shot files without `scheduled_runs`/`scheduled_entries` (or corrupt files)
     are removed. Returns `(removed_count, remaining_count)`.
     """
+    if not next_run_path:
+        return 0, 0
     try:
         if not os.path.isfile(next_run_path):
             return 0, 0
@@ -796,8 +870,13 @@ def _prune_expired_scheduled_runs(next_run_path: str, now_epoch_fn=time.time):
 
     now_ep = float(now_epoch_fn())
     remaining = [entry for entry in entries if entry['ts'] > now_ep]
+    stripped = False
+    if strip_reboot:
+        after_strip = _strip_reboot_from_entries(remaining)
+        stripped = (after_strip != remaining)
+        remaining = after_strip
     removed = len(entries) - len(remaining)
-    if removed > 0 or not remaining:
+    if removed > 0 or stripped or not remaining:
         file_gap = data.get('merge_gap_seconds')
         eff_gap = (
             max(0.0, float(file_gap))
@@ -850,6 +929,9 @@ def _resolve_alt_reboot_wait(
     entries = _extract_schedule_entries_from_data(data)
     if not entries:
         return delay, None
+    entries = _strip_reboot_from_entries(entries)
+    if not entries:
+        return delay, None
 
     now_ep = float(now_epoch_fn())
     base_ts = now_ep + delay
@@ -882,6 +964,81 @@ def _resolve_alt_reboot_wait(
     if chosen is None:
         return delay, None
     return max(delay, chosen - now_ep), chosen
+
+
+def _record_reboot_schedule_entry(
+    next_run_path: str,
+    target_ts: float,
+    now_epoch: float,
+    merge_gap_seconds: float = ALT_SCHEDULE_MERGE_GAP_SECONDS,
+    base_delay: float = 0.0,
+):
+    """Write a single post-merge 'reboot' entry at target_ts into logs_alt/.next_run.
+
+    - Strips any prior 'reboot' marker so there is never more than one 'reboot' entry.
+    - Absorbs earlier unpinned slots (ts < target_ts), same-second slots, and any
+      nearby slots inside the reboot merge window into the single target_ts entry
+      with combined reasons (e.g. 'reboot + Gather') and pin=True.
+    - Collapses all remaining entries via `_collapse_merged_entries` so `.next_run`
+      only stores post-merge timestamps with combined reasons.
+    """
+    if not next_run_path:
+        return []
+    now_ep = float(now_epoch)
+    target = float(target_ts)
+    gap = max(0.0, float(merge_gap_seconds))
+    existing_entries = []
+    try:
+        if os.path.isfile(next_run_path):
+            with open(next_run_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                file_gap = data.get('merge_gap_seconds')
+                if _is_finite_number(file_gap):
+                    gap = max(0.0, float(file_gap))
+                extracted = _extract_schedule_entries_from_data(data)
+                if extracted:
+                    existing_entries = extracted
+    except Exception:
+        existing_entries = []
+
+    future_clean = _strip_reboot_from_entries([e for e in existing_entries if e['ts'] > now_ep])
+    before_entries = []
+    after_entries = []
+    absorbed_reasons = []
+    hit_pin = False
+    base_d = max(0.0, float(base_delay))
+    window_end = (now_ep + base_d + gap) if base_d > 0.0 else (target + gap)
+
+    for entry in future_clean:
+        ts = entry['ts']
+        if entry['pin'] and ts <= target - 1.0:
+            before_entries.append(entry)
+        elif (not entry['pin']) and ts < target:
+            absorbed_reasons.append(entry['reason'])
+        elif abs(ts - target) < 1.0:
+            absorbed_reasons.append(entry['reason'])
+            if entry['pin']:
+                hit_pin = True
+        elif (not hit_pin) and ts < window_end and (ts - target) < gap:
+            absorbed_reasons.append(entry['reason'])
+            if entry['pin']:
+                hit_pin = True
+        else:
+            after_entries.append(entry)
+
+    reboot_entry = {
+        'ts': target,
+        'reason': _combine_schedule_reasons('reboot', *absorbed_reasons),
+        'pin': True,
+    }
+    final_entries = (
+        _collapse_merged_entries(before_entries, merge_gap_seconds=gap)
+        + [reboot_entry]
+        + _collapse_merged_entries(after_entries, merge_gap_seconds=gap)
+    )
+    _write_schedule_queue(next_run_path, final_entries, now_ep, merge_gap_seconds=gap)
+    return final_entries
 
 
 def _format_duration(seconds: float) -> str:
@@ -1063,14 +1220,24 @@ def _run_supervisor_inner(
             f"{remaining_n} future slot(s) kept."
         )
     if (not alt_only) and alt_child is not None and alt_delay > 0.0:
+        eff_gap = _load_alt_merge_gap_seconds(config_path)
         eff_delay, merged_run_at = _resolve_alt_reboot_wait(
             alt_delay,
             next_run_path,
             now_epoch_fn=now_epoch_fn,
-            merge_gap_seconds=_load_alt_merge_gap_seconds(config_path),
+            merge_gap_seconds=eff_gap,
+        )
+        now_ep = float(now_epoch_fn())
+        target_ts = merged_run_at if merged_run_at is not None else (now_ep + eff_delay)
+        _record_reboot_schedule_entry(
+            next_run_path,
+            target_ts=target_ts,
+            now_epoch=now_ep,
+            merge_gap_seconds=eff_gap,
+            base_delay=alt_delay,
         )
         alt_child.wait_remaining = eff_delay
-        alt_child.scheduled_run_at = merged_run_at
+        alt_child.scheduled_run_at = target_ts
         if merged_run_at is not None:
             merged_ts_str = datetime.fromtimestamp(merged_run_at).strftime('%H:%M:%S')
             _log(
@@ -1143,7 +1310,7 @@ def _run_supervisor_inner(
                         f"alt_main.py {args_str} without touching main."
                     )
                     removed_n, remaining_n = _prune_expired_scheduled_runs(
-                        next_run_path, now_epoch_fn=now_epoch_fn
+                        next_run_path, now_epoch_fn=now_epoch_fn, strip_reboot=True
                     )
                     if removed_n > 0:
                         _log(
@@ -1233,16 +1400,26 @@ def _run_supervisor_inner(
                         alt_child.backoff = min_backoff
                         base_wait = REBOOT_SETTLE_SECONDS + alt_delay
                         if alt_delay > 0.0:
+                            eff_gap = _load_alt_merge_gap_seconds(config_path)
                             eff_wait, merged_run_at = _resolve_alt_reboot_wait(
                                 base_wait,
                                 next_run_path,
                                 now_epoch_fn=now_epoch_fn,
-                                merge_gap_seconds=_load_alt_merge_gap_seconds(config_path),
+                                merge_gap_seconds=eff_gap,
+                            )
+                            now_ep = float(now_epoch_fn())
+                            target_ts = merged_run_at if merged_run_at is not None else (now_ep + eff_wait)
+                            _record_reboot_schedule_entry(
+                                next_run_path,
+                                target_ts=target_ts,
+                                now_epoch=now_ep,
+                                merge_gap_seconds=eff_gap,
+                                base_delay=base_wait,
                             )
                         else:
-                            eff_wait, merged_run_at = base_wait, None
+                            eff_wait, merged_run_at, target_ts = base_wait, None, None
                         alt_child.wait_remaining = eff_wait
-                        alt_child.scheduled_run_at = merged_run_at
+                        alt_child.scheduled_run_at = target_ts
                         alt_child.next_launch_args = []
                         alt_child.error_retry_count = 0
                         if merged_run_at is not None:
