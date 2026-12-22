@@ -1962,19 +1962,40 @@ class GatherGoldTask(BaseTask):
                 return None
             self._sleep(min(interval, remaining))
 
-    def _ensure_world_map(self):
-        """Ensure World Map is open and return search_btn position, else None."""
+    def _ensure_world_map(self, timeout: float = 3.0, interval: float = 0.5):
+        """Ensure World Map is open and return search_btn position, else None.
+
+        Polls briefly for search_btn.png or world_btn.png so transient post-launch
+        animations or auto-dismissing overlays do not immediately abort gather.
+        """
         search_btn_path = os.path.join(ASSETS_DIR, 'search_btn.png')
-        pos = self.check_exists(search_btn_path, threshold=0.80, scan_area=SEARCH_BTN_AREA)
-        if pos is not None:
-            return pos
+        world_btn_path = os.path.join(ASSETS_DIR, 'world_btn.png')
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            self._raise_if_killed()
+            screen = self.driver.screenshot()
+            if screen is not None:
+                pos = self.matcher.find_template(
+                    screen, search_btn_path, threshold=0.80, scan_area=SEARCH_BTN_AREA
+                )
+                if pos is not None:
+                    return pos
 
-        world_pos = self.check_exists(os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82)
-        if world_pos is None:
-            return None
+                world_pos = self.matcher.find_template(screen, world_btn_path, threshold=0.82)
+                if world_pos is not None:
+                    self.driver.tap(world_pos[0], world_pos[1])
+                    return self._poll_template(
+                        search_btn_path,
+                        timeout=4.0,
+                        threshold=0.80,
+                        scan_area=SEARCH_BTN_AREA,
+                        interval=0.4,
+                    )
 
-        self.driver.tap(world_pos[0], world_pos[1])
-        return self._poll_template(search_btn_path, timeout=4.0, threshold=0.80, scan_area=SEARCH_BTN_AREA, interval=0.4)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self._sleep(min(interval, remaining))
 
     def _tap_gather_tab(self, attempts: int = 2) -> bool:
         """Locate and tap the Gather ('採集'/'采集') tab in the Search popup via OCR."""

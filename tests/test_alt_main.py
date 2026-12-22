@@ -5131,6 +5131,53 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
             self.assertIs(out, f_world)
             self.assertEqual(drv.taps, [(830, 278), (806, 1529)])
 
+    def test_ensure_world_map_screen_retries_when_world_btn_transiently_missing(self):
+        f_blank = np.full((1600, 900, 3), 5, dtype=np.uint8)
+        f_base = np.full((1600, 900, 3), 20, dtype=np.uint8)
+        f_world = np.full((1600, 900, 3), 30, dtype=np.uint8)
+
+        class TransientOccludedMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                if screen is f_base and name == 'world_btn.png':
+                    return (806, 1529)
+                if screen is f_world and name == 'base_btn.png':
+                    return (802, 1530)
+                return None
+
+        stuck_calls = []
+
+        class FakeStuckTask:
+            def __init__(self, driver, kill_event=None):
+                self.driver = driver
+
+            def run(self, screen=None):
+                stuck_calls.append(screen)
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            assets_dir = alt_main.resolve_alt_paths(cfg)['assets_dir']
+            # Frame 1: transient occlusion (no world_btn/base_btn) -> wait retry_delay (no stuck_task yet)
+            # Frame 2: still occluded -> stuck_task checked, wait retry_delay
+            # Frame 3: f_base -> taps world_btn -> polls base_btn -> f_world -> settle -> f_world
+            drv = _FakeDriver([], frames=[f_blank, f_blank, f_base, f_world, f_world])
+            with mock.patch.object(alt_main, '_interruptible_sleep', return_value=False):
+                out = alt_main._ensure_world_map_screen(
+                    driver=drv,
+                    assets_dir=assets_dir,
+                    matcher=TransientOccludedMatcher(),
+                    stop_event=None,
+                    max_attempts=4,
+                    world_switch_timeout=1.0,
+                    settle_delay=0.1,
+                    retry_delay=0.2,
+                    stuck_task_cls=FakeStuckTask,
+                )
+            self.assertIs(out, f_world)
+            self.assertEqual(drv.taps, [(806, 1529)])
+            self.assertEqual(len(stuck_calls), 1)
+
     def test_cycle_switches_base_to_world_before_crystal_boss_and_pre_gather_scan(self):
         f_base = np.full((1600, 900, 3), 20, dtype=np.uint8)
         f_world = np.full((1600, 900, 3), 30, dtype=np.uint8)

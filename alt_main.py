@@ -540,23 +540,26 @@ def _ensure_world_map_screen(
     assets_dir: str,
     matcher: TemplateMatcher,
     stop_event: Optional[threading.Event],
-    max_attempts: int = 3,
+    max_attempts: int = 4,
     world_switch_timeout: float = 4.0,
     settle_delay: float = 0.5,
+    retry_delay: float = 0.8,
+    stuck_task_cls=None,
 ):
     """Ensure World Map is visible before pre-gather/Crystal Boss checks and return a screenshot.
 
     Last War launches into Base view (world_btn.png visible, base_btn.png absent), possibly with
-    a dismissible startup modal. Switching to World Map here ensures both the sidebar gather scan
-    and Crystal Boss entry icon detection see the World Map HUD.
+    a dismissible startup modal or brief post-launch UI transition/toast that transiently hides
+    world_btn.png. Polling/retrying across attempts avoids bailing out on a single occluded frame.
     """
     base_btn_path = os.path.join(assets_dir, 'base_btn.png')
     world_btn_path = os.path.join(assets_dir, 'world_btn.png')
     close_btn_path = os.path.join(assets_dir, GENERAL_CLOSE_BTN_TEMPLATE)
     has_close_tpl = os.path.isfile(close_btn_path)
 
+    attempts = max(1, int(max_attempts))
     last_screen = None
-    for _ in range(max(1, int(max_attempts))):
+    for attempt in range(attempts):
         if stop_event is not None and stop_event.is_set():
             raise TaskKilled('alt cycle stopped while ensuring world map')
         screen = driver.screenshot()
@@ -581,7 +584,25 @@ def _ensure_world_map_screen(
 
         world_pos = matcher.find_template(screen, world_btn_path, threshold=0.82)
         if world_pos is None:
-            return screen
+            if attempt + 1 >= attempts:
+                return screen
+            cleared = False
+            if stuck_task_cls is not None and attempt >= 1:
+                try:
+                    stuck_task = stuck_task_cls(driver, kill_event=stop_event)
+                except TypeError:
+                    stuck_task = stuck_task_cls(driver)
+                try:
+                    cleared = bool(stuck_task.run(screen=screen))
+                except TaskKilled:
+                    raise
+                except Exception:
+                    cleared = False
+            wait_s = 0.5 if cleared else max(0.0, float(retry_delay))
+            if wait_s > 0:
+                if _interruptible_sleep(wait_s, stop_event):
+                    raise TaskKilled('alt cycle stopped waiting for world_btn/base_btn')
+            continue
 
         print(f"[*] [alt] Switching from Base to World Map via world_btn at {world_pos}...")
         driver.tap(world_pos[0], world_pos[1])
@@ -3858,6 +3879,7 @@ def run_cycle(
                         assets_dir=assets_dir,
                         matcher=tm,
                         stop_event=stop_event,
+                        stuck_task_cls=stuck_task_cls,
                     )
                 if cb_screen is None:
                     return
@@ -3932,6 +3954,7 @@ def run_cycle(
                     assets_dir=assets_dir,
                     matcher=tm,
                     stop_event=stop_event,
+                    stuck_task_cls=stuck_task_cls,
                 )
                 if (
                     pre_screen is not None

@@ -3941,6 +3941,38 @@ class TestReviewFixesTasks(unittest.TestCase):
         self.assertFalse(t6.run())
         self.assertEqual(t6.last_failure_reason, 'no_mine_found')
 
+    def test_gather_ensure_world_map_polls_through_transient_missing_world_btn(self):
+        f_blank = np.full((1600, 900, 3), 5, dtype=np.uint8)
+        f_base = np.full((1600, 900, 3), 20, dtype=np.uint8)
+        f_world = np.full((1600, 900, 3), 30, dtype=np.uint8)
+
+        frames = [f_blank, f_base, f_world]
+        taps = []
+
+        class SeqDriver:
+            def screenshot(self):
+                return frames.pop(0) if frames else f_world
+
+            def tap(self, x, y, **kw):
+                taps.append((x, y))
+
+        class SeqMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                if screen is f_base and name == 'world_btn.png':
+                    return (806, 1529)
+                if screen is f_world and name == 'search_btn.png':
+                    return (65, 1245)
+                return None
+
+        task = dt_mod.GatherGoldTask(SeqDriver(), gather_squads=[2], gather_levels=[10])
+        task.matcher = SeqMatcher()
+        task._sleep = lambda _s: None
+
+        pos = task._ensure_world_map(timeout=2.0, interval=0.1)
+        self.assertEqual(pos, (65, 1245))
+        self.assertEqual(taps, [(806, 1529)])
+
 
 if __name__ == '__main__':
     unittest.main()
