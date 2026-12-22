@@ -5548,6 +5548,9 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
                     'Cycles (Today, 11:00–10:59): 0',
                     'Cycles (Total): 0',
                     'Last Cycle: none',
+                    'Alliance Tech Donations: normal 0 (total 0) | rmd 0 (total 0)',
+                    'Crystal Boss: none',
+                    'Last VS Record: none',
                     '',
                     '📅 Next Schedule:',
                     '• Next run: none scheduled',
@@ -5580,6 +5583,9 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
                     'Cycles (Today, 11:00–10:59): 1',
                     'Cycles (Total): 1',
                     'Last Cycle: 2026-12-22 12:30:00 (OK)',
+                    'Alliance Tech Donations: normal 0 (total 0) | rmd 0 (total 0)',
+                    'Crystal Boss: none',
+                    'Last VS Record: none',
                     '',
                     '📅 Next Schedule:',
                     '• Next run: 2026-12-22 14:25:00 (in 1h 25m) — Gather',
@@ -5619,6 +5625,113 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
                 rep_legacy.splitlines(),
             )
             self.assertIn('  1. 12-22 13:12:00 — Scheduled', rep_legacy.splitlines())
+
+    def test_alt_stats_tracks_donations_crystal_boss_and_last_vs_and_telegram_report(self):
+        jst = timezone(timedelta(hours=9))
+        # Telegram cycle report includes (+N rmd) when rmd donations occurred
+        cycle_msg = alt_main.format_cycle_report({
+            'user_id': 'alt_test',
+            'outcome': 'success',
+            'alliance_tech_found': True,
+            'alliance_tech_donated': 14,
+            'alliance_tech_rmd_tapped': 5,
+            'alliance_tech_remaining_before': 14,
+            'alliance_tech_total': 30,
+        })
+        self.assertIn('Alliance Tech: donated 14/30 (+5 rmd)', cycle_msg)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            paths = alt_main.resolve_alt_paths(cfg)
+            stats_path = paths['stats_path']
+
+            # Cycle 1 (Day 1, 12:00 JST): normal 14 + rmd 5, Crystal Boss 2/5 partial, VS daily OK
+            t1 = datetime(2026, 12, 22, 12, 0, 0, tzinfo=jst).timestamp()
+            alt_main.record_alt_cycle_stats(
+                stats_path,
+                user_id='alt_test',
+                outcome='success',
+                ended_at_epoch=t1,
+                summary={
+                    'alliance_tech_donated': 14,
+                    'alliance_tech_rmd_tapped': 5,
+                    'crystal_boss_detected': True,
+                    'crystal_boss_attacks': 2,
+                    'crystal_boss_remaining_before': 5,
+                    'crystal_boss_total': 5,
+                    'crystal_boss_chest_tapped': False,
+                    'crystal_boss_status': 'partial',
+                    'vs_records_ran': True,
+                    'vs_records_slot': 'daily',
+                    'vs_records_status': 'completed',
+                },
+            )
+            rep1 = alt_main.format_alt_stats_report(cfg=cfg, now_epoch=t1 + 60)
+            self.assertIn(
+                'Alliance Tech Donations: normal 14 (total 14) | rmd 5 (total 5)',
+                rep1,
+            )
+            self.assertIn('Crystal Boss: 2/5 (partial)', rep1)
+            self.assertIn('Last VS Record: 2026-12-22 12:00:00 (OK — daily)', rep1)
+
+            # Cycle 2 (same day, 15:00 JST): normal 10 + rmd 3, Crystal Boss finished 5/5 + chest, no VS
+            t2 = datetime(2026, 12, 22, 15, 0, 0, tzinfo=jst).timestamp()
+            alt_main.record_alt_cycle_stats(
+                stats_path,
+                user_id='alt_test',
+                outcome='success',
+                ended_at_epoch=t2,
+                summary={
+                    'alliance_tech_donated': 10,
+                    'alliance_tech_rmd_tapped': 3,
+                    'crystal_boss_detected': True,
+                    'crystal_boss_attacks': 3,
+                    'crystal_boss_remaining_before': 3,
+                    'crystal_boss_total': 5,
+                    'crystal_boss_chest_tapped': True,
+                    'crystal_boss_status': 'completed',
+                    'vs_records_ran': False,
+                },
+            )
+            rep2 = alt_main.format_alt_stats_report(cfg=cfg, now_epoch=t2 + 60)
+            self.assertIn(
+                'Alliance Tech Donations: normal 24 (total 24) | rmd 8 (total 8)',
+                rep2,
+            )
+            self.assertIn('Crystal Boss: 5/5 (chest tapped)', rep2)
+            # Last VS Record preserved from Cycle 1
+            self.assertIn('Last VS Record: 2026-12-22 12:00:00 (OK — daily)', rep2)
+
+            # Cycle 3 (same day, 18:00 JST): Crystal Boss not detected, VS failed
+            t3 = datetime(2026, 12, 22, 18, 0, 0, tzinfo=jst).timestamp()
+            alt_main.record_alt_cycle_stats(
+                stats_path,
+                user_id='alt_test',
+                outcome='error',
+                ended_at_epoch=t3,
+                summary={
+                    'alliance_tech_donated': 0,
+                    'alliance_tech_rmd_tapped': 0,
+                    'crystal_boss_detected': False,
+                    'vs_records_ran': True,
+                    'vs_records_slot': 'sun_close',
+                    'vs_records_status': 'failed',
+                },
+            )
+            rep3 = alt_main.format_alt_stats_report(cfg=cfg, now_epoch=t3 + 60)
+            # Same-day Crystal Boss progress preserved even when not detected in Cycle 3
+            self.assertIn('Crystal Boss: 5/5 (chest tapped)', rep3)
+            self.assertIn('Last VS Record: 2026-12-22 18:00:00 (FAILED — sun_close)', rep3)
+
+            # Next game day (after 11:00 JST): today donations & Crystal Boss reset, totals & Last VS persist
+            next_day = datetime(2026, 12, 23, 11, 5, 0, tzinfo=jst).timestamp()
+            rep_next = alt_main.format_alt_stats_report(cfg=cfg, now_epoch=next_day)
+            self.assertIn(
+                'Alliance Tech Donations: normal 0 (total 24) | rmd 0 (total 8)',
+                rep_next,
+            )
+            self.assertIn('Crystal Boss: none', rep_next)
+            self.assertIn('Last VS Record: 2026-12-22 18:00:00 (FAILED — sun_close)', rep_next)
 
     def test_schedule_merge_combines_reasons_and_strips_stale_reboot(self):
         jst = timezone(timedelta(hours=9))

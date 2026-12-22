@@ -3248,11 +3248,15 @@ def format_cycle_report(summary: dict) -> str:
 
     if summary.get('alliance_tech_found'):
         donated = int(summary.get('alliance_tech_donated', 0) or 0)
+        rmd_tapped = int(summary.get('alliance_tech_rmd_tapped', 0) or 0)
         rem_before = summary.get('alliance_tech_remaining_before')
         tot = summary.get('alliance_tech_total')
+        rmd_suffix = f" (+{rmd_tapped} rmd)" if rmd_tapped > 0 else ''
         if donated > 0:
             denom = f"/{tot}" if tot is not None else ''
-            lines.append(f"Alliance Tech: donated {donated}{denom}")
+            lines.append(f"Alliance Tech: donated {donated}{denom}{rmd_suffix}")
+        elif rmd_tapped > 0:
+            lines.append(f"Alliance Tech: donated 0 (+{rmd_tapped} rmd)")
         elif rem_before == 0:
             denom = f"/{tot}" if tot is not None else ''
             lines.append(f"Alliance Tech: 0{denom} remaining")
@@ -3370,11 +3374,28 @@ def _load_alt_stats_file(stats_path: str) -> Optional[dict]:
         return None
 
 
+def _safe_nonneg_int(val, default: int = 0) -> int:
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_opt_int(val) -> Optional[int]:
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def record_alt_cycle_stats(
     stats_path: str,
     user_id: str = '',
     outcome: str = 'success',
     ended_at_epoch: Optional[float] = None,
+    summary: Optional[dict] = None,
 ) -> dict:
     """Persist AltBot cycle counters atomically to logs_alt/alt_stats.json."""
     abs_path = os.path.abspath(stats_path)
@@ -3382,22 +3403,76 @@ def record_alt_cycle_stats(
     day_key = _alt_game_day_key(end_ep)
     existing = _load_alt_stats_file(abs_path) or {}
 
-    try:
-        prev_today = int(existing.get('today_cycles', 0) or 0)
-    except (TypeError, ValueError):
-        prev_today = 0
-    try:
-        prev_total = int(existing.get('total_cycles', 0) or 0)
-    except (TypeError, ValueError):
-        prev_total = 0
-
+    prev_today = _safe_nonneg_int(existing.get('today_cycles', 0))
+    prev_total = _safe_nonneg_int(existing.get('total_cycles', 0))
     prev_key = str(existing.get('today_key') or '')
-    today_cycles = (prev_today if prev_key == day_key else 0) + 1
+    same_day = prev_key == day_key
+
+    today_cycles = (prev_today if same_day else 0) + 1
     total_cycles = prev_total + 1
 
+    s = summary if isinstance(summary, dict) else {}
+    cycle_donated = _safe_nonneg_int(s.get('alliance_tech_donated', 0))
+    cycle_rmd = _safe_nonneg_int(s.get('alliance_tech_rmd_tapped', 0))
+
+    prev_today_donated = _safe_nonneg_int(existing.get('today_tech_donated', 0))
+    prev_total_donated = _safe_nonneg_int(existing.get('total_tech_donated', 0))
+    prev_today_rmd = _safe_nonneg_int(existing.get('today_tech_rmd_donated', 0))
+    prev_total_rmd = _safe_nonneg_int(existing.get('total_tech_rmd_donated', 0))
+
+    today_tech_donated = (prev_today_donated if same_day else 0) + cycle_donated
+    total_tech_donated = prev_total_donated + cycle_donated
+    today_tech_rmd_donated = (prev_today_rmd if same_day else 0) + cycle_rmd
+    total_tech_rmd_donated = prev_total_rmd + cycle_rmd
+
     dt_jst = datetime.fromtimestamp(end_ep, tz=JST)
+    ts_str = dt_jst.strftime('%Y-%m-%d %H:%M:%S')
     resolved_uid = str(user_id or existing.get('user_id') or '').strip()
     outcome_label = 'OK' if str(outcome or '').strip().lower() == 'success' else 'ERROR'
+
+    prev_cb = existing.get('crystal_boss') if isinstance(existing.get('crystal_boss'), dict) else None
+    prev_cb_same_day = prev_cb if (prev_cb and str(prev_cb.get('day_key') or '') == day_key) else None
+    if s.get('crystal_boss_detected'):
+        cb_done = _safe_nonneg_int(s.get('crystal_boss_attacks', 0))
+        cb_rem_before = _safe_opt_int(s.get('crystal_boss_remaining_before'))
+        cb_total = _safe_opt_int(s.get('crystal_boss_total'))
+        cb_status = str(s.get('crystal_boss_status') or '').strip()
+        cb_chest = bool(s.get('crystal_boss_chest_tapped', False)) or bool(
+            prev_cb_same_day and prev_cb_same_day.get('chest_tapped')
+        )
+        cb_rem_after = max(0, cb_rem_before - cb_done) if cb_rem_before is not None else None
+        cb_used = (
+            max(0, cb_total - cb_rem_after)
+            if (cb_total is not None and cb_rem_after is not None)
+            else None
+        )
+        crystal_boss_state = {
+            'day_key': day_key,
+            'used': cb_used,
+            'total': cb_total,
+            'remaining': cb_rem_after,
+            'attacks': cb_done,
+            'chest_tapped': cb_chest,
+            'status': cb_status,
+            'updated_at': ts_str,
+        }
+    else:
+        crystal_boss_state = prev_cb_same_day
+
+    prev_vs = existing.get('last_vs') if isinstance(existing.get('last_vs'), dict) else None
+    if s.get('vs_records_ran'):
+        vs_status = str(s.get('vs_records_status') or '').strip()
+        vs_slot = str(s.get('vs_records_slot') or '').strip()
+        vs_ok = vs_status.lower() not in ('failed', 'error', '')
+        last_vs_state = {
+            'at': ts_str,
+            'epoch': end_ep,
+            'slot': vs_slot,
+            'status': vs_status or ('completed' if vs_ok else 'failed'),
+            'ok': vs_ok,
+        }
+    else:
+        last_vs_state = prev_vs
 
     payload = {
         'user_id': resolved_uid,
@@ -3405,8 +3480,14 @@ def record_alt_cycle_stats(
         'today_cycles': today_cycles,
         'total_cycles': total_cycles,
         'last_cycle_epoch': end_ep,
-        'last_cycle_at': dt_jst.strftime('%Y-%m-%d %H:%M:%S'),
+        'last_cycle_at': ts_str,
         'last_outcome': outcome_label,
+        'today_tech_donated': today_tech_donated,
+        'total_tech_donated': total_tech_donated,
+        'today_tech_rmd_donated': today_tech_rmd_donated,
+        'total_tech_rmd_donated': total_tech_rmd_donated,
+        'crystal_boss': crystal_boss_state,
+        'last_vs': last_vs_state,
     }
 
     parent = os.path.dirname(abs_path)
@@ -3423,6 +3504,52 @@ def record_alt_cycle_stats(
             pass
         raise
     return payload
+
+
+def _format_alt_stats_crystal_boss_line(cb: Optional[dict], current_day_key: str) -> str:
+    if not isinstance(cb, dict) or str(cb.get('day_key') or '') != current_day_key:
+        return 'Crystal Boss: none'
+    used = _safe_opt_int(cb.get('used'))
+    total = _safe_opt_int(cb.get('total'))
+    remaining = _safe_opt_int(cb.get('remaining'))
+    attacks = _safe_nonneg_int(cb.get('attacks', 0))
+    chest_tapped = bool(cb.get('chest_tapped', False))
+    status = str(cb.get('status') or '').strip()
+
+    extra_parts = []
+    if chest_tapped:
+        extra_parts.append('chest tapped')
+    if status and status not in ('completed', 'no_attacks_left'):
+        extra_parts.append(status)
+    suffix = f" ({', '.join(extra_parts)})" if extra_parts else ''
+
+    if used is not None and total is not None:
+        return f"Crystal Boss: {used}/{total}{suffix}"
+    if remaining is not None:
+        return f"Crystal Boss: {attacks} attacks, {remaining} remaining{suffix}"
+    if status:
+        chest_s = ' (chest tapped)' if chest_tapped else ''
+        return f"Crystal Boss: {status}{chest_s}"
+    return 'Crystal Boss: none'
+
+
+def _format_alt_stats_last_vs_line(last_vs: Optional[dict]) -> str:
+    if not isinstance(last_vs, dict):
+        return 'Last VS Record: none'
+    at_str = str(last_vs.get('at') or '').strip()
+    if not at_str:
+        return 'Last VS Record: none'
+    status = str(last_vs.get('status') or '').strip()
+    slot = str(last_vs.get('slot') or '').strip()
+    ok = bool(last_vs.get('ok', False))
+    if not ok:
+        outcome_s = 'FAILED'
+    elif status == 'cutoff_partial':
+        outcome_s = 'OK (partial)'
+    else:
+        outcome_s = 'OK'
+    detail = f"{outcome_s} — {slot}" if slot else outcome_s
+    return f"Last VS Record: {at_str} ({detail})"
 
 
 def format_alt_stats_report(
@@ -3457,31 +3584,49 @@ def format_alt_stats_report(
     current_day_key = _alt_game_day_key(now)
 
     if stats_data is not None:
-        try:
-            total_cycles = int(stats_data.get('total_cycles', 0) or 0)
-        except (TypeError, ValueError):
-            total_cycles = 0
-        try:
-            raw_today = int(stats_data.get('today_cycles', 0) or 0)
-        except (TypeError, ValueError):
-            raw_today = 0
-        today_cycles = raw_today if str(stats_data.get('today_key') or '') == current_day_key else 0
+        same_day = str(stats_data.get('today_key') or '') == current_day_key
+        total_cycles = _safe_nonneg_int(stats_data.get('total_cycles', 0))
+        today_cycles = _safe_nonneg_int(stats_data.get('today_cycles', 0)) if same_day else 0
+        total_tech_donated = _safe_nonneg_int(stats_data.get('total_tech_donated', 0))
+        today_tech_donated = (
+            _safe_nonneg_int(stats_data.get('today_tech_donated', 0)) if same_day else 0
+        )
+        total_tech_rmd = _safe_nonneg_int(stats_data.get('total_tech_rmd_donated', 0))
+        today_tech_rmd = (
+            _safe_nonneg_int(stats_data.get('today_tech_rmd_donated', 0)) if same_day else 0
+        )
         last_cycle_at = str(stats_data.get('last_cycle_at') or '').strip()
         last_outcome = str(stats_data.get('last_outcome') or '').strip()
         if last_cycle_at:
             last_cycle_line = f"Last Cycle: {last_cycle_at} ({last_outcome or 'OK'})"
         else:
             last_cycle_line = 'Last Cycle: none'
+        cb_line = _format_alt_stats_crystal_boss_line(
+            stats_data.get('crystal_boss'), current_day_key
+        )
+        vs_line = _format_alt_stats_last_vs_line(stats_data.get('last_vs'))
     else:
         today_cycles = 0
         total_cycles = 0
+        today_tech_donated = 0
+        total_tech_donated = 0
+        today_tech_rmd = 0
+        total_tech_rmd = 0
         last_cycle_line = 'Last Cycle: none'
+        cb_line = 'Crystal Boss: none'
+        vs_line = 'Last VS Record: none'
 
     lines = [
         f"📊 Alt Stats ({resolved_uid})",
         f"Cycles (Today, 11:00–10:59): {today_cycles}",
         f"Cycles (Total): {total_cycles}",
         last_cycle_line,
+        (
+            f"Alliance Tech Donations: normal {today_tech_donated} (total {total_tech_donated})"
+            f" | rmd {today_tech_rmd} (total {total_tech_rmd})"
+        ),
+        cb_line,
+        vs_line,
         '',
         '📅 Next Schedule:',
     ]
@@ -3610,6 +3755,7 @@ def run_cycle(
         'purple_mine_pos': acc.get('purple_mine_pos'),
         'alliance_tech_found': False,
         'alliance_tech_donated': 0,
+        'alliance_tech_rmd_tapped': 0,
         'alliance_tech_remaining_before': None,
         'alliance_tech_total': None,
         'alliance_gifts_opened': False,
@@ -4226,6 +4372,7 @@ def run_cycle(
             )
             summary['alliance_tech_found'] = bool(alliance_res.get('tech_found', False))
             summary['alliance_tech_donated'] = int(alliance_res.get('tech_donated', 0) or 0)
+            summary['alliance_tech_rmd_tapped'] = int(alliance_res.get('tech_rmd_tapped', 0) or 0)
             summary['alliance_tech_remaining_before'] = alliance_res.get('tech_remaining_before')
             summary['alliance_tech_total'] = alliance_res.get('tech_total')
             summary['alliance_gifts_opened'] = bool(alliance_res.get('gifts_opened', False))
@@ -4297,6 +4444,7 @@ def run_cycle(
                 user_id=uid,
                 outcome=summary.get('outcome', 'error'),
                 ended_at_epoch=end_ep,
+                summary=summary,
             )
         except Exception as e:
             print(f"[-] [alt] Failed to record alt stats: {e}")
