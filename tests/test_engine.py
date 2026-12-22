@@ -1330,9 +1330,17 @@ class TestSquadTrackingAndGatherScheduling(EngineTestCase):
         self.assertEqual(len(learn_calls), 1)
         self.assertEqual(len(imgs), 1)
 
-    def _make_base_view_engine(self, user_id, learn_results):
-        """Engine whose screen always shows the Base (city) view: world_btn only."""
-        drv = RecoverDriver()
+    def _make_base_view_engine(self, user_id, learn_results, world_nav_succeeds=True):
+        """Engine starting in Base (city) view; tapping world_btn switches to World Map if world_nav_succeeds."""
+        state = {'on_world': False, 'world_nav_calls': 0}
+
+        class SwitchingDriver(RecoverDriver):
+            def tap(self, x, y, **kw):
+                super().tap(x, y, **kw)
+                if (int(x), int(y)) == (840, 1500) and world_nav_succeeds:
+                    state['on_world'] = True
+
+        drv = SwitchingDriver()
         e = BotEngine(drv, cycle_interval=0.1, logger=self.logger, user_id=user_id, enabled_tasks=set())
         e._sleep = lambda _s: None
         msgs = []
@@ -1343,43 +1351,117 @@ class TestSquadTrackingAndGatherScheduling(EngineTestCase):
         learn_calls = []
         results = list(learn_results)
 
+        orig_ensure_world = e._ensure_world_map
+
+        def spy_ensure_world(screen):
+            state['world_nav_calls'] += 1
+            return orig_ensure_world(screen)
+
+        e._ensure_world_map = spy_ensure_world
+
         class SpyLearnSquads:
             def run(self):
-                learn_calls.append(True)
+                learn_calls.append(state['on_world'])
                 return results.pop(0) if results else {}
 
         e._task_instances['learn_squads'] = SpyLearnSquads()
 
-        class BaseViewMatcher:
+        class BaseOrWorldMatcher:
             def find_template(self, screen, path, threshold=0.82, scan_area=None):
-                if os.path.basename(path) == 'world_btn.png':
+                name = os.path.basename(path)
+                if state['on_world']:
+                    if name == 'base_btn.png':
+                        return (60, 1500)
+                    if name == 'search_btn.png':
+                        return (65, 1245)
+                elif name == 'world_btn.png':
                     return (840, 1500)
                 return None
 
             def find_template_img(self, *a, **kw):
                 return None
 
-        e.matcher = BaseViewMatcher()
-        return e, msgs, learn_calls
+        e.matcher = BaseOrWorldMatcher()
+        return e, msgs, learn_calls, state
 
-    def test_post_start_auto_learns_from_base_view_without_waiting_for_world_map(self):
-        # After a game restart the bot lands in the city; it must not wait for another
-        # task to open the World Map (LearnSquadsTask taps world_btn itself).
+    def test_post_start_auto_learns_from_base_view_navigates_to_world_first(self):
+        # From Base view, _pending_squad_confirm must navigate to on_world via _ensure_world_map
+        # BEFORE calling learn_squads.run().
         rng = np.random.RandomState(5)
         learned = {sid: rng.randint(0, 256, (47, 58, 3), dtype=np.uint8) for sid in (1, 2, 3, 4)}
-        e, msgs, learn_calls = self._make_base_view_engine('base_learn_user', [learned])
+        e, msgs, learn_calls, state = self._make_base_view_engine('base_learn_user', [learned], world_nav_succeeds=True)
         e.start_loop()
+        # Disable initial _pending_world_nav so _pending_squad_confirm itself exercises _ensure_world_map
+        e._pending_world_nav = False
 
         e._cycle_tasks()
-        self.assertEqual(len(learn_calls), 1)
+        self.assertEqual(state['world_nav_calls'], 1)
+        self.assertEqual(learn_calls, [True])  # on_world was True when learn_squads.run() was called
         self.assertFalse(e._pending_squad_confirm)
         self.assertEqual(len([m for m in msgs if 'Squad status:' in m]), 1)
 
         e._cycle_tasks()
         self.assertEqual(len(learn_calls), 1)
 
-    def test_post_start_base_view_learn_failure_retries_then_gives_up(self):
-        e, msgs, learn_calls = self._make_base_view_engine('base_retry_user', [{}, {}, {}, {}])
+    def test_post_start_base_view_world_nav_failure_never_runs_learn_and_retries_3_times(self):
+        e, msgs, learn_calls, state = self._make_base_view_engine('base_nav_fail_user', [{1: True}], world_nav_succeeds=False)
+        e.start_loop()
+        e._pending_world_nav = False
+        limit = BotEngine.MAX_SQUAD_CONFIRM_BASE_ATTEMPTS
+
+        for attempt in range(1, limit):
+            e._cycle_tasks()
+            self.assertEqual(learn_calls, [])
+            self.assertEqual(state['world_nav_calls'], attempt)
+            self.assertTrue(e._pending_squad_confirm)
+            self.assertFalse(any('Squad status:' in m for m in msgs))
+
+        # 3rd failed navigation attempt -> still never calls learn_squads, gives up and notifies squad status once
+        e._cycle_tasks()
+        self.assertEqual(learn_calls, [])
+        self.assertEqual(state['world_nav_calls'], limit)
+        self.assertFalse(e._pending_squad_confirm)
+        self.assertEqual(len([m for m in msgs if 'Squad status:' in m]), 1)
+
+        # Next cycle does not retry again
+        e._cycle_tasks()
+        self.assertEqual(state['world_nav_calls'], limit)
+
+    def test_post_start_on_world_learn_retries_and_succeeds_on_third_attempt(self):
+        rng = np.random.RandomState(11)
+        learned = {sid: rng.randint(0, 256, (47, 58, 3), dtype=np.uint8) for sid in (1, 2, 3, 4)}
+        e, msgs, learn_calls, state = self._make_base_view_engine(
+            'world_retry_ok_user', [{}, False, learned], world_nav_succeeds=True
+        )
+        state['on_world'] = True
+        e.start_loop()
+
+        # Attempt 1 & 2 fail -> stays pending, no squad status sent yet
+        e._cycle_tasks()
+        self.assertEqual(len(learn_calls), 1)
+        self.assertTrue(e._pending_squad_confirm)
+        self.assertFalse(any('Squad status:' in m for m in msgs))
+
+        e._cycle_tasks()
+        self.assertEqual(len(learn_calls), 2)
+        self.assertTrue(e._pending_squad_confirm)
+        self.assertFalse(any('Squad status:' in m for m in msgs))
+
+        # Attempt 3 succeeds -> clears pending and sends squad status once
+        e._cycle_tasks()
+        self.assertEqual(len(learn_calls), 3)
+        self.assertFalse(e._pending_squad_confirm)
+        self.assertEqual(len([m for m in msgs if 'Squad status:' in m]), 1)
+
+        # Cycle 4 does not re-run learn_squads
+        e._cycle_tasks()
+        self.assertEqual(len(learn_calls), 3)
+
+    def test_post_start_on_world_learn_failure_retries_3_times_then_gives_up(self):
+        e, msgs, learn_calls, state = self._make_base_view_engine(
+            'world_retry_fail_user', [{}, {}, {}, {}], world_nav_succeeds=True
+        )
+        state['on_world'] = True
         e.start_loop()
         limit = BotEngine.MAX_SQUAD_CONFIRM_BASE_ATTEMPTS
 

@@ -3738,63 +3738,79 @@ class BotEngine:
                     )
                     is not None
                 )
-                # In Base (city) view the World button is shown instead of the Base
-                # button. LearnSquadsTask switches to the World Map by itself, so do
-                # not wait for some other task to leave the city (e.g. after a game
-                # restart while gather is paused and rally is off).
                 on_base = (
                     not on_world
-                    and 'learn_squads' in self._task_instances
                     and self.matcher.find_template(
                         screen, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82
                     )
                     is not None
                 )
                 if on_world or on_base:
-                    self._pending_squad_confirm = False
-                    has_search_btn = on_world and (
-                        self.matcher.find_template(
-                            screen,
-                            os.path.join(ASSETS_DIR, 'search_btn.png'),
-                            threshold=0.80,
-                            scan_area=(0, 1180, 130, 1310),
-                        )
-                        is not None
-                    )
-                    if (has_search_btn or on_base) and 'learn_squads' in self._task_instances:
-                        if on_base:
-                            self._squad_confirm_base_attempts += 1
-                            print(
-                                '[*] Auto-learning Squad 1-4 leader avatars on /start '
-                                f'(Base view -> switching to World Map, attempt '
-                                f'{self._squad_confirm_base_attempts}/'
-                                f'{self.MAX_SQUAD_CONFIRM_BASE_ATTEMPTS})...'
-                            )
-                        else:
-                            print('[*] Auto-learning Squad 1-4 leader avatars on /start...')
-                        self._reset_frozen_watchdog()
-                        learned = None
-                        try:
-                            learned = self._task_instances['learn_squads'].run()
-                        except TaskKilled:
-                            raise
-                        except Exception as e:
-                            print(f"[-] Auto-learn squads on /start failed: {e}")
+                    if not on_world and on_base:
+                        screen = self._ensure_world_map(screen)
                         if (
-                            on_base
-                            and not learned
-                            and self._squad_confirm_base_attempts < self.MAX_SQUAD_CONFIRM_BASE_ATTEMPTS
+                            screen is None
+                            or self.exit_event.is_set()
+                            or self.stop_event.is_set()
+                            or self.pause_event.is_set()
                         ):
-                            # Could not reach the World Map / Dispatch screen from the
-                            # city this time: retry on a later cycle.
+                            return
+                        on_world = (
+                            self.matcher.find_template(
+                                screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82
+                            )
+                            is not None
+                        )
+                    if not on_world:
+                        self._squad_confirm_base_attempts += 1
+                        if self._squad_confirm_base_attempts < self.MAX_SQUAD_CONFIRM_BASE_ATTEMPTS:
+                            print(
+                                '[*] Could not reach World Map before auto-learning squads '
+                                f'(attempt {self._squad_confirm_base_attempts}/'
+                                f'{self.MAX_SQUAD_CONFIRM_BASE_ATTEMPTS}); will retry next cycle.'
+                            )
                             self._pending_squad_confirm = True
                             self._reset_frozen_watchdog()
                             return
-                        fresh_screen = self.driver.screenshot()
-                        if fresh_screen is not None:
-                            screen = fresh_screen
-                            self._update_squad_state(screen, force_ocr=True)
-                        self._reset_frozen_watchdog()
+                        self._pending_squad_confirm = False
+                    else:
+                        self._pending_squad_confirm = False
+                        has_search_btn = (
+                            self.matcher.find_template(
+                                screen,
+                                os.path.join(ASSETS_DIR, 'search_btn.png'),
+                                threshold=0.80,
+                                scan_area=(0, 1180, 130, 1310),
+                            )
+                            is not None
+                        )
+                        if has_search_btn and 'learn_squads' in self._task_instances:
+                            self._squad_confirm_base_attempts += 1
+                            print(
+                                '[*] Auto-learning Squad 1-4 leader avatars on /start '
+                                f'(attempt {self._squad_confirm_base_attempts}/'
+                                f'{self.MAX_SQUAD_CONFIRM_BASE_ATTEMPTS})...'
+                            )
+                            self._reset_frozen_watchdog()
+                            learned = None
+                            try:
+                                learned = self._task_instances['learn_squads'].run()
+                            except TaskKilled:
+                                raise
+                            except Exception as e:
+                                print(f"[-] Auto-learn squads on /start failed: {e}")
+                            if (
+                                not learned
+                                and self._squad_confirm_base_attempts < self.MAX_SQUAD_CONFIRM_BASE_ATTEMPTS
+                            ):
+                                self._pending_squad_confirm = True
+                                self._reset_frozen_watchdog()
+                                return
+                            fresh_screen = self.driver.screenshot()
+                            if fresh_screen is not None:
+                                screen = fresh_screen
+                                self._update_squad_state(screen, force_ocr=True)
+                            self._reset_frozen_watchdog()
                     self._notify(self.format_squads())
                     preview = self.build_squad_preview()
                     if preview is not None:
