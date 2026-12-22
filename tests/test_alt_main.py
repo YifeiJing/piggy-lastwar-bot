@@ -5553,6 +5553,143 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
             self.assertFalse(any('reboot' in r.lower() for r in reasons), f"Stale reboot remained: {reasons}")
             self.assertIn('Gather', reasons)
 
+    def test_clamped_interval_delay_uses_cycle_reason_not_gather(self):
+        jst = timezone(timedelta(hours=9))
+        # Monday 15:00 JST -> no due VS slot on Monday; next VS daily is Tuesday 12:00 JST (21h away, > 2h)
+        now_dt = datetime(2026, 12, 21, 15, 0, 0, tzinfo=jst)
+        now_ep = now_dt.timestamp()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['interval_hours'] = 2
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2, 4]
+            cfg.ACCOUNTS[1]['gather_return_buffer'] = 60.0
+            cfg.ACCOUNTS[1]['vs_records'] = {'enabled': True}
+
+            class FakeLaunch:
+                def __init__(self, driver, **kw):
+                    self.just_launched = False
+
+                def run(self, screen=None, allow_launch=True):
+                    return True
+
+            class FakeGather:
+                def __init__(self, *a, **kw):
+                    self.last_dispatched = None
+                    self.last_reason = 'all_busy'
+
+                def run(self, **kw):
+                    return False
+
+            # Case 1: All squad gather timers > 2h (3h and 4h) -> clamped to 2h -> reason MUST be 'Cycle'
+            sched_clamped = {}
+            with mock.patch.object(alt_main.time, 'time', return_value=now_ep), \
+                 mock.patch.object(alt_main, '_interruptible_sleep', return_value=False), \
+                 mock.patch.object(
+                     alt_main,
+                     '_scan_sidebar_gather_remaining',
+                     side_effect=lambda **kw: ([10800.0, 14400.0], {2, 4}) if kw.get('return_matched_sids') else [10800.0, 14400.0],
+                 ):
+                ok1 = alt_main.run_cycle(
+                    driver=_FakeDriver([]),
+                    cfg=cfg,
+                    launch_task_cls=FakeLaunch,
+                    gather_task_cls=FakeGather,
+                    now_fn=lambda: now_dt,
+                    matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                    schedule_out=sched_clamped,
+                    report_fn=lambda _m: True,
+                )
+            self.assertTrue(ok1)
+            first_entry = sched_clamped['scheduled_entries'][0]
+            self.assertAlmostEqual(first_entry['ts'], now_ep + 7200.0, delta=1.0)
+            self.assertEqual(first_entry['reason'], 'Cycle')
+
+            # Case 2: Squad 1 = 45m (2700s < 2h), Squad 2 = 4h (14400s > 2h)
+            # -> ONLY the 45m+60s 'Gather' entry (NO 2h 'Cycle' entry)
+            sched_mixed = {}
+            with mock.patch.object(alt_main.time, 'time', return_value=now_ep), \
+                 mock.patch.object(alt_main, '_interruptible_sleep', return_value=False), \
+                 mock.patch.object(
+                     alt_main,
+                     '_scan_sidebar_gather_remaining',
+                     side_effect=lambda **kw: ([2700.0, 14400.0], {2, 4}) if kw.get('return_matched_sids') else [2700.0, 14400.0],
+                 ):
+                ok2 = alt_main.run_cycle(
+                    driver=_FakeDriver([]),
+                    cfg=cfg,
+                    launch_task_cls=FakeLaunch,
+                    gather_task_cls=FakeGather,
+                    now_fn=lambda: now_dt,
+                    matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                    schedule_out=sched_mixed,
+                    report_fn=lambda _m: True,
+                )
+            self.assertTrue(ok2)
+            reasons_mixed = [e['reason'] for e in sched_mixed['scheduled_entries']]
+            self.assertIn('Gather', reasons_mixed)
+            self.assertNotIn('Cycle', reasons_mixed)
+            gather_entry = next(e for e in sched_mixed['scheduled_entries'] if e['reason'] == 'Gather')
+            self.assertAlmostEqual(gather_entry['ts'], now_ep + 2760.0, delta=1.0)
+
+            # Case 3: All squads > 2h (3h, 4h) AND VS daily slot in 1h (Tue 11:00 JST -> VS daily at 12:00 JST)
+            # -> ONLY the 1h 'VS daily' slot (NO 2h 'Cycle' entry)
+            tue_1100 = datetime(2026, 12, 22, 11, 0, 0, tzinfo=jst)
+            tue_1100_ep = tue_1100.timestamp()
+            sched_vs_near = {}
+            with mock.patch.object(alt_main.time, 'time', return_value=tue_1100_ep), \
+                 mock.patch.object(alt_main, '_interruptible_sleep', return_value=False), \
+                 mock.patch.object(
+                     alt_main,
+                     '_scan_sidebar_gather_remaining',
+                     side_effect=lambda **kw: ([10800.0, 14400.0], {2, 4}) if kw.get('return_matched_sids') else [10800.0, 14400.0],
+                 ):
+                ok3 = alt_main.run_cycle(
+                    driver=_FakeDriver([]),
+                    cfg=cfg,
+                    launch_task_cls=FakeLaunch,
+                    gather_task_cls=FakeGather,
+                    now_fn=lambda: tue_1100,
+                    matcher=_FakeMatcher({'base_btn.png': (100, 200)}),
+                    schedule_out=sched_vs_near,
+                    report_fn=lambda _m: True,
+                )
+            self.assertTrue(ok3)
+            reasons_vs_near = [e['reason'] for e in sched_vs_near['scheduled_entries']]
+            self.assertIn('VS daily', reasons_vs_near)
+            self.assertNotIn('Cycle', reasons_vs_near)
+
+            # Case 4: All squads > 2h (3h, 4h) AND VS slot in 12h (Tue 00:00 JST -> VS daily at 12:00 JST)
+            # AND stale 'Cycle' already in .next_run -> exactly ONE 2h 'Cycle' + 12h 'VS daily'
+            tue_0000 = datetime(2026, 12, 22, 0, 0, 0, tzinfo=jst)
+            tue_0000_ep = tue_0000.timestamp()
+            paths = alt_main.resolve_alt_paths(cfg)
+            os.makedirs(os.path.dirname(paths['next_run_path']), exist_ok=True)
+            with open(paths['next_run_path'], 'w', encoding='utf-8') as f:
+                json.dump({
+                    'merge_gap_seconds': 900.0,
+                    'scheduled_entries': [
+                        {'ts': tue_0000_ep + 18000.0, 'reason': 'Cycle', 'pin': False},
+                    ],
+                }, f)
+            alt_main.update_schedule_file(
+                paths['next_run_path'],
+                [],
+                now_epoch_fn=lambda: tue_0000_ep,
+                merge_gap_seconds=900.0,
+                replace_existing=False,
+                new_entries=[
+                    {'ts': tue_0000_ep + 7200.0, 'reason': 'Cycle', 'pin': False},
+                    {'ts': tue_0000_ep + 43200.0, 'reason': 'VS daily', 'pin': True},
+                ],
+            )
+            with open(paths['next_run_path'], 'r', encoding='utf-8') as f:
+                persisted = json.load(f)
+            cycle_entries = [e for e in persisted['scheduled_entries'] if 'cycle' in e['reason'].lower()]
+            self.assertEqual(len(cycle_entries), 1)
+            self.assertAlmostEqual(cycle_entries[0]['ts'], tue_0000_ep + 7200.0, delta=1.0)
+            self.assertEqual([e['reason'] for e in persisted['scheduled_entries']], ['Cycle', 'VS daily'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -2659,6 +2659,37 @@ def _strip_reboot_entries(entries: Sequence) -> List[dict]:
     return cleaned
 
 
+def _has_cycle_reason(reason: str) -> bool:
+    return any(
+        tok.strip().lower() == 'cycle'
+        for tok in str(reason or '').split(' + ')
+        if tok.strip()
+    )
+
+
+def _strip_cycle_entries(entries: Sequence) -> List[dict]:
+    """Drop pure 'Cycle' entries and strip 'Cycle' from combined reasons."""
+    cleaned: List[dict] = []
+    for entry in _normalize_schedule_entries(entries):
+        raw_reason = str(entry.get('reason') or '').strip()
+        if not _has_cycle_reason(raw_reason):
+            cleaned.append(dict(entry))
+            continue
+        remaining = [
+            tok.strip()
+            for tok in raw_reason.split(' + ')
+            if tok.strip() and tok.strip().lower() != 'cycle'
+        ]
+        if not remaining:
+            continue
+        cleaned.append({
+            'ts': float(entry['ts']),
+            'reason': _combine_schedule_reasons(*remaining),
+            'pin': bool(entry.get('pin', False)),
+        })
+    return cleaned
+
+
 def compute_merged_schedule_entries(
     runs_or_entries: Sequence,
     merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
@@ -2902,7 +2933,11 @@ def update_schedule_file(
     """Record all future squad/VS run entries into logs_alt/.next_run atomically."""
     now = float(now_epoch_fn())
     abs_path = os.path.abspath(path)
-    existing = [] if replace_existing else _strip_reboot_entries(load_scheduled_entries(abs_path))
+    existing = (
+        []
+        if replace_existing
+        else _strip_cycle_entries(_strip_reboot_entries(load_scheduled_entries(abs_path)))
+    )
     incoming = _normalize_schedule_entries(new_run_timestamps)
     if new_entries:
         incoming.extend(_normalize_schedule_entries(new_entries))
@@ -2916,6 +2951,31 @@ def update_schedule_file(
             else:
                 deduped_incoming.append(e)
         incoming = deduped_incoming
+    cycle_indices = [i for i, e in enumerate(incoming) if _has_cycle_reason(e.get('reason', ''))]
+    if cycle_indices:
+        newest_cycle_idx = max(cycle_indices, key=lambda i: incoming[i]['ts'])
+        newest_cycle_ts = float(incoming[newest_cycle_idx]['ts'])
+        non_cycle_entries = [
+            e for e in existing if not _has_cycle_reason(e.get('reason', '')) and not _has_reboot_reason(e.get('reason', ''))
+        ] + [
+            e for i, e in enumerate(incoming)
+            if i not in cycle_indices and not _has_reboot_reason(e.get('reason', ''))
+        ]
+        has_earlier_non_cycle = any(
+            float(e['ts']) > now
+            and (
+                float(e['ts']) < newest_cycle_ts - 1e-6
+                or (float(e['ts']) <= newest_cycle_ts + 1e-6 and bool(str(e.get('reason') or '').strip()))
+            )
+            for e in non_cycle_entries
+        )
+        deduped_cycle_incoming: List[dict] = []
+        for i, e in enumerate(incoming):
+            if i in cycle_indices and (has_earlier_non_cycle or i != newest_cycle_idx):
+                deduped_cycle_incoming.extend(_strip_cycle_entries([e]))
+            else:
+                deduped_cycle_incoming.append(e)
+        incoming = deduped_cycle_incoming
     merged_entries = merge_scheduled_entries(
         existing,
         incoming,
@@ -4191,23 +4251,44 @@ def run_cycle(
     existing_entries = (
         []
         if summary.get('timers_scanned', False)
-        else _strip_reboot_entries(load_scheduled_entries(paths['next_run_path']))
+        else _strip_cycle_entries(_strip_reboot_entries(load_scheduled_entries(paths['next_run_path'])))
     )
-    gather_reason = 'Gather' if summary.get('gather_remaining_seconds') or summary.get('gather_dispatched') else 'Cycle'
-    new_gather_entries = [
-        {
-            'ts': end_ep + max(0.0, float(d)),
-            'reason': gather_reason,
-            'pin': False,
-        }
-        for d in cycle_delays
-        if _is_finite_number(d)
-    ]
     vs_entries = compute_next_vs_entries(
         datetime.fromtimestamp(end_ep, tz=JST),
         vs_cfg,
         state_store=vs_state_store,
     )
+    has_gather_timers = bool(summary.get('gather_remaining_seconds'))
+    config_interval_s = default_delay_s
+    genuine_gather_entries: List[dict] = []
+    for d in cycle_delays:
+        if not _is_finite_number(d):
+            continue
+        delay_s = max(0.0, float(d))
+        if has_gather_timers and (
+            config_interval_s <= 0.0 or delay_s < config_interval_s - 1e-6
+        ):
+            genuine_gather_entries.append({
+                'ts': end_ep + delay_s,
+                'reason': 'Gather',
+                'pin': False,
+            })
+
+    has_slot_within_interval = bool(genuine_gather_entries)
+    if not has_slot_within_interval and config_interval_s > 0.0:
+        interval_cutoff = end_ep + config_interval_s + 1e-6
+        for entry in list(vs_entries) + list(existing_entries):
+            if end_ep < float(entry['ts']) <= interval_cutoff:
+                has_slot_within_interval = True
+                break
+
+    new_gather_entries = list(genuine_gather_entries)
+    if not has_slot_within_interval:
+        new_gather_entries.append({
+            'ts': end_ep + config_interval_s,
+            'reason': 'Cycle',
+            'pin': False,
+        })
     upcoming_entries = merge_scheduled_entries(
         existing_entries,
         new_gather_entries + vs_entries,

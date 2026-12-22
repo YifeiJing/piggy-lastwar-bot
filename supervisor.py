@@ -58,6 +58,7 @@ ALT_ERROR_MAX_RETRIES = 1
 ALT_CRASH_REPORT_TIMEOUT = 30.0
 DEFAULT_ALT_FALLBACK_INTERVAL_SECONDS = 5.0 * 3600.0
 ALT_SCHEDULE_MERGE_GAP_SECONDS = 900.0
+MISSED_PIN_GRACE_SECONDS = 600.0
 POLL_INTERVAL_SECONDS = 0.25
 CLEAN_EXIT_TIMEOUT = 10.0
 TERMINATE_TIMEOUT = 5.0
@@ -966,19 +967,54 @@ def _resolve_alt_reboot_wait(
     return max(delay, chosen - now_ep), chosen
 
 
+def _find_recently_missed_pin_entry(
+    next_run_path: str,
+    now_epoch_fn=time.time,
+    grace_seconds: float = MISSED_PIN_GRACE_SECONDS,
+):
+    """Return the earliest pin=True entry missed within [0, grace_seconds] before now, or None."""
+    if not next_run_path:
+        return None
+    try:
+        if not os.path.isfile(next_run_path):
+            return None
+        with open(next_run_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    entries = _extract_schedule_entries_from_data(data)
+    if not entries:
+        return None
+    cleaned = _strip_reboot_from_entries(entries)
+    now_ep = float(now_epoch_fn())
+    grace = max(0.0, float(grace_seconds))
+    for entry in cleaned:
+        if not entry['pin']:
+            continue
+        age = now_ep - entry['ts']
+        if 0.0 <= age <= grace:
+            return entry
+    return None
+
+
 def _record_reboot_schedule_entry(
     next_run_path: str,
     target_ts: float,
     now_epoch: float,
     merge_gap_seconds: float = ALT_SCHEDULE_MERGE_GAP_SECONDS,
     base_delay: float = 0.0,
+    missed_pin_reason=None,
+    force_pin: bool = False,
 ):
     """Write a single post-merge 'reboot' entry at target_ts into logs_alt/.next_run.
 
     - Strips any prior 'reboot' marker so there is never more than one 'reboot' entry.
-    - Absorbs earlier unpinned slots (ts < target_ts), same-second slots, and any
-      nearby slots inside the reboot merge window into the single target_ts entry
-      with combined reasons (e.g. 'reboot + Gather') and pin=True.
+    - Absorbs earlier unpinned slots within `merge_gap_seconds` of `target_ts`,
+      same-second slots, and any nearby slots inside the reboot merge window into
+      the single target_ts entry with combined reasons (e.g. 'reboot + Gather').
+    - Pure `reboot` (and `reboot` absorbing only unpinned slots) has `pin=False`;
+      only merging with a `pin=True` slot or `force_pin=True` (recently missed pin)
+      sets `pin=True`.
     - Collapses all remaining entries via `_collapse_merged_entries` so `.next_run`
       only stores post-merge timestamps with combined reasons.
     """
@@ -1006,7 +1042,9 @@ def _record_reboot_schedule_entry(
     before_entries = []
     after_entries = []
     absorbed_reasons = []
-    hit_pin = False
+    if missed_pin_reason:
+        absorbed_reasons.append(missed_pin_reason)
+    hit_pin = bool(force_pin)
     base_d = max(0.0, float(base_delay))
     window_end = (now_ep + base_d + gap) if base_d > 0.0 else (target + gap)
 
@@ -1015,7 +1053,10 @@ def _record_reboot_schedule_entry(
         if entry['pin'] and ts <= target - 1.0:
             before_entries.append(entry)
         elif (not entry['pin']) and ts < target:
-            absorbed_reasons.append(entry['reason'])
+            if (target - ts) < gap:
+                absorbed_reasons.append(entry['reason'])
+            else:
+                before_entries.append(entry)
         elif abs(ts - target) < 1.0:
             absorbed_reasons.append(entry['reason'])
             if entry['pin']:
@@ -1030,7 +1071,7 @@ def _record_reboot_schedule_entry(
     reboot_entry = {
         'ts': target,
         'reason': _combine_schedule_reasons('reboot', *absorbed_reasons),
-        'pin': True,
+        'pin': bool(hit_pin),
     }
     final_entries = (
         _collapse_merged_entries(before_entries, merge_gap_seconds=gap)
@@ -1211,6 +1252,9 @@ def _run_supervisor_inner(
         _log('[alt] Removed stale .reboot_alt trigger file at startup.')
     if _consume_run_vs_flag(run_vs_flag_path) is not None:
         _log('[alt] Removed stale .run_vs_records trigger file at startup.')
+    missed_pin_startup = _find_recently_missed_pin_entry(
+        next_run_path, now_epoch_fn=now_epoch_fn
+    )
     removed_n, remaining_n = _prune_expired_scheduled_runs(
         next_run_path, now_epoch_fn=now_epoch_fn
     )
@@ -1221,32 +1265,54 @@ def _run_supervisor_inner(
         )
     if (not alt_only) and alt_child is not None and alt_delay > 0.0:
         eff_gap = _load_alt_merge_gap_seconds(config_path)
-        eff_delay, merged_run_at = _resolve_alt_reboot_wait(
-            alt_delay,
-            next_run_path,
-            now_epoch_fn=now_epoch_fn,
-            merge_gap_seconds=eff_gap,
-        )
-        now_ep = float(now_epoch_fn())
-        target_ts = merged_run_at if merged_run_at is not None else (now_ep + eff_delay)
-        _record_reboot_schedule_entry(
-            next_run_path,
-            target_ts=target_ts,
-            now_epoch=now_ep,
-            merge_gap_seconds=eff_gap,
-            base_delay=alt_delay,
-        )
-        alt_child.wait_remaining = eff_delay
-        alt_child.scheduled_run_at = target_ts
-        if merged_run_at is not None:
-            merged_ts_str = datetime.fromtimestamp(merged_run_at).strftime('%H:%M:%S')
+        if missed_pin_startup is not None:
+            eff_delay = REBOOT_SETTLE_SECONDS
+            now_ep = float(now_epoch_fn())
+            target_ts = now_ep + eff_delay
+            _record_reboot_schedule_entry(
+                next_run_path,
+                target_ts=target_ts,
+                now_epoch=now_ep,
+                merge_gap_seconds=eff_gap,
+                base_delay=eff_delay,
+                missed_pin_reason=missed_pin_startup['reason'],
+                force_pin=True,
+            )
+            alt_child.wait_remaining = eff_delay
+            alt_child.scheduled_run_at = target_ts
+            missed_ts_str = datetime.fromtimestamp(missed_pin_startup['ts']).strftime('%H:%M:%S')
+            reason_label = missed_pin_startup['reason'] or 'pinned slot'
             _log(
-                f"[alt] Delaying initial alt_main.py launch by {eff_delay:.0f}s "
-                f"({_format_duration(eff_delay)}) — merged with nearby .next_run slot "
-                f"at {merged_ts_str} (base {alt_delay:.0f}s)."
+                f"[alt] Recently missed pinned slot '{reason_label}' at {missed_ts_str} "
+                f"— shortening alt launch delay to {eff_delay:.0f}s."
             )
         else:
-            _log(f"[alt] Delaying initial alt_main.py launch by {alt_delay:.0f}s after main starts.")
+            eff_delay, merged_run_at = _resolve_alt_reboot_wait(
+                alt_delay,
+                next_run_path,
+                now_epoch_fn=now_epoch_fn,
+                merge_gap_seconds=eff_gap,
+            )
+            now_ep = float(now_epoch_fn())
+            target_ts = merged_run_at if merged_run_at is not None else (now_ep + eff_delay)
+            _record_reboot_schedule_entry(
+                next_run_path,
+                target_ts=target_ts,
+                now_epoch=now_ep,
+                merge_gap_seconds=eff_gap,
+                base_delay=alt_delay,
+            )
+            alt_child.wait_remaining = eff_delay
+            alt_child.scheduled_run_at = target_ts
+            if merged_run_at is not None:
+                merged_ts_str = datetime.fromtimestamp(merged_run_at).strftime('%H:%M:%S')
+                _log(
+                    f"[alt] Delaying initial alt_main.py launch by {eff_delay:.0f}s "
+                    f"({_format_duration(eff_delay)}) — merged with nearby .next_run slot "
+                    f"at {merged_ts_str} (base {alt_delay:.0f}s)."
+                )
+            else:
+                _log(f"[alt] Delaying initial alt_main.py launch by {alt_delay:.0f}s after main starts.")
 
     def _run_alt_crash_report(script_path: str, rc: int) -> None:
         if alt_crash_report_fn is not None:
@@ -1387,6 +1453,9 @@ def _run_supervisor_inner(
                     child.backoff = min_backoff
                     child.wait_remaining = REBOOT_SETTLE_SECONDS
                     if alt_child is not None:
+                        missed_pin_linked = _find_recently_missed_pin_entry(
+                            next_run_path, now_epoch_fn=now_epoch_fn
+                        )
                         removed_n, remaining_n = _prune_expired_scheduled_runs(
                             next_run_path, now_epoch_fn=now_epoch_fn
                         )
@@ -1399,42 +1468,67 @@ def _run_supervisor_inner(
                         alt_child.active = True
                         alt_child.backoff = min_backoff
                         base_wait = REBOOT_SETTLE_SECONDS + alt_delay
-                        if alt_delay > 0.0:
+                        if alt_delay > 0.0 and missed_pin_linked is not None:
                             eff_gap = _load_alt_merge_gap_seconds(config_path)
-                            eff_wait, merged_run_at = _resolve_alt_reboot_wait(
-                                base_wait,
-                                next_run_path,
-                                now_epoch_fn=now_epoch_fn,
-                                merge_gap_seconds=eff_gap,
-                            )
+                            eff_wait = REBOOT_SETTLE_SECONDS
                             now_ep = float(now_epoch_fn())
-                            target_ts = merged_run_at if merged_run_at is not None else (now_ep + eff_wait)
+                            target_ts = now_ep + eff_wait
                             _record_reboot_schedule_entry(
                                 next_run_path,
                                 target_ts=target_ts,
                                 now_epoch=now_ep,
                                 merge_gap_seconds=eff_gap,
-                                base_delay=base_wait,
+                                base_delay=eff_wait,
+                                missed_pin_reason=missed_pin_linked['reason'],
+                                force_pin=True,
+                            )
+                            alt_child.wait_remaining = eff_wait
+                            alt_child.scheduled_run_at = target_ts
+                            alt_child.next_launch_args = []
+                            alt_child.error_retry_count = 0
+                            missed_ts_str = datetime.fromtimestamp(missed_pin_linked['ts']).strftime('%H:%M:%S')
+                            reason_label = missed_pin_linked['reason'] or 'pinned slot'
+                            _log(
+                                f"[alt] Recently missed pinned slot '{reason_label}' at {missed_ts_str} "
+                                f"— shortening linked alt launch delay to {eff_wait:.0f}s."
                             )
                         else:
-                            eff_wait, merged_run_at, target_ts = base_wait, None, None
-                        alt_child.wait_remaining = eff_wait
-                        alt_child.scheduled_run_at = target_ts
-                        alt_child.next_launch_args = []
-                        alt_child.error_retry_count = 0
-                        if merged_run_at is not None:
-                            merged_ts_str = datetime.fromtimestamp(merged_run_at).strftime('%H:%M:%S')
-                            _log(
-                                f"[alt] Linked reboot with main — relaunching in "
-                                f"{eff_wait:.0f}s ({_format_duration(eff_wait)}), "
-                                f"merged with nearby .next_run slot at {merged_ts_str} "
-                                f"(base {alt_delay:.0f}s)."
-                            )
-                        else:
-                            _log(
-                                f"[alt] Linked reboot with main — relaunching in "
-                                f"{alt_delay:.0f}s after main starts."
-                            )
+                            if alt_delay > 0.0:
+                                eff_gap = _load_alt_merge_gap_seconds(config_path)
+                                eff_wait, merged_run_at = _resolve_alt_reboot_wait(
+                                    base_wait,
+                                    next_run_path,
+                                    now_epoch_fn=now_epoch_fn,
+                                    merge_gap_seconds=eff_gap,
+                                )
+                                now_ep = float(now_epoch_fn())
+                                target_ts = merged_run_at if merged_run_at is not None else (now_ep + eff_wait)
+                                _record_reboot_schedule_entry(
+                                    next_run_path,
+                                    target_ts=target_ts,
+                                    now_epoch=now_ep,
+                                    merge_gap_seconds=eff_gap,
+                                    base_delay=base_wait,
+                                )
+                            else:
+                                eff_wait, merged_run_at, target_ts = base_wait, None, None
+                            alt_child.wait_remaining = eff_wait
+                            alt_child.scheduled_run_at = target_ts
+                            alt_child.next_launch_args = []
+                            alt_child.error_retry_count = 0
+                            if merged_run_at is not None:
+                                merged_ts_str = datetime.fromtimestamp(merged_run_at).strftime('%H:%M:%S')
+                                _log(
+                                    f"[alt] Linked reboot with main — relaunching in "
+                                    f"{eff_wait:.0f}s ({_format_duration(eff_wait)}), "
+                                    f"merged with nearby .next_run slot at {merged_ts_str} "
+                                    f"(base {alt_delay:.0f}s)."
+                                )
+                            else:
+                                _log(
+                                    f"[alt] Linked reboot with main — relaunching in "
+                                    f"{alt_delay:.0f}s after main starts."
+                                )
                     continue
 
                 if (not child.handles_reboot_codes) and rc == EXIT_ALT_RESCHEDULE:

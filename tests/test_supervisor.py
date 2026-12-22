@@ -2440,7 +2440,7 @@ class TestSupervisor(unittest.TestCase):
             self.assertEqual(
                 entries,
                 [
-                    {'ts': target_ts, 'reason': 'reboot + Gather', 'pin': True},
+                    {'ts': target_ts, 'reason': 'reboot + Gather', 'pin': False},
                     {'ts': now_ep + 4000.0, 'reason': 'Gather + VS daily', 'pin': True},
                 ],
             )
@@ -2555,9 +2555,121 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(
             seen_before_alt_launch,
-            [[{'ts': base_ep + 600.0, 'reason': 'reboot + Gather', 'pin': True}]],
+            [[{'ts': base_ep + 600.0, 'reason': 'reboot + Gather', 'pin': False}]],
         )
         self.assertEqual(seen_at_alt_launch, [False])
+
+    def test_reboot_pin_false_gap_respect_and_recently_missed_pin_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now_ep = 1_700_000_000.0
+
+            # 1. Pure reboot has pin=False
+            p_pure = os.path.join(tmp, '.next_run_pure')
+            pure_entries = supervisor._record_reboot_schedule_entry(
+                p_pure, target_ts=now_ep + 600.0, now_epoch=now_ep, merge_gap_seconds=900.0, base_delay=600.0
+            )
+            self.assertEqual(pure_entries, [{'ts': now_ep + 600.0, 'reason': 'reboot', 'pin': False}])
+
+            # 2. Earlier non-pin slot OUTSIDE merge_gap_seconds (gap=300s, target=+600s, slot=+100s -> diff=500s >= 300s)
+            #    must stay in before_entries; one WITHIN gap (+400s -> diff=200s < 300s) is absorbed.
+            p_gap = os.path.join(tmp, '.next_run_gap')
+            supervisor._write_schedule_queue(
+                p_gap,
+                [
+                    {'ts': now_ep + 100.0, 'reason': 'EarlyGather', 'pin': False},
+                    {'ts': now_ep + 400.0, 'reason': 'NearGather', 'pin': False},
+                ],
+                now_ep,
+                merge_gap_seconds=300.0,
+            )
+            gap_entries = supervisor._record_reboot_schedule_entry(
+                p_gap, target_ts=now_ep + 600.0, now_epoch=now_ep, merge_gap_seconds=300.0, base_delay=600.0
+            )
+            self.assertEqual(
+                gap_entries,
+                [
+                    {'ts': now_ep + 100.0, 'reason': 'EarlyGather', 'pin': False},
+                    {'ts': now_ep + 600.0, 'reason': 'reboot + NearGather', 'pin': False},
+                ],
+            )
+
+            # 3. Recently missed pin=True slot (2 min ago) shortens startup delay to REBOOT_SETTLE_SECONDS
+            #    and writes pin=True with 'reboot + VS sun_close'
+            repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+            alt_script = os.path.join(repo_root, 'alt_main.py')
+            config_path = os.path.join(repo_root, 'config.py')
+
+            p_missed = os.path.join(tmp, '.next_run_missed')
+            supervisor._write_schedule_queue(
+                p_missed,
+                [{'ts': now_ep - 120.0, 'reason': 'VS sun_close', 'pin': True}],
+                now_ep - 200.0,
+                merge_gap_seconds=900.0,
+            )
+            mono = [0.0]
+            alt_launch_times = []
+            seen_missed_entries = []
+
+            def fake_spawn_missed(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                if script == 'main.py':
+                    with open(p_missed, 'r', encoding='utf-8') as f:
+                        seen_missed_entries.append(json.load(f)['scheduled_entries'])
+                    return _FakeProc(script, mono[0] + 50.0, 0, lambda: mono[0])
+                alt_launch_times.append(mono[0])
+                return _FakeProc(script, mono[0] + 5.0, 0, lambda: mono[0])
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['-s']),
+                spawn_fn=fake_spawn_missed,
+                sleep_fn=lambda dt: mono.__setitem__(0, mono[0] + dt),
+                clock_fn=lambda: mono[0],
+                now_epoch_fn=lambda: now_ep + mono[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_flag_path=os.path.join(tmp, '.reboot_alt_m'),
+                alt_next_run_path=p_missed,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(alt_launch_times, [supervisor.REBOOT_SETTLE_SECONDS])
+            self.assertEqual(
+                seen_missed_entries,
+                [[{'ts': now_ep + supervisor.REBOOT_SETTLE_SECONDS, 'reason': 'reboot + VS sun_close', 'pin': True}]],
+            )
+
+            # 4. pin=True slot missed > 10 min ago (e.g. 650s ago) does NOT shorten the 600s startup delay
+            p_old = os.path.join(tmp, '.next_run_old_pin')
+            supervisor._write_schedule_queue(
+                p_old,
+                [{'ts': now_ep - 650.0, 'reason': 'VS sun_close', 'pin': True}],
+                now_ep - 700.0,
+                merge_gap_seconds=900.0,
+            )
+            mono2 = [0.0]
+            alt_launch_times2 = []
+
+            def fake_spawn_old(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                if script == 'main.py':
+                    return _FakeProc(script, mono2[0] + 700.0, 0, lambda: mono2[0])
+                alt_launch_times2.append(mono2[0])
+                return _FakeProc(script, mono2[0] + 5.0, 0, lambda: mono2[0])
+
+            rc2 = supervisor.run_supervisor(
+                supervisor.parse_args(['-s']),
+                spawn_fn=fake_spawn_old,
+                sleep_fn=lambda dt: mono2.__setitem__(0, mono2[0] + dt),
+                clock_fn=lambda: mono2[0],
+                now_epoch_fn=lambda: now_ep + mono2[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_flag_path=os.path.join(tmp, '.reboot_alt_o'),
+                alt_next_run_path=p_old,
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(alt_launch_times2, [600.0])
 
 
 if __name__ == '__main__':
