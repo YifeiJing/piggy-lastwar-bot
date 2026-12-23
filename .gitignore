@@ -17,3 +17,4 @@ vs_records/
 .claude/settings.local.json
 runs/
 weights/
+assets/latest_screen.png

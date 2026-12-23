@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import asyncio
 import json
+import math
 import os
 import tempfile
 import threading
@@ -530,6 +531,7 @@ class TelegramController:
             '/setzb <enabled> <level> | squads <1> | any <60> — set Zombie Boss preference\n'
             '/setzbwhitelist <on|off|add|remove> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
             '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
+            '/setinterval <value> — set the cycle interval seconds\n'
             '/recover [off|safe|full] — recovery mode (safe = press_back/reconnect only, never kicks phone; full = also restarts app up to 3/hr, still hard-stops on logout)\n'
             '/setgather [monday|satpause|dailyrecall|squads|levels] ... — view or configure all gold gathering options\n'
             '/monday_gather [on|off] — shortcut for /setgather monday (Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall)\n'
@@ -981,6 +983,20 @@ class TelegramController:
                 await msg.reply_text('Usage: /setdig <strategy>')
                 return
             engine.set_dig_strategy(args[0].lower())
+        elif cmd == '/setinterval':
+            if len(args) < 1:
+                await msg.reply_text('Usage: /setinterval <value>')
+                return
+            try:
+                value = float(args[0])
+            except ValueError:
+                await msg.reply_text('Value must be a float.')
+                return
+            if not math.isfinite(value) or value <= 0:
+                await msg.reply_text('Value must be a positive number.')
+                return
+            engine.set_cycle_interval(value)
+            await msg.reply_text(f'✅ Cycle interval set to {value}s')
         elif cmd == '/recover':
             if not args:
                 await msg.reply_text(

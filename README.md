@@ -2,6 +2,21 @@
 
 Modular, multi-account automation bot for **Last War: Survival** on Windows Android Emulators (900×1600 portrait, Traditional Chinese UI), driven either over **MuMu Player 12 IPC** or **ADB**, with full **Telegram** remote control, per-chat IAM, crash supervision, and automatic recovery.
 
+# Pre-requisites
+- [Mumu simulator](https://mumu.163.com): Must be Chinese version. Global version does not support IPC. The game should be in Traditonal Chinese version.
+- Windows OS 10/11: better to have standalone graphic cards if you are in a heavily active aliance. My machine with Nvidia 4070ti collects treasures in 0.1 - 0.2s.
+- Telegram: It acts as the user interface
+
+## Abilities
+- Excavator/Drone digging and treasure collecting
+![Excavator digging example](docs/excavator_treasure_capture.PNG)
+- Aliance help
+![Aliance help stats](docs/stats_capture.PNG)
+- Rally participation: DE, DW, ZB
+![ZB rally example](docs/rally_zb_capture.PNG)
+- Lucky gifts collecting
+![Luckg gifts example](docs/luck_gift_capture.PNG)
+
 ## Structure
 - `main.py`: Multi-account entry point (`--start` / `-s`, startup cleanup, OCR warmup, clean driver/logger shutdown, and `/reboot` exit-code / standalone self-respawn handling).
 - `alt_main.py`: Lightweight alt-account scheduled bot (emulator index `2`, 5-hour cycle, no Telegram required).

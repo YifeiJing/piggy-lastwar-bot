@@ -21,6 +21,7 @@ ACCOUNTS = [
         # 'launch' always runs and cannot be disabled.
         # List only the tasks you want active for this account:
         # 'enabled_tasks': ['help', 'dig'],
+        # 'cycle_interval': 3.0,
         # Dig collection strategy: 'check_and_tap' (default) or 'pre_tap'
         'dig_strategy': 'check_and_tap',
         # Recovery mode: 'off', 'safe' (press_back/reconnect only), or 'full' (also restarts app)
