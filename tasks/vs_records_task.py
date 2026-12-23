@@ -911,13 +911,85 @@ class VSRecordsTask:
         """Run OCR once and return coordinate-sorted [(xyxy_full, text, score), ...]."""
         return self._ocr_items_for_engine(image, scan_area, self.ocr_engine)
 
+    @staticmethod
+    def _merge_name_fragments(raw_items: List[Tuple[List[int], str]]) -> List[list]:
+        """Merge same-line OCR fragments in the commander name column left-to-right."""
+        if not raw_items:
+            return []
+        # Group fragments whose vertical centers are on the same text line (<= 18px apart).
+        groups: List[List[Tuple[List[int], str, float]]] = []
+        for xyxy, txt in raw_items:
+            ym = (xyxy[1] + xyxy[3]) / 2.0
+            placed = False
+            for grp in groups:
+                grp_ym = sum(item[2] for item in grp) / len(grp)
+                if abs(ym - grp_ym) <= 18.0:
+                    grp.append((xyxy, txt, ym))
+                    placed = True
+                    break
+            if not placed:
+                groups.append([(xyxy, txt, ym)])
+
+        merged: List[list] = []
+        for grp in groups:
+            grp.sort(key=lambda item: (item[0][0], item[0][1]))
+            parts: List[str] = []
+            prev_x2: Optional[int] = None
+            for xyxy, txt, _ym in grp:
+                if not parts:
+                    parts.append(txt)
+                else:
+                    prev_txt = parts[-1]
+                    gap = xyxy[0] - (prev_x2 if prev_x2 is not None else xyxy[0])
+                    both_ascii_alnum = (
+                        bool(prev_txt) and bool(txt)
+                        and prev_txt[-1].isascii() and prev_txt[-1].isalnum()
+                        and txt[0].isascii() and txt[0].isalnum()
+                    )
+                    sep = ' ' if (both_ascii_alnum or gap > 8) else ''
+                    parts.append(sep + txt)
+                prev_x2 = xyxy[2]
+            y1 = min(item[0][1] for item in grp)
+            y2 = max(item[0][3] for item in grp)
+            merged.append([(y1 + y2) / 2.0, ''.join(parts).strip(), False])
+        merged.sort(key=lambda item: item[0])
+        return merged
+
+    @classmethod
+    def _ocr_single_row_score(
+        cls,
+        img: np.ndarray,
+        name_ym: float,
+        list_area: Tuple[int, int, int, int],
+        ocr_engine,
+    ) -> Optional[Tuple[float, str]]:
+        """Re-run OCR on a tight right-side score cell crop to catch short scores like single-digit '0'."""
+        if not isinstance(img, np.ndarray) or img.ndim < 2 or ocr_engine is None:
+            return None
+        h, w = img.shape[:2]
+        if h < 100 or w < 700:
+            return None
+        x1 = max(list_area[0], 680)
+        x2 = min(list_area[2], w, 860)
+        y1 = max(list_area[1], int(round(name_ym - 20)))
+        y2 = min(list_area[3], h, int(round(name_ym + 80)))
+        if x2 - x1 < 40 or y2 - y1 < 30:
+            return None
+        cell_items = cls._ocr_items_for_engine(img, (x1, y1, x2, y2), ocr_engine)
+        for _xyxy, txt, _sc in cell_items:
+            s = txt.strip()
+            val = parse_vs_score(s)
+            if val is not None:
+                return float(val), s
+        return None
+
     @classmethod
     def _extract_daily_rows(cls, img: np.ndarray, ocr_engine) -> List[Tuple[str, float, str]]:
         """Extract [(name, score_num, raw_score_str), ...] from DAILY_LIST_AREA (excludes alliance sub-lines & My Rank)."""
         header_words = {'排名', '指挥官', '积分', '贡献', '未上榜', '我的同盟', '当日排名', '本周排名'}
         items = cls._ocr_items_for_engine(img, DAILY_LIST_AREA, ocr_engine)
         scores: List[Tuple[float, float, str]] = []
-        names: List[list] = []
+        raw_name_items: List[Tuple[List[int], str]] = []
         for xyxy, txt, _sc in items:
             s = txt.strip()
             if not s:
@@ -929,11 +1001,15 @@ class VSRecordsTask:
                 if val is not None:
                     scores.append((ym, val, s))
             elif 230 <= xc < 600:
-                if s in header_words or s.startswith('['):
-                    continue
-                names.append([ym, s, False])
+                raw_name_items.append((xyxy, s))
 
-        rows: List[Tuple[str, float, str]] = []
+        names = [
+            entry
+            for entry in cls._merge_name_fragments(raw_name_items)
+            if entry[1] and entry[1] not in header_words and not entry[1].startswith('[')
+        ]
+
+        rows_with_y: List[Tuple[float, str, float, str]] = []
         for sym, sval, sraw in scores:
             best_idx = None
             best_dist = None
@@ -946,8 +1022,26 @@ class VSRecordsTask:
                     best_idx = idx
             if best_idx is not None:
                 names[best_idx][2] = True
-                rows.append((names[best_idx][1], float(sval), sraw))
-        return rows
+                rows_with_y.append((names[best_idx][0], names[best_idx][1], float(sval), sraw))
+
+        # Fallback for unmatched player rows whose short score (e.g. single-digit '0') was missed on full-list OCR.
+        matched_ys = [r[0] for r in rows_with_y]
+        for nym, ntxt, used in names:
+            if used:
+                continue
+            # Skip partially clipped top-edge fragments and alliance sub-lines directly below a matched name.
+            if nym < DAILY_LIST_AREA[1] + 40:
+                continue
+            if any(30.0 <= (nym - my) <= 75.0 for my in matched_ys):
+                continue
+            rescanned = cls._ocr_single_row_score(img, nym, DAILY_LIST_AREA, ocr_engine)
+            if rescanned is not None:
+                sval, sraw = rescanned
+                rows_with_y.append((nym, ntxt, sval, sraw))
+                matched_ys.append(nym)
+
+        rows_with_y.sort(key=lambda r: r[0])
+        return [(name, sval, sraw) for _y, name, sval, sraw in rows_with_y]
 
     @classmethod
     def _extract_ranked_rows(
@@ -961,7 +1055,7 @@ class VSRecordsTask:
         items = cls._ocr_items_for_engine(img, list_area, ocr_engine)
         rank_items: List[Tuple[float, int]] = []
         score_items: List[list] = []
-        names: List[list] = []
+        raw_name_items: List[Tuple[List[int], str]] = []
         for xyxy, txt, _sc in items:
             s = txt.strip()
             if not s:
@@ -977,9 +1071,13 @@ class VSRecordsTask:
                 if val is not None:
                     score_items.append([ym, float(val), s, False])
             else:
-                if s in header_words or s.startswith('['):
-                    continue
-                names.append([ym, s, False])
+                raw_name_items.append((xyxy, s))
+
+        names = [
+            entry
+            for entry in cls._merge_name_fragments(raw_name_items)
+            if entry[1] and entry[1] not in header_words and not entry[1].startswith('[')
+        ]
 
         paired_ranks = {}
         for rym, rval in rank_items:
@@ -1753,7 +1851,34 @@ class VSRecordsTask:
         return payload
 
     @staticmethod
+    def _format_merged_day_score(member: dict, threshold: Optional[float] = None) -> Optional[str]:
+        """Format a compact per-day score label for weekly merged summary (e.g. '0', '3.6M', '2.13M')."""
+        raw_score = member.get('score')
+        score_fmt = member.get('score_fmt')
+        if raw_score is not None:
+            try:
+                val = float(raw_score)
+                if int(round(val)) == 0:
+                    return '0'
+                if not score_fmt:
+                    score_fmt = format_vs_score_millions(val, threshold)
+            except (TypeError, ValueError):
+                pass
+        if not score_fmt:
+            return None
+        s = str(score_fmt).strip()
+        if s.upper().endswith('M'):
+            num = s[:-1]
+            if '.' in num:
+                num = num.rstrip('0').rstrip('.')
+            if num in ('0', ''):
+                return '0'
+            return f'{num}M'
+        return s
+
+    @classmethod
     def _build_merged_daily_summary(
+        cls,
         daily_json: dict,
         thresh_label: str,
         test_prefix: str = '',
@@ -1762,8 +1887,13 @@ class VSRecordsTask:
         days = daily_json.get('days') if isinstance(daily_json, dict) else None
         if not isinstance(days, dict):
             return None, [], 0
+        raw_thresh = daily_json.get('threshold')
+        try:
+            threshold = float(raw_thresh) if raw_thresh is not None else None
+        except (TypeError, ValueError):
+            threshold = None
 
-        member_wds: Dict[str, List[int]] = {}
+        member_days: Dict[str, List[Tuple[int, Optional[str]]]] = {}
         recorded_wds: List[int] = []
         for wd_key in sorted(days.keys(), key=lambda x: int(x) if str(x).isdigit() else 99):
             try:
@@ -1780,11 +1910,11 @@ class VSRecordsTask:
                 name = str(m.get('name') or '').strip()
                 if not name:
                     continue
-                wlist = member_wds.setdefault(name, [])
-                if wd_num not in wlist:
-                    wlist.append(wd_num)
+                dlist = member_days.setdefault(name, [])
+                if all(w != wd_num for w, _ in dlist):
+                    dlist.append((wd_num, cls._format_merged_day_score(m, threshold)))
 
-        if not member_wds:
+        if not member_days:
             return None, [], 0
 
         min_wd, max_wd = min(recorded_wds), max(recorded_wds)
@@ -1794,15 +1924,15 @@ class VSRecordsTask:
             range_label = f"{WEEKDAY_SHORT_EN.get(min_wd, f'D{min_wd}')}-{WEEKDAY_SHORT_EN.get(max_wd, f'D{max_wd}')}"
 
         sorted_members = sorted(
-            member_wds.items(),
-            key=lambda kv: (-len(kv[1]), kv[1][0], kv[0]),
+            member_days.items(),
+            key=lambda kv: (-len(kv[1]), kv[1][0][0], kv[0]),
         )
         n_unique = len(sorted_members)
         count_label = '1 member' if n_unique == 1 else f'{n_unique} members'
         header = f'{test_prefix}VS Weekly Merged (< {thresh_label}, {range_label}, {count_label}):'
         lines = [
-            f"- {name}: {', '.join(WEEKDAY_TAB_TEXTS.get(w, str(w)) for w in wds)}"
-            for name, wds in sorted_members
+            f"- {name}: {', '.join(f'{WEEKDAY_TAB_TEXTS.get(w, str(w))}({sc})' if sc is not None else WEEKDAY_TAB_TEXTS.get(w, str(w)) for w, sc in day_pairs)}"
+            for name, day_pairs in sorted_members
         ]
         return header, lines, n_unique
 

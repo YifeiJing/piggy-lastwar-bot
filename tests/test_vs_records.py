@@ -1550,7 +1550,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                 drv.texts,
             )
             self.assertIn(
-                '[TEST] VS Weekly Merged (< 7.2M, Sat, 2 members):\n- PlayerB: 星期六\n- 玩家甲: 星期六',
+                '[TEST] VS Weekly Merged (< 7.2M, Sat, 2 members):\n- PlayerB: 星期六(4.12M)\n- 玩家甲: 星期六(6.5M)',
                 drv.texts,
             )
             self.assertIn(
@@ -2076,10 +2076,10 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     '- 玩家B: 6.50M\n'
                     '- 玩家C: 0.85M',
                     'VS Weekly Merged (< 7.2M, Mon-Wed, 4 members):\n'
-                    '- 玩家B: 星期一, 星期二, 星期三\n'
-                    '- 玩家A: 星期一, 星期三\n'
-                    '- 玩家D: 星期二\n'
-                    '- 玩家C: 星期三',
+                    '- 玩家B: 星期一(4.12M), 星期二(5M), 星期三(6.5M)\n'
+                    '- 玩家A: 星期一(6.5M), 星期三(7.199M)\n'
+                    '- 玩家D: 星期二(3M)\n'
+                    '- 玩家C: 星期三(0.85M)',
                 ],
             )
             self.assertEqual(
@@ -2121,6 +2121,49 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             self.assertIn('Alliance contribute Top 30 Summary:\n1: Contrib_6', drv.texts)
             # Weekly chat summary includes rounded score
             self.assertIn('VS weekly Top 30 (end of Saturday) Summary:\n1: Top_6 35.42M', drv.texts)
+
+    def test_extract_daily_rows_merges_split_name_and_rescans_zero_score(self):
+        class _Res:
+            def __init__(self, boxes, txts):
+                self.boxes = boxes
+                self.txts = txts
+                self.scores = [0.99] * len(txts)
+
+        class _FakeOCR:
+            def _run_ocr(self, cropped):
+                h, w = cropped.shape[:2]
+                # Full DAILY_LIST_AREA scan (900x850): 'D pra' split into 'pra' + 'D', and 'JK Kang' missing '0'
+                if w >= 800:
+                    return _Res(
+                        boxes=[
+                            _box(315, 603 - 355, 380, 644 - 355),
+                            _box(299, 612 - 355, 322, 635 - 355),
+                            _box(697, 630 - 355, 843, 664 - 355),
+                            _box(294, 653 - 355, 651, 689 - 355),
+                            _box(293, 1076 - 355, 417, 1117 - 355),
+                            _box(294, 1124 - 355, 654, 1166 - 355),
+                        ],
+                        txts=[
+                            'pra',
+                            'D',
+                            '4,597,750',
+                            '[DGET] Alliance',
+                            'JK Kang',
+                            '[DGET] Alliance',
+                        ],
+                    )
+                # Tight right-side score cell crop (180x100) detects single-digit '0'
+                return _Res(boxes=[_box(120, 30, 150, 65)], txts=['0'])
+
+        img = np.zeros((1600, 900, 3), dtype=np.uint8)
+        rows = VSRecordsTask._extract_daily_rows(img, _FakeOCR())
+        self.assertEqual(
+            rows,
+            [
+                ('D pra', 4597750.0, '4,597,750'),
+                ('JK Kang', 0.0, '0'),
+            ],
+        )
 
 
 if __name__ == '__main__':
