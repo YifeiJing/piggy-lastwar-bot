@@ -66,7 +66,8 @@ ACCOUNTS = [
         #         'enabled': True,
         #         'level': 70,
         #         'squads': [1],               # Configured squads (strictly enforced for ZB > any_squad_max_level)
-        #         'any_squad_max_level': 60,   # ZB <= this level allows any IDLE/RETURNING squad (0 = off)
+        #         'any_squad_max_level': 65,   # ZB <= this level allows any IDLE/RETURNING squad (0 = off)
+        #         'any_squad_lead_levels': {}, # Optional {lead_name: max_level} overriding any_squad_max_level per rally lead
         #         'whitelist': []
         #     }
         # ]

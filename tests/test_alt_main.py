@@ -305,7 +305,10 @@ class TestAltCycleAndFinally(unittest.TestCase):
             finally:
                 logger.close()
 
-        ordered = [x for x in call_log if x != 'screenshot']
+        ordered = [
+            x for x in call_log
+            if x != 'screenshot' and x != ('ocr_sidebar', alt_main.ALT_MAINTENANCE_OCR_SCAN_AREA)
+        ]
         self.assertEqual(
             ordered,
             [
@@ -415,7 +418,10 @@ class TestAltCycleAndFinally(unittest.TestCase):
                 )
             self.assertTrue(ok)
             self.assertEqual(sleeps, [7.0, 3.0])
-            ordered = [x for x in call_log if x != 'screenshot']
+            ordered = [
+            x for x in call_log
+            if x != 'screenshot' and x != ('ocr_sidebar', alt_main.ALT_MAINTENANCE_OCR_SCAN_AREA)
+        ]
             self.assertEqual(
                 ordered,
                 [
@@ -469,7 +475,10 @@ class TestAltCycleAndFinally(unittest.TestCase):
                 )
             self.assertTrue(ok)
             self.assertEqual(sleeps, [3.0])
-            ordered = [x for x in call_log if x != 'screenshot']
+            ordered = [
+            x for x in call_log
+            if x != 'screenshot' and x != ('ocr_sidebar', alt_main.ALT_MAINTENANCE_OCR_SCAN_AREA)
+        ]
             self.assertEqual(
                 ordered,
                 [
@@ -890,7 +899,10 @@ class TestAltCycleAndFinally(unittest.TestCase):
                 )
             self.assertTrue(ok)
 
-        ordered = [x for x in call_log if x != 'screenshot']
+        ordered = [
+            x for x in call_log
+            if x != 'screenshot' and x != ('ocr_sidebar', alt_main.ALT_MAINTENANCE_OCR_SCAN_AREA)
+        ]
         self.assertEqual(
             ordered,
             [
@@ -1081,7 +1093,10 @@ class TestAltCycleAndFinally(unittest.TestCase):
                 )
             self.assertTrue(ok)
 
-        ordered = [x for x in call_log if x != 'screenshot']
+        ordered = [
+            x for x in call_log
+            if x != 'screenshot' and x != ('ocr_sidebar', alt_main.ALT_MAINTENANCE_OCR_SCAN_AREA)
+        ]
         self.assertNotIn(('tap', 449, 888), ordered)
         self.assertEqual(
             ordered,
@@ -1859,7 +1874,10 @@ class TestAltDynamicRescheduling(unittest.TestCase):
         self.assertEqual(schedule_out['min_remaining_seconds'], 7920.0)
         self.assertEqual(schedule_out['next_delay'], 8040.0)  # 2h 12m + 2m = 2h 14m
 
-        ordered = [x for x in call_log if x != 'screenshot']
+        ordered = [
+            x for x in call_log
+            if x != 'screenshot' and x != ('ocr_sidebar', alt_main.ALT_MAINTENANCE_OCR_SCAN_AREA)
+        ]
         self.assertEqual(
             ordered,
             [
@@ -2393,7 +2411,8 @@ class TestAltDynamicRescheduling(unittest.TestCase):
                 )
             self.assertTrue(ok_a)
             self.assertEqual(gather_called, [])
-            self.assertEqual(ocr_a.calls, [alt_main.SIDEBAR_TIMER_SCAN_AREA])  # single pre-check scan
+            sidebar_calls = [c for c in ocr_a.calls if c == alt_main.SIDEBAR_TIMER_SCAN_AREA]
+            self.assertEqual(sidebar_calls, [alt_main.SIDEBAR_TIMER_SCAN_AREA])  # single pre-check scan
             self.assertEqual(sched_a['gather_remaining_seconds'], [10800.0, 7200.0, 14400.0, 12600.0])
             self.assertEqual(sched_a['next_delay'], 7320.0)
             self.assertEqual(driver.taps, [(100, 200), (512, 678)])
@@ -2477,7 +2496,8 @@ class TestAltDynamicRescheduling(unittest.TestCase):
                 )
             self.assertTrue(ok_bc)
             self.assertEqual(gather_runs_b, [[2, 3]])  # NOT skipped despite 2 ROI-only timers
-            self.assertEqual(len(ocr_bc.calls), 2)   # pre-gather check + post-gather scan
+            sidebar_bc = [c for c in ocr_bc.calls if c == alt_main.SIDEBAR_TIMER_SCAN_AREA]
+            self.assertEqual(len(sidebar_bc), 2)   # pre-gather check + post-gather scan
             self.assertEqual(sched_bc['gather_remaining_seconds'], [9000.0, 10800.0])
 
         # (d) GatherGoldTask dispatches >= 1 squad -> 120s post_gather_wait DOES run
@@ -6208,6 +6228,165 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
             self.assertEqual(len(cycle_entries), 1)
             self.assertAlmostEqual(cycle_entries[0]['ts'], tue_0000_ep + 7200.0, delta=1.0)
             self.assertEqual([e['reason'] for e in persisted['scheduled_entries']], ['Cycle', 'VS daily'])
+
+    def test_startup_maintenance_check_before_relocated_and_defers_30m(self):
+        self.assertEqual(alt_main.ALT_MAINTENANCE_DELAY_SECONDS, 1800.0)
+        self.assertEqual(alt_main.ALT_MAINTENANCE_CONFIRM_WAIT_SECONDS, 120.0)
+        jst = alt_main.JST
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = types.SimpleNamespace(
+                BASE_DIR=tmp,
+                ASSETS_DIR=tmp,
+                ALT_LOG_DIR=os.path.join(tmp, 'logs_alt'),
+                ALT_DUMP_DIR=os.path.join(tmp, 'dumps_alt'),
+                ACCOUNTS=[{
+                    'user_id': 'alt_maint',
+                    'mode': 'alt',
+                    'driver': 'mumu',
+                    'simulator_index': 0,
+                    'game_package': 'com.fun.lastwar.gp',
+                    'interval_hours': 2,
+                    'post_launch_delay': 0.0,
+                }],
+            )
+            now_dt = datetime(2026, 12, 23, 16, 30, 0, tzinfo=jst)
+            now_ep = now_dt.timestamp()
+            with open(os.path.join(tmp, alt_main.BASE_RELOCATED_POPUP_TEMPLATE), 'wb') as f:
+                f.write(b'fake')
+            paths = alt_main.resolve_alt_paths(cfg)
+            os.makedirs(os.path.dirname(paths['next_run_path']), exist_ok=True)
+            # Pre-seed an earlier gather slot (in 10m) and a later gather slot (in 60m)
+            with open(paths['next_run_path'], 'w', encoding='utf-8') as f:
+                json.dump({
+                    'merge_gap_seconds': 900.0,
+                    'scheduled_entries': [
+                        {'ts': now_ep + 600.0, 'reason': 'Gather', 'pin': False},
+                        {'ts': now_ep + 3600.0, 'reason': 'Gather', 'pin': False},
+                    ],
+                }, f)
+
+            class FakeLaunchReady:
+                def __init__(self, driver, **kw):
+                    self.driver = driver
+                    self.just_launched = False
+
+                def run(self, screen=None, allow_launch=True):
+                    return True
+
+            class FakeOCR:
+                def __init__(self, seq, confirm_box=None):
+                    self._seq = list(seq)
+                    self._confirm_box = confirm_box
+
+                def extract_texts(self, img, scan_area=None):
+                    if len(self._seq) > 1:
+                        return self._seq.pop(0)
+                    return list(self._seq[0]) if self._seq else []
+
+                def get_text_position(self, img, target_text, scan_area=None):
+                    if self._confirm_box and target_text in ('確定', '确定'):
+                        return self._confirm_box
+                    return None
+
+            reloc_called = []
+            reports = []
+            sched_out = {}
+            sleeps_1 = []
+
+            # Case 1: Maintenance popup detected after launch BEFORE base_relocated_popup.
+            # Taps Confirm (440, 960), waits 120s, still maintenance -> defers 30m without running relocated handler.
+            with mock.patch.object(alt_main.time, 'time', return_value=now_ep), \
+                 mock.patch.object(alt_main, '_interruptible_sleep', side_effect=lambda s, *a, **kw: (sleeps_1.append(s) or False)), \
+                 mock.patch.object(alt_main, '_handle_base_relocated', side_effect=lambda **kw: reloc_called.append(True)):
+                drv1 = _FakeDriver([])
+                alt_main.run_cycle(
+                    driver=drv1,
+                    cfg=cfg,
+                    launch_task_cls=FakeLaunchReady,
+                    now_fn=lambda: now_dt,
+                    matcher=_FakeMatcher({
+                        'base_btn.png': (100, 200),
+                        'base_relocated_popup.png': (450, 800),
+                    }),
+                    ocr_engine=FakeOCR(
+                        [[], ['伺服器維護更新中'], ['伺服器維護更新中']],
+                        confirm_box=(400, 940, 480, 980),
+                    ),
+                    schedule_out=sched_out,
+                    report_fn=reports.append,
+                )
+
+            self.assertEqual(reloc_called, [])
+            self.assertIn((440, 960), drv1.taps)
+            self.assertIn(120.0, sleeps_1)
+            self.assertEqual(sched_out['outcome'], 'skipped')
+            self.assertTrue(sched_out['replace_schedule'])
+            self.assertAlmostEqual(sched_out['next_delay'], 1800.0, delta=1.0)
+            self.assertEqual([e['reason'] for e in sched_out['scheduled_entries']], ['Maintenance', 'Gather'])
+            self.assertAlmostEqual(sched_out['scheduled_entries'][0]['ts'], now_ep + 1800.0, delta=1.0)
+            self.assertTrue(any('deferred 30m' in r for r in reports))
+
+            # Case 2: Maintenance detected on initial launch screen; after Confirm + 120s wait, game is NOT ready -> defers 30m
+            sched_launch = {}
+            sleeps_2 = []
+            with mock.patch.object(alt_main.time, 'time', return_value=now_ep), \
+                 mock.patch.object(alt_main, '_interruptible_sleep', side_effect=lambda s, *a, **kw: (sleeps_2.append(s) or False)), \
+                 mock.patch.object(alt_main, '_handle_base_relocated', side_effect=lambda **kw: reloc_called.append(True)):
+                drv2 = _FakeDriver([])
+                alt_main.run_cycle(
+                    driver=drv2,
+                    cfg=cfg,
+                    launch_task_cls=FakeLaunchReady,
+                    now_fn=lambda: now_dt,
+                    matcher=_FakeMatcher({}),  # neither base_btn nor world_btn -> not ready
+                    ocr_engine=FakeOCR([['Server under maintenance'], []]),
+                    schedule_out=sched_launch,
+                    report_fn=lambda _m: True,
+                )
+            self.assertEqual(reloc_called, [])
+            self.assertIn(alt_main.DEFAULT_ALT_MAINTENANCE_CONFIRM_POS, drv2.taps)
+            self.assertIn(120.0, sleeps_2)
+            self.assertEqual(sched_launch['outcome'], 'skipped')
+            self.assertAlmostEqual(sched_launch['next_delay'], 1800.0, delta=1.0)
+
+            # Case 3: Maintenance detected on launch -> taps Confirm -> waits 120s -> game IS ready -> continues cycle!
+            class FakeGatherNoop:
+                def __init__(self, driver, **kw):
+                    self.dispatched_squads = []
+                    self.last_dispatch_info = ''
+                    self.last_failure_reason = None
+
+                def run(self, available_squads=None):
+                    return True
+
+            sched_recovered = {}
+            sleeps_3 = []
+            with mock.patch.object(alt_main.time, 'time', return_value=now_ep), \
+                 mock.patch.object(alt_main, '_interruptible_sleep', side_effect=lambda s, *a, **kw: (sleeps_3.append(s) or False)), \
+                 mock.patch.object(alt_main, '_handle_base_relocated', side_effect=lambda **kw: reloc_called.append(True)):
+                drv3 = _FakeDriver([])
+                ok3 = alt_main.run_cycle(
+                    driver=drv3,
+                    cfg=cfg,
+                    launch_task_cls=FakeLaunchReady,
+                    gather_task_cls=FakeGatherNoop,
+                    now_fn=lambda: now_dt,
+                    matcher=_FakeMatcher({
+                        'base_btn.png': (100, 200),
+                        'base_relocated_popup.png': (450, 800),
+                    }),
+                    ocr_engine=FakeOCR(
+                        [['發現新版本更新'], [], []],
+                        confirm_box=(400, 940, 480, 980),
+                    ),
+                    schedule_out=sched_recovered,
+                    report_fn=lambda _m: True,
+                )
+            self.assertTrue(ok3)
+            self.assertIn((440, 960), drv3.taps)
+            self.assertIn(120.0, sleeps_3)
+            self.assertEqual(reloc_called, [True])
+            self.assertEqual(sched_recovered['outcome'], 'success')
 
 
 if __name__ == '__main__':

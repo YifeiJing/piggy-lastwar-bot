@@ -40,6 +40,7 @@ from tasks.daily_tasks import (
     build_squad_preview_image,
     get_rally_ds_name,
     parse_rally_squads,
+    parse_zb_any_squad_lead_levels,
     parse_zb_any_squad_max_level,
     read_sidebar_status_and_remaining,
 )
@@ -248,7 +249,19 @@ class BotEngine:
     BLACK_FRAME_MEAN_THRESHOLD = 5.0
     BLACK_FRAME_MAX_THRESHOLD = 15.0
     MAX_CONSECUTIVE_BLACK_FRAMES = 3
-    DEFAULT_FROZEN_SCREEN_TIMEOUT = 1200.0
+    DEFAULT_FROZEN_SCREEN_TIMEOUT = 600.0
+    FROZEN_CHAT_PROBE_POS = (400, 1500)
+    FROZEN_CHAT_PROBE_WAIT_SECONDS = 1.2
+    MAINTENANCE_RETRY_INTERVAL_SECONDS = 600.0
+    MAINTENANCE_CONFIRM_WAIT_SECONDS = 120.0
+    MAINTENANCE_OCR_KEYWORDS = (
+        '維護', '维护', '更新', 'maintenance',
+        '斷開連接', '断开连接', '重新啟動', '重新启动', 'disconnected',
+    )
+    MAINTENANCE_OCR_SCAN_AREA = (80, 450, 820, 1250)
+    MAINTENANCE_CONFIRM_KEYWORDS = ('確定', '确定', '確認', '确认', 'confirm', 'ok')
+    MAINTENANCE_CONFIRM_SCAN_AREA = (150, 700, 750, 1250)
+    MAINTENANCE_CONFIRM_FALLBACK_POS = (450, 960)
     CAPTURE_CLEANUP_INTERVAL_SECONDS = 86400.0
     GATHER_SUCCESS_COOLDOWN = 15.0
     GATHER_FAIL_COOLDOWN = 600.0
@@ -645,7 +658,23 @@ class BotEngine:
             applied.append('enabled_tasks')
         rally = data.get('rally_preference')
         if isinstance(rally, list) and all(isinstance(p, dict) and p.get('name') for p in rally):
-            self._rally_preference = copy.deepcopy(rally)
+            config_by_name = {
+                str(p.get('name', '')).strip().upper(): p
+                for p in self._rally_preference
+                if isinstance(p, dict) and p.get('name')
+            }
+            merged = copy.deepcopy(rally)
+            for p in merged:
+                cname = str(p.get('name', '')).strip().upper()
+                cfg_p = config_by_name.get(cname)
+                if (
+                    cname == 'ZB'
+                    and 'any_squad_lead_levels' not in p
+                    and isinstance(cfg_p, dict)
+                    and 'any_squad_lead_levels' in cfg_p
+                ):
+                    p['any_squad_lead_levels'] = copy.deepcopy(cfg_p['any_squad_lead_levels'])
+            self._rally_preference = merged
             applied.append('rally_preference')
         dig = data.get('dig_strategy')
         if dig in ('check_and_tap', 'pre_tap'):
@@ -1905,8 +1934,17 @@ class BotEngine:
                             sq_str = 'S' + '/'.join(str(s) for s in sq_tuple)
                             if pname == 'ZB':
                                 any_max = parse_zb_any_squad_max_level(pref)
-                                if any_max > 0 and len(set(sq_tuple)) < len(self.SQUAD_IDS):
-                                    sq_str += f' / ≤{any_max}:any'
+                                active_leads = [
+                                    n for n, lv in parse_zb_any_squad_lead_levels(pref).items()
+                                    if lv > 0
+                                ]
+                                if len(set(sq_tuple)) < len(self.SQUAD_IDS):
+                                    if any_max > 0:
+                                        sq_str += f' / ≤{any_max}:any'
+                                        if active_leads:
+                                            sq_str += f' (+{len(active_leads)} leads)'
+                                    elif active_leads:
+                                        sq_str += f' / {len(active_leads)} leads:any'
                             wl = pref.get('whitelist')
                             wl_desc = f"whitelist: {','.join(wl)}" if wl else ''
                             levels.append(f"{pref.get('name')} ({lv_str}, {sq_str}) {wl_desc}".strip())
@@ -2486,8 +2524,9 @@ class BotEngine:
             pname = str(pref.get('name', '')).strip().upper()
             if pname == 'ZB':
                 any_max = parse_zb_any_squad_max_level(pref)
-                if any_max > 0:
-                    # ZB Lv. <= any_max allows any IDLE or RETURNING squad (1-4); level is only known on War page.
+                has_lead_any = any(lv > 0 for lv in parse_zb_any_squad_lead_levels(pref).values())
+                if any_max > 0 or has_lead_any:
+                    # ZB Lv. <= threshold (default or per-lead) allows any IDLE or RETURNING squad (1-4); lead/level are only known on War page.
                     if idle_squads or returning_squads:
                         return (True, idle_squads)
                 else:
@@ -2886,6 +2925,10 @@ class BotEngine:
         check_frame = fresh if fresh is not None else screen
         if self._check_logout(check_frame, check_ocr=True):
             self._handle_logout_detected(check_frame, force_hard_stop=True)
+            return
+
+        if self._detect_maintenance(check_frame):
+            self._handle_maintenance_retry(check_frame)
             return
 
         now = time.time()
@@ -3907,6 +3950,11 @@ class BotEngine:
                             is not None
                         )
                     if not on_world:
+                        if self._detect_maintenance(screen):
+                            self._pending_squad_confirm = True
+                            self._squad_confirm_base_attempts = 0
+                            self._handle_maintenance_retry(screen)
+                            return
                         self._squad_confirm_base_attempts += 1
                         if self._squad_confirm_base_attempts < self.MAX_SQUAD_CONFIRM_BASE_ATTEMPTS:
                             print(
@@ -3944,6 +3992,14 @@ class BotEngine:
                                 raise
                             except Exception as e:
                                 print(f"[-] Auto-learn squads on /start failed: {e}")
+                            if not learned:
+                                check_scr = self.driver.screenshot()
+                                maint_scr = check_scr if check_scr is not None else screen
+                                if self._detect_maintenance(maint_scr):
+                                    self._pending_squad_confirm = True
+                                    self._squad_confirm_base_attempts = 0
+                                    self._handle_maintenance_retry(maint_scr)
+                                    return
                             if (
                                 not learned
                                 and self._squad_confirm_base_attempts < self.MAX_SQUAD_CONFIRM_BASE_ATTEMPTS
@@ -4144,16 +4200,231 @@ class BotEngine:
                 if self._check_logout(screen, check_ocr=True):
                     self._handle_logout_detected(screen, force_hard_stop=True)
                     return
+                if mode != 'off' and self._probe_frozen_screen_via_chat(screen):
+                    return
+                probe_frame = self.driver.screenshot()
+                check_frame = probe_frame if probe_frame is not None else screen
+                if self._check_logout(check_frame, check_ocr=True):
+                    self._handle_logout_detected(check_frame, force_hard_stop=True)
+                    return
+                if self._detect_maintenance(check_frame):
+                    self._handle_maintenance_retry(check_frame)
+                    return
                 if mode == 'full':
                     self._notify('⚠️ Frozen screen detected — initiating recovery...')
-                    self._image_notify('frozen', screen)
+                    self._image_notify('frozen', check_frame)
                     self._consecutive_stuck = max(self._consecutive_stuck, 1)
-                    self._handle_stuck_recovery(screen)
+                    self._handle_stuck_recovery(check_frame)
                 else:
                     self._notify('⚠️ Frozen screen detected (screen unchanged) — please check emulator.')
-                    self._image_notify('frozen', screen)
+                    self._image_notify('frozen', check_frame)
             return
         self._handle_stuck_recovery(screen)
+
+    def _probe_frozen_screen_via_chat(self, screen) -> bool:
+        """Tap the bottom chat bar to test whether a seemingly frozen screen is alive.
+
+        If chat opens (go_back_btn.png appears), tap go_back_btn to return to the map,
+        reset the frozen watchdog, and return True."""
+        print('[Engine] Suspected frozen screen — probing liveness via chat bar...')
+        cx, cy = self.FROZEN_CHAT_PROBE_POS
+        try:
+            self.driver.tap(cx, cy, jitter=3, sleep_time=0.2)
+        except TypeError:
+            self.driver.tap(cx, cy)
+        self._sleep(self.FROZEN_CHAT_PROBE_WAIT_SECONDS)
+        if self.kill_event.is_set():
+            raise TaskKilled('task killed during frozen chat probe')
+        after = self.driver.screenshot()
+        if after is None:
+            return False
+        go_back_pos = self.matcher.find_template(
+            after, os.path.join(ASSETS_DIR, 'go_back_btn.png'), threshold=0.8
+        )
+        if go_back_pos is not None:
+            print('[Engine] Frozen screen probe via chat succeeded — game is alive; returning to map.')
+            try:
+                self.driver.tap(go_back_pos[0], go_back_pos[1], jitter=2, sleep_time=0.2)
+            except TypeError:
+                self.driver.tap(go_back_pos[0], go_back_pos[1])
+            self._sleep(0.5)
+            self._reset_frozen_watchdog()
+            return True
+        print('[Engine] Frozen screen probe via chat failed — chat did not open.')
+        return False
+
+    def _detect_maintenance(self, screen) -> bool:
+        """Check center-screen OCR for server maintenance/update keywords."""
+        if screen is None:
+            return False
+        try:
+            texts = self.ocr_engine.extract_texts(screen, scan_area=self.MAINTENANCE_OCR_SCAN_AREA)
+        except Exception as e:
+            print(f"[-] Maintenance OCR check error: {e}")
+            texts = []
+        for text in texts or ():
+            lower = str(text).lower()
+            for kw in self.MAINTENANCE_OCR_KEYWORDS:
+                if kw.lower() in lower:
+                    print(f"[Engine] Detected server maintenance/update via OCR keyword {kw!r} in {text!r}")
+                    return True
+        return False
+
+    def _tap_maintenance_confirm(self, screen):
+        """Find and tap the Confirm button on a server maintenance/update dialog."""
+        confirm_pos = None
+        get_pos = getattr(self.ocr_engine, 'get_text_position', None)
+        if callable(get_pos) and screen is not None:
+            for kw in self.MAINTENANCE_CONFIRM_KEYWORDS:
+                try:
+                    xyxy = get_pos(screen, kw, scan_area=self.MAINTENANCE_CONFIRM_SCAN_AREA)
+                except Exception:
+                    xyxy = None
+                if xyxy is not None and len(xyxy) == 4:
+                    confirm_pos = ((int(xyxy[0]) + int(xyxy[2])) // 2, (int(xyxy[1]) + int(xyxy[3])) // 2)
+                    print(f"[Engine] Maintenance popup: tapping '{kw}' at {confirm_pos}...")
+                    break
+        if confirm_pos is None:
+            confirm_pos = self.MAINTENANCE_CONFIRM_FALLBACK_POS
+            print(f"[Engine] Maintenance popup: tapping fallback Confirm at {confirm_pos}...")
+        try:
+            self.driver.tap(confirm_pos[0], confirm_pos[1], jitter=2, sleep_time=0.2)
+        except TypeError:
+            self.driver.tap(confirm_pos[0], confirm_pos[1])
+        return confirm_pos
+
+    def _handle_maintenance_retry(self, screen) -> bool:
+        """Tap Confirm on maintenance/update dialog, wait up to 2m for reload, else retry every 10m
+        without consuming MAX_RESTARTS_PER_HOUR."""
+        mode = self.recover_mode
+        interval = max(0.0, float(self.MAINTENANCE_RETRY_INTERVAL_SECONDS))
+        confirm_wait = max(0.0, float(self.MAINTENANCE_CONFIRM_WAIT_SECONDS))
+        mins = max(1, int(round(interval / 60.0))) if interval >= 60.0 else 0
+        interval_label = f"{mins} min" if mins else f"{interval:.0f}s"
+
+        with self._config_lock:
+            pkg = self._game_package
+
+        if mode == 'off':
+            self._notify(
+                "🛠️ Server maintenance/update detected — waiting (recover=off, auto-recovery disabled)."
+            )
+            self._image_notify('maintenance', screen)
+            self._reset_frozen_watchdog()
+            return False
+
+        # Step 1: Tap Confirm on the maintenance/update dialog and wait briefly for client reload.
+        self._tap_maintenance_confirm(screen)
+        self._notify(
+            "🛠️ Server maintenance/update detected — tapped Confirm; waiting for reload "
+            f"(will retry in {interval_label} if still updating, does not count toward restart limit)."
+        )
+        self._image_notify('maintenance', screen)
+
+        launch_task = GameLaunchTask(self.driver)
+        if hasattr(launch_task, 'set_kill_event'):
+            launch_task.set_kill_event(self.kill_event)
+
+        if confirm_wait > 0:
+            confirm_deadline = time.monotonic() + confirm_wait
+            while time.monotonic() < confirm_deadline and not (
+                self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set()
+            ):
+                if self.kill_event.is_set():
+                    raise TaskKilled('task killed during maintenance confirm wait')
+                wait_s = min(5.0, max(0.0, confirm_deadline - time.monotonic()))
+                if wait_s > 0:
+                    self._sleep(wait_s)
+                if self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set():
+                    return False
+                if self.kill_event.is_set():
+                    raise TaskKilled('task killed during maintenance confirm wait')
+                frame = self.driver.screenshot()
+                if frame is None:
+                    continue
+                if self._check_logout(frame, check_ocr=True):
+                    self._handle_logout_detected(frame, force_hard_stop=True)
+                    return False
+                if (
+                    hasattr(launch_task, '_is_game_ready')
+                    and launch_task._is_game_ready(frame)
+                    and not self._detect_maintenance(frame)
+                ):
+                    self._consecutive_stuck = 0
+                    self._consecutive_black_frames = 0
+                    self._reset_frozen_watchdog()
+                    self.is_fresh_start = False
+                    self._notify('✅ Game recovered after tapping Confirm on maintenance dialog — resuming auto loop.')
+                    return True
+
+        if mode != 'full' or not pkg or not hasattr(self.driver, 'restart_app'):
+            self._reset_frozen_watchdog()
+            return False
+
+        # Step 2: Still updating — wait 10 min and restart app without counting toward MAX_RESTARTS_PER_HOUR.
+        wait_deadline = time.monotonic() + interval
+        while True:
+            if self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set():
+                return False
+            if self.kill_event.is_set():
+                raise TaskKilled('task killed during maintenance wait')
+            remaining = wait_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._sleep(min(5.0, remaining))
+
+        if self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set():
+            return False
+        if self.kill_event.is_set():
+            raise TaskKilled('task killed during maintenance wait')
+
+        pre_frame = self.driver.screenshot()
+        if pre_frame is not None and self._check_logout(pre_frame, check_ocr=True):
+            self._handle_logout_detected(pre_frame, force_hard_stop=True)
+            return False
+
+        self._notify(f"🔄 Maintenance retry: restarting {pkg}...")
+        self.driver.restart_app(pkg)
+
+        deadline = time.monotonic() + 90.0
+        while time.monotonic() < deadline and not (
+            self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set()
+        ):
+            if self.kill_event.is_set():
+                raise TaskKilled('task killed during maintenance restart wait')
+            wait_s = min(5.0, max(0.0, deadline - time.monotonic()))
+            if wait_s > 0:
+                self._sleep(wait_s)
+            if self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set():
+                return False
+            if self.kill_event.is_set():
+                raise TaskKilled('task killed during maintenance restart wait')
+            frame = self.driver.screenshot()
+            if frame is None:
+                continue
+            if self._check_logout(frame, check_ocr=True):
+                self._handle_logout_detected(frame, force_hard_stop=True)
+                return False
+            if (
+                hasattr(launch_task, '_is_game_ready')
+                and launch_task._is_game_ready(frame)
+                and not self._detect_maintenance(frame)
+            ):
+                self._consecutive_stuck = 0
+                self._consecutive_black_frames = 0
+                self._reset_frozen_watchdog()
+                self.is_fresh_start = False
+                self._notify('✅ Game restarted and recovered after maintenance — resuming auto loop.')
+                return True
+
+        # Still under maintenance or not yet ready: reset stuck counter so next cycle retries cleanly
+        self._consecutive_stuck = 0
+        self._consecutive_black_frames = 0
+        self._reset_frozen_watchdog()
+        self._notify(
+            f"🛠️ Game not ready after maintenance restart — will check again in {interval_label}."
+        )
+        return False
 
     def _detect_logout(self, screen, check_ocr: bool = False) -> bool:
         if screen is None:

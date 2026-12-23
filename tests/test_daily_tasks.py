@@ -2145,6 +2145,85 @@ class TestJoinRallyTaskRegressions(unittest.TestCase):
         self.assertFalse(t0_ret1.run(trigger_pos=(800, 1000), available_squads=set(), returning_squads={1}))
         self.assertEqual(wac0_b, [])
 
+    def test_zb_any_squad_lead_levels(self):
+        parse_map = dt_mod.parse_zb_any_squad_lead_levels
+        get_max = dt_mod.get_zb_any_squad_max_level
+        get_zb = dt_mod.get_zb_allowed_squads
+
+        # 1. Parser cleans invalid entries
+        self.assertEqual(parse_map({}), {})
+        self.assertEqual(parse_map({'any_squad_lead_levels': None}), {})
+        self.assertEqual(
+            parse_map({
+                'any_squad_lead_levels': {
+                    ' 随心 ': 85,
+                    'inVokeR': '80',
+                    'bad_bool': True,
+                    'bad_str': 'abc',
+                    'neg': -10,
+                    '': 90,
+                }
+            }),
+            {'随心': 85, 'inVokeR': 80, 'neg': 0},
+        )
+
+        # 2. Effective threshold & allowed squads per lead (with alliance tag & case-insensitive)
+        pref = {
+            'name': 'ZB',
+            'enabled': True,
+            'level': 90,
+            'squads': [1],
+            'any_squad_max_level': 65,
+            'any_squad_lead_levels': {
+                '随心': 85,
+                'inVokeR': 80,
+                'Tyreal': 70,
+            },
+            'whitelist': ['随心'],
+        }
+        self.assertEqual(get_max(pref, '[DGET]随心'), 85)
+        self.assertEqual(get_max(pref, '[ABCD]invoker'), 80)
+        self.assertEqual(get_max(pref, '[ABCD]UnknownLead'), 65)
+        self.assertEqual(get_zb(pref, 85, '[DGET]随心'), (1, 2, 3, 4))
+        self.assertEqual(get_zb(pref, 90, '[DGET]随心'), (1,))
+        self.assertEqual(get_zb(pref, 80, '[ABCD]invoker'), (1, 2, 3, 4))
+        self.assertEqual(get_zb(pref, 65, '[ABCD]UnknownLead'), (1, 2, 3, 4))
+        self.assertEqual(get_zb(pref, 70, '[ABCD]UnknownLead'), (1,))
+
+        disp_frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+
+        def _make_task(slots):
+            drv = FakeDriver()
+            t = JoinRallyTask(drv, rally_preference=[dict(pref)])
+            t._sleep = lambda _s: None
+            t._wait_for_war_page = lambda timeout=2.0: True
+            t._wait_for_send_out_screen = lambda timeout=5.0: disp_frame
+            t.wait_and_click = lambda path, timeout=5, **kw: os.path.basename(path) == 'send_out_btn.png'
+            t.analyze_rally_info = lambda: list(slots)
+            t._last_join_positions = [(460, 460)][:len(slots)]
+            return t
+
+        # 3. Mapped lead <= mapped level allows IDLE Squad 2 & RETURNING Squad 3
+        t_lead_idle = _make_task([(MonsterType.ZB, 85, True, '[DGET]随心')])
+        self.assertTrue(t_lead_idle.run(trigger_pos=(800, 1000), available_squads={2}, returning_squads=set()))
+        self.assertEqual(t_lead_idle.dispatched_squad, 2)
+
+        t_lead_ret = _make_task([(MonsterType.ZB, 80, True, '[DGET]INVOKER')])
+        self.assertTrue(t_lead_ret.run(trigger_pos=(800, 1000), available_squads=set(), returning_squads={3}))
+        self.assertEqual(t_lead_ret.dispatched_squad, 3)
+
+        # 4. Mapped lead > mapped level rejects when Squad 1 is busy
+        t_lead_over = _make_task([(MonsterType.ZB, 75, True, '[DGET]Tyreal')])
+        self.assertFalse(t_lead_over.run(trigger_pos=(800, 1000), available_squads={2}, returning_squads={3}))
+
+        # 5. Unknown lead falls back to any_squad_max_level (65)
+        t_unk_ok = _make_task([(MonsterType.ZB, 65, True, '[DGET]Other')])
+        self.assertTrue(t_unk_ok.run(trigger_pos=(800, 1000), available_squads={2}, returning_squads=set()))
+        self.assertEqual(t_unk_ok.dispatched_squad, 2)
+
+        t_unk_over = _make_task([(MonsterType.ZB, 70, True, '[DGET]Other')])
+        self.assertFalse(t_unk_over.run(trigger_pos=(800, 1000), available_squads={2}, returning_squads={3}))
+
 
 class TestPhase2TaskFeatures(unittest.TestCase):
     def setUp(self):

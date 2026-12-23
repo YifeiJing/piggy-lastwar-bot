@@ -78,6 +78,16 @@ DEFAULT_ALT_GAME_PACKAGE = 'com.fun.lastwar.gp'
 DEFAULT_ALT_INTERVAL_HOURS = 5.0
 DEFAULT_ALT_LAUNCH_TIMEOUT = 90.0
 DEFAULT_ALT_POST_LAUNCH_DELAY = 3.0
+ALT_MAINTENANCE_DELAY_SECONDS = 1800.0  # 30 minutes
+ALT_MAINTENANCE_CONFIRM_WAIT_SECONDS = 120.0  # 2 minutes
+ALT_MAINTENANCE_OCR_KEYWORDS = (
+    '維護', '维护', '更新', 'maintenance',
+    '斷開連接', '断开连接', '重新啟動', '重新启动', 'disconnected',
+)
+ALT_MAINTENANCE_OCR_SCAN_AREA = (80, 450, 820, 1250)
+ALT_MAINTENANCE_CONFIRM_KEYWORDS = ('確定', '确定', '確認', '确认', 'confirm', 'ok')
+ALT_MAINTENANCE_CONFIRM_SCAN_AREA = (150, 700, 750, 1250)
+DEFAULT_ALT_MAINTENANCE_CONFIRM_POS = (450, 960)
 DEFAULT_ALT_POST_BASE_DELAY = 7.0
 DEFAULT_ALT_POST_MINE_DELAY = 3.0
 DEFAULT_ALT_DISPATCH_SETTLE_DELAY = 1.0
@@ -342,6 +352,95 @@ def _is_base_relocated_popup(matcher: TemplateMatcher, screen, assets_dir: str) 
     return matcher.find_template(screen, popup_path, threshold=0.82) is not None
 
 
+def _is_maintenance_screen(ocr_engine, screen) -> bool:
+    """Return True if center-screen OCR contains server maintenance/update keywords."""
+    if ocr_engine is None or screen is None or not hasattr(ocr_engine, 'extract_texts'):
+        return False
+    try:
+        texts = ocr_engine.extract_texts(screen, scan_area=ALT_MAINTENANCE_OCR_SCAN_AREA)
+    except Exception as e:
+        print(f"[-] [alt] Maintenance OCR check error: {e}")
+        return False
+    for text in texts or ():
+        lower = str(text).lower()
+        for kw in ALT_MAINTENANCE_OCR_KEYWORDS:
+            if kw.lower() in lower:
+                print(f"[!] [alt] Server maintenance/update detected via OCR keyword {kw!r} in {text!r}")
+                return True
+    return False
+
+
+def _try_recover_from_maintenance(
+    driver,
+    screen,
+    acc: dict,
+    assets_dir: str,
+    matcher: TemplateMatcher,
+    ocr_engine,
+    stop_event: Optional[threading.Event],
+    launch_task_cls=GameLaunchTask,
+) -> bool:
+    """Tap Confirm on a maintenance/update dialog, wait 2 minutes, and check if game is ready.
+
+    Returns True if the game is ready after waiting (cycle should continue), or False if still
+    updating/not ready (caller should defer the cycle by 30 minutes)."""
+    confirm_pos = None
+    for kw in ALT_MAINTENANCE_CONFIRM_KEYWORDS:
+        confirm_pos = _find_ocr_target_center(
+            ocr_engine, screen, kw, scan_area=ALT_MAINTENANCE_CONFIRM_SCAN_AREA
+        )
+        if confirm_pos is not None:
+            print(f"[*] [alt] Maintenance popup: tapping '{kw}' at {confirm_pos}...")
+            break
+    if confirm_pos is None:
+        fallback = acc.get('maintenance_confirm_pos', DEFAULT_ALT_MAINTENANCE_CONFIRM_POS)
+        if isinstance(fallback, (list, tuple)) and len(fallback) == 2:
+            confirm_pos = (int(fallback[0]), int(fallback[1]))
+        else:
+            confirm_pos = DEFAULT_ALT_MAINTENANCE_CONFIRM_POS
+        print(f"[*] [alt] Maintenance popup: tapping fallback Confirm at {confirm_pos}...")
+
+    driver.tap(confirm_pos[0], confirm_pos[1])
+
+    wait_s = max(
+        0.0,
+        float(acc.get('maintenance_confirm_wait_seconds', ALT_MAINTENANCE_CONFIRM_WAIT_SECONDS)),
+    )
+    print(f"[*] [alt] Waiting {wait_s:.0f}s after tapping Confirm to check if game started...")
+    if wait_s > 0:
+        if _interruptible_sleep(wait_s, stop_event):
+            raise TaskKilled('alt cycle stopped during maintenance confirm wait')
+
+    after = driver.screenshot()
+    if after is None:
+        print('[-] [alt] Screenshot unavailable after 2m maintenance wait.')
+        return False
+    if _is_logout_screen(matcher, after, assets_dir):
+        print('[!] [alt] Logout dialog detected after maintenance wait — aborting.')
+        return False
+    if _is_maintenance_screen(ocr_engine, after):
+        print('[!] [alt] Maintenance/update popup still present after 2m wait — deferring cycle by 30m.')
+        return False
+
+    try:
+        launch_task = launch_task_cls(driver)
+    except TypeError:
+        launch_task = None
+    if launch_task is not None and hasattr(launch_task, '_is_game_ready'):
+        ready = bool(launch_task._is_game_ready(after))
+    else:
+        ready = (
+            matcher.find_template(after, os.path.join(assets_dir, 'base_btn.png'), threshold=0.8) is not None
+            or matcher.find_template(after, os.path.join(assets_dir, 'world_btn.png'), threshold=0.8) is not None
+        )
+    if ready or _is_base_relocated_popup(matcher, after, assets_dir):
+        print('[+] [alt] Game is ready after 2m maintenance wait — continuing cycle.')
+        return True
+
+    print('[-] [alt] Game not ready after 2m maintenance wait — deferring cycle by 30m.')
+    return False
+
+
 def _launch_and_wait_ready(
     driver,
     screen,
@@ -352,8 +451,16 @@ def _launch_and_wait_ready(
     stop_event: Optional[threading.Event],
     launch_task_cls=GameLaunchTask,
     activity_logger=None,
+    ocr_engine=None,
+    maintenance_out: Optional[dict] = None,
 ) -> bool:
     """Launch Last War (if not already ready) and wait until home/world screen is ready."""
+    if _is_maintenance_screen(ocr_engine, screen):
+        if maintenance_out is not None:
+            maintenance_out['detected'] = True
+            maintenance_out['screen'] = screen
+        return False
+
     if _is_base_relocated_popup(matcher, screen, assets_dir):
         return True
 
@@ -367,6 +474,11 @@ def _launch_and_wait_ready(
     orig_ready = getattr(launch_task, '_is_game_ready', None)
     if callable(orig_ready):
         def _ready_or_relocated(img):
+            if _is_maintenance_screen(ocr_engine, img):
+                if maintenance_out is not None:
+                    maintenance_out['detected'] = True
+                    maintenance_out['screen'] = img
+                return True
             return bool(orig_ready(img) or _is_base_relocated_popup(matcher, img, assets_dir))
         launch_task._is_game_ready = _ready_or_relocated
 
@@ -374,6 +486,9 @@ def _launch_and_wait_ready(
         launch_ok = bool(launch_task.run(screen=screen, allow_launch=True))
     except TypeError:
         launch_ok = bool(launch_task.run(screen=screen))
+
+    if maintenance_out is not None and maintenance_out.get('detected'):
+        return False
 
     if launch_ok:
         if activity_logger is not None and getattr(launch_task, 'just_launched', False):
@@ -399,10 +514,17 @@ def _launch_and_wait_ready(
             if _is_logout_screen(matcher, frame, assets_dir):
                 print('[!] [alt] Logout dialog detected during launch — aborting cycle.')
                 return False
+            if _is_maintenance_screen(ocr_engine, frame):
+                if maintenance_out is not None:
+                    maintenance_out['detected'] = True
+                    maintenance_out['screen'] = frame
+                return False
             is_ready = (
                 (hasattr(launch_task, '_is_game_ready') and launch_task._is_game_ready(frame))
                 or _is_base_relocated_popup(matcher, frame, assets_dir)
             )
+            if maintenance_out is not None and maintenance_out.get('detected'):
+                return False
             if is_ready:
                 if activity_logger is not None:
                     activity_logger.log_launch()
@@ -3217,6 +3339,8 @@ def format_cycle_report(summary: dict) -> str:
         f"[AltBot: {uid}] Cycle {status_label}",
         f"Launch / Home: {'OK' if summary.get('launch_ok') else 'Failed / Skipped'}",
     ]
+    if summary.get('maintenance'):
+        lines.append('Maintenance: Server update detected — deferred 30m')
 
     target = str(summary.get('relocate_target') or '').strip()
     if summary.get('relocated'):
@@ -3941,6 +4065,7 @@ def run_cycle(
                 summary['error_msg'] = 'Logout notification detected'
                 break
 
+            maint_flag: dict = {}
             if not _launch_and_wait_ready(
                 driver=driver,
                 screen=screen,
@@ -3951,10 +4076,31 @@ def run_cycle(
                 stop_event=stop_event,
                 launch_task_cls=launch_task_cls,
                 activity_logger=activity_logger,
+                ocr_engine=ocr,
+                maintenance_out=maint_flag,
             ):
-                summary['outcome'] = 'error'
-                summary['error_msg'] = 'Game launch or home screen timeout'
-                break
+                if maint_flag.get('detected'):
+                    maint_scr = maint_flag.get('screen')
+                    if maint_scr is None:
+                        maint_scr = driver.screenshot()
+                    if not _try_recover_from_maintenance(
+                        driver=driver,
+                        screen=maint_scr,
+                        acc=acc,
+                        assets_dir=assets_dir,
+                        matcher=tm,
+                        ocr_engine=ocr,
+                        stop_event=stop_event,
+                        launch_task_cls=launch_task_cls,
+                    ):
+                        summary['maintenance'] = True
+                        summary['outcome'] = 'skipped'
+                        summary['error_msg'] = 'Server maintenance/update detected'
+                        break
+                else:
+                    summary['outcome'] = 'error'
+                    summary['error_msg'] = 'Game launch or home screen timeout'
+                    break
 
             summary['launch_ok'] = True
 
@@ -3963,8 +4109,27 @@ def run_cycle(
                 if _interruptible_sleep(post_launch_delay, stop_event):
                     raise TaskKilled('alt cycle stopped during post-launch settle')
 
-            # Handle "base relocated" popup on startup if present (zero OCR overhead otherwise).
+            # Check server maintenance/update FIRST (before base relocated popup and cycle tasks).
             reloc_screen = driver.screenshot()
+            if _is_maintenance_screen(ocr, reloc_screen):
+                if _try_recover_from_maintenance(
+                    driver=driver,
+                    screen=reloc_screen,
+                    acc=acc,
+                    assets_dir=assets_dir,
+                    matcher=tm,
+                    ocr_engine=ocr,
+                    stop_event=stop_event,
+                    launch_task_cls=launch_task_cls,
+                ):
+                    reloc_screen = driver.screenshot()
+                else:
+                    summary['maintenance'] = True
+                    summary['outcome'] = 'skipped'
+                    summary['error_msg'] = 'Server maintenance/update detected'
+                    break
+
+            # Handle "base relocated" popup on startup if present (zero OCR overhead otherwise).
             if _is_base_relocated_popup(tm, reloc_screen, assets_dir):
                 summary['relocated'] = True
                 share_outcome = {}
@@ -4577,37 +4742,52 @@ def run_cycle(
         vs_cfg,
         state_store=vs_state_store,
     )
-    has_gather_timers = bool(summary.get('gather_remaining_seconds'))
-    config_interval_s = default_delay_s
-    genuine_gather_entries: List[dict] = []
-    for d in cycle_delays:
-        if not _is_finite_number(d):
-            continue
-        delay_s = max(0.0, float(d))
-        if has_gather_timers and (
-            config_interval_s <= 0.0 or delay_s < config_interval_s - 1e-6
-        ):
-            genuine_gather_entries.append({
-                'ts': end_ep + delay_s,
-                'reason': 'Gather',
+    if summary.get('maintenance'):
+        maint_delay = max(
+            0.0,
+            float(acc.get('maintenance_delay_seconds', ALT_MAINTENANCE_DELAY_SECONDS)),
+        )
+        maint_ts = end_ep + maint_delay
+        existing_entries = [e for e in existing_entries if float(e['ts']) >= maint_ts]
+        vs_entries = [e for e in vs_entries if float(e['ts']) >= maint_ts]
+        new_gather_entries = [{
+            'ts': maint_ts,
+            'reason': 'Maintenance',
+            'pin': False,
+        }]
+        cycle_delays = [maint_delay]
+    else:
+        has_gather_timers = bool(summary.get('gather_remaining_seconds'))
+        config_interval_s = default_delay_s
+        genuine_gather_entries: List[dict] = []
+        for d in cycle_delays:
+            if not _is_finite_number(d):
+                continue
+            delay_s = max(0.0, float(d))
+            if has_gather_timers and (
+                config_interval_s <= 0.0 or delay_s < config_interval_s - 1e-6
+            ):
+                genuine_gather_entries.append({
+                    'ts': end_ep + delay_s,
+                    'reason': 'Gather',
+                    'pin': False,
+                })
+
+        has_slot_within_interval = bool(genuine_gather_entries)
+        if not has_slot_within_interval and config_interval_s > 0.0:
+            interval_cutoff = end_ep + config_interval_s + 1e-6
+            for entry in list(vs_entries) + list(existing_entries):
+                if end_ep < float(entry['ts']) <= interval_cutoff:
+                    has_slot_within_interval = True
+                    break
+
+        new_gather_entries = list(genuine_gather_entries)
+        if not has_slot_within_interval:
+            new_gather_entries.append({
+                'ts': end_ep + config_interval_s,
+                'reason': 'Cycle',
                 'pin': False,
             })
-
-    has_slot_within_interval = bool(genuine_gather_entries)
-    if not has_slot_within_interval and config_interval_s > 0.0:
-        interval_cutoff = end_ep + config_interval_s + 1e-6
-        for entry in list(vs_entries) + list(existing_entries):
-            if end_ep < float(entry['ts']) <= interval_cutoff:
-                has_slot_within_interval = True
-                break
-
-    new_gather_entries = list(genuine_gather_entries)
-    if not has_slot_within_interval:
-        new_gather_entries.append({
-            'ts': end_ep + config_interval_s,
-            'reason': 'Cycle',
-            'pin': False,
-        })
     upcoming_entries = merge_scheduled_entries(
         existing_entries,
         new_gather_entries + vs_entries,
@@ -4632,6 +4812,7 @@ def run_cycle(
         schedule_out['scheduled_runs'] = list(upcoming_runs)
         schedule_out['scheduled_entries'] = list(upcoming_entries)
         schedule_out['timers_scanned'] = bool(summary.get('timers_scanned', False))
+        schedule_out['replace_schedule'] = bool(summary.get('timers_scanned', False) or summary.get('maintenance', False))
         schedule_out['gather_remaining_seconds'] = list(summary['gather_remaining_seconds'])
         schedule_out['min_remaining_seconds'] = summary['min_remaining_seconds']
         schedule_out['outcome'] = summary['outcome']
@@ -4864,7 +5045,9 @@ def run_loop(
                             state_store=vs_state_st,
                         )
                     )
-                cycle_scanned_flags.append(bool(cycle_schedule.get('timers_scanned', False)))
+                cycle_scanned_flags.append(
+                    bool(cycle_schedule.get('replace_schedule', cycle_schedule.get('timers_scanned', False)))
+                )
                 next_due[idx] = (clock_fn() + virtual_elapsed) + cycle_delay
 
                 if not is_supervised and max_cycles is not None and cycles >= max_cycles:

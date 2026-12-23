@@ -1134,6 +1134,142 @@ class TestPhase2EngineFeatures(EngineTestCase):
         self.assertEqual(drv_lo.backs, 0)
         self.assertEqual(drv_lo.restarts, [])
 
+    def test_frozen_chat_probe_and_maintenance_retry(self):
+        static_frame = np.full((200, 120, 3), 120, dtype=np.uint8)
+        self.assertEqual(BotEngine.DEFAULT_FROZEN_SCREEN_TIMEOUT, 600.0)
+        self.assertEqual(BotEngine.MAINTENANCE_RETRY_INTERVAL_SECONDS, 600.0)
+
+        # 1. Chat probe succeeds (go_back_btn appears): taps chat, taps go_back, no frozen alert or restart
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+        drv_ok = RecoverDriver(frames=[static_frame, static_frame, static_frame])
+        e_ok = BotEngine(
+            drv_ok, cycle_interval=0.1, logger=self.logger,
+            recover_mode='full', frozen_screen_timeout=0.05,
+        )
+        e_ok._sleep = lambda _s: None
+        ok_msgs = []
+        e_ok.set_notifier(ok_msgs.append)
+        e_ok.ocr_engine = FakeOCRTexts([[]])
+
+        class ChatOpenMatcher:
+            def find_template(self, screen, path, **kw):
+                if os.path.basename(path) == 'go_back_btn.png':
+                    return (70, 1510)
+                return None
+
+        e_ok.matcher = ChatOpenMatcher()
+        e_ok.enabled_tasks = set()
+        e_ok.stop_event.clear()
+        e_ok._cycle_tasks()  # baseline thumb
+        time.sleep(0.06)
+        e_ok._cycle_tasks()  # frozen -> chat probe opens chat -> returns to map
+        self.assertEqual(drv_ok.taps, [BotEngine.FROZEN_CHAT_PROBE_POS, (70, 1510)])
+        self.assertEqual(drv_ok.backs, 0)
+        self.assertEqual(drv_ok.restarts, [])
+        self.assertFalse(any('Frozen screen' in m for m in ok_msgs))
+
+        # 2. Chat probe fails + center OCR detects maintenance -> retries without consuming MAX_RESTARTS_PER_HOUR
+        ready_checks = {'n': 0}
+
+        class MaintLaunchTask:
+            def __init__(self, driver):
+                self.driver = driver
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+            def _is_game_ready(self, frame):
+                ready_checks['n'] += 1
+                return True
+
+        engine_mod.GameLaunchTask = MaintLaunchTask
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+        drv_m = RecoverDriver(frames=[static_frame] * 6)
+        e_m = BotEngine(
+            drv_m, cycle_interval=0.1, logger=self.logger,
+            recover_mode='full', frozen_screen_timeout=0.05,
+            game_package='com.fun.lastwar.gp',
+        )
+        e_m.MAINTENANCE_CONFIRM_WAIT_SECONDS = 0.0
+        e_m.MAINTENANCE_RETRY_INTERVAL_SECONDS = 0.01
+        e_m._sleep = lambda _s: None
+        m_msgs, m_imgs = [], []
+        e_m.set_notifier(m_msgs.append)
+        e_m.set_image_notifier(lambda name, img: m_imgs.append(name))
+        # Call sequence:
+        # 1) pre-probe logout check -> []
+        # 2) post-probe logout check -> []
+        # 3) post-probe maintenance check -> ['伺服器維護更新中'] (hits!)
+        # 4) pre-restart logout check -> []
+        # 5) post-restart logout check -> []
+        # 6) post-restart maintenance check -> [] (cleared!)
+        e_m.ocr_engine = FakeOCRTexts([
+            [], [], ['伺服器維護更新中'], [], [], [],
+        ])
+        e_m.enabled_tasks = set()
+        e_m.stop_event.clear()
+        # Pre-fill crash restart quota to prove maintenance retry does NOT count toward MAX_RESTARTS_PER_HOUR
+        now_ts = time.time()
+        e_m._restart_timestamps = [now_ts, now_ts, now_ts]
+
+        e_m._cycle_tasks()  # baseline thumb
+        time.sleep(0.06)
+        e_m._cycle_tasks()  # frozen -> chat probe fails -> maintenance detected -> tap Confirm -> restart & recover
+        self.assertIn(BotEngine.MAINTENANCE_CONFIRM_FALLBACK_POS, drv_m.taps)
+        self.assertEqual(drv_m.restarts, ['com.fun.lastwar.gp'])
+        self.assertEqual(len(e_m._restart_timestamps), 3)  # unchanged!
+        self.assertFalse(e_m.stop_event.is_set())
+        self.assertIn('maintenance', m_imgs)
+        self.assertTrue(any('tapped Confirm' in m for m in m_msgs))
+        self.assertTrue(any('recovered after maintenance' in m for m in m_msgs))
+
+        # 3. Startup LearnSquads fails + maintenance OCR -> skips Squad status broadcast, taps Confirm & recovers
+        drv_su = RecoverDriver(frames=[static_frame] * 6)
+        e_su = BotEngine(
+            drv_su, cycle_interval=0.1, logger=self.logger,
+            recover_mode='full', game_package='com.fun.lastwar.gp',
+        )
+        e_su.MAINTENANCE_CONFIRM_WAIT_SECONDS = 0.05
+        e_su._sleep = lambda _s: None
+        su_msgs = []
+        e_su.set_notifier(su_msgs.append)
+
+        class WorldAndSearchMatcher:
+            def find_template(self, screen, path, **kw):
+                b = os.path.basename(path)
+                if b in ('base_btn.png', 'search_btn.png'):
+                    return (100, 1200)
+                return None
+
+        class FailLearnTask:
+            def run(self):
+                return False
+
+        class ConfirmOCR(FakeOCRTexts):
+            def get_text_position(self, image, target_text, scan_area=None):
+                if target_text == '確定':
+                    return (400, 940, 480, 980)
+                return None
+
+        e_su.matcher = WorldAndSearchMatcher()
+        e_su._task_instances['learn_squads'] = FailLearnTask()
+        # 1) maintenance check after LearnSquads fails -> ['伺服器更新中']
+        # 2) logout check during confirm wait -> []
+        # 3) maintenance check during confirm wait -> [] (cleared!)
+        e_su.ocr_engine = ConfirmOCR([['伺服器更新中'], [], []])
+        e_su.enabled_tasks = set()
+        e_su.stop_event.clear()
+        e_su._pending_squad_confirm = True
+        e_su._cycle_tasks()
+
+        self.assertIn((440, 960), drv_su.taps)
+        self.assertEqual(drv_su.restarts, [])  # recovered directly after tapping Confirm
+        self.assertTrue(e_su._pending_squad_confirm)  # preserved so next cycle learns real squads
+        self.assertFalse(any('Squad status:' in m for m in su_msgs))
+        self.assertTrue(any('recovered after tapping Confirm' in m for m in su_msgs))
+
 
 class TestSquadTrackingAndGatherScheduling(EngineTestCase):
     def setUp(self):
@@ -3246,6 +3382,27 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         e.squad_states[1] = TeamState.IDLE
         e.team_state = TeamState.IDLE
         self.assertEqual(e._eligible_rally_check(), (True, {1, 2, 3, 4}))
+
+        # Per-lead any-squad map enables eligibility even when any_squad_max_level == 0
+        e.set_rally_preference([
+            {
+                'name': 'ZB',
+                'enabled': True,
+                'level': 80,
+                'squads': [1],
+                'any_squad_max_level': 0,
+                'any_squad_lead_levels': {'随心': 85, '魔靈': 90},
+                'whitelist': [],
+            },
+        ])
+        self.assertIn('ZB (Lv 80, S1 / 2 leads:any)', e.format_tasks())
+        e.squad_states = {1: TeamState.BUSY, 2: TeamState.IDLE, 3: TeamState.BUSY, 4: TeamState.BUSY}
+        e.team_state = TeamState.BUSY
+        self.assertEqual(e._eligible_rally_check(), (True, {2}))
+
+        # With both any_squad_max_level > 0 and lead map, renders both
+        self.assertTrue(e.set_ZB_any_squad_level(65))
+        self.assertIn('ZB (Lv 80, S1 / ≤65:any (+2 leads))', e.format_tasks())
 
     def test_ensure_world_map_on_start_and_resume_paths_and_give_up(self):
         frame = np.full((1600, 900, 3), 80, dtype=np.uint8)

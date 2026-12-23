@@ -1304,14 +1304,57 @@ def parse_zb_any_squad_max_level(pref) -> int:
         return ZB_ANY_SQUAD_MAX_LEVEL
 
 
-def get_zb_allowed_squads(pref, monster_level: int):
+def parse_zb_any_squad_lead_levels(pref) -> dict:
+    """Parse ZB per-lead any-squad max level map ({lead_name: max_level})."""
+    if not isinstance(pref, dict):
+        return {}
+    raw = pref.get('any_squad_lead_levels')
+    if not isinstance(raw, dict):
+        return {}
+    cleaned = {}
+    for name, lv_raw in raw.items():
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if isinstance(lv_raw, bool):
+            continue
+        try:
+            lv = max(0, int(lv_raw))
+        except (TypeError, ValueError):
+            continue
+        cleaned[name.strip()] = lv
+    return cleaned
+
+
+def get_zb_any_squad_max_level(pref, team_lead: str = '') -> int:
+    """Return the effective any-squad max level for a ZB rally.
+
+    If team_lead matches an entry in pref['any_squad_lead_levels'] (case-insensitive
+    substring match, preferring the longest matching name), return that entry's
+    configured level; otherwise fall back to parse_zb_any_squad_max_level(pref)."""
+    lead_levels = parse_zb_any_squad_lead_levels(pref)
+    if lead_levels and isinstance(team_lead, str) and team_lead.strip():
+        lead_lower = team_lead.lower()
+        best_len = -1
+        best_lv = None
+        for name, lv in lead_levels.items():
+            if name.lower() in lead_lower:
+                nlen = len(name)
+                if nlen > best_len or (nlen == best_len and (best_lv is None or lv > best_lv)):
+                    best_len = nlen
+                    best_lv = lv
+        if best_lv is not None:
+            return best_lv
+    return parse_zb_any_squad_max_level(pref)
+
+
+def get_zb_allowed_squads(pref, monster_level: int, team_lead: str = ''):
     """Return allowed squads for a Zombie Boss rally of monster_level.
 
-    When any_max = parse_zb_any_squad_max_level(pref) > 0 and 0 < level <= any_max,
+    When any_max = get_zb_any_squad_max_level(pref, team_lead) > 0 and 0 < level <= any_max,
     any squad (1..4) may join, prioritizing configured squads first. Otherwise,
     strictly enforce configured ZB squads (default (1,))."""
     base = parse_rally_squads(pref, 'ZB')
-    any_max = parse_zb_any_squad_max_level(pref)
+    any_max = get_zb_any_squad_max_level(pref, team_lead)
     try:
         lv = int(monster_level)
     except (TypeError, ValueError):
@@ -1624,8 +1667,8 @@ class JoinRallyTask(BaseTask):
                 elif m_type is MonsterType.ZB:
                     for pref in prefs:
                         if pref.get('name') == 'ZB' and pref.get('enabled'):
-                            any_max = parse_zb_any_squad_max_level(pref)
-                            allowed_squads = get_zb_allowed_squads(pref, m_level)
+                            any_max = get_zb_any_squad_max_level(pref, m_lead)
+                            allowed_squads = get_zb_allowed_squads(pref, m_level, m_lead)
                             if available_squads is not None:
                                 if any_max > 0 and m_level <= any_max:
                                     if not any(
