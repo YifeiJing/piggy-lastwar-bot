@@ -1906,10 +1906,31 @@ class TestStatsAltCommand(unittest.TestCase):
         msg = FakeMessage()
         self._run(ctrl._dispatch('/help', [], msg, 100))
         self.assertEqual(len(msg.replies), 1)
+        help_txt = msg.replies[0]
         self.assertIn(
             '/stats [alt] — today (11:00–10:59) & total counters (alt = AltBot cycles & next schedule)',
-            msg.replies[0],
+            help_txt,
         )
+        # Grouped sections exist and fit within Telegram's 4096-char message limit
+        for section in (
+            '🎮 Control (Main Bot):',
+            '📊 Status & Logs (Main Bot):',
+            '⚔️ Tasks, Rally & Gather Config (Main Bot):',
+            '📱 Manual & Screen (Main Bot):',
+            '🤖 Alt Bot (alt_main.py):',
+            '🔧 Other:',
+        ):
+            self.assertIn(section, help_txt)
+        alt_section = help_txt.split('🤖 Alt Bot (alt_main.py):', 1)[1].split('🔧 Other:', 1)[0]
+        for alt_cmd in (
+            '/stats alt',
+            '/reboot alt',
+            '/join_DGET',
+            '/record_vs_daily',
+            '/record_vs_weekly',
+        ):
+            self.assertIn(alt_cmd, alt_section)
+        self.assertLessEqual(len(help_txt), 4096)
 
 
 if __name__ == '__main__':

@@ -1696,6 +1696,94 @@ class TestSquadTrackingAndGatherScheduling(EngineTestCase):
         e_nopath.disable_task('help')
         self.assertEqual(set(os.listdir(self._tmp.name)), before)
 
+    def test_runtime_settings_cycle_interval_and_config_baseline_override(self):
+        import json
+
+        path = os.path.join(self._tmp.name, 'settings_baseline.json')
+        e1 = BotEngine(
+            RecoverDriver(), cycle_interval=3.0, logger=self.logger,
+            user_id='baseline_user', settings_path=path,
+            gather_levels=[10, 9, 8], recover_mode='safe',
+        )
+        e1.set_notifier(lambda _m: None)
+        e1.set_cycle_interval(1.5)
+        e1.set_gather_levels([7, 6])
+        e1.set_recover_mode('off')
+
+        # Unchanged config.py -> runtime overrides (including cycle_interval) persist
+        e2 = BotEngine(
+            RecoverDriver(), cycle_interval=3.0, logger=self.logger,
+            user_id='baseline_user', settings_path=path,
+            gather_levels=[10, 9, 8], recover_mode='safe',
+        )
+        self.assertEqual(e2.get_cycle_interval(), 1.5)
+        self.assertEqual(e2._gather_levels, [7, 6])
+        self.assertEqual(e2.recover_mode, 'off')
+
+        # User edits config.py: changes cycle_interval (3.0 -> 5.0) and gather_levels ([10,9,8] -> [10]),
+        # while recover_mode stays 'safe' in config.py.
+        # Changed fields adopt config.py; unchanged field keeps cached runtime override ('off').
+        e3 = BotEngine(
+            RecoverDriver(), cycle_interval=5.0, logger=self.logger,
+            user_id='baseline_user', settings_path=path,
+            gather_levels=[10], recover_mode='safe',
+        )
+        self.assertEqual(e3.get_cycle_interval(), 5.0)
+        self.assertEqual(e3._gather_levels, [10])
+        self.assertEqual(e3.recover_mode, 'off')
+
+        # Baseline on disk was refreshed to the new config.py values
+        with open(path, encoding='utf-8') as f:
+            saved = json.load(f)
+        self.assertEqual(saved['cycle_interval'], 5.0)
+        self.assertEqual(saved['config_baseline']['cycle_interval'], 5.0)
+        self.assertEqual(saved['config_baseline']['gather_levels'], [10])
+
+        # Subsequent runtime edit persists again across restart with the new config.py
+        e3.set_cycle_interval(2.0)
+        e4 = BotEngine(
+            RecoverDriver(), cycle_interval=5.0, logger=self.logger,
+            user_id='baseline_user', settings_path=path,
+            gather_levels=[10], recover_mode='safe',
+        )
+        self.assertEqual(e4.get_cycle_interval(), 2.0)
+        self.assertEqual(e4._gather_levels, [10])
+        self.assertEqual(e4.recover_mode, 'off')
+
+    def test_runtime_settings_legacy_v1_backfills_config_baseline(self):
+        import json
+
+        path = os.path.join(self._tmp.name, 'settings_legacy_v1.json')
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump({
+                'version': 1,
+                'recover_mode': 'off',
+                'gather_levels': [8, 7],
+            }, f)
+
+        # First load from legacy v1 file still honors cached runtime values and backfills baseline
+        e1 = BotEngine(
+            RecoverDriver(), cycle_interval=3.0, logger=self.logger,
+            user_id='legacy_user', settings_path=path,
+            recover_mode='safe', gather_levels=[10, 9],
+        )
+        self.assertEqual(e1.recover_mode, 'off')
+        self.assertEqual(e1._gather_levels, [8, 7])
+        with open(path, encoding='utf-8') as f:
+            migrated = json.load(f)
+        self.assertEqual(migrated['version'], 2)
+        self.assertEqual(migrated['config_baseline']['recover_mode'], 'safe')
+        self.assertEqual(migrated['config_baseline']['gather_levels'], [10, 9])
+
+        # Subsequent edit to config.py is now detected
+        e2 = BotEngine(
+            RecoverDriver(), cycle_interval=3.0, logger=self.logger,
+            user_id='legacy_user', settings_path=path,
+            recover_mode='full', gather_levels=[10, 9],
+        )
+        self.assertEqual(e2.recover_mode, 'full')
+        self.assertEqual(e2._gather_levels, [8, 7])
+
     def test_squad_template_rejects_flat_gray_and_ignores_corrupted_cache_on_load(self):
         import cv2
 
@@ -4696,6 +4784,7 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
             e2 = BotEngine(
                 drv, cycle_interval=0.1, logger=self.logger,
                 user_id='manual_ds_cap', enabled_tasks={'gather'},
+                daily_ds_target=2,
                 settings_path=sp,
             )
             self.assertEqual(e2.daily_ds_target, 15)
@@ -4877,6 +4966,57 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
         finally:
             engine_mod.TASK_MAP['donate'] = orig_donate_cls
             engine_mod.TASK_MAP['help'] = orig_help_cls
+
+    def test_format_squads_includes_rally_config_and_zb_any_squad_lead_map(self):
+        e = BotEngine(FakeDriver(), cycle_interval=0.1, logger=self.logger, enabled_tasks={'gather'})
+        e.set_rally_preference([
+            {'name': 'DW', 'enabled': False, 'level': [210, 220], 'squads': [1], 'whitelist': []},
+            {
+                'name': 'ZB',
+                'enabled': True,
+                'level': 80,
+                'squads': [1],
+                'any_squad_max_level': 65,
+                'any_squad_lead_levels': {
+                    '随心': 85,
+                    '魔靈': 90,
+                    'invalid_zero': 0,
+                    'invalid_bool': True,
+                    '': 70,
+                },
+                'whitelist': [],
+            },
+            {'name': 'DE', 'enabled': False, 'level': [15, 30], 'squads': [2, 3], 'whitelist': []},
+            {'name': 'DS', 'enabled': False, 'level': [15, 30], 'squads': [2, 3], 'whitelist': []},
+        ])
+        txt = e.format_squads(refresh=False)
+        self.assertIn('Gather config: Gold Lv.10→7, Squads 2,3 (✅)', txt)
+        self.assertIn('Rally config (❌):', txt)
+        self.assertIn('• DW (❌): Lv 210-220, S1', txt)
+        self.assertIn('• ZB (✅): Lv 80, S1 / ≤65:any (+2 leads, ≤85-90)', txt)
+        self.assertNotIn('随心', txt)
+        self.assertNotIn('invalid_zero', txt)
+        self.assertNotIn('invalid_bool', txt)
+        self.assertIn('• DE (❌): Lv 15-30, S2/3', txt)
+        self.assertIn('• DS (❌): Lv 15-30, S2/3', txt)
+
+        # When any_squad_max_level is 0, lead map summary still renders cleanly
+        self.assertTrue(e.set_ZB_any_squad_level(0))
+        txt_no_base_any = e.format_squads(refresh=False)
+        self.assertIn('• ZB (✅): Lv 80, S1 / 2 leads:any (≤85-90)', txt_no_base_any)
+
+        # Enabling rally flips Rally config header to ✅ and Gather config to ❌
+        e.enable_task('zb')
+        txt_rally_on = e.format_squads(refresh=False)
+        self.assertIn('Gather config: Gold Lv.10→7, Squads 2,3 (❌)', txt_rally_on)
+        self.assertIn('Rally config (✅):', txt_rally_on)
+
+        # Configuring all 4 squads for ZB omits any-squad suffix and lead map summary
+        self.assertTrue(e.set_rally_squads('ZB', [1, 2, 3, 4]))
+        txt_all4 = e.format_squads(refresh=False)
+        self.assertIn('• ZB (✅): Lv 80, S1/2/3/4', txt_all4)
+        self.assertNotIn(':any', txt_all4)
+        self.assertNotIn('leads', txt_all4)
 
 
 if __name__ == '__main__':

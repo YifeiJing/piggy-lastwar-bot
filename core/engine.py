@@ -2,6 +2,7 @@
 import copy
 import functools
 import json
+import math
 import os
 import queue
 import re
@@ -559,6 +560,11 @@ class BotEngine:
             else (matched_acc.get('game_package', 'com.fun.lastwar.gp') if matched_acc else 'com.fun.lastwar.gp')
         )
 
+        with self._config_lock:
+            self._config_baseline = json.loads(
+                json.dumps(self._settings_fields_snapshot_locked(), ensure_ascii=False)
+            )
+
         self._load_saved_settings()
 
         # Reconcile rally/gather mutual exclusion at startup (after persisted
@@ -586,25 +592,31 @@ class BotEngine:
 
     # ---- persisted runtime settings ----
 
+    def _settings_fields_snapshot_locked(self) -> dict:
+        return {
+            'enabled_tasks': sorted(t for t in self.enabled_tasks if t in CYCLE_TASKS),
+            'rally_preference': copy.deepcopy(self._rally_preference),
+            'dig_strategy': self._dig_strategy,
+            'recover_mode': self._recover_mode,
+            'cycle_interval': float(self.cycle_interval),
+            'gather_squads': list(self._gather_squads),
+            'gather_levels': list(self._gather_levels),
+            'monday_gather': bool(self._monday_gather_enabled),
+            'pause_gather_sat': bool(self._pause_gather_sat),
+            'daily_gather_recall': bool(self._daily_gather_recall),
+            'daily_dw_enabled': bool(self._daily_dw_enabled),
+            'daily_de_enabled': bool(self._daily_de_enabled),
+            'daily_de_target': int(self._daily_de_target),
+            'daily_ds_target': int(self._daily_ds_target),
+            'daily_alliance_donate': bool(self._daily_alliance_donate),
+        }
+
     def _settings_snapshot(self) -> dict:
         with self._config_lock:
-            return {
-                'version': 1,
-                'enabled_tasks': sorted(t for t in self.enabled_tasks if t in CYCLE_TASKS),
-                'rally_preference': copy.deepcopy(self._rally_preference),
-                'dig_strategy': self._dig_strategy,
-                'recover_mode': self._recover_mode,
-                'gather_squads': list(self._gather_squads),
-                'gather_levels': list(self._gather_levels),
-                'monday_gather': bool(self._monday_gather_enabled),
-                'pause_gather_sat': bool(self._pause_gather_sat),
-                'daily_gather_recall': bool(self._daily_gather_recall),
-                'daily_dw_enabled': bool(self._daily_dw_enabled),
-                'daily_de_enabled': bool(self._daily_de_enabled),
-                'daily_de_target': int(self._daily_de_target),
-                'daily_ds_target': int(self._daily_ds_target),
-                'daily_alliance_donate': bool(self._daily_alliance_donate),
-            }
+            snap = {'version': 2}
+            snap.update(self._settings_fields_snapshot_locked())
+            snap['config_baseline'] = copy.deepcopy(self._config_baseline)
+            return snap
 
     def _save_settings(self):
         """Atomically write user-tunable settings to self._settings_path (if set)."""
@@ -637,7 +649,12 @@ class BotEngine:
         return cleaned
 
     def _load_saved_settings(self):
-        """Override config.py defaults with settings saved by a previous run."""
+        """Override config.py defaults with settings saved by a previous run.
+
+        If a field in config.py changed compared to the saved `config_baseline`,
+        the new config.py value wins over the cached runtime override and the
+        saved baseline is refreshed on disk.
+        """
         path = self._settings_path
         if not path or not os.path.exists(path):
             return
@@ -651,83 +668,171 @@ class BotEngine:
             print(f"[-] Ignoring malformed saved settings {path}")
             return
 
+        saved_baseline = data.get('config_baseline')
+        has_baseline = isinstance(saved_baseline, dict)
+
+        def _config_changed(field: str) -> bool:
+            return (
+                has_baseline
+                and field in saved_baseline
+                and field in self._config_baseline
+                and self._config_baseline[field] != saved_baseline[field]
+            )
+
         applied = []
-        tasks = data.get('enabled_tasks')
-        if isinstance(tasks, list):
-            self.enabled_tasks = {t for t in tasks if isinstance(t, str) and t in CYCLE_TASKS}
-            applied.append('enabled_tasks')
-        rally = data.get('rally_preference')
-        if isinstance(rally, list) and all(isinstance(p, dict) and p.get('name') for p in rally):
-            config_by_name = {
-                str(p.get('name', '')).strip().upper(): p
-                for p in self._rally_preference
-                if isinstance(p, dict) and p.get('name')
-            }
-            merged = copy.deepcopy(rally)
-            for p in merged:
-                cname = str(p.get('name', '')).strip().upper()
-                cfg_p = config_by_name.get(cname)
-                if (
-                    cname == 'ZB'
-                    and 'any_squad_lead_levels' not in p
-                    and isinstance(cfg_p, dict)
-                    and 'any_squad_lead_levels' in cfg_p
-                ):
-                    p['any_squad_lead_levels'] = copy.deepcopy(cfg_p['any_squad_lead_levels'])
-            self._rally_preference = merged
-            applied.append('rally_preference')
-        dig = data.get('dig_strategy')
-        if dig in ('check_and_tap', 'pre_tap'):
-            self._dig_strategy = dig
-            applied.append('dig_strategy')
-        mode = data.get('recover_mode')
-        if mode in self.VALID_RECOVER_MODES:
-            self._recover_mode = mode
-            applied.append('recover_mode')
-        squads = self._clean_int_list(data.get('gather_squads'), (2, 3, 4))
-        if squads:
-            self._gather_squads = squads
-            applied.append('gather_squads')
-        levels = self._clean_int_list(data.get('gather_levels'), range(1, 11))
-        if levels:
-            self._gather_levels = levels
-            applied.append('gather_levels')
-        if isinstance(data.get('monday_gather'), bool):
+        config_overridden = []
+
+        if _config_changed('enabled_tasks'):
+            config_overridden.append('enabled_tasks')
+        else:
+            tasks = data.get('enabled_tasks')
+            if isinstance(tasks, list):
+                self.enabled_tasks = {t for t in tasks if isinstance(t, str) and t in CYCLE_TASKS}
+                applied.append('enabled_tasks')
+
+        if _config_changed('rally_preference'):
+            config_overridden.append('rally_preference')
+        else:
+            rally = data.get('rally_preference')
+            if isinstance(rally, list) and all(isinstance(p, dict) and p.get('name') for p in rally):
+                config_by_name = {
+                    str(p.get('name', '')).strip().upper(): p
+                    for p in self._rally_preference
+                    if isinstance(p, dict) and p.get('name')
+                }
+                merged = copy.deepcopy(rally)
+                for p in merged:
+                    cname = str(p.get('name', '')).strip().upper()
+                    cfg_p = config_by_name.get(cname)
+                    if (
+                        cname == 'ZB'
+                        and 'any_squad_lead_levels' not in p
+                        and isinstance(cfg_p, dict)
+                        and 'any_squad_lead_levels' in cfg_p
+                    ):
+                        p['any_squad_lead_levels'] = copy.deepcopy(cfg_p['any_squad_lead_levels'])
+                self._rally_preference = merged
+                applied.append('rally_preference')
+
+        if _config_changed('dig_strategy'):
+            config_overridden.append('dig_strategy')
+        else:
+            dig = data.get('dig_strategy')
+            if dig in ('check_and_tap', 'pre_tap'):
+                self._dig_strategy = dig
+                applied.append('dig_strategy')
+
+        if _config_changed('recover_mode'):
+            config_overridden.append('recover_mode')
+        else:
+            mode = data.get('recover_mode')
+            if mode in self.VALID_RECOVER_MODES:
+                self._recover_mode = mode
+                applied.append('recover_mode')
+
+        if _config_changed('cycle_interval'):
+            config_overridden.append('cycle_interval')
+        else:
+            raw_interval = data.get('cycle_interval')
+            if (
+                isinstance(raw_interval, (int, float))
+                and not isinstance(raw_interval, bool)
+                and math.isfinite(raw_interval)
+                and raw_interval > 0
+            ):
+                self.cycle_interval = float(raw_interval)
+                applied.append('cycle_interval')
+
+        if _config_changed('gather_squads'):
+            config_overridden.append('gather_squads')
+        else:
+            squads = self._clean_int_list(data.get('gather_squads'), (2, 3, 4))
+            if squads:
+                self._gather_squads = squads
+                applied.append('gather_squads')
+
+        if _config_changed('gather_levels'):
+            config_overridden.append('gather_levels')
+        else:
+            levels = self._clean_int_list(data.get('gather_levels'), range(1, 11))
+            if levels:
+                self._gather_levels = levels
+                applied.append('gather_levels')
+
+        if _config_changed('monday_gather'):
+            config_overridden.append('monday_gather')
+        elif isinstance(data.get('monday_gather'), bool):
             self._monday_gather_enabled = data['monday_gather']
             applied.append('monday_gather')
-        if isinstance(data.get('pause_gather_sat'), bool):
+
+        if _config_changed('pause_gather_sat'):
+            config_overridden.append('pause_gather_sat')
+        elif isinstance(data.get('pause_gather_sat'), bool):
             self._pause_gather_sat = data['pause_gather_sat']
             applied.append('pause_gather_sat')
-        if isinstance(data.get('daily_gather_recall'), bool):
+
+        if _config_changed('daily_gather_recall'):
+            config_overridden.append('daily_gather_recall')
+        elif isinstance(data.get('daily_gather_recall'), bool):
             self._daily_gather_recall = data['daily_gather_recall']
             applied.append('daily_gather_recall')
-        if isinstance(data.get('daily_dw_enabled'), bool):
+
+        if _config_changed('daily_dw_enabled'):
+            config_overridden.append('daily_dw_enabled')
+        elif isinstance(data.get('daily_dw_enabled'), bool):
             self._daily_dw_enabled = data['daily_dw_enabled']
             applied.append('daily_dw_enabled')
-        if isinstance(data.get('daily_de_enabled'), bool):
+
+        if _config_changed('daily_de_enabled'):
+            config_overridden.append('daily_de_enabled')
+        elif isinstance(data.get('daily_de_enabled'), bool):
             self._daily_de_enabled = data['daily_de_enabled']
             applied.append('daily_de_enabled')
-        raw_saved_de_target = data.get('daily_de_target')
-        if (
-            isinstance(raw_saved_de_target, int)
-            and not isinstance(raw_saved_de_target, bool)
-            and raw_saved_de_target >= 1
-        ):
-            self._daily_de_target = raw_saved_de_target
-            applied.append('daily_de_target')
-        raw_saved_ds_target = data.get('daily_ds_target')
-        if (
-            isinstance(raw_saved_ds_target, int)
-            and not isinstance(raw_saved_ds_target, bool)
-            and raw_saved_ds_target >= 0
-        ):
-            self._daily_ds_target = raw_saved_ds_target
-            applied.append('daily_ds_target')
-        if isinstance(data.get('daily_alliance_donate'), bool):
+
+        if _config_changed('daily_de_target'):
+            config_overridden.append('daily_de_target')
+        else:
+            raw_saved_de_target = data.get('daily_de_target')
+            if (
+                isinstance(raw_saved_de_target, int)
+                and not isinstance(raw_saved_de_target, bool)
+                and raw_saved_de_target >= 1
+            ):
+                self._daily_de_target = raw_saved_de_target
+                applied.append('daily_de_target')
+
+        if _config_changed('daily_ds_target'):
+            config_overridden.append('daily_ds_target')
+        else:
+            raw_saved_ds_target = data.get('daily_ds_target')
+            if (
+                isinstance(raw_saved_ds_target, int)
+                and not isinstance(raw_saved_ds_target, bool)
+                and raw_saved_ds_target >= 0
+            ):
+                self._daily_ds_target = raw_saved_ds_target
+                applied.append('daily_ds_target')
+
+        if _config_changed('daily_alliance_donate'):
+            config_overridden.append('daily_alliance_donate')
+        elif isinstance(data.get('daily_alliance_donate'), bool):
             self._daily_alliance_donate = data['daily_alliance_donate']
             applied.append('daily_alliance_donate')
+
         if applied:
             print(f"[*] Loaded saved settings from {path}: {', '.join(applied)}")
+        if config_overridden:
+            print(
+                f"[*] Config changed since last run — using config.py for: "
+                f"{', '.join(config_overridden)}"
+            )
+
+        baseline_incomplete = (
+            not has_baseline
+            or any(k not in saved_baseline for k in self._config_baseline)
+        )
+        if config_overridden or baseline_incomplete:
+            self._save_settings()
 
     def _squad_template_path(self, squad_id: int) -> str:
         uid_slug = (self.user_id or 'default').replace('/', '_').replace('\\', '_')
@@ -832,8 +937,10 @@ class BotEngine:
             if hasattr(task, 'set_image_notifier'):
                 task.set_image_notifier(fn)
 
+    @_persist_settings_after
     def set_cycle_interval(self, v):
-        self.cycle_interval = v
+        with self._config_lock:
+            self.cycle_interval = float(v)
 
     def get_cycle_interval(self):
         return self.cycle_interval
@@ -1350,6 +1457,27 @@ class BotEngine:
                 self._task_instances['dig'].dig_strategy = strategy
         self._notify(f"✅ Dig strategy updated to: {strategy}")
 
+    @staticmethod
+    def _parse_zb_any_squad_lead_levels(pref) -> list:
+        """Return [(lead_name, max_level), ...] for valid positive ZB any_squad_lead_levels entries."""
+        if not isinstance(pref, dict):
+            return []
+        raw = pref.get('any_squad_lead_levels')
+        if not isinstance(raw, dict):
+            return []
+        items = []
+        for name, val in raw.items():
+            lead = str(name).strip() if name is not None else ''
+            if not lead or isinstance(val, bool):
+                continue
+            try:
+                lv = int(val)
+            except (TypeError, ValueError):
+                continue
+            if lv > 0:
+                items.append((lead, lv))
+        return items
+
     def format_squads(self, refresh: bool = False) -> str:
         if refresh:
             try:
@@ -1359,6 +1487,7 @@ class BotEngine:
             except Exception as e:
                 print(f"[-] format_squads live refresh error: {e}")
         with self._config_lock:
+            enabled_snapshot = set(self.enabled_tasks)
             templates = dict(self._squad_templates)
             gather_squads = list(self._gather_squads)
             gather_levels = list(self._gather_levels)
@@ -1367,10 +1496,12 @@ class BotEngine:
             states = dict(self.squad_states)
             details = dict(self.squad_status_details)
         rally_squads_map = {name: tuple(DEFAULT_RALLY_SQUADS[name]) for name in ('DW', 'ZB', 'DE', 'DS')}
+        rally_prefs_by_name = {}
         for pref in rally_snapshot:
             pname = str(pref.get('name', '')).strip().upper()
             if pname in rally_squads_map:
                 rally_squads_map[pname] = parse_rally_squads(pref, pname)
+                rally_prefs_by_name[pname] = pref
         lines = ['Squad status:']
         for sid in self.SQUAD_IDS:
             st = states.get(sid, TeamState.IDLE)
@@ -1384,13 +1515,48 @@ class BotEngine:
             detail_str = f' ({detail})' if (st is not TeamState.IDLE and detail) else ''
             lines.append(f'{icon} Squad {sid} ({role}): {st.name}{detail_str} [{avatar}]')
         if gather_levels:
+            gather_on = 'gather' in enabled_snapshot and bool(gather_squads)
+            gather_icon = '✅' if gather_on else '❌'
             lv_str = (
                 f"Lv.{gather_levels[0]}→{gather_levels[-1]}"
                 if len(gather_levels) > 1
                 else f"Lv.{gather_levels[0]}"
             )
             sq_str = ','.join(str(s) for s in gather_squads)
-            lines.append(f'Gather config: Gold {lv_str}, Squads {sq_str}')
+            lines.append(f'Gather config: Gold {lv_str}, Squads {sq_str} ({gather_icon})')
+        rally_master_on = (
+            'rally' in enabled_snapshot
+            and any(p.get('enabled', False) for p in rally_snapshot)
+        )
+        lines.append(f"Rally config ({'✅' if rally_master_on else '❌'}):")
+        for rname in ('DW', 'ZB', 'DE', 'DS'):
+            pref = rally_prefs_by_name.get(rname)
+            if pref is None:
+                pref = {
+                    'name': rname,
+                    'enabled': False,
+                    'level': _DEFAULT_RALLY_LEVELS[rname],
+                    'squads': list(DEFAULT_RALLY_SQUADS[rname]),
+                }
+            sub_icon = '✅' if pref.get('enabled', False) else '❌'
+            lv_str = self._format_rally_level(pref)
+            sq_tuple = rally_squads_map[rname]
+            sq_str = 'S' + '/'.join(str(s) for s in sq_tuple)
+            if rname == 'ZB' and len(set(sq_tuple)) < len(self.SQUAD_IDS):
+                any_max = parse_zb_any_squad_max_level(pref)
+                lead_items = self._parse_zb_any_squad_lead_levels(pref)
+                lead_range = ''
+                if lead_items:
+                    lvs = [lv for _, lv in lead_items]
+                    lo, hi = min(lvs), max(lvs)
+                    lead_range = f'≤{lo}' if lo == hi else f'≤{lo}-{hi}'
+                if any_max > 0:
+                    sq_str += f' / ≤{any_max}:any'
+                    if lead_items:
+                        sq_str += f' (+{len(lead_items)} leads, {lead_range})'
+                elif lead_items:
+                    sq_str += f' / {len(lead_items)} leads:any ({lead_range})'
+            lines.append(f'• {rname} ({sub_icon}): {lv_str}, {sq_str}')
         return '\n'.join(lines)
 
     def build_squad_preview(self):
