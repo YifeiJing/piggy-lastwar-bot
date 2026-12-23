@@ -4810,6 +4810,57 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
             engine_mod.TASK_MAP['donate'] = orig_donate_cls
             engine_mod.TASK_MAP['help'] = orig_help_cls
 
+    def test_format_squads_includes_rally_config_and_zb_any_squad_lead_map(self):
+        e = BotEngine(FakeDriver(), cycle_interval=0.1, logger=self.logger, enabled_tasks={'gather'})
+        e.set_rally_preference([
+            {'name': 'DW', 'enabled': False, 'level': [210, 220], 'squads': [1], 'whitelist': []},
+            {
+                'name': 'ZB',
+                'enabled': True,
+                'level': 80,
+                'squads': [1],
+                'any_squad_max_level': 65,
+                'any_squad_lead_levels': {
+                    '随心': 85,
+                    '魔靈': 90,
+                    'invalid_zero': 0,
+                    'invalid_bool': True,
+                    '': 70,
+                },
+                'whitelist': [],
+            },
+            {'name': 'DE', 'enabled': False, 'level': [15, 30], 'squads': [2, 3], 'whitelist': []},
+            {'name': 'DS', 'enabled': False, 'level': [15, 30], 'squads': [2, 3], 'whitelist': []},
+        ])
+        txt = e.format_squads(refresh=False)
+        self.assertIn('Gather config: Gold Lv.10→7, Squads 2,3 (✅)', txt)
+        self.assertIn('Rally config (❌):', txt)
+        self.assertIn('• DW (❌): Lv 210-220, S1', txt)
+        self.assertIn('• ZB (✅): Lv 80, S1 / ≤65:any (+2 leads, ≤85-90)', txt)
+        self.assertNotIn('随心', txt)
+        self.assertNotIn('invalid_zero', txt)
+        self.assertNotIn('invalid_bool', txt)
+        self.assertIn('• DE (❌): Lv 15-30, S2/3', txt)
+        self.assertIn('• DS (❌): Lv 15-30, S2/3', txt)
+
+        # When any_squad_max_level is 0, lead map summary still renders cleanly
+        self.assertTrue(e.set_ZB_any_squad_level(0))
+        txt_no_base_any = e.format_squads(refresh=False)
+        self.assertIn('• ZB (✅): Lv 80, S1 / 2 leads:any (≤85-90)', txt_no_base_any)
+
+        # Enabling rally flips Rally config header to ✅ and Gather config to ❌
+        e.enable_task('zb')
+        txt_rally_on = e.format_squads(refresh=False)
+        self.assertIn('Gather config: Gold Lv.10→7, Squads 2,3 (❌)', txt_rally_on)
+        self.assertIn('Rally config (✅):', txt_rally_on)
+
+        # Configuring all 4 squads for ZB omits any-squad suffix and lead map summary
+        self.assertTrue(e.set_rally_squads('ZB', [1, 2, 3, 4]))
+        txt_all4 = e.format_squads(refresh=False)
+        self.assertIn('• ZB (✅): Lv 80, S1/2/3/4', txt_all4)
+        self.assertNotIn(':any', txt_all4)
+        self.assertNotIn('leads', txt_all4)
+
 
 if __name__ == '__main__':
     unittest.main()

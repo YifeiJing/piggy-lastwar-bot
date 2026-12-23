@@ -1428,6 +1428,27 @@ class BotEngine:
                 self._task_instances['dig'].dig_strategy = strategy
         self._notify(f"✅ Dig strategy updated to: {strategy}")
 
+    @staticmethod
+    def _parse_zb_any_squad_lead_levels(pref) -> list:
+        """Return [(lead_name, max_level), ...] for valid positive ZB any_squad_lead_levels entries."""
+        if not isinstance(pref, dict):
+            return []
+        raw = pref.get('any_squad_lead_levels')
+        if not isinstance(raw, dict):
+            return []
+        items = []
+        for name, val in raw.items():
+            lead = str(name).strip() if name is not None else ''
+            if not lead or isinstance(val, bool):
+                continue
+            try:
+                lv = int(val)
+            except (TypeError, ValueError):
+                continue
+            if lv > 0:
+                items.append((lead, lv))
+        return items
+
     def format_squads(self, refresh: bool = False) -> str:
         if refresh:
             try:
@@ -1437,6 +1458,7 @@ class BotEngine:
             except Exception as e:
                 print(f"[-] format_squads live refresh error: {e}")
         with self._config_lock:
+            enabled_snapshot = set(self.enabled_tasks)
             templates = dict(self._squad_templates)
             gather_squads = list(self._gather_squads)
             gather_levels = list(self._gather_levels)
@@ -1445,10 +1467,12 @@ class BotEngine:
             states = dict(self.squad_states)
             details = dict(self.squad_status_details)
         rally_squads_map = {name: tuple(DEFAULT_RALLY_SQUADS[name]) for name in ('DW', 'ZB', 'DE', 'DS')}
+        rally_prefs_by_name = {}
         for pref in rally_snapshot:
             pname = str(pref.get('name', '')).strip().upper()
             if pname in rally_squads_map:
                 rally_squads_map[pname] = parse_rally_squads(pref, pname)
+                rally_prefs_by_name[pname] = pref
         lines = ['Squad status:']
         for sid in self.SQUAD_IDS:
             st = states.get(sid, TeamState.IDLE)
@@ -1462,13 +1486,48 @@ class BotEngine:
             detail_str = f' ({detail})' if (st is not TeamState.IDLE and detail) else ''
             lines.append(f'{icon} Squad {sid} ({role}): {st.name}{detail_str} [{avatar}]')
         if gather_levels:
+            gather_on = 'gather' in enabled_snapshot and bool(gather_squads)
+            gather_icon = '✅' if gather_on else '❌'
             lv_str = (
                 f"Lv.{gather_levels[0]}→{gather_levels[-1]}"
                 if len(gather_levels) > 1
                 else f"Lv.{gather_levels[0]}"
             )
             sq_str = ','.join(str(s) for s in gather_squads)
-            lines.append(f'Gather config: Gold {lv_str}, Squads {sq_str}')
+            lines.append(f'Gather config: Gold {lv_str}, Squads {sq_str} ({gather_icon})')
+        rally_master_on = (
+            'rally' in enabled_snapshot
+            and any(p.get('enabled', False) for p in rally_snapshot)
+        )
+        lines.append(f"Rally config ({'✅' if rally_master_on else '❌'}):")
+        for rname in ('DW', 'ZB', 'DE', 'DS'):
+            pref = rally_prefs_by_name.get(rname)
+            if pref is None:
+                pref = {
+                    'name': rname,
+                    'enabled': False,
+                    'level': _DEFAULT_RALLY_LEVELS[rname],
+                    'squads': list(DEFAULT_RALLY_SQUADS[rname]),
+                }
+            sub_icon = '✅' if pref.get('enabled', False) else '❌'
+            lv_str = self._format_rally_level(pref)
+            sq_tuple = rally_squads_map[rname]
+            sq_str = 'S' + '/'.join(str(s) for s in sq_tuple)
+            if rname == 'ZB' and len(set(sq_tuple)) < len(self.SQUAD_IDS):
+                any_max = parse_zb_any_squad_max_level(pref)
+                lead_items = self._parse_zb_any_squad_lead_levels(pref)
+                lead_range = ''
+                if lead_items:
+                    lvs = [lv for _, lv in lead_items]
+                    lo, hi = min(lvs), max(lvs)
+                    lead_range = f'≤{lo}' if lo == hi else f'≤{lo}-{hi}'
+                if any_max > 0:
+                    sq_str += f' / ≤{any_max}:any'
+                    if lead_items:
+                        sq_str += f' (+{len(lead_items)} leads, {lead_range})'
+                elif lead_items:
+                    sq_str += f' / {len(lead_items)} leads:any ({lead_range})'
+            lines.append(f'• {rname} ({sub_icon}): {lv_str}, {sq_str}')
         return '\n'.join(lines)
 
     def build_squad_preview(self):
