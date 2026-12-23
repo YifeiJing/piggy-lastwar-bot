@@ -2015,7 +2015,7 @@ def build_squad_preview_image(templates: dict, states: dict, squad_ids=(1, 2, 3,
                 cv2.FONT_HERSHEY_SIMPLEX, 1.1, (180, 185, 195), 2, cv2.LINE_AA
             )
 
-        label = f'S{sid}: {status_txt}'
+        label = f'sq{sid}: {status_txt}'
         (tw, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
         tx = x0 + max(8, (tile_w - tw) // 2)
         cv2.putText(
@@ -2528,7 +2528,7 @@ class GatherGoldTask(BaseTask):
                     if selected_squad is None:
                         self.last_failure_reason = 'all_busy'
                         diag_str = ', '.join(
-                            f'S{sid}:(idle={idle},busy={busy})'
+                            f'sq{sid}:(idle={idle},busy={busy})'
                             for sid, (idle, busy) in badge_diag.items()
                         )
                         print(f"[Gather] Configured squads {self.gather_squads} are all busy [{diag_str}]")

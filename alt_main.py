@@ -2711,12 +2711,12 @@ def _scan_sidebar_gather_remaining(
                     tmpl_path = leader_path
 
             if not tmpl_path:
-                print(f"[*] [alt] Xi scan S{sid}: template=no -> skipped")
+                print(f"[*] [alt] Xi scan sq{sid}: template=no -> skipped")
                 continue
 
             tmpl_img = cv2.imread(tmpl_path)
             if tmpl_img is None or getattr(tmpl_img, 'size', 0) == 0:
-                print(f"[*] [alt] Xi scan S{sid}: template=no (unreadable) -> skipped")
+                print(f"[*] [alt] Xi scan sq{sid}: template=no (unreadable) -> skipped")
                 continue
 
             score = _compute_template_score(screen, tmpl_img, SIDEBAR_SQUAD_SCAN_AREA)
@@ -2737,7 +2737,7 @@ def _scan_sidebar_gather_remaining(
 
             if pos is None:
                 print(
-                    f"[*] [alt] Xi scan S{sid}: template=yes score={score_str} "
+                    f"[*] [alt] Xi scan sq{sid}: template=yes score={score_str} "
                     'pos=None -> skipped'
                 )
                 continue
@@ -2746,7 +2746,7 @@ def _scan_sidebar_gather_remaining(
                 status_txt, rem = read_sidebar_status_and_remaining(screen, pos, ocr_engine)
             except Exception as e:
                 print(
-                    f"[-] [alt] Xi scan S{sid}: template=yes score={score_str} "
+                    f"[-] [alt] Xi scan sq{sid}: template=yes score={score_str} "
                     f"pos={pos} ocr_error={e}"
                 )
                 continue
@@ -2770,7 +2770,7 @@ def _scan_sidebar_gather_remaining(
             else:
                 parsed_label = 'none'
             print(
-                f"[*] [alt] Xi scan S{sid}: template=yes score={score_str} "
+                f"[*] [alt] Xi scan sq{sid}: template=yes score={score_str} "
                 f"pos={pos} ocr={status_txt!r} -> {parsed_label}"
             )
 
@@ -3894,13 +3894,15 @@ def format_alt_stats_report(
         lines.append(
             f"• Next run: {first_dt.strftime('%Y-%m-%d %H:%M:%S')} (in {first_dur}) — {first_reason}"
         )
-        lines.append(f"• Upcoming queue ({len(merged_entries)}):")
-        for idx, entry in enumerate(merged_entries[:5], start=1):
-            entry_dt = datetime.fromtimestamp(float(entry['ts']), tz=JST)
-            entry_reason = str(entry.get('reason') or '').strip() or 'Scheduled'
-            lines.append(f"  {idx}. {entry_dt.strftime('%m-%d %H:%M:%S')} — {entry_reason}")
-        if len(merged_entries) > 5:
-            lines.append(f"  ... and {len(merged_entries) - 5} more")
+        remaining = merged_entries[1:]
+        if remaining:
+            lines.append(f"• Upcoming queue ({len(remaining)}):")
+            for idx, entry in enumerate(remaining[:5], start=1):
+                entry_dt = datetime.fromtimestamp(float(entry['ts']), tz=JST)
+                entry_reason = str(entry.get('reason') or '').strip() or 'Scheduled'
+                lines.append(f"  {idx}. {entry_dt.strftime('%m-%d %H:%M:%S')} — {entry_reason}")
+            if len(remaining) > 5:
+                lines.append(f"  ... and {len(remaining) - 5} more")
 
     return '\n'.join(lines)
 
@@ -4532,7 +4534,7 @@ def run_cycle(
 
                         info = getattr(gather_task, 'last_gather_info', None)
                         print(f"[*] [alt] Gather completed: {info or 'dispatched'}")
-                        gather_items.append(str(info) if info else f"S{squad_id} dispatched")
+                        gather_items.append(str(info) if info else f"sq{squad_id} dispatched")
                         if activity_logger is not None:
                             activity_logger.log_gather(info)
 
@@ -4542,7 +4544,7 @@ def run_cycle(
 
                     if dispatched_squads:
                         summary['gather_dispatched'] = gather_items
-                        squad_list = ', '.join(f'S{s}' for s in dispatched_squads)
+                        squad_list = ', '.join(f'sq{s}' for s in dispatched_squads)
                         print(
                             f"[*] [alt] Gather summary: dispatched {len(dispatched_squads)} "
                             f"squad(s) ({squad_list})."

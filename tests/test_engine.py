@@ -461,7 +461,7 @@ class TestRallyWiring(EngineTestCase):
         # Enabling a specific rally sub-task (or via set_DE_preference) activates rally & disables gather
         self.assertTrue(e.set_DE_preference(True, 15, 30))
         self.assertNotIn('gather', e.enabled_tasks)
-        self.assertIn('✅ rally  - DE (Lv 15-30, S2/3) enabled', e.format_tasks())
+        self.assertIn('✅ rally  - DE (Lv 15-30, sq2/3) enabled', e.format_tasks())
 
 
 class TestActivityRecording(EngineTestCase):
@@ -1347,7 +1347,7 @@ class TestSquadTrackingAndGatherScheduling(EngineTestCase):
         self.assertIn('Squad 2 (DE/DS/Gather): IDLE [tracked]', txt)
         self.assertIn('Squad 3 (DE/DS/Gather): MOVING [tracked]', txt)
         self.assertIn('Squad 4 (Reserve): MOVING [tracked]', txt)
-        self.assertIn('Gather config: Gold Lv.10→7, Squads 2,3', txt)
+        self.assertIn('Gather config (✅): Gold Lv.10→7, Squads 2,3', txt)
         # Reconfigure gather squads to [2, 4] -> verifies DE/DS vs DE/DS/Gather vs Gather labels
         self.assertTrue(e_reload.set_gather_squads([2, 4]))
         txt_alt = e_reload.format_squads()
@@ -2869,7 +2869,7 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         # Range formats
         self.assertTrue(e.set_DE_preference(True, 15, 30))
         self.assertEqual(e._rally_preference[0]['level'], [15, 30])
-        self.assertIn('✅ rally  - DE (Lv 15-30, S2/3) enabled', e.format_tasks())
+        self.assertIn('✅ rally  - DE (Lv 15-30, sq2/3) enabled', e.format_tasks())
 
         self.assertTrue(e.set_DE_preference(True, [20, 25]))
         self.assertEqual(e._rally_preference[0]['level'], [20, 25])
@@ -3071,8 +3071,8 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         dw_pref = [p for p in e._rally_preference if p['name'] == 'DW'][0]
         self.assertEqual(dw_pref['level'], [210, 220])
         tasks_txt = e.format_tasks()
-        self.assertIn('DE (Lv 30-30, S2/3)', tasks_txt)
-        self.assertIn('DW (Lv 210-220, S1)', tasks_txt)
+        self.assertIn('DE (Lv 30-30, sq2/3)', tasks_txt)
+        self.assertIn('DW (Lv 210-220, sq1)', tasks_txt)
 
         self.assertTrue(e.set_DW_preference(True, [200, 215]))
         self.assertEqual(dw_pref['level'], [200, 215])
@@ -3201,16 +3201,16 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         self.assertIn('Squad 3 (ZB/DS/Gather):', sq_txt)
         self.assertIn('Squad 4 (DW/DE):', sq_txt)
 
-        # format_tasks() renders S... suffixes (with / ≤60:any on ZB when < 4 squads configured)
+        # format_tasks() renders sq... suffixes (with / ≤60:any on ZB when < 4 squads configured)
         tasks_txt = e.format_tasks()
-        self.assertIn('DE (Lv 30-30, S2/4)', tasks_txt)
-        self.assertIn('DW (Lv 210-220, S1/4)', tasks_txt)
-        self.assertIn('ZB (Lv 70, S3 / ≤60:any)', tasks_txt)
+        self.assertIn('DE (Lv 30-30, sq2/4)', tasks_txt)
+        self.assertIn('DW (Lv 210-220, sq1/4)', tasks_txt)
+        self.assertIn('ZB (Lv 70, sq3 / ≤60:any)', tasks_txt)
 
         # When ZB already configures all 4 squads, / ≤60:any is omitted
         self.assertTrue(e.set_rally_squads('ZB', [1, 2, 3, 4]))
         tasks_all4 = e.format_tasks()
-        self.assertIn('ZB (Lv 70, S1/2/3/4)', tasks_all4)
+        self.assertIn('ZB (Lv 70, sq1/2/3/4)', tasks_all4)
         self.assertNotIn('≤60:any', tasks_all4)
 
         # _eligible_rally_check() respects custom squads (DW=[1,4] only)
@@ -3442,13 +3442,13 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         ])
 
         # Default renders ≤60:any
-        self.assertIn('ZB (Lv 80, S1 / ≤60:any)', e.format_tasks())
+        self.assertIn('ZB (Lv 80, sq1 / ≤60:any)', e.format_tasks())
 
         # Valid update to 40 -> renders ≤40:any and syncs rally task instance
         self.assertTrue(e.set_ZB_any_squad_level(40))
         self.assertEqual(e._rally_preference[0]['any_squad_max_level'], 40)
         self.assertEqual(e._task_instances['rally']._rally_preference[0]['any_squad_max_level'], 40)
-        self.assertIn('ZB (Lv 80, S1 / ≤40:any)', e.format_tasks())
+        self.assertIn('ZB (Lv 80, sq1 / ≤40:any)', e.format_tasks())
 
         # Invalid inputs rejected without mutating saved value
         for bad in (-1, True, False, 'bad', None):
@@ -3458,7 +3458,7 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
         # Setting to 0 disables any-squad: omits ≤...:any and gates strictly on configured IDLE squads
         self.assertTrue(e.set_ZB_any_squad_level(0))
         tasks_txt = e.format_tasks()
-        self.assertIn('ZB (Lv 80, S1)', tasks_txt)
+        self.assertIn('ZB (Lv 80, sq1)', tasks_txt)
         self.assertNotIn(':any', tasks_txt)
 
         # Squad 1 RETURNING or Squad 2 IDLE -> NOT eligible when any_squad_max_level == 0
@@ -3483,14 +3483,14 @@ class TestRallyDEAndMutualExclusion(EngineTestCase):
                 'whitelist': [],
             },
         ])
-        self.assertIn('ZB (Lv 80, S1 / 2 leads:any)', e.format_tasks())
+        self.assertIn('ZB (Lv 80, sq1 / 2 leads:any)', e.format_tasks())
         e.squad_states = {1: TeamState.BUSY, 2: TeamState.IDLE, 3: TeamState.BUSY, 4: TeamState.BUSY}
         e.team_state = TeamState.BUSY
         self.assertEqual(e._eligible_rally_check(), (True, {2}))
 
         # With both any_squad_max_level > 0 and lead map, renders both
         self.assertTrue(e.set_ZB_any_squad_level(65))
-        self.assertIn('ZB (Lv 80, S1 / ≤65:any (+2 leads))', e.format_tasks())
+        self.assertIn('ZB (Lv 80, sq1 / ≤65:any (+2 leads))', e.format_tasks())
 
     def test_ensure_world_map_on_start_and_resume_paths_and_give_up(self):
         frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
@@ -4637,12 +4637,12 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
         self.assertTrue(e.set_DS_preference(True, 15, 30))
         self.assertIn('rally', e.enabled_tasks)
         self.assertNotIn('gather', e.enabled_tasks)
-        self.assertIn('DS (Lv 15-30, S2/3)', e.format_tasks())
+        self.assertIn('DS (Lv 15-30, sq2/3)', e.format_tasks())
         self.assertIn('DS (鐵血戰車): enabled', e.format_ds_status())
 
         # set_rally_squads('ds', ...) works
         self.assertTrue(e.set_rally_squads('ds', [2, 4]))
-        self.assertIn('DS (Lv 15-30, S2/4)', e.format_tasks())
+        self.assertIn('DS (Lv 15-30, sq2/4)', e.format_tasks())
 
         # _eligible_rally_check allows RETURNING squads for DS (same as DE)
         e.squad_states = {1: TeamState.RALLYING, 2: TeamState.RETURNING, 3: TeamState.GATHERING, 4: TeamState.BUSY}
@@ -4657,7 +4657,7 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
         # enable_task('ds') re-enables DS with saved level/squads
         e.enable_task('ds')
         self.assertIn('rally', e.enabled_tasks)
-        self.assertIn('DS (Lv 15-30, S2/4)', e.format_tasks())
+        self.assertIn('DS (Lv 15-30, sq2/4)', e.format_tasks())
 
         # Stats tracks DS joins
         e.stats.record_rally('DS')
@@ -4990,31 +4990,31 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
             {'name': 'DS', 'enabled': False, 'level': [15, 30], 'squads': [2, 3], 'whitelist': []},
         ])
         txt = e.format_squads(refresh=False)
-        self.assertIn('Gather config: Gold Lv.10→7, Squads 2,3 (✅)', txt)
+        self.assertIn('\n\nGather config (✅): Gold Lv.10→7, Squads 2,3', txt)
         self.assertIn('Rally config (❌):', txt)
-        self.assertIn('• DW (❌): Lv 210-220, S1', txt)
-        self.assertIn('• ZB (✅): Lv 80, S1 / ≤65:any (+2 leads, ≤85-90)', txt)
+        self.assertIn('• DW (❌): Lv 210-220, sq1', txt)
+        self.assertIn('• ZB (✅): Lv 80, sq1 / ≤65:any (+2 leads, ≤85-90)', txt)
         self.assertNotIn('随心', txt)
         self.assertNotIn('invalid_zero', txt)
         self.assertNotIn('invalid_bool', txt)
-        self.assertIn('• DE (❌): Lv 15-30, S2/3', txt)
-        self.assertIn('• DS (❌): Lv 15-30, S2/3', txt)
+        self.assertIn('• DE (❌): Lv 15-30, sq2/3', txt)
+        self.assertIn('• DS (❌): Lv 15-30, sq2/3', txt)
 
         # When any_squad_max_level is 0, lead map summary still renders cleanly
         self.assertTrue(e.set_ZB_any_squad_level(0))
         txt_no_base_any = e.format_squads(refresh=False)
-        self.assertIn('• ZB (✅): Lv 80, S1 / 2 leads:any (≤85-90)', txt_no_base_any)
+        self.assertIn('• ZB (✅): Lv 80, sq1 / 2 leads:any (≤85-90)', txt_no_base_any)
 
         # Enabling rally flips Rally config header to ✅ and Gather config to ❌
         e.enable_task('zb')
         txt_rally_on = e.format_squads(refresh=False)
-        self.assertIn('Gather config: Gold Lv.10→7, Squads 2,3 (❌)', txt_rally_on)
+        self.assertIn('Gather config (❌): Gold Lv.10→7, Squads 2,3', txt_rally_on)
         self.assertIn('Rally config (✅):', txt_rally_on)
 
         # Configuring all 4 squads for ZB omits any-squad suffix and lead map summary
         self.assertTrue(e.set_rally_squads('ZB', [1, 2, 3, 4]))
         txt_all4 = e.format_squads(refresh=False)
-        self.assertIn('• ZB (✅): Lv 80, S1/2/3/4', txt_all4)
+        self.assertIn('• ZB (✅): Lv 80, sq1/2/3/4', txt_all4)
         self.assertNotIn(':any', txt_all4)
         self.assertNotIn('leads', txt_all4)
 

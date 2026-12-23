@@ -1514,6 +1514,7 @@ class BotEngine:
             detail = details.get(sid, '')
             detail_str = f' ({detail})' if (st is not TeamState.IDLE and detail) else ''
             lines.append(f'{icon} Squad {sid} ({role}): {st.name}{detail_str} [{avatar}]')
+        lines.append('')
         if gather_levels:
             gather_on = 'gather' in enabled_snapshot and bool(gather_squads)
             gather_icon = '✅' if gather_on else '❌'
@@ -1523,7 +1524,7 @@ class BotEngine:
                 else f"Lv.{gather_levels[0]}"
             )
             sq_str = ','.join(str(s) for s in gather_squads)
-            lines.append(f'Gather config: Gold {lv_str}, Squads {sq_str} ({gather_icon})')
+            lines.append(f'Gather config ({gather_icon}): Gold {lv_str}, Squads {sq_str}')
         rally_master_on = (
             'rally' in enabled_snapshot
             and any(p.get('enabled', False) for p in rally_snapshot)
@@ -1541,7 +1542,7 @@ class BotEngine:
             sub_icon = '✅' if pref.get('enabled', False) else '❌'
             lv_str = self._format_rally_level(pref)
             sq_tuple = rally_squads_map[rname]
-            sq_str = 'S' + '/'.join(str(s) for s in sq_tuple)
+            sq_str = 'sq' + '/'.join(str(s) for s in sq_tuple)
             if rname == 'ZB' and len(set(sq_tuple)) < len(self.SQUAD_IDS):
                 any_max = parse_zb_any_squad_max_level(pref)
                 lead_items = self._parse_zb_any_squad_lead_levels(pref)
@@ -2103,7 +2104,7 @@ class BotEngine:
                             pname = str(pref.get('name', '')).strip().upper()
                             lv_str = self._format_rally_level(pref)
                             sq_tuple = parse_rally_squads(pref)
-                            sq_str = 'S' + '/'.join(str(s) for s in sq_tuple)
+                            sq_str = 'sq' + '/'.join(str(s) for s in sq_tuple)
                             if pname == 'ZB':
                                 any_max = parse_zb_any_squad_max_level(pref)
                                 active_leads = [

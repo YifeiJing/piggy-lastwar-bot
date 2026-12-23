@@ -2078,8 +2078,8 @@ class TestAltDynamicRescheduling(unittest.TestCase):
             # 3 avatars + 1 non-duplicate ROI timer (02:50:00 = 10200s); 05:00:00 capped
             self.assertEqual(xis1, [11940.0, 14700.0, 12360.0, 10200.0])
             self.assertIn(alt_main.SIDEBAR_TIMER_SCAN_AREA, ocr1.areas)
-            self.assertIn('Xi scan S1: template=yes score=', logs1)
-            self.assertIn('Xi scan S3: template=yes score=', logs1)
+            self.assertIn('Xi scan sq1: template=yes score=', logs1)
+            self.assertIn('Xi scan sq3: template=yes score=', logs1)
             self.assertIn('pos=None -> skipped', logs1)
             self.assertIn("Xi ROI (90, 300, 270, 820) raw OCR=['03:19:20'", logs1)
             self.assertIn('Xi from avatars=3, from ROI=1, expected=4', logs1)
@@ -5831,13 +5831,12 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
                     '',
                     '📅 Next Schedule:',
                     '• Next run: 2026-12-22 14:25:00 (in 1h 25m) — Gather',
-                    '• Upcoming queue (2):',
-                    '  1. 12-22 14:25:00 — Gather',
-                    '  2. 12-22 15:30:00 — VS daily',
+                    '• Upcoming queue (1):',
+                    '  1. 12-22 15:30:00 — VS daily',
                 ]),
             )
 
-            # 3. > 5 queue truncation + < 1m duration + next game day rollover display
+            # 3. > 5 remaining queue truncation + < 1m duration + next game day rollover display
             next_day_now = datetime(2026, 12, 23, 11, 5, 0, tzinfo=jst).timestamp()
             many_entries = [
                 {'ts': next_day_now + 30.0, 'reason': 'Gather', 'pin': False},
@@ -5855,10 +5854,11 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
             self.assertIn('Cycles (Today, 11:00–10:59): 0', rep_many_lines)
             self.assertIn('Cycles (Total): 1', rep_many_lines)
             self.assertIn('• Next run: 2026-12-23 11:05:30 (in < 1m) — Gather', rep_many_lines)
-            self.assertIn('• Upcoming queue (7):', rep_many_lines)
-            self.assertIn('  ... and 2 more', rep_many_lines)
+            self.assertIn('• Upcoming queue (6):', rep_many_lines)
+            self.assertIn('  1. 12-23 12:05:00 — VS daily', rep_many_lines)
+            self.assertIn('  ... and 1 more', rep_many_lines)
 
-            # 4. Legacy .next_run without reason (scheduled_runs only) -> fallback to 'Scheduled', 12m duration
+            # 4. Legacy .next_run without reason (single entry) -> fallback to 'Scheduled', no duplicate queue block
             with open(paths['next_run_path'], 'w', encoding='utf-8') as f:
                 json.dump({'scheduled_runs': [now_ep + 720.0]}, f)
             rep_legacy = alt_main.format_alt_stats_report(cfg=cfg, now_epoch=now_ep)
@@ -5866,7 +5866,7 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
                 '• Next run: 2026-12-22 13:12:00 (in 12m) — Scheduled',
                 rep_legacy.splitlines(),
             )
-            self.assertIn('  1. 12-22 13:12:00 — Scheduled', rep_legacy.splitlines())
+            self.assertNotIn('Upcoming queue', rep_legacy)
 
     def test_alt_stats_tracks_donations_crystal_boss_and_last_vs_and_telegram_report(self):
         jst = timezone(timedelta(hours=9))

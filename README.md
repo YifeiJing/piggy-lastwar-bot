@@ -32,6 +32,168 @@ Modular, multi-account automation bot for **Last War: Survival** on Windows Andr
 - `config.example.py` → `config.py`: Local configuration template for both main (`'mode': 'main'`, default) and alt (`'mode': 'alt'`) accounts (`config.py` is gitignored).
 - `ARCHITECTURE.md`: Deep-dive technical & contract reference.
 
+## Architecture & Flow Diagrams
+
+### 1. System Overview & Process Supervisor (`supervisor.py`)
+
+```mermaid
+flowchart TD
+    START(["python supervisor.py [-s] [--no-alt | --alt-only]"]) --> INIT["Startup: rotate/prune logs/supervisor.log (5MBx5, 30d), clear stale .reboot_alt & .run_vs_records, prune expired .next_run"]
+    INIT --> ALT_INIT{"alt supervised alongside main?"}
+    ALT_INIT -->|"Yes (not --alt-only)"| ALT_DELAY["Initial alt delay: 600s (--alt-reboot-delay), coalesced in 15m merge window or 1s if pinned VS slot missed within 600s"]
+    ALT_INIT -->|"No (--alt-only / --no-alt)"| LOOP
+    ALT_DELAY --> LOOP["Supervision Poll Loop (0.25s, BOT_SUPERVISED=1)"]
+
+    subgraph IPC ["IPC & Shared Files (logs_alt/)"]
+        F_REBOOT[("logs_alt/.reboot_alt")]
+        F_VS[("logs_alt/.run_vs_records")]
+        F_NEXT[("logs_alt/.next_run (scheduled_entries + pin)")]
+    end
+
+    TG_BRIDGE["TelegramController in main.py (/reboot alt, /join_DGET, /record_vs_daily, /record_vs_weekly)"] -.->|"writes trigger"| F_REBOOT
+    TG_BRIDGE -.->|"writes JSON trigger"| F_VS
+
+    LOOP --> POLL_IPC{"Trigger file present?"}
+    POLL_IPC -->|"Yes (.reboot_alt / .run_vs_records)"| IPC_ACT["Prune expired .next_run, stop alt if running, relaunch alt in 1s with one-shot args (--share-location / --join-alliance / --run-vs-records) without touching main"]
+    F_REBOOT -.->|"polled"| POLL_IPC
+    F_VS -.->|"polled"| POLL_IPC
+    IPC_ACT --> SPAWN
+
+    POLL_IPC -->|"No"| SPAWN["Launch any active child whose wait_remaining <= 0 (alt pops consumed slot from .next_run & sets BOT_ALT_RETRY_NUM)"]
+
+    subgraph MAIN_CHILD ["main.py Child Lifecycle"]
+        MAIN_PROC["Run main.py [-s]"]
+        MAIN_PROC --> MAIN_EXIT{"main.py exit code?"}
+        MAIN_EXIT -->|"0 (clean stop)"| MAIN_STOP["Mark main inactive"]
+        MAIN_EXIT -->|"42 (paused) / 43 (-s)"| MAIN_REBOOT["Relaunch main in 1s (if alt supervised: stop alt & 600s delayed relaunch with pin-aware merge / 600s missed-pin grace)"]
+        MAIN_EXIT -->|"Other non-zero (crash)"| MAIN_CRASH{"--no-crash-restart?"}
+        MAIN_CRASH -->|"Yes"| MAIN_STOP
+        MAIN_CRASH -->|"No"| MAIN_BACKOFF["Restart main preserving -s mode with exponential backoff (5s..60s, reset after 60s uptime)"]
+    end
+
+    subgraph ALT_CHILD ["alt_main.py Child Lifecycle"]
+        ALT_PROC["Run alt_main.py [one-shot args]"]
+        ALT_PROC --> ALT_EXIT{"alt_main.py exit code?"}
+        ALT_EXIT -->|"0 (clean stop)"| ALT_STOP["Mark alt inactive"]
+        ALT_EXIT -->|"44 (EXIT_ALT_RESCHEDULE)"| ALT_RESCHED["Reset retry_count, peek .next_run (15m merge, anti-skip pin=True), schedule next launch"]
+        ALT_EXIT -->|"45 (EXIT_ALT_ERROR_RETRY)"| ALT_RETRY{"error_retry_count < 1?"}
+        ALT_EXIT -->|"Other non-zero (crash)"| ALT_CRASH["Run alt_main.py --crash-report (30s timeout)"]
+        ALT_CRASH --> ALT_NCR{"--no-crash-restart?"}
+        ALT_NCR -->|"Yes"| ALT_STOP
+        ALT_NCR -->|"No"| ALT_RETRY
+        ALT_RETRY -->|"Yes"| ALT_DO_RETRY["Retry in 5s (BOT_ALT_RETRY_NUM=1, keeps VS args unless Sat/Sun >= 11:00 JST for pre-11 slots)"]
+        ALT_RETRY -->|"No (retry exhausted)"| ALT_FALLBACK["Reset retry_count, fall back to .next_run or config interval_hours"]
+    end
+
+    SPAWN --> MAIN_PROC
+    SPAWN --> ALT_PROC
+
+    ALT_RESCHED -.->|"reads"| F_NEXT
+    ALT_FALLBACK -.->|"reads"| F_NEXT
+    MAIN_REBOOT -.->|"records reboot slot"| F_NEXT
+
+    MAIN_STOP --> CHECK_DONE{"Any active child left?"}
+    ALT_STOP --> CHECK_DONE
+    MAIN_REBOOT --> LOOP
+    MAIN_BACKOFF --> LOOP
+    ALT_RESCHED --> LOOP
+    ALT_DO_RETRY --> LOOP
+    ALT_FALLBACK --> LOOP
+    CHECK_DONE -->|"Yes"| LOOP
+    CHECK_DONE -->|"No"| SUP_EXIT(["Supervisor exits"])
+
+    SIGINT(["Ctrl+C / KeyboardInterrupt"]) --> TERM["Wait 10s -> terminate() 5s -> kill() 2s on all running children"] --> SUP_EXIT
+```
+
+### 2. Main Bot (`main.py` & `core/engine.py`)
+
+```mermaid
+flowchart TD
+    M_START(["python main.py [-s]"]) --> M_INIT["setup_file_logging (logs/bot.log 5MBx5) + 30d cleanup (dig_captures, dumps, logs/activity.db)"]
+    M_INIT --> M_ACCTS["filter_main_accounts (omits mode='alt') -> build_driver (MuMu12IPC / AdbDriver) -> BotEngine init + single OCR warmup"]
+    M_ACCTS --> M_CFG["BotEngine._load_saved_settings (logs/settings_uid.json): field-level config_baseline diff, cycle_interval, ZB any_squad_lead_levels backfill"]
+    M_CFG --> M_MODE{"TELEGRAM_BOT_TOKEN set?"}
+    M_MODE -->|"Yes"| M_TG["Start BotEngine threads (STOPPED) + wire Telegram notifiers -> TelegramController.run() (PTB v21, IAM, /setuser; -s auto-calls start_loop once)"]
+    M_MODE -->|"No (headless)"| M_HEAD["Start BotEngine threads + immediate start_loop()"]
+
+    subgraph ENGINE_LOOP ["Per-Account BotEngine._loop() Thread"]
+        L_WAIT{"stop_event or pause_event set?"}
+        L_WAIT -->|"Yes"| L_IDLE["Drain command_queue (/run, recall_gathering, /learnsquads) + sleep 0.5s"] --> L_WAIT
+        L_WAIT -->|"No"| L_DRAIN["Drain command_queue -> _game_cycle() (per-engine kill_event, 5-error circuit breaker)"]
+        L_DRAIN --> C_GUARD["Guard: _logout_locked? -> 24h retention cleanup -> driver.screenshot() (None: off stops at 5, safe/full reconnects 5s..60s)"]
+        C_GUARD --> C_L1{"Logout Layer 1 (logout_notification.png)?"}
+        C_L1 -->|"Yes"| C_LOGOUT["Hard-stop & lock (_logout_locked=True) + Telegram alert/photo (fresh /start taps OK once)"] --> L_WAIT
+        C_L1 -->|"No"| C_LAUNCH["GameLaunchTask (allow_launch = is_fresh_start or recover=full)"]
+        C_LAUNCH --> C_READY{"Game ready (world_btn / base_btn)?"}
+
+        C_READY -->|"Yes"| C_PREP["World Map nav (/start or /resume), deferred gather recall, _update_squad_state (sq1-sq4 avatars + 2-miss guard + throttled OCR), one-time /start LearnSquadsTask + preview"]
+        C_PREP --> C_DAILY_DW["_run_daily_dw_check: enforce DE/DS daily caps; 11:00 auto-DW -> 1 join or 11:30 auto-DE -> target (40) or 12:30 restore gather"]
+        C_DAILY_DW --> C_DETECT["Priority CYCLE_DETECTORS (first match wins, 1 action/cycle): 1. dig (YOLO, check_and_tap/pre_tap, squadless camp) -> 2. lucky_gift -> 3. rally (DE/DS idle/ret, DW idle, ZB per-lead/global any-squad) -> 4. congratulations -> 5. help"]
+        C_DETECT --> C_HIT{"Detector matched?"}
+        C_HIT -->|"Yes"| C_REC["Record Stats (Today 11:00-10:59 + Total), write logs/activity.db, push Telegram capture/notify, reset frozen watchdog"] --> C_SLEEP
+        C_HIT -->|"No"| C_DONATE["Daily 05:00 Alliance Tech Donate (_run_daily_donate_check; returns early if acted)"]
+        C_DONATE --> C_GATHER["If master 'gather' enabled: monday_gather (Sun 23:00-Mon 11:00 prep / Tue 10:50 recall) -> daily_recall (10:55-11:29; Mon post-11:00 if monday_gather) -> pause_sat (Sat 11:00-Sun 11:00) -> GatherGoldTask"]
+        C_GATHER --> C_FROZEN["Idle check: ExitStuckStateTask -> Frozen Watchdog (10m) -> chat-bar liveness probe -> Layer-2 logout -> Maintenance OCR -> _handle_maintenance_retry (Confirm + 2m wait; full retries restart_app every 10m)"]
+        C_FROZEN --> C_SLEEP["Interruptible _sleep(cycle_interval)"] --> L_WAIT
+
+        C_READY -->|"No"| C_NOTREADY["safe launcher stop -> Logout Layer 2 OCR -> Black-Frame Watchdog (3 frames) -> ExitStuckStateTask"]
+        C_NOTREADY --> C_STUCK["Stuck escalation (_handle_stuck_recovery): off=stop; safe/full: 3s wait -> 3x press_back (with Layer-2 logout); full: maintenance check -> restart_app (max 3/hr) + 90s boot poll"] --> C_SLEEP
+    end
+
+    M_TG --> L_WAIT
+    M_HEAD --> L_WAIT
+    M_TG -->|"Ctrl+C or /reboot [start]"| M_SHUT["_shutdown: set exit_event & kill_event, join threads (5s), close loggers & drivers"]
+    M_HEAD -->|"Ctrl+C"| M_SHUT
+    M_SHUT --> M_EXIT{"exit_code in (42, 43)?"}
+    M_EXIT -->|"Yes & BOT_SUPERVISED=1"| M_RET(["Return 42 / 43 to supervisor.py"])
+    M_EXIT -->|"Yes & standalone"| M_SELF["_spawn_self_reboot() -> exit 0"]
+    M_EXIT -->|"No"| M_END(["Exit 0 / 1"])
+```
+
+### 3. Alt Account Bot (`alt_main.py`)
+
+```mermaid
+flowchart TD
+    A_START(["python alt_main.py [--share-location] [--join-alliance X] [--run-vs-records slot] [--vs-target-day] [--vs-test] [--crash-report]"]) --> A_ACCTS["get_alt_accounts (mode='alt'; exit 0 if none) -> setup isolated logs_alt/, dumps_alt/, vs_records/ & logs_alt/alt_bot.log"]
+    A_ACCTS --> A_CR{"--crash-report?"}
+    A_CR -->|"Yes"| A_CR_RUN["Capture screenshot -> close_app -> send Telegram crash text/photo -> exit 0"]
+    A_CR -->|"No"| A_INIT["30d _cleanup_alt_storage -> build_alt_driver (MuMu idx 2 / ADB) + ActivityLogger (logs_alt/activity.db) -> install SIGINT/SIGTERM -> run_loop()"]
+
+    subgraph ALT_CYCLE ["Per-Cycle Execution: run_cycle() (wrapped in try / finally)"]
+        A_PRE["Pre-launch: resolve_due_vs_slot -> if VS due or pending uploads, driver.clear_gallery_dir()"]
+        A_PRE --> A_SCR["driver.screenshot() (1x reconnect fallback) -> Logout check (logout_notification.png)"]
+        A_SCR -->|"None / logout (skip)"| A_FIN
+        A_SCR -->|"OK"| A_LAUNCH["_launch_and_wait_ready (GameLaunchTask + launch_app fallback; base_relocated_popup counts as ready) + 3s settle"]
+        A_LAUNCH -->|"Timeout (error)"| A_FIN
+        A_LAUNCH -->|"Ready / Maintenance"| A_MAINT{"Maintenance OCR detected (launch or post-launch)?"}
+        A_MAINT -->|"Yes"| A_MREC["_try_recover_from_maintenance: tap Confirm + wait 120s"]
+        A_MREC --> A_MOK{"Game ready?"}
+        A_MOK -->|"No"| A_MDEF["Mark summary maintenance=True (defer 30m) & break"]
+        A_MOK -->|"Yes"| A_RELOC
+        A_MAINT -->|"No"| A_RELOC["Base relocated popup -> confirm & share location via private chat (or forced --share-location)"]
+        A_RELOC --> A_JOIN["Optional --join-alliance: open Alliance menu, OCR search/scroll & apply"]
+        A_JOIN --> A_VS["VS Records (VSRecordsTask): if due (with interruptible pre_wait) or pending uploads -> capture Daily/Weekly/Contribute (10:59:45 JST cutoff) -> push_images_to_gallery -> send to VS Records chat (logs_alt/vs_records_state.json)"]
+        A_VS --> A_GCHK{"Gather skipped (no squads / pause_sat / 15m VS guard)?"}
+        A_GCHK -->|"Yes"| A_CB_ONLY["If < 4 squads busy: _attack_crystal_boss()"]
+        A_GCHK -->|"No"| A_WMAP["Ensure World Map -> pre-scan sidebar Xi timers -> if < 4 squads busy: _attack_crystal_boss()"]
+        A_WMAP --> A_GATH["If not all configured squads active: GatherGoldTask loop (all idle squads, saves logs_alt/squad_uid_sid.png) -> post_gather_wait (120s if dispatched) -> OCR sidebar Xi timers"]
+        A_CB_ONLY --> A_BASE
+        A_GATH --> A_BASE["Base view (base_btn.png + 7s) -> tap gold_mine_pos (+ optional purple_mine_pos)"]
+        A_BASE --> A_ALLI["_run_alliance_tech_and_gifts: recommended normal + up to 20x rmd donations, claim normal & advanced gifts"]
+        A_ALLI --> A_HELP["Return to Base/World -> _tap_help_btn_if_present()"]
+        A_MDEF --> A_FIN
+        A_HELP --> A_FIN["finally: capture error screenshot (on error) -> driver.close_app(game_package)"]
+    end
+
+    A_INIT --> A_PRE
+    A_FIN --> A_POST["Record logs_alt/alt_stats.json (read by /stats alt) -> compute merged schedule (Gather / Cycle / Maintenance + pinned VS slots, 15m window)"]
+    A_POST --> A_REP["Outbound Telegram HTTP POST sendMessage (+ sendPhoto on error, zero polling conflict with main.py)"]
+    A_REP --> A_SUP{"BOT_SUPERVISED == '1'?"}
+    A_SUP -->|"Yes"| A_WR["Update logs_alt/.next_run -> exit 45 (error retry) or exit 44 (reschedule)"]
+    A_SUP -->|"No (standalone)"| A_SLP["Interruptible sleep until next cycle (with 24h storage cleanup) -> repeat until SIGINT/SIGTERM (exit 0)"]
+    A_SLP --> A_PRE
+```
+
 ## Drivers & Account Configuration
 Copy `config.example.py` to `config.py` and configure one entry per emulator instance in `ACCOUNTS`:
 
