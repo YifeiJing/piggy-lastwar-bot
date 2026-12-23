@@ -1560,6 +1560,94 @@ class TestSquadTrackingAndGatherScheduling(EngineTestCase):
         e_nopath.disable_task('help')
         self.assertEqual(set(os.listdir(self._tmp.name)), before)
 
+    def test_runtime_settings_cycle_interval_and_config_baseline_override(self):
+        import json
+
+        path = os.path.join(self._tmp.name, 'settings_baseline.json')
+        e1 = BotEngine(
+            RecoverDriver(), cycle_interval=3.0, logger=self.logger,
+            user_id='baseline_user', settings_path=path,
+            gather_levels=[10, 9, 8], recover_mode='safe',
+        )
+        e1.set_notifier(lambda _m: None)
+        e1.set_cycle_interval(1.5)
+        e1.set_gather_levels([7, 6])
+        e1.set_recover_mode('off')
+
+        # Unchanged config.py -> runtime overrides (including cycle_interval) persist
+        e2 = BotEngine(
+            RecoverDriver(), cycle_interval=3.0, logger=self.logger,
+            user_id='baseline_user', settings_path=path,
+            gather_levels=[10, 9, 8], recover_mode='safe',
+        )
+        self.assertEqual(e2.get_cycle_interval(), 1.5)
+        self.assertEqual(e2._gather_levels, [7, 6])
+        self.assertEqual(e2.recover_mode, 'off')
+
+        # User edits config.py: changes cycle_interval (3.0 -> 5.0) and gather_levels ([10,9,8] -> [10]),
+        # while recover_mode stays 'safe' in config.py.
+        # Changed fields adopt config.py; unchanged field keeps cached runtime override ('off').
+        e3 = BotEngine(
+            RecoverDriver(), cycle_interval=5.0, logger=self.logger,
+            user_id='baseline_user', settings_path=path,
+            gather_levels=[10], recover_mode='safe',
+        )
+        self.assertEqual(e3.get_cycle_interval(), 5.0)
+        self.assertEqual(e3._gather_levels, [10])
+        self.assertEqual(e3.recover_mode, 'off')
+
+        # Baseline on disk was refreshed to the new config.py values
+        with open(path, encoding='utf-8') as f:
+            saved = json.load(f)
+        self.assertEqual(saved['cycle_interval'], 5.0)
+        self.assertEqual(saved['config_baseline']['cycle_interval'], 5.0)
+        self.assertEqual(saved['config_baseline']['gather_levels'], [10])
+
+        # Subsequent runtime edit persists again across restart with the new config.py
+        e3.set_cycle_interval(2.0)
+        e4 = BotEngine(
+            RecoverDriver(), cycle_interval=5.0, logger=self.logger,
+            user_id='baseline_user', settings_path=path,
+            gather_levels=[10], recover_mode='safe',
+        )
+        self.assertEqual(e4.get_cycle_interval(), 2.0)
+        self.assertEqual(e4._gather_levels, [10])
+        self.assertEqual(e4.recover_mode, 'off')
+
+    def test_runtime_settings_legacy_v1_backfills_config_baseline(self):
+        import json
+
+        path = os.path.join(self._tmp.name, 'settings_legacy_v1.json')
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump({
+                'version': 1,
+                'recover_mode': 'off',
+                'gather_levels': [8, 7],
+            }, f)
+
+        # First load from legacy v1 file still honors cached runtime values and backfills baseline
+        e1 = BotEngine(
+            RecoverDriver(), cycle_interval=3.0, logger=self.logger,
+            user_id='legacy_user', settings_path=path,
+            recover_mode='safe', gather_levels=[10, 9],
+        )
+        self.assertEqual(e1.recover_mode, 'off')
+        self.assertEqual(e1._gather_levels, [8, 7])
+        with open(path, encoding='utf-8') as f:
+            migrated = json.load(f)
+        self.assertEqual(migrated['version'], 2)
+        self.assertEqual(migrated['config_baseline']['recover_mode'], 'safe')
+        self.assertEqual(migrated['config_baseline']['gather_levels'], [10, 9])
+
+        # Subsequent edit to config.py is now detected
+        e2 = BotEngine(
+            RecoverDriver(), cycle_interval=3.0, logger=self.logger,
+            user_id='legacy_user', settings_path=path,
+            recover_mode='full', gather_levels=[10, 9],
+        )
+        self.assertEqual(e2.recover_mode, 'full')
+        self.assertEqual(e2._gather_levels, [8, 7])
+
     def test_squad_template_rejects_flat_gray_and_ignores_corrupted_cache_on_load(self):
         import cv2
 
@@ -4539,6 +4627,7 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
             e2 = BotEngine(
                 drv, cycle_interval=0.1, logger=self.logger,
                 user_id='manual_ds_cap', enabled_tasks={'gather'},
+                daily_ds_target=2,
                 settings_path=sp,
             )
             self.assertEqual(e2.daily_ds_target, 15)
