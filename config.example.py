@@ -3,6 +3,9 @@
 # config.py is gitignored — it never gets committed.
 import os
 
+# Rally monster name for DS type (Traditional Chinese, used for OCR matching & display).
+RALLY_DS_NAME = '鐵血戰車'
+
 # Game accounts — one entry per simulator instance to run in parallel.
 ACCOUNTS = [
     {
@@ -10,26 +13,62 @@ ACCOUNTS = [
         'driver': 'mumu',  # 'adb' or 'mumu'
         # 'device_id': '172.29.160.1:5555',
         'simulator_index': 0,  # either use device_id or mumu ipc based simulator_index, not both
-        # Omit 'enabled_tasks' to run all cycle tasks (help, dig, lucky_gift, rally).
+        # Omit 'enabled_tasks' to run all cycle tasks:
+        #   help, dig, lucky_gift, rally, congratulations, gather.
+        # Note: 'rally' and 'gather' are mutually exclusive; at startup BotEngine
+        # reconciles them automatically (keeps 'rally' if any rally_preference
+        # sub-task is enabled, otherwise keeps 'gather').
         # 'launch' always runs and cannot be disabled.
         # List only the tasks you want active for this account:
         # 'enabled_tasks': ['help', 'dig'],
-        # 'cycle_interval: 3,
+        # 'cycle_interval': 3.0,
+        # Dig collection strategy: 'check_and_tap' (default) or 'pre_tap'
+        'dig_strategy': 'check_and_tap',
+        # Recovery mode: 'off', 'safe' (press_back/reconnect only), or 'full' (also restarts app)
+        'recover': 'safe',
+        # Daily 05:00 Alliance Tech normal donation (default True; toggle via /enable donate or /disable donate)
+        'daily_alliance_donate': True,
+        'game_package': 'com.fun.lastwar.gp',
+        'gather_preference': {
+            'squads': [2, 3],
+            'levels': [10, 9, 8, 7],
+            'monday_gather': False,  # Weekly: Sun 23:00-Mon 11:00 prep | Tue 10:50-10:59 recall
+            'pause_sat': True,       # Auto-pause gather Sat 11:00 -> Sun 11:00 (Kill Event)
+            'daily_recall': True,    # Daily 10:55 recall all gathering squads (resume 11:30 or /enable gather; Mon with monday_gather recalls after 11:00)
+        },
         # 'rally_preference' : [
         #     {
         #         'name': 'DE', # Doom Elite
         #         'enabled': False,
-        #         'level': 30
+        #         'level': [30, 30],  # [min_level, max_level]
+        #         'squads': [2, 3],   # Squad IDs (1..4) allowed to join DE rallies
+        #         'daily_auto': True, # Auto-enable DE after daily DW (or 11:00 if daily DW off) until daily_target joins or 12:30, then resume gather
+        #         'daily_target': 40, # Target DE joins before closing DE and resuming gather
+        #         'whitelist': []
+        #     },
+        #     {
+        #         'name': 'DS', # 鐵血戰車 (name configured via RALLY_DS_NAME)
+        #         'enabled': False,
+        #         'level': [30, 30],  # [min_level, max_level]
+        #         'squads': [2, 3],   # Squad IDs (1..4) allowed to join DS rallies (same as DE, lower priority than DE)
+        #         'daily_target': 0,  # Optional daily DS join limit (0 = unlimited, 11:00-10:59)
+        #         'whitelist': []
         #     },
         #     {
         #         'name': 'DW', # Doom Walker
         #         'enabled': False,
-        #         'level': 170
+        #         'level': [210, 220],  # [min_level, max_level]
+        #         'squads': [1],      # Squad IDs (1..4) allowed to join DW rallies (IDLE only)
+        #         'daily_auto': True, # Auto-enable DW at 11:00 (Mon with monday_gather waits for post-11:00 recall & all squads IDLE); ends after 1 DW join or at 11:30
+        #         'whitelist': []
         #     },
         #     {
         #         'name': 'ZB', # Zombie Boss
         #         'enabled': True,
-        #         'level': 70
+        #         'level': 70,
+        #         'squads': [1],               # Configured squads (strictly enforced for ZB > any_squad_max_level)
+        #         'any_squad_max_level': 60,   # ZB <= this level allows any IDLE/RETURNING squad (0 = off)
+        #         'whitelist': []
         #     }
         # ]
     },
@@ -39,11 +78,78 @@ ACCOUNTS = [
     #     'simulator_index': 1,
     #     'enabled_tasks': ['help', 'lucky_gift'],
     # },
+    # ---- Optional ALT account entry (handled by alt_main.py; ignored by main.py) ----
+    # Default 'mode' when omitted is 'main'. Entries with 'mode': 'alt' run as a
+    # separate periodic loop via alt_main.py using logs_alt/ and dumps_alt/.
+    # {
+    #     'user_id': 'alt1',
+    #     'mode': 'alt',                     # 'main' (default) or 'alt'
+    #     'driver': 'mumu',                  # 'mumu' or 'adb'
+    #     # 'device_id': '172.29.160.1:5555',  # Required when driver == 'adb'
+    #     'simulator_index': 2,              # MuMu instance index (default 2)
+    #     'game_package': 'com.fun.lastwar.gp',
+    #     'interval_hours': 5,               # Run one cycle every 5 hours (first cycle immediately)
+    #     'gather_preference': {
+    #         'squads': [2, 3],              # Squads 2..4 (Squad 1 reserved)
+    #         'levels': [10, 9, 8, 7],       # Gold Mine levels 1..10
+    #         'pause_sat': False,            # Set True to auto-pause gather Sat 11:00 -> Sun 11:00
+    #     },
+    #     'gold_mine_pos': (115, 456),       # Base-view Gold Mine coordinate (900x1600)
+    #     'purple_mine_pos': (227, 326),     # Optional base-view Purple Crystal Mine coordinate (900x1600)
+    #     'relocate_notify_target': '',      # Optional private-chat recipient to share new coords if base relocated
+    #     'vs_records': {
+    #         'enabled': False,              # Automated VS Records screenshots + group chat upload
+    #         'chat_name': 'VS Records',
+    #         'alliance_score_max': 7_200_000,
+    #         'weekly_top_rank': 30,
+    #         'contribute_top_rank': 30,
+    #         'guard_minutes': 15,           # Merge normal gather runs falling within 15m before a VS slot into the VS slot
+    #         'pre_wait_minutes': 5,         # If launched <= 5m before a VS slot, wait in-game until trigger time to run VS first
+    #         'mumu_shared_dir': None,       # Auto-detect MuMu shared folder if None
+    #         'gallery_subdir': 'vs_records',
+    #         'schedule': {
+    #             'daily': {
+    #                 'weekdays': [2, 3, 4, 5, 6],  # ISO Tue..Sat
+    #                 'time': '12:00',
+    #                 'target_day': 'previous_day',
+    #                 'stages': ['daily'],
+    #                 'cutoff': None,
+    #                 'valid_until_next_day': '10:50',
+    #             },
+    #             'sat_weekly': {
+    #                 'weekdays': [6],              # ISO Sat
+    #                 'time': '10:50',
+    #                 'stages': ['weekly', 'contribute'],
+    #                 'cutoff': '10:59:45',
+    #             },
+    #             'sun_close': {
+    #                 'weekdays': [7],              # ISO Sun
+    #                 'time': '10:50',
+    #                 'target_day': 'current_day',
+    #                 'stages': ['daily', 'weekly', 'contribute'],
+    #                 'cutoff': '10:59:45',
+    #             },
+    #         },
+    #     },
+    #     # Optional alt timings & overrides:
+    #     # 'launch_timeout': 90.0,
+    #     # 'post_launch_delay': 3.0,
+    #     # 'post_base_delay': 7.0,
+    #     # 'post_mine_delay': 3.0,
+    #     # 'post_gather_wait': 120.0,     # Seconds to wait after gather before OCR-scanning Xi timers
+    #     # 'gather_return_buffer': 120.0, # Buffer added to min(Xi) when scheduling next cycle
+    #     # 'min_schedule_delay': 300.0,   # Safety floor (seconds) for dynamic rescheduling
+    #     # 'schedule_merge_minutes': 15,  # Merge launches within N minutes of the earliest queued slot
+    #     # 'base_relocated_confirm_pos': (449, 888),
+    # },
 ]
 MUMU_SIMULATOR_FOLDER = 'E:\\mumu\\MuMuPlayer\\nx_main'
-# Legacy alias used by capture_tool.py; derived from the first account.
-# Empty when the first account drives MuMu over IPC instead of adb.
-DEVICE_ID = ACCOUNTS[0].get('device_id', '')
+# Legacy alias used by capture_tool.py; derived from the first main account.
+# Empty when the first main account drives MuMu over IPC instead of adb.
+DEVICE_ID = next(
+    (a.get('device_id', '') for a in ACCOUNTS if str(a.get('mode', 'main')).lower() != 'alt'),
+    '',
+)
 
 SCREEN_WIDTH = 900
 SCREEN_HEIGHT = 1600
@@ -59,6 +165,7 @@ os.makedirs(ASSETS_DIR, exist_ok=True)
 os.makedirs(DUMP_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs(DIG_CAPTURE_DIR, exist_ok=True)
+os.makedirs(MODEL_DIR, exist_ok=True)
 
 # ---- Telegram remote control ----
 # Create a bot with @BotFather and paste the token here.

@@ -8,9 +8,13 @@ venv/
 
 # Runtime data
 logs/
+logs_alt/
 dig_captures/
 dumps/
+dumps_alt/
+vs_records/
 *.db
 .claude/settings.local.json
 runs/
 weights/
+assets/latest_screen.png

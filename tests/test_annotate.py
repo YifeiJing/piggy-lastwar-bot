@@ -32,6 +32,19 @@ class TestAnnotateCoordinates(unittest.TestCase):
         self.assertEqual(out.shape, img.shape)
         self.assertTrue(np.array_equal(img, original))
 
+    def test_none_step_validation_grayscale_bgr_and_no_zero_overlap(self):
+        self.assertIsNone(annotate_coordinates(None))
+        self.assertIsNone(annotate_coordinates(np.zeros((0, 0, 3), dtype=np.uint8)))
+        with self.assertRaises(ValueError):
+            annotate_coordinates(self._noise(h=200, w=200), step=0)
+
+        gray = np.full((300, 300), 120, dtype=np.uint8)
+        out = annotate_coordinates(gray, step=100)
+        self.assertEqual(out.shape, (300, 300, 3))
+        self.assertTrue(np.array_equal(out[100, 200], GRID_COLOR))
+        # y-axis label starts at step=100, so (0..18, 0..24) contains only a single '0' label without overlap
+        self.assertTrue(np.any(np.all(out[100:120, 0:40] == LABEL_FG, axis=2)))
+
 
 if __name__ == '__main__':
     unittest.main()

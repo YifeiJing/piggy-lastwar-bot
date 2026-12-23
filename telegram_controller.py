@@ -1,7 +1,13 @@
 # -*- coding: utf-8 -*-
 import asyncio
+import json
+import math
 import os
+import tempfile
+import threading
+import traceback
 from io import BytesIO
+from typing import Optional
 
 import cv2
 from telegram import Update
@@ -9,13 +15,163 @@ from telegram.ext import Application, MessageHandler, filters
 
 from config import DIG_CAPTURE_DIR, TELEGRAM_ALLOWED_CHATS, TELEGRAM_BOT_TOKEN
 from core.engine import TASK_MAP
-from core.logger import save_capture
+from core.logger import read_recent_logs, save_capture
+from tasks.daily_tasks import get_rally_ds_name
 from vision.annotate import annotate_coordinates
+
+try:
+    from config import BASE_DIR
+except ImportError:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 try:
     from config import TELEGRAM_CHAT_ACCESS
 except ImportError:
     TELEGRAM_CHAT_ACCESS = {}
+
+MAX_COORD = 4096
+MIN_SWIPE_MS = 50
+MAX_SWIPE_MS = 10000
+MAX_HISTORY_LIMIT = 20
+DEFAULT_LOGS_LINES = 30
+MAX_LOGS_LINES = 100
+EXIT_REBOOT = 42
+EXIT_REBOOT_START = 43
+
+
+def _reboot_alt_trigger_path() -> str:
+    return os.path.join(BASE_DIR, 'logs_alt', '.reboot_alt')
+
+
+def _write_reboot_alt_trigger(path: str, payload: str = 'reboot') -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(f'{payload}\n')
+
+
+def _run_vs_records_trigger_path() -> str:
+    return os.path.join(BASE_DIR, 'logs_alt', '.run_vs_records')
+
+
+def _write_run_vs_records_trigger(
+    path: str,
+    slot: str,
+    target_day: Optional[str] = None,
+    is_test: bool = False,
+) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    payload = {'slot': str(slot)}
+    if target_day:
+        payload['target_day'] = str(target_day)
+    if is_test:
+        payload['test'] = True
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix='.run_vs_', suffix='.tmp', dir=parent)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(payload, f)
+            f.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _encode_jpeg(img, quality: int = 80):
+    if img is None or getattr(img, 'size', 0) == 0:
+        return None
+    ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        return None
+    return buf.tobytes()
+
+
+def _load_capture_jpeg(path: str, quality: int = 80):
+    if not os.path.exists(path):
+        return 'missing', None
+    img = cv2.imread(path)
+    if img is None:
+        return 'unreadable', None
+    data = _encode_jpeg(img, quality=quality)
+    if data is None:
+        return 'encode_error', None
+    return 'ok', data
+
+
+_BOOL_TRUE_TOKENS = frozenset({'1', 'true', 'yes', 'y', 'on', 'enable', 'enabled'})
+_BOOL_FALSE_TOKENS = frozenset({'0', 'false', 'no', 'n', 'off', 'disable', 'disabled'})
+
+
+def _parse_bool_arg(token: str, extra_true=(), extra_false=()) -> Optional[bool]:
+    """Strictly parse a boolean token, returning None on unknown values."""
+    if token is None:
+        return None
+    norm = str(token).strip().lower()
+    if norm in _BOOL_TRUE_TOKENS or norm in extra_true:
+        return True
+    if norm in _BOOL_FALSE_TOKENS or norm in extra_false:
+        return False
+    return None
+
+
+def _parse_level_range_args(level_args):
+    """Parse level args like ['210,220'], ['210，220'], ['210', '220'], or ['210'].
+
+    Returns (min_lv, max_lv, err):
+      - Single level N: (None, N, None)
+      - Range (A, B):   (A, B, None)
+      - Invalid input:  (None, None, err_str) where err_str may be '' for generic usage.
+    """
+    raw = ' '.join(level_args).replace('，', ',').replace(',', ' ')
+    tokens = [t for t in raw.split() if t]
+    if len(tokens) not in (1, 2):
+        return None, None, ''
+    try:
+        parsed = [int(t) for t in tokens]
+    except ValueError:
+        return None, None, ''
+    if len(parsed) == 2:
+        min_lv, max_lv = parsed
+        if min_lv < 1 or max_lv < min_lv:
+            return None, None, f'❌ Invalid level range ({min_lv}-{max_lv}). Must satisfy 1 <= min <= max.'
+        return min_lv, max_lv, None
+    level = parsed[0]
+    if level < 1:
+        return None, None, '❌ Level must be >= 1.'
+    return None, level, None
+
+
+def _parse_int_list_args(raw_args):
+    """Parse comma (ASCII or full-width `，`) or space-separated ints -> unique ordered list[int], or None."""
+    raw = ' '.join(raw_args).replace('，', ',').replace(',', ' ')
+    tokens = [t for t in raw.split() if t]
+    if not tokens:
+        return None
+    values = []
+    for tok in tokens:
+        try:
+            val = int(tok)
+        except ValueError:
+            return None
+        if val not in values:
+            values.append(val)
+    return values or None
+
+
+def _parse_rally_squads_args(squad_args):
+    """Parse rally squad args like ['2,3'], ['2，3'], ['1', '2'] -> unique ints in 1..4, or None."""
+    values = _parse_int_list_args(squad_args)
+    if not values or any(val not in (1, 2, 3, 4) for val in values):
+        return None
+    return values
 
 
 class TelegramController:
@@ -32,7 +188,7 @@ class TelegramController:
     chat to those accounts only. TELEGRAM_ALLOWED_CHATS entries are treated as
     admins for backward compatibility."""
 
-    def __init__(self, engines, driver_map=None):
+    def __init__(self, engines, driver_map=None, auto_start: bool = False):
         # Accept legacy single-engine form: TelegramController(engine, driver)
         if not isinstance(engines, dict):
             uid = getattr(engines, 'user_id', None) or 'default'
@@ -42,8 +198,34 @@ class TelegramController:
             self.engines = engines
             self.driver_map = driver_map or {}
         self._active_user = {}  # chat_id -> user_id
-        self.application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+        self._auto_start = bool(auto_start)
+        self._auto_started = False
+        self.exit_code: int = 0
+        self._stop_event = None
         self._loop = None
+        self._loop_lock = threading.Lock()
+        self.application = self._build_application()
+
+    def _build_application(self) -> Application:
+        app = (
+            Application.builder()
+            .token(TELEGRAM_BOT_TOKEN)
+            .concurrent_updates(True)
+            .connect_timeout(15.0)
+            .read_timeout(30.0)
+            .write_timeout(30.0)
+            .pool_timeout(15.0)
+            .build()
+        )
+        app.add_handler(MessageHandler(filters.TEXT, self._on_message))
+        app.add_error_handler(self._on_error)
+        return app
+
+    async def _on_error(self, update: object, context) -> None:
+        err = getattr(context, 'error', None)
+        print(f'[-] Telegram handler error: {err}')
+        if err is not None:
+            traceback.print_exception(type(err), err, err.__traceback__)
 
     # ---- IAM helpers ----
 
@@ -98,10 +280,9 @@ class TelegramController:
 
     # ---- Telegram polling loop ----
 
-    def run(self):
+    def run(self) -> int:
         if not self._all_authorized_chat_ids():
             print('[!] No chats configured — send any message to the bot to learn your chat id.')
-        self.application.add_handler(MessageHandler(filters.TEXT, self._on_message))
         print('[*] Telegram controller started, polling...')
         try:
             asyncio.run(self._run())
@@ -110,21 +291,100 @@ class TelegramController:
         finally:
             for eng in self.engines.values():
                 eng.exit_event.set()
+        return self.exit_code
 
     async def _run(self):
-        self._loop = asyncio.get_running_loop()
-        await self.application.initialize()
-        await self.application.start()
-        await self.application.updater.start_polling()
-        try:
-            await asyncio.Event().wait()  # poll forever until Ctrl+C
-        finally:
-            await self.application.updater.stop()
-            await self.application.stop()
-            await self.application.shutdown()
-            self._loop = None
+        backoff = 2.0
+        first_attempt = True
+        while True:
+            if not first_attempt:
+                self.application = self._build_application()
+            first_attempt = False
+
+            loop = asyncio.get_running_loop()
+            stop_event = asyncio.Event()
+            initialized = False
+            started = False
+            polling = False
+            try:
+                await self.application.initialize()
+                initialized = True
+                await self.application.start()
+                started = True
+                await self.application.updater.start_polling(drop_pending_updates=True)
+                polling = True
+                with self._loop_lock:
+                    self._loop = loop
+                    self._stop_event = stop_event
+                if self._auto_start and not self._auto_started:
+                    self._auto_started = True
+                    for uid, eng in self.engines.items():
+                        try:
+                            eng.start_loop()
+                        except Exception as exc:
+                            print(f'[-] Auto-start failed for {uid!r}: {exc}')
+                backoff = 2.0
+                await stop_event.wait()  # poll forever until Ctrl+C or /reboot
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f'[-] Telegram polling error: {exc} — retrying in {backoff:.0f}s...')
+            finally:
+                with self._loop_lock:
+                    self._loop = None
+                    self._stop_event = None
+                if polling:
+                    try:
+                        await self.application.updater.stop()
+                    except Exception as exc:
+                        print(f'[-] Error stopping Telegram updater: {exc}')
+                if started:
+                    try:
+                        await self.application.stop()
+                    except Exception as exc:
+                        print(f'[-] Error stopping Telegram application: {exc}')
+                if initialized:
+                    try:
+                        await self.application.shutdown()
+                    except Exception as exc:
+                        print(f'[-] Error shutting down Telegram application: {exc}')
+
+            if self.engines and all(eng.exit_event.is_set() for eng in self.engines.values()):
+                return
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2.0, 30.0)
 
     # ---- outbound notifications ----
+
+    def _get_active_loop(self):
+        with self._loop_lock:
+            loop = self._loop
+        if loop is None or loop.is_closed():
+            return None
+        return loop
+
+    def _submit_coro(self, coro_factory, label: str = '') -> bool:
+        with self._loop_lock:
+            loop = self._loop
+            bot = self.application.bot if self.application is not None else None
+            if loop is None or loop.is_closed() or bot is None:
+                if not callable(coro_factory) and hasattr(coro_factory, 'close'):
+                    coro_factory.close()
+                if label:
+                    print(f'[TG] (not sent, bot not ready): {label}')
+                else:
+                    print('[TG] (not sent, bot not ready)')
+                return False
+            coro = coro_factory(bot) if callable(coro_factory) else coro_factory
+            try:
+                future = asyncio.run_coroutine_threadsafe(coro, loop)
+            except RuntimeError as exc:
+                coro.close()
+                print(f'[-] Telegram schedule failed: {exc}')
+                return False
+        future.add_done_callback(_log_send_result)
+        return True
 
     def send_message(self, text: str, user_id: str = ''):
         """Called from an engine thread to push events to Telegram.
@@ -132,17 +392,18 @@ class TelegramController:
         Messages are prefixed with [user_id] when multiple engines are running.
         Each chat only receives messages for users it has IAM access to and
         has selected (or all its accessible users when no /setuser was run)."""
-        if self._loop is None:
+        if self._get_active_loop() is None:
             print(f'[TG] (not sent, bot not ready): {text}')
             return
         prefix = f'[{user_id}] ' if len(self.engines) > 1 and user_id else ''
         full_text = prefix + text
         for chat_id in self._route_to_chats(user_id):
-            future = asyncio.run_coroutine_threadsafe(
-                self.application.bot.send_message(chat_id=chat_id, text=full_text),
-                self._loop,
+            self._submit_coro(
+                lambda bot, cid=chat_id, msg_text=full_text: bot.send_message(
+                    chat_id=cid, text=msg_text
+                ),
+                label=text,
             )
-            future.add_done_callback(_log_send_result)
 
     def _route_to_chats(self, user_id: str) -> list:
         """Chat ids that should receive a notification for user_id.
@@ -151,40 +412,48 @@ class TelegramController:
         selection: chats watching a different user are skipped."""
         targets = []
         for chat_id in self._all_authorized_chat_ids():
-            if user_id and not self._can_access_user(chat_id, user_id):
-                continue
+            if user_id:
+                if not self._can_access_user(chat_id, user_id):
+                    continue
+            else:
+                accessible = self._get_accessible_users(chat_id)
+                if accessible is not None and len(accessible) == 0:
+                    continue
             active = self._active_user.get(chat_id)
             if active is not None and user_id and active != user_id:
                 continue
             targets.append(chat_id)
         return targets
-    
+
     def send_image(self, user_id: str, img, name):
-        if self._loop is None:
-            print(f'[TG] (not sent, bot not ready)')
-            return
+        if img is None or getattr(img, 'size', 0) == 0:
+            return False
+        if self._get_active_loop() is None:
+            print('[TG] (not sent, bot not ready)')
+            return False
         prefix = f'[{user_id}] ' if len(self.engines) > 1 and user_id else ''
         if name:
             caption = f'{prefix}📸 {name}'
         else:
             caption = f'{prefix}📸'
-        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        if not ok:
+        img_bytes = _encode_jpeg(img, quality=80)
+        if img_bytes is None:
             return False
-        
+
         for chat_id in self._route_to_chats(user_id):
-            future = asyncio.run_coroutine_threadsafe(
-                self.application.bot.send_photo(chat_id=chat_id, photo=BytesIO(buf.tobytes()), caption=caption),
-                self._loop,
+            self._submit_coro(
+                lambda bot, cid=chat_id, payload=img_bytes, cap=caption: bot.send_photo(
+                    chat_id=cid, photo=BytesIO(payload), caption=cap
+                ),
             )
-            future.add_done_callback(_log_send_result)
-            
+        return True
+
     def send_capture(self, user_id: str, capture_name: str, name: str = ''):
         """Called from an engine thread to push a reward capture photo.
 
         IAM-routed like send_message. The file is re-encoded before sending
         (Telegram rejects JPEGs written by cv2.imwrite)."""
-        if self._loop is None:
+        if self._get_active_loop() is None:
             print(f'[TG] (not sent, bot not ready): {capture_name}')
             return
         prefix = f'[{user_id}] ' if len(self.engines) > 1 and user_id else ''
@@ -193,30 +462,30 @@ class TelegramController:
         else:
             caption = f'{prefix}📸 {capture_name}'
         for chat_id in self._route_to_chats(user_id):
-            future = asyncio.run_coroutine_threadsafe(
-                self._send_capture_photo(chat_id, capture_name, caption),
-                self._loop,
+            self._submit_coro(
+                lambda bot, cid=chat_id, cname=capture_name, cap=caption: self._send_capture_photo(
+                    cid, cname, cap, bot=bot
+                ),
+                label=capture_name,
             )
-            future.add_done_callback(_log_send_result)
 
-    async def _send_capture_photo(self, chat_id: int, capture_name: str, caption: str):
-        bot = self.application.bot
+    async def _send_capture_photo(self, chat_id: int, capture_name: str, caption: str, bot=None):
+        bot = bot or self.application.bot
         path = os.path.join(DIG_CAPTURE_DIR, os.path.basename(capture_name))
-        if not os.path.exists(path):
+        status, data = await asyncio.to_thread(_load_capture_jpeg, path, 80)
+        if status == 'missing':
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture file {capture_name} is missing.")
             return
-        img = cv2.imread(path)
-        if img is None:
+        if status == 'unreadable':
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {capture_name} is unreadable.")
             return
-        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        if not ok:
+        if status != 'ok' or data is None:
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {capture_name} failed to re-encode.")
             return
         try:
             await bot.send_photo(
                 chat_id=chat_id,
-                photo=BytesIO(buf.tobytes()),
+                photo=BytesIO(data),
                 caption=caption,
             )
         except Exception as e:
@@ -240,28 +509,43 @@ class TelegramController:
             '/pause — pause the auto loop\n'
             '/resume — resume the auto loop\n'
             '/kill — abort the running task (dead-loop rescue)\n'
-            '/tasks — show which cycle tasks are enabled\n'
-            '/enable <task> — enable a cycle task\n'
-            '/disable <task> — disable a cycle task\n'
+            '/tasks — show enabled cycle tasks (dig, lucky_gift, rally, congratulations, help, gather)\n'
+            '/squads — show Squad 1-4 live state + tracked leader avatar preview\n'
+            '/learnsquads — re-capture Squad 1-4 leader avatars from Dispatch screen\n'
+            '/enable <task> — enable a cycle task (dig, help, lucky_gift, congratulations, gather), daily_donate (donate, 05:00), or rally sub-task (de, ds, dw, zb — uses saved settings, disables gather & recalls gathering squads; direct /enable rally is disabled; enabling gather disables rally & all rally sub-tasks)\n'
+            '/disable <task> — disable a cycle task (rally disables all DE/DS/DW/ZB sub-tasks), daily_donate (donate, 05:00), or rally sub-task (de, ds, dw, zb)\n'
             '/stop — stop the auto loop\n'
             '/start — start/resume the auto loop\n'
-            '/stats — today\'s counters\n'
-            '/report — stats + screenshot\n'
+            '/stats [alt] — today (11:00–10:59) & total counters (alt = AltBot cycles & next schedule)\n'
+            '/report — stats + settings (text)\n'
             '/history [n] — last N records (text only)\n'
             '/record <id> — one record + its capture image\n'
+            '/logs [n] — last N lines from bot log (1-100, default 30)\n'
             '/tap <x> <y> — tap the screen\n'
             '/swipe <x1> <y1> <x2> <y2> [ms] — swipe\n'
             '/back — Android back button\n'
-            '/resetstats — reset counters\n'
-            '/setde <enabled> <level> — set Doom Elite preference\n'
-            '/setdw <enabled> <level> — set Doom Walker preference\n'
-            '/setzb <enabled> <level> — set Zombie Boss preference\n'
-            '/setzbwhitelist <enabled> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
+            '/resetstats [today] (or /clearstats) — reset stats counters (all, or today only)\n'
+            '/setde <enabled> <min,max> | squads <2,3> | daily <on|off|count> — view or configure Doom Elite preference & daily auto-DE (default Squads 2/3, e.g. /setde yes 15,30, /setde daily 40)\n'
+            f'/setds <enabled> <min,max> | squads <2,3> | daily <count|off> — view or configure DS ({get_rally_ds_name()}) preference & daily limit (default Squads 2/3, e.g. /setds yes 15,30, /setds daily 20)\n'
+            '/setdw <enabled> <min,max> | squads <1> | daily <on|off> — view or configure Doom Walker preference & daily 11:00 auto-DW (e.g. /setdw yes 210,220)\n'
+            '/setzb <enabled> <level> | squads <1> | any <60> — set Zombie Boss preference\n'
+            '/setzbwhitelist <on|off|add|remove> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
             '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
-            '/setinterval <value> - set the cycle interval seconds'
+            '/setinterval <value> — set the cycle interval seconds\n'
+            '/recover [off|safe|full] — recovery mode (safe = press_back/reconnect only, never kicks phone; full = also restarts app up to 3/hr, still hard-stops on logout)\n'
+            '/setgather [monday|satpause|dailyrecall|squads|levels] ... — view or configure all gold gathering options\n'
+            '/monday_gather [on|off] — shortcut for /setgather monday (Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall)\n'
+            '/reboot [start|alt] — restart main.py (paused, or auto-start with start/-s; supervised mode also restarts alt_main.py 10m later), or restart alt_main.py independently (alt)\n'
+            '/join_DGET — launch alt_main.py to apply to alliance DGET (supervised only)\n'
+            '/record_vs_daily [today] [test] — run VS daily capture & upload on alt_main.py (supervised only; today = current game day, test = isolated test key)\n'
+            '/record_vs_weekly [test] — run VS weekly ranking + contribution capture & upload on alt_main.py (supervised only)\n'
             + user_cmds +
             '/help — this text'
         )
+
+    def _format_alt_stats(self) -> str:
+        import alt_main
+        return alt_main.format_alt_stats_report()
 
     # ---- message handling (async handlers, PTB v21) ----
 
@@ -290,15 +574,20 @@ class TelegramController:
         await self._dispatch(cmd, args, msg, chat.id)
 
     async def _dispatch(self, cmd: str, args: list, msg, chat_id: int):
-        _engine_cmds = {'/start', '/stop', '/pause', '/resume', '/run', '/kill',
-                        '/status', '/stats', '/report', '/history', '/record',
-                        '/tasks', '/enable', '/disable'}
-        _driver_cmds = {'/screenshot', '/capture', '/ocr', '/tap', '/swipe', '/back'}
+        _engine_cmds = {
+            '/start', '/stop', '/pause', '/resume', '/run', '/kill',
+            '/status', '/stats', '/report', '/history', '/record',
+            '/tasks', '/enable', '/disable', '/ocr',
+            '/resetstats', '/clearstats', '/setde', '/setds', '/setdw', '/setzb', '/setzbwhitelist',
+            '/setdig', '/recover', '/squads', '/learnsquads', '/setgather', '/monday_gather',
+        }
+        _driver_cmds = {'/status', '/screenshot', '/capture', '/ocr', '/tap', '/swipe', '/back'}
 
         engine = self._get_engine(chat_id)
         driver = self._get_driver(chat_id)
 
-        if cmd in _engine_cmds and engine is None:
+        is_alt_stats = cmd == '/stats' and bool(args) and args[0].strip().lower() == 'alt'
+        if cmd in _engine_cmds and not is_alt_stats and engine is None:
             accessible = self._accessible_engine_uids(chat_id)
             if not accessible:
                 await msg.reply_text('⛔ You have no access to any account.')
@@ -309,14 +598,17 @@ class TelegramController:
                 )
             return
         if cmd in _driver_cmds and driver is None:
-            accessible = self._accessible_engine_uids(chat_id)
-            if not accessible:
-                await msg.reply_text('⛔ You have no access to any account.')
+            if engine is not None:
+                await msg.reply_text('❌ No driver configured for this account.')
             else:
-                await msg.reply_text(
-                    f'⚠️ Select an account first.\n'
-                    f'/setuser <user_id>  available: {", ".join(accessible)}'
-                )
+                accessible = self._accessible_engine_uids(chat_id)
+                if not accessible:
+                    await msg.reply_text('⛔ You have no access to any account.')
+                else:
+                    await msg.reply_text(
+                        f'⚠️ Select an account first.\n'
+                        f'/setuser <user_id>  available: {", ".join(accessible)}'
+                    )
             return
 
         if cmd == '/start':
@@ -333,20 +625,20 @@ class TelegramController:
                 lines.append(f'  • {uid} — {eng.status}{marker}')
             await msg.reply_text('\n'.join(lines))
         elif cmd == '/setuser':
+            accessible = self._accessible_engine_uids(chat_id)
             if not args:
-                accessible = self._accessible_engine_uids(chat_id)
                 await msg.reply_text(
                     f'Usage: /setuser <user_id>\nAvailable: {", ".join(accessible)}'
                 )
                 return
             uid = args[0]
-            if uid not in self.engines:
-                await msg.reply_text(
-                    f"❌ Unknown user '{uid}'. Available: {', '.join(self.engines)}"
-                )
-                return
-            if not self._can_access_user(chat_id, uid):
-                await msg.reply_text(f"⛔ You don't have access to '{uid}'.")
+            if uid not in accessible:
+                if uid in self.engines:
+                    await msg.reply_text(f"⛔ You don't have access to '{uid}'.")
+                else:
+                    await msg.reply_text(
+                        f"❌ Unknown user '{uid}'. Available: {', '.join(accessible)}"
+                    )
                 return
             self._active_user[chat_id] = uid
             await msg.reply_text(f'✅ Now watching: {uid}')
@@ -368,7 +660,13 @@ class TelegramController:
             else:
                 await self._recognize_text(chat_id, engine, driver)
         elif cmd == '/stats':
-            await msg.reply_text(engine.stats.format_stats())
+            if args and args[0].strip().lower() == 'alt':
+                try:
+                    await msg.reply_text(self._format_alt_stats())
+                except Exception as e:
+                    await msg.reply_text(f'❌ Failed to load alt stats: {e}')
+            else:
+                await msg.reply_text(engine.stats.format_stats())
         elif cmd == '/report':
             await msg.reply_text(f'📊 Engine: {engine.status}\n{engine.stats.format_stats()}\n{engine.format_settings()}')
         elif cmd == '/history':
@@ -377,7 +675,7 @@ class TelegramController:
             except ValueError:
                 await msg.reply_text('Usage: /history [n] (1-20)')
                 return
-            await self._send_history(chat_id, engine, max(1, n))
+            await self._send_history(chat_id, engine, max(1, min(MAX_HISTORY_LIMIT, n)))
         elif cmd == '/record':
             try:
                 record_id = int(args[0])
@@ -385,6 +683,22 @@ class TelegramController:
                 await msg.reply_text('Usage: /record <id> — id from /history')
                 return
             await self._send_record(chat_id, engine, record_id)
+        elif cmd == '/logs':
+            if self._get_accessible_users(chat_id) is not None:
+                await msg.reply_text('⛔ Admin access required for /logs.')
+                return
+            try:
+                n = int(args[0]) if args else DEFAULT_LOGS_LINES
+            except ValueError:
+                await msg.reply_text(f'Usage: /logs [n] (1-{MAX_LOGS_LINES})')
+                return
+            n = max(1, min(MAX_LOGS_LINES, n))
+            content = await asyncio.to_thread(read_recent_logs, n)
+            if not content:
+                content = '📋 Log file is empty.'
+            elif len(content) > 4096:
+                content = '...\n' + content[-4092:]
+            await msg.reply_text(content)
         elif cmd == '/run':
             if not args:
                 await msg.reply_text(f"Usage: /run <task>. Available: {', '.join(TASK_MAP)}")
@@ -400,12 +714,12 @@ class TelegramController:
             await msg.reply_text(engine.format_tasks())
         elif cmd == '/enable':
             if not args:
-                await msg.reply_text('Usage: /enable <task>')
+                await msg.reply_text('Usage: /enable <dig|help|lucky_gift|congratulations|gather|de|ds|dw|zb>')
                 return
             engine.enable_task(args[0].lower())
         elif cmd == '/disable':
             if not args:
-                await msg.reply_text('Usage: /disable <task>')
+                await msg.reply_text('Usage: /disable <dig|help|lucky_gift|congratulations|gather|rally|de|ds|dw|zb>')
                 return
             engine.disable_task(args[0].lower())
         elif cmd == '/kill':
@@ -416,7 +730,10 @@ class TelegramController:
             except (ValueError, IndexError):
                 await msg.reply_text('Usage: /tap <x> <y>')
                 return
-            driver.tap(x, y)
+            if not (0 <= x <= MAX_COORD and 0 <= y <= MAX_COORD):
+                await msg.reply_text(f'Coordinates must be within 0..{MAX_COORD}.')
+                return
+            await asyncio.to_thread(driver.tap, x, y)
             await msg.reply_text(f'✅ Tapped ({x}, {y})')
             if not await self._send_screenshot(chat_id, driver, annotated=True):
                 await msg.reply_text('❌ Screenshot failed (device not reachable?)')
@@ -427,57 +744,240 @@ class TelegramController:
             except (ValueError, IndexError):
                 await msg.reply_text('Usage: /swipe <x1> <y1> <x2> <y2> [duration_ms]')
                 return
-            driver.swipe(x1, y1, x2, y2, duration)
+            if not all(0 <= c <= MAX_COORD for c in (x1, y1, x2, y2)):
+                await msg.reply_text(f'Coordinates must be within 0..{MAX_COORD}.')
+                return
+            if not (MIN_SWIPE_MS <= duration <= MAX_SWIPE_MS):
+                await msg.reply_text(f'Duration must be within {MIN_SWIPE_MS}..{MAX_SWIPE_MS} ms.')
+                return
+            await asyncio.to_thread(driver.swipe, x1, y1, x2, y2, duration)
             await msg.reply_text(f'✅ Swiped ({x1},{y1}) -> ({x2},{y2})')
         elif cmd == '/back':
-            driver.press_back()
+            await asyncio.to_thread(driver.press_back)
             await msg.reply_text('✅ Back pressed')
-        elif cmd == '/resetstats':
-            engine.reset_stats()
-            await msg.reply_text('✅ Stats reset')
-        elif cmd == '/setde':
+        elif cmd in ('/resetstats', '/clearstats'):
+            if args and args[0].lower() == 'today':
+                try:
+                    engine.reset_stats(today_only=True)
+                except TypeError:
+                    engine.reset_stats()
+                await msg.reply_text('✅ Today stats reset (11:00–10:59).')
+            else:
+                engine.reset_stats()
+                await msg.reply_text('✅ Stats reset (today & total).')
+        elif cmd in ('/setde', '/setds', '/setdw', '/setzb') and args and args[0].lower() == 'squads':
+            rally_meta = {
+                '/setde': ('DE', 'Doom Elite', '2,3'),
+                '/setds': ('DS', get_rally_ds_name(), '2,3'),
+                '/setdw': ('DW', 'Doom Walker', '1'),
+                '/setzb': ('ZB', 'Zombie Boss', '1'),
+            }
+            rally_code, label, example = rally_meta[cmd]
+            squads = _parse_rally_squads_args(args[1:])
+            if squads is None:
+                await msg.reply_text(f'Usage: {cmd} squads <1..4, e.g. {example}>')
+                return
+            ok = engine.set_rally_squads(rally_code, squads)
+            if ok is False:
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f'❌ Invalid squads. Usage: {cmd} squads <1..4, e.g. {example}>')
+            elif not getattr(engine, '_notifier', None):
+                await msg.reply_text(f'✅ {label} squads set to {squads}')
+        elif cmd == '/setde' and args and args[0].lower() in ('daily', 'auto'):
+            de_daily_usage = 'Usage: /setde daily <on|off|count> (e.g. /setde daily on, /setde daily 40, /setde daily off)'
+            if len(args) < 2 or len(args) > 3:
+                await msg.reply_text(de_daily_usage)
+                return
+            arg1_low = args[1].strip().lower()
+            target_arg = None
+            if arg1_low in ('on', 'yes', 'true', 'off', 'no', 'false'):
+                enabled_arg = arg1_low in ('on', 'yes', 'true')
+                if len(args) == 3:
+                    try:
+                        target_arg = int(args[2])
+                    except ValueError:
+                        await msg.reply_text(de_daily_usage)
+                        return
+                    if target_arg < 1:
+                        await msg.reply_text(de_daily_usage)
+                        return
+            else:
+                if len(args) != 2:
+                    await msg.reply_text(de_daily_usage)
+                    return
+                try:
+                    target_arg = int(args[1])
+                except ValueError:
+                    await msg.reply_text(de_daily_usage)
+                    return
+                if target_arg < 1:
+                    await msg.reply_text(de_daily_usage)
+                    return
+                enabled_arg = True
+            ok = engine.set_daily_de(enabled=enabled_arg, target=target_arg)
+            if ok is False:
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f'❌ Invalid daily DE setting. {de_daily_usage}')
+            elif not getattr(engine, '_notifier', None):
+                if target_arg is not None:
+                    await msg.reply_text(
+                        f"✅ Daily auto-DE set to {'on' if enabled_arg else 'off'} (target: {target_arg}, cutoff 12:30)."
+                    )
+                else:
+                    await msg.reply_text(f"✅ Daily auto-DE set to {'on' if enabled_arg else 'off'}.")
+        elif cmd == '/setds' and args and args[0].lower() in ('daily', 'limit'):
+            ds_daily_usage = 'Usage: /setds daily <count|off> (0 = off, e.g. /setds daily 20, /setds daily off)'
+            if len(args) != 2:
+                await msg.reply_text(ds_daily_usage)
+                return
+            arg1_low = args[1].strip().lower()
+            if arg1_low in ('off', 'no', 'false'):
+                target_arg = 0
+            else:
+                try:
+                    target_arg = int(args[1])
+                except ValueError:
+                    await msg.reply_text(ds_daily_usage)
+                    return
+                if target_arg < 0:
+                    await msg.reply_text(ds_daily_usage)
+                    return
+            ok = engine.set_daily_ds(target_arg)
+            if ok is False:
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f'❌ Invalid daily DS limit. {ds_daily_usage}')
+            elif not getattr(engine, '_notifier', None):
+                if target_arg > 0:
+                    await msg.reply_text(f'✅ Daily DS limit set to {target_arg} joins (11:00–10:59).')
+                else:
+                    await msg.reply_text('✅ Daily DS limit disabled (unlimited).')
+        elif cmd == '/setdw' and args and args[0].lower() in ('daily', 'auto'):
+            daily_usage = 'Usage: /setdw daily <on|off>'
             if len(args) < 2:
-                await msg.reply_text('Usage: /setde <enabled> <level>')
+                await msg.reply_text(daily_usage)
                 return
-            enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
-            try:
-                level = int(args[1])
-            except ValueError:
-                await msg.reply_text('Level must be an integer.')
+            val = _parse_bool_arg(args[1])
+            if val is None:
+                await msg.reply_text(daily_usage)
                 return
-            engine.set_DE_preference(enabled, level)
-            await msg.reply_text(f'✅ Doom Elite set to enabled={enabled}, level={level}')
-        elif cmd == '/setdw':
+            engine.set_daily_dw(val)
+            if not getattr(engine, '_notifier', None):
+                await msg.reply_text(f"✅ Daily 11:00 auto-DW set to {'on' if val else 'off'}.")
+        elif cmd in ('/setde', '/setds', '/setdw'):
+            is_de = (cmd == '/setde')
+            is_ds = (cmd == '/setds')
+            if is_de:
+                label = 'Doom Elite'
+                usage = (
+                    'Usage: /setde <enabled> <min,max>\nExample: /setde yes 15,30\n'
+                    'Also: /setde squads <2,3> | /setde daily <on|off|40>'
+                )
+            elif is_ds:
+                label = get_rally_ds_name()
+                usage = (
+                    'Usage: /setds <enabled> <min,max>\nExample: /setds yes 15,30\n'
+                    'Also: /setds squads <2,3> | /setds daily <count|off>'
+                )
+            else:
+                label = 'Doom Walker'
+                usage = (
+                    'Usage: /setdw <enabled> <min,max>\nExample: /setdw yes 210,220\n'
+                    'Also: /setdw squads <1> | /setdw daily <on|off>'
+                )
+            if is_de and not args and hasattr(engine, 'format_de_status'):
+                await msg.reply_text(f'{engine.format_de_status()}\n{usage}')
+                return
+            if is_ds and not args and hasattr(engine, 'format_ds_status'):
+                await msg.reply_text(f'{engine.format_ds_status()}\n{usage}')
+                return
+            if not is_de and not is_ds and not args and hasattr(engine, 'format_dw_status'):
+                await msg.reply_text(f'{engine.format_dw_status()}\n{usage}')
+                return
             if len(args) < 2:
-                await msg.reply_text('Usage: /setdw <enabled> <level>')
+                await msg.reply_text(usage)
                 return
-            enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
-            try:
-                level = int(args[1])
-            except ValueError:
-                await msg.reply_text('Level must be an integer.')
+            enabled = _parse_bool_arg(args[0])
+            if enabled is None:
+                await msg.reply_text(f"❌ Invalid enabled value '{args[0]}'.\n{usage}")
                 return
-            engine.set_DW_preference(enabled, level)
-            await msg.reply_text(f'✅ Doom Walker set to enabled={enabled}, level={level}')
+            min_lv, max_lv, err = _parse_level_range_args(args[1:])
+            if err is not None:
+                await msg.reply_text(f'{err}\n{usage}' if err else usage)
+                return
+            if is_de:
+                setter = engine.set_DE_preference
+            elif is_ds:
+                setter = engine.set_DS_preference
+            else:
+                setter = engine.set_DW_preference
+            if min_lv is not None:
+                try:
+                    res = setter(enabled, min_lv, max_lv)
+                except TypeError:
+                    res = setter(enabled, max_lv)
+                if res is not False and not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f'✅ {label} set to enabled={enabled}, level={min_lv}-{max_lv}')
+            else:
+                res = setter(enabled, max_lv)
+                if res is not False and not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f'✅ {label} set to enabled={enabled}, level={max_lv}')
         elif cmd == '/setzb':
-            if len(args) < 2:
-                await msg.reply_text('Usage: /setzb <enabled> <level>')
+            if args and args[0].lower() == 'any':
+                any_usage = 'Usage: /setzb any <level> (0 = off, e.g. /setzb any 60)'
+                if len(args) != 2:
+                    await msg.reply_text(any_usage)
+                    return
+                try:
+                    lv = int(args[1])
+                except ValueError:
+                    await msg.reply_text(any_usage)
+                    return
+                if lv < 0:
+                    await msg.reply_text(any_usage)
+                    return
+                ok = engine.set_ZB_any_squad_level(lv)
+                if ok is False:
+                    if not getattr(engine, '_notifier', None):
+                        await msg.reply_text(f'❌ Invalid level. {any_usage}')
+                elif not getattr(engine, '_notifier', None):
+                    if lv == 0:
+                        await msg.reply_text('✅ Zombie Boss any-squad mode disabled.')
+                    else:
+                        await msg.reply_text(f'✅ Zombie Boss <= {lv} set to allow any idle/returning squad.')
                 return
-            enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
+            zb_usage = 'Usage: /setzb <enabled> <level>\nExample: /setzb yes 80'
+            if len(args) < 2:
+                await msg.reply_text(zb_usage)
+                return
+            enabled = _parse_bool_arg(args[0])
+            if enabled is None:
+                await msg.reply_text(f"❌ Invalid enabled value '{args[0]}'.\n{zb_usage}")
+                return
             try:
                 level = int(args[1])
             except ValueError:
                 await msg.reply_text('Level must be an integer.')
                 return
-            engine.set_ZB_preference(enabled, level)
-            await msg.reply_text(f'✅ Zombie Boss set to enabled={enabled}, level={level}')
-        elif cmd == '/setzbwhitelist':
-            if len(args) < 2:
-                await msg.reply_text('Usage: /setzbwhitelist <enabled> <name>')
+            if level < 1:
+                await msg.reply_text(f'❌ Level must be >= 1.\n{zb_usage}')
                 return
-            enabled = args[0].lower() in ('1', 'true', 'yes', 'on')
-            name = args[1]
+            res = engine.set_ZB_preference(enabled, level)
+            if res is not False and not getattr(engine, '_notifier', None):
+                await msg.reply_text(f'✅ Zombie Boss set to enabled={enabled}, level={level}')
+        elif cmd == '/setzbwhitelist':
+            wl_usage = 'Usage: /setzbwhitelist <on|off|add|remove> <name>'
+            if len(args) < 2:
+                await msg.reply_text(wl_usage)
+                return
+            enabled = _parse_bool_arg(args[0], extra_true=('add',), extra_false=('remove', 'del'))
+            if enabled is None:
+                await msg.reply_text(f"❌ Invalid action '{args[0]}'.\n{wl_usage}")
+                return
+            name = ' '.join(args[1:])
             engine.set_ZB_whitelist(enabled, name)
+            if not getattr(engine, '_notifier', None):
+                action = 'added' if enabled else 'removed'
+                await msg.reply_text(f'✅ Zombie Boss whitelist {action}: {name}')
         elif cmd == '/setdig':
             if not args:
                 await msg.reply_text('Usage: /setdig <strategy>')
@@ -487,14 +987,267 @@ class TelegramController:
             if len(args) < 1:
                 await msg.reply_text('Usage: /setinterval <value>')
                 return
-            
             try:
                 value = float(args[0])
             except ValueError:
                 await msg.reply_text('Value must be a float.')
                 return
+            if not math.isfinite(value) or value <= 0:
+                await msg.reply_text('Value must be a positive number.')
+                return
             engine.set_cycle_interval(value)
             await msg.reply_text(f'✅ Cycle interval set to {value}s')
+        elif cmd == '/recover':
+            if not args:
+                await msg.reply_text(
+                    f'{engine.format_recover_status()}\n'
+                    'Usage: /recover <off|safe|full>'
+                )
+                return
+            mode = args[0].lower()
+            if not engine.set_recover_mode(mode):
+                await msg.reply_text(
+                    f"❌ Invalid recover mode '{mode}'. Usage: /recover <off|safe|full>"
+                )
+            elif not getattr(engine, '_notifier', None):
+                await msg.reply_text(f'✅ Recover mode set to: {mode}')
+        elif cmd == '/squads':
+            def _format_squads_live():
+                try:
+                    return engine.format_squads(refresh=True)
+                except TypeError:
+                    return engine.format_squads()
+
+            text_status = await asyncio.to_thread(_format_squads_live)
+            await msg.reply_text(text_status)
+            preview = await asyncio.to_thread(engine.build_squad_preview)
+            if preview is not None:
+                img_bytes = await asyncio.to_thread(_encode_jpeg, preview, 85)
+                if img_bytes is not None:
+                    await self.application.bot.send_photo(
+                        chat_id=chat_id,
+                        photo=BytesIO(img_bytes),
+                        caption='👥 Tracked Squad 1-4 Leader Avatars',
+                    )
+        elif cmd == '/learnsquads':
+            if hasattr(engine, 'queue_task'):
+                engine.queue_task('learn_squads')
+            else:
+                engine.run_task('learn_squads')
+            if not getattr(engine, '_notifier', None):
+                await msg.reply_text(
+                    '🔍 Queued squad avatar learning (will capture Squad 1-4 portraits from Dispatch screen)...'
+                )
+        elif cmd == '/setgather':
+            usage = (
+                'Usage:\n'
+                '/setgather monday <on|off>\n'
+                '/setgather satpause <on|off>\n'
+                '/setgather dailyrecall <on|off>\n'
+                '/setgather squads <2,3,4>\n'
+                '/setgather levels <10,9,8,7>'
+            )
+            if not args:
+                await msg.reply_text(f'{engine.format_gather_status()}\n{usage}')
+                return
+            sub = args[0].lower()
+            if sub == 'monday':
+                if len(args) < 2 or args[1].lower() not in ('on', 'off'):
+                    await msg.reply_text('Usage: /setgather monday <on|off>')
+                    return
+                val = args[1].lower() == 'on'
+                engine.set_monday_gather(val)
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f"✅ Gather monday set to {'on' if val else 'off'}.")
+            elif sub == 'satpause':
+                if len(args) < 2 or args[1].lower() not in ('on', 'off'):
+                    await msg.reply_text('Usage: /setgather satpause <on|off>')
+                    return
+                val = args[1].lower() == 'on'
+                engine.set_pause_gather_sat(val)
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f"✅ Gather satpause set to {'on' if val else 'off'}.")
+            elif sub in ('dailyrecall', 'daily_recall'):
+                if len(args) < 2 or args[1].lower() not in ('on', 'off'):
+                    await msg.reply_text('Usage: /setgather dailyrecall <on|off>')
+                    return
+                val = args[1].lower() == 'on'
+                engine.set_daily_gather_recall(val)
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f"✅ Gather dailyrecall set to {'on' if val else 'off'}.")
+            elif sub == 'squads':
+                if len(args) < 2:
+                    await msg.reply_text('Usage: /setgather squads <2,3,4>')
+                    return
+                squads = _parse_int_list_args(args[1:])
+                if squads is None:
+                    await msg.reply_text('Usage: /setgather squads <2,3,4>')
+                    return
+                if not engine.set_gather_squads(squads):
+                    if not getattr(engine, '_notifier', None):
+                        await msg.reply_text(
+                            '❌ Invalid squads. Must be non-empty squad IDs in 2..4 (Squad 1 is reserved).'
+                        )
+                elif not getattr(engine, '_notifier', None):
+                    await msg.reply_text(
+                        f"✅ Gather squads set to: {','.join(str(s) for s in squads)}"
+                    )
+            elif sub == 'levels':
+                if len(args) < 2:
+                    await msg.reply_text('Usage: /setgather levels <10,9,8,7>')
+                    return
+                levels = _parse_int_list_args(args[1:])
+                if levels is None:
+                    await msg.reply_text('Usage: /setgather levels <10,9,8,7>')
+                    return
+                if not engine.set_gather_levels(levels):
+                    if not getattr(engine, '_notifier', None):
+                        await msg.reply_text(
+                            '❌ Invalid levels. Must be non-empty gold mine levels in 1..10.'
+                        )
+                elif not getattr(engine, '_notifier', None):
+                    await msg.reply_text(
+                        f"✅ Gather levels set to: {','.join(str(lv) for lv in levels)}"
+                    )
+            else:
+                await msg.reply_text(usage)
+        elif cmd == '/monday_gather':
+            if not args:
+                await msg.reply_text(
+                    f'{engine.format_monday_gather_status()}\n'
+                    'Usage: /monday_gather <on|off>'
+                )
+                return
+            arg0 = args[0].lower()
+            if arg0 == 'on':
+                engine.set_monday_gather(True)
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text('🌙 Monday Gather weekly schedule enabled.')
+            elif arg0 == 'off':
+                engine.set_monday_gather(False)
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text('⏹️ Monday Gather disabled.')
+            else:
+                await msg.reply_text('Usage: /monday_gather <on|off>')
+        elif cmd == '/join_dget':
+            if self._get_accessible_users(chat_id) is not None:
+                await msg.reply_text('⛔ Admin access required for /join_DGET.')
+                return
+            if os.environ.get('BOT_SUPERVISED') != '1':
+                await msg.reply_text(
+                    '⚠️ /join_DGET requires running under supervisor.py (BOT_SUPERVISED=1).'
+                )
+                return
+            trigger_path = _reboot_alt_trigger_path()
+            try:
+                await asyncio.to_thread(_write_reboot_alt_trigger, trigger_path, 'join_dget')
+            except Exception as e:
+                await msg.reply_text(f'❌ Failed to request alt_main.py join DGET: {e}')
+                return
+            await msg.reply_text(
+                '🛡️ Launching alt_main.py to apply to alliance DGET (then continuing normal cycle).'
+            )
+        elif cmd in ('/record_vs_daily', '/record_vs_weekly'):
+            label = '/record_vs_daily' if cmd == '/record_vs_daily' else '/record_vs_weekly'
+            if self._get_accessible_users(chat_id) is not None:
+                await msg.reply_text(f'⛔ Admin access required for {label}.')
+                return
+            if os.environ.get('BOT_SUPERVISED') != '1':
+                await msg.reply_text(
+                    f'⚠️ {label} requires running under supervisor.py (BOT_SUPERVISED=1).'
+                )
+                return
+            if cmd == '/record_vs_daily':
+                tokens = [str(a).strip().lower() for a in args]
+                allowed = {'today', 'current', 'test'}
+                if (
+                    len(tokens) != len(set(tokens))
+                    or any(t not in allowed for t in tokens)
+                    or ('today' in tokens and 'current' in tokens)
+                ):
+                    await msg.reply_text('Usage: /record_vs_daily [today] [test]')
+                    return
+                slot = 'daily'
+                target_day = 'current_day' if ('today' in tokens or 'current' in tokens) else None
+                is_test = 'test' in tokens
+            else:
+                tokens = [str(a).strip().lower() for a in args]
+                if not tokens:
+                    is_test = False
+                elif tokens == ['test']:
+                    is_test = True
+                else:
+                    await msg.reply_text('Usage: /record_vs_weekly [test]')
+                    return
+                slot = 'sat_weekly'
+                target_day = None
+
+            trigger_path = _run_vs_records_trigger_path()
+            try:
+                await asyncio.to_thread(
+                    _write_run_vs_records_trigger,
+                    trigger_path,
+                    slot,
+                    target_day,
+                    is_test,
+                )
+            except Exception as e:
+                await msg.reply_text(f'❌ Failed to request VS Records run ({label}): {e}')
+                return
+            notes = []
+            if target_day == 'current_day':
+                notes.append('today / current game day')
+            if is_test:
+                notes.append('TEST mode')
+            detail = f" ({', '.join(notes)})" if notes else ''
+            await msg.reply_text(
+                f'📊 Launching alt_main.py for VS Records ({slot}{detail}) without stopping main.py.'
+            )
+        elif cmd == '/reboot':
+            if self._get_accessible_users(chat_id) is not None:
+                await msg.reply_text('⛔ Admin access required for /reboot.')
+                return
+            if len(args) == 1 and args[0].lower() == 'alt':
+                if os.environ.get('BOT_SUPERVISED') != '1':
+                    await msg.reply_text(
+                        '⚠️ /reboot alt requires running under supervisor.py (BOT_SUPERVISED=1).'
+                    )
+                    return
+                trigger_path = _reboot_alt_trigger_path()
+                try:
+                    await asyncio.to_thread(_write_reboot_alt_trigger, trigger_path)
+                except Exception as e:
+                    await msg.reply_text(f'❌ Failed to request alt_main.py restart: {e}')
+                    return
+                await msg.reply_text(
+                    '🔄 Alt bot restart requested (alt_main.py will restart without stopping main.py).'
+                )
+                return
+            if not args:
+                code = EXIT_REBOOT
+                label = 'paused'
+            elif len(args) == 1 and args[0].lower() in ('start', '-s', '--start', 's'):
+                code = EXIT_REBOOT_START
+                label = 'auto-start (-s)'
+            else:
+                await msg.reply_text(
+                    'Usage: /reboot [start|alt]\n'
+                    '  /reboot       — restart main.py (paused)\n'
+                    '  /reboot start — restart main.py -s (auto-start)\n'
+                    '  /reboot alt   — restart alt_main.py independently (supervised only)'
+                )
+                return
+            self.exit_code = code
+            extra = (
+                ' (alt_main.py will also restart 10 min after main.py starts.)'
+                if os.environ.get('BOT_SUPERVISED') == '1'
+                else ''
+            )
+            await msg.reply_text(f'🔄 Rebooting main.py ({label})...{extra}')
+            with self._loop_lock:
+                ev = self._stop_event
+            if ev is not None:
+                ev.set()
         else:
             await msg.reply_text(f'❓ Unknown command.\n{self.help_text(chat_id)}')
 
@@ -508,17 +1261,23 @@ class TelegramController:
         if annotated:
             img = await asyncio.to_thread(annotate_coordinates, img)
             caption = '🖊️ Grid step = 100 px — x along the top, y along the left.'
-        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        if not ok:
+        img_bytes = await asyncio.to_thread(_encode_jpeg, img, 80)
+        if img_bytes is None:
             return False
-        await self.application.bot.send_photo(
-            chat_id=chat_id, photo=BytesIO(buf.tobytes()), caption=caption)
+        try:
+            await self.application.bot.send_photo(
+                chat_id=chat_id, photo=BytesIO(img_bytes), caption=caption)
+        except Exception as exc:
+            print(f'[-] Telegram screenshot send failed: {exc}')
+            return False
         return True
 
     async def _save_capture(self, chat_id: int, driver, prefix: str) -> bool:
         """Save the current screen into dig_captures/ without sending it."""
         img = await asyncio.to_thread(driver.screenshot)
-        file_name = save_capture(img, prefix=prefix, capture_dir=DIG_CAPTURE_DIR)
+        file_name = await asyncio.to_thread(
+            save_capture, img, prefix=prefix, capture_dir=DIG_CAPTURE_DIR
+        )
         if file_name:
             await self.application.bot.send_message(
                 chat_id=chat_id, text=f'💾 Saved {file_name} to dig_captures/.')
@@ -560,7 +1319,7 @@ class TelegramController:
 
     async def _send_history(self, chat_id: int, engine, limit: int):
         """Send the last N activity records as text (no images)."""
-        records = engine.logger.fetch_all(limit=limit)
+        records = await asyncio.to_thread(engine.logger.fetch_all, limit)
         bot = self.application.bot
         if not records:
             await bot.send_message(chat_id=chat_id, text='📋 No records yet.')
@@ -574,12 +1333,15 @@ class TelegramController:
             if r['capture']:
                 line += f" — {r['capture']}"
             lines.append(line)
-        await bot.send_message(chat_id=chat_id, text='\n'.join(lines))
+        text = '\n'.join(lines)
+        if len(text) > 4096:
+            text = text[:4093] + '...'
+        await bot.send_message(chat_id=chat_id, text=text)
 
     async def _send_record(self, chat_id: int, engine, record_id: int):
         """Checkout one record; includes its capture image if it has one."""
         bot = self.application.bot
-        record = engine.logger.fetch_by_id(record_id)
+        record = await asyncio.to_thread(engine.logger.fetch_by_id, record_id)
         if record is None:
             await bot.send_message(chat_id=chat_id, text=f'❌ No record with id {record_id}.')
             return
@@ -594,23 +1356,22 @@ class TelegramController:
         if not record['capture']:
             return
         path = os.path.join(DIG_CAPTURE_DIR, os.path.basename(record['capture']))
-        if not os.path.exists(path):
-            await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture file {record['capture']} is missing.")
-            return
         # Re-encode through OpenCV: JPEGs written by cv2.imwrite are
         # rejected by Telegram (Image_process_failed); imencode output works.
-        img = cv2.imread(path)
-        if img is None:
+        status, data = await asyncio.to_thread(_load_capture_jpeg, path, 80)
+        if status == 'missing':
+            await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture file {record['capture']} is missing.")
+            return
+        if status == 'unreadable':
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {record['capture']} is unreadable.")
             return
-        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        if not ok:
+        if status != 'ok' or data is None:
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {record['capture']} failed to re-encode.")
             return
         try:
             await bot.send_photo(
                 chat_id=chat_id,
-                photo=BytesIO(buf.tobytes()),
+                photo=BytesIO(data),
                 caption=f"📸 {record['time']} — {record['capture']}",
             )
         except Exception as e:

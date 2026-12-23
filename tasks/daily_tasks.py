@@ -1,17 +1,32 @@
 # -*- coding: utf-8 -*-
+from datetime import datetime, timedelta
 import os
+import random
+import re
 import time
 
 import cv2
 import numpy as np
 from tasks.base_task import BaseTask
+import config as _config
 from config import ASSETS_DIR, DUMP_DIR, MODEL_DIR
 from core.logger import save_capture
 from enum import Enum
 from vision.detector import GameObjectDetector
 
+DEFAULT_RALLY_DS_NAME = '鐵血戰車'
+
+
+def get_rally_ds_name() -> str:
+    """Return the configured OCR/display name for the DS rally monster."""
+    raw = getattr(_config, 'RALLY_DS_NAME', DEFAULT_RALLY_DS_NAME)
+    text = str(raw).strip() if raw is not None else ''
+    return text or DEFAULT_RALLY_DS_NAME
+
+
 class MonsterType(Enum):
     DE = 'Doom Elite'
+    DS = get_rally_ds_name()
     DW = 'Doom Walker'
     ZB = 'Zombie'
     UN = 'UNKNOWN'
@@ -37,57 +52,170 @@ class AllianceHelpTask(BaseTask):
             # print('No help found')
             return False
 
+CHAT_ALLIANCE_TAB_AREA = (200, 90, 480, 230)
+
+
 class GoToChatTask(BaseTask):
-    def isChatPage(self):
+    def isChatPage(self, screen=None):
+        if screen is not None:
+            return self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'send_emoji_btn.png'), threshold=0.8
+            )
         return self.check_exists(os.path.join(ASSETS_DIR, 'send_emoji_btn.png'))
 
+    def _is_alliance_chat_ready(self, screen) -> bool:
+        if screen is None:
+            return False
+        return (
+            self.matcher.find_template(
+                screen,
+                os.path.join(ASSETS_DIR, 'chat_alliance_selected.png'),
+                threshold=0.82,
+                scan_area=CHAT_ALLIANCE_TAB_AREA,
+            ) is not None
+            and self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'send_emoji_btn.png'), threshold=0.8
+            ) is not None
+        )
+
     def scrollUp(self):
+        self._raise_if_killed()
         if not self.isChatPage():
             return False
 
-        self.driver.swipe(450, 400, 450, 1200, 900, 30)
+        self.driver.swipe(450, 400, 450, 1200, 900)
         return True
-    
-    def run(self):
-        if self.isChatPage(): return True
-        chat_btn_pos = (400, 1500)
-        print("[*] Starting: Go to chat...")
-        # here need to check if it is able to tap the chat button first
-        hero_btn_exists = self.check_exists(os.path.join(ASSETS_DIR, 'hero_btn.png'), threshold=0.8, scan_area=(20, 1200, 300, 1580))
-        if not hero_btn_exists:
-            self.driver.press_back()
-        time.sleep(0.5)
-        self.driver.tap(chat_btn_pos[0], chat_btn_pos[1], jitter=3, sleep_time=0.3)
-        time.sleep(0.5)
-        self.wait_and_click(os.path.join(ASSETS_DIR, 'chat_alliance_btn.png'), timeout=1)
-        self.wait_and_click(os.path.join(ASSETS_DIR, 'notification_close_btn.jpg'), timeout=1)
-        if self.isChatPage():
-            print("[+] Chat page opened.")
-            return True
-        else:
+
+    def _is_home_or_world(self, screen) -> bool:
+        if screen is None:
             return False
-        
+        return (
+            self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82
+            ) is not None
+            or self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82
+            ) is not None
+        )
+
+    def run(self, open_timeout: float = 6.0, switch_timeout: float = 3.0) -> bool:
+        self._raise_if_killed()
+        unselected_path = os.path.join(ASSETS_DIR, 'chat_alliance_btn.png')
+        go_back_path = os.path.join(ASSETS_DIR, 'go_back_btn.png')
+
+        # 1. Check initial screen: already on Alliance chat, or already on another chat tab
+        screen = self.driver.screenshot()
+        if self._is_alliance_chat_ready(screen):
+            return True
+
+        switched_tab = False
+        if screen is not None:
+            tab_pos = self.matcher.find_template(
+                screen, unselected_path, threshold=0.8, scan_area=CHAT_ALLIANCE_TAB_AREA
+            )
+            if tab_pos is not None:
+                print("[*] Starting: Switch to alliance chat...")
+                self.driver.tap(tab_pos[0], tab_pos[1])
+                switched_tab = True
+
+        # 2. Not in chat yet: verify Base/World before tapping bottom chat bar (never blind-tap)
+        if not switched_tab:
+            on_home = self._is_home_or_world(screen)
+            if not on_home:
+                for _ in range(2):
+                    self._raise_if_killed()
+                    if screen is None:
+                        return False
+                    back_pos = self.matcher.find_template(screen, go_back_path, threshold=0.8)
+                    if back_pos is None:
+                        return False
+                    self.driver.tap(back_pos[0], back_pos[1])
+                    self._sleep(0.3)
+                    screen = self.driver.screenshot()
+                    if self._is_alliance_chat_ready(screen):
+                        return True
+                    if screen is not None:
+                        tab_pos = self.matcher.find_template(
+                            screen, unselected_path, threshold=0.8, scan_area=CHAT_ALLIANCE_TAB_AREA
+                        )
+                        if tab_pos is not None:
+                            print("[*] Starting: Switch to alliance chat...")
+                            self.driver.tap(tab_pos[0], tab_pos[1])
+                            switched_tab = True
+                            break
+                    if self._is_home_or_world(screen):
+                        on_home = True
+                        break
+                if not switched_tab and not on_home:
+                    return False
+
+        # 3. On Base/World: tap chat bar and poll until Alliance tab ready or unselected tab appears
+        if not switched_tab:
+            chat_btn_pos = (400, 1500)
+            print("[*] Starting: Go to chat...")
+            self.driver.tap(chat_btn_pos[0], chat_btn_pos[1], jitter=3, sleep_time=0.3)
+
+            open_deadline = time.monotonic() + max(0.0, float(open_timeout))
+            while True:
+                self._raise_if_killed()
+                img = self.driver.screenshot()
+                if self._is_alliance_chat_ready(img):
+                    print("[+] Chat page opened.")
+                    return True
+                if img is not None:
+                    tab_pos = self.matcher.find_template(
+                        img, unselected_path, threshold=0.8, scan_area=CHAT_ALLIANCE_TAB_AREA
+                    )
+                    if tab_pos is not None:
+                        self.driver.tap(tab_pos[0], tab_pos[1])
+                        switched_tab = True
+                        break
+                remaining = open_deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._sleep(min(0.25, remaining))
+
+        # 4. After tapping unselected Alliance tab, wait for highlighted tab + emoji bar
+        switch_deadline = time.monotonic() + max(0.0, float(switch_timeout))
+        while True:
+            self._raise_if_killed()
+            img = self.driver.screenshot()
+            if self._is_alliance_chat_ready(img):
+                print("[+] Chat page opened.")
+                return True
+            remaining = switch_deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._sleep(min(0.25, remaining))
+
 class SendChatFlowerTask(BaseTask):
     def run(self):
+        self._raise_if_killed()
         go_to_chat_task = GoToChatTask(self.driver)
-        if not go_to_chat_task.run():
-            return False
-        if self.check_exists(os.path.join(ASSETS_DIR, 'chat_alliance_btn.png'), threshold=0.8):
-            if not self.wait_and_click(os.path.join(ASSETS_DIR, 'chat_alliance_btn.png'), timeout=1):
-                print("[-] Failed to open alliance chat.")
-                return False
-        if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_emoji_btn.png'), timeout=1):
-            time.sleep(0.5)
-            if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_flower_emoji.png'), timeout=1):
-                time.sleep(0.5)
-                if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_msg_btn.png'), timeout=1):
-                    time.sleep(0.5)
+        if hasattr(go_to_chat_task, 'set_kill_event'):
+            go_to_chat_task.set_kill_event(getattr(self, '_kill_event', None))
 
-                    print("[+] Flower sent successfully.")
-                    self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=1)
-                    return True
-        return False
-        
+        navigated = True
+        succeeded = False
+        try:
+            if not go_to_chat_task.run():
+                return False
+            if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_emoji_btn.png'), timeout=1):
+                self._sleep(0.5)
+                if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_flower_emoji.png'), timeout=1):
+                    self._sleep(0.5)
+                    if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_msg_btn.png'), timeout=1):
+                        self._sleep(0.5)
+                        print("[+] Flower sent successfully.")
+                        if not self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=1):
+                            self.return_to_home()
+                        succeeded = True
+                        return True
+            return False
+        finally:
+            if navigated and not succeeded:
+                self.return_to_home()
+
 class ExitStuckStateTask(BaseTask):
     """Exit any stuck screen state.
 
@@ -107,580 +235,1555 @@ class ExitStuckStateTask(BaseTask):
             print("[*] Starting: Exit stuck state... [chat]")
             self.driver.tap(pos[0], pos[1])
             return True
-        
-        send_out_btn_pos = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'send_out_btn.png'), scan_area=(200, 1000, 650, 1500))
-        if send_out_btn_pos:
-            self.driver.tap(send_out_btn_pos[0], send_out_btn_pos[1])
 
-        if (self.ocr_engine.check_text_exists(screen, '跳過')):
-            print("[*] Starting: Exit stuck state... [story]")
-            pos_skip_button = self.ocr_engine.get_text_position(screen, '跳過')
-            self.driver.tap(int((pos_skip_button[0] + pos_skip_button[2])/2), int((pos_skip_button[1] + pos_skip_button[3])/2))
-            return True
-            
         # Healthy base view: dismiss the distance HUD if present
         pos_distance = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'base_distance_btn.png'), threshold=0.8)
         if pos_distance:
             self.driver.tap(pos_distance[0], pos_distance[1])
             return True
-    
+
         pos_dialog_continue = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'dialog_continue_btn.png'), scan_area=(750, 1400, 880, 1580))
         if pos_dialog_continue:
             self.driver.tap(pos_dialog_continue[0], pos_dialog_continue[1])
             return True
-        
-        pos = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'gather_location_confirm_frame.png'), threshold=0.8)
-        if pos:
-            print("[*] Starting: Exit stuck state... [gather]")
-            pos_cancel = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'gather_location_cancel_btn.png'), threshold=0.8)
-            if pos_cancel:
-                self.driver.tap(pos_cancel[0], pos_cancel[1])
-                return True
-            # return False
 
-        if (self.ocr_engine.check_text_exists(screen, '任意位置', scan_area=(300, 1400, 500, 1500))):
+        pos_conflict_cancel = self.matcher.find_template(
+            screen, os.path.join(ASSETS_DIR, 'gather_conflict_cancel_btn.png'),
+            threshold=0.80, scan_area=GATHER_CONFLICT_CANCEL_AREA,
+        )
+        if pos_conflict_cancel:
+            print("[*] Starting: Exit stuck state... [gather_conflict]")
+            self.driver.tap(pos_conflict_cancel[0], pos_conflict_cancel[1])
+            return True
+
+        # Modal close buttons MUST be checked BEFORE base_btn/world_btn because
+        # TM_CCOEFF_NORMED still matches dimmed background HUD buttons (>0.90)
+        # through semi-transparent modal scrims.
+        close_btn_pos = self.matcher.find_template(
+            screen, os.path.join(ASSETS_DIR, 'dig_result_page_close_btn.png'),
+            threshold=0.8, scan_area=(787, 144, 882, 248)
+        )
+        if close_btn_pos:
+            print("[*] Starting: Exit stuck state... [dig_result]")
+            self.driver.tap(close_btn_pos[0], close_btn_pos[1])
+            return True
+
+        general_close_pos = self.matcher.find_template(
+            screen, os.path.join(ASSETS_DIR, 'general_close_btn.png'),
+            threshold=0.8, scan_area=(776, 252, 874, 354)
+        )
+        if general_close_pos:
+            print("[*] Starting: Exit stuck state... [share_location]")
+            self.driver.tap(general_close_pos[0], general_close_pos[1])
+            return True
+
+        lucky_exit_pos = self.matcher.find_template(
+            screen, os.path.join(ASSETS_DIR, 'lucky_gift_list_exit.jpg'),
+            threshold=0.8, scan_area=(775, 135, 885, 245),
+        )
+        if lucky_exit_pos:
+            print("[*] Starting: Exit stuck state... [lucky_gift_list]")
+            self.driver.tap(lucky_exit_pos[0], lucky_exit_pos[1])
+            return True
+
+        # Healthy home/world screen check BEFORE running expensive OCR checks
+        if (self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82) is not None
+                or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82) is not None):
+            return True
+
+        pos_skip_button = self.ocr_engine.get_text_position(screen, '跳過')
+        if pos_skip_button is not None:
+            print("[*] Starting: Exit stuck state... [story]")
+            self.driver.tap(
+                int((pos_skip_button[0] + pos_skip_button[2]) // 2),
+                int((pos_skip_button[1] + pos_skip_button[3]) // 2),
+            )
+            return True
+
+        if self.ocr_engine.check_text_exists(screen, '任意位置', scan_area=(300, 1400, 500, 1500)):
             print("[*] Starting: Exit stuck state... [teleport]")
             self.driver.tap(810, 1420)
             return True
-        if (self.ocr_engine.check_text_exists(screen, '已與伺服器斷開連接', scan_area=(150,600,750,800))):
-            print("[*] Disconnected to server")
-            self.driver.tap(450, 850)
-            return True
-        
-        if (self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.92) is None
-                and self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.92) is None):
-            print("[*] Starting: Exit stuck state... [base]")
-            pos_shop = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'shop_btn.png'))
-            if pos_shop:
-                self.driver.tap(pos_shop[0], pos_shop[1])
-                return self.wait_and_click(os.path.join(ASSETS_DIR, 'shop_exit_btn.png'), 1)
-            return False
-        return True
+
+        print("[*] Starting: Exit stuck state... [base]")
+        pos_shop = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'shop_btn.png'))
+        if pos_shop:
+            self.driver.tap(pos_shop[0], pos_shop[1])
+            return self.wait_and_click(os.path.join(ASSETS_DIR, 'shop_exit_btn.png'), 1)
+        return False
 
 class GameLaunchTask(BaseTask):
     """Launch the game from the home screen if it isn't running yet."""
-    def __init__(self, driver):
-        super().__init__(driver)
+    def __init__(self, driver, launch_timeout: float = 90.0, kill_event=None):
+        super().__init__(driver, kill_event=kill_event)
         self.just_launched = False
+        self.launch_timeout = launch_timeout
 
-    def run(self, screen=None):
+    def _is_game_ready(self, img) -> bool:
+        if img is None:
+            return False
+        return (
+            self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'world_btn.png')) is not None
+            or self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'base_btn.png')) is not None
+        )
+
+    def _find_game_icon(self, img):
+        if img is None:
+            return None
+        for game_icon in ['game_app_large.png', 'game_app_small.png']:
+            game_icon_path = os.path.join(ASSETS_DIR, game_icon)
+            game_icon_pos = self.matcher.find_template(img, game_icon_path)
+            if game_icon_pos:
+                return game_icon_pos
+        return None
+
+    def is_on_launcher(self, img) -> bool:
+        return self._find_game_icon(img) is not None
+
+    def run(self, screen=None, allow_launch: bool = True):
+        self._raise_if_killed()
+        self.just_launched = False
         img = screen if screen is not None else self.driver.screenshot()
         if img is None:
             print('[-] Screenshot failed during game launch check')
             return False
-        for game_icon in ['game_app_large.png', 'game_app_small.png']:
-            game_icon_path = os.path.join(ASSETS_DIR, game_icon)
-            game_icon_pos = self.matcher.find_template(img, game_icon_path)
-            
-            if game_icon_pos:
-                print('Launching the game')
-                self.driver.tap(game_icon_pos[0], game_icon_pos[1])
-                while(not self.check_exists(os.path.join(ASSETS_DIR, 'world_btn.png'))):
-                    time.sleep(5)
-                self.just_launched = True
-                return True
 
-        if (not self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'world_btn.png')) and not self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'base_btn.png')) and not self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'logout_notification.png'))):
+        game_icon_pos = self._find_game_icon(img)
+        if game_icon_pos:
+            if not allow_launch:
+                print('[*] Game launcher detected, but auto-relaunch is disabled.')
+                return False
+            print('Launching the game')
+            self.driver.tap(game_icon_pos[0], game_icon_pos[1])
+            deadline = time.monotonic() + self.launch_timeout
+            while True:
+                self._raise_if_killed()
+                frame = self.driver.screenshot()
+                if self._is_game_ready(frame):
+                    self.just_launched = True
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    print(f'[-] Game launch timed out after {self.launch_timeout}s')
+                    return False
+                self._sleep(min(5.0, remaining))
+
+        if not self._is_game_ready(img):
             print('[-] Game not running and no icon found')
             return False
         return True
 
+DIG_RESULT_SCAN_AREA = (140, 380, 760, 600)
+DIG_SHARE_FRAME_TEMPLATES = ('dig_excavator_share_frame.png', 'dig_drone_share_frame.png')
+DIG_SELECT_TITLE_SCAN_AREA = (300, 500, 600, 1050)
+DIG_SELECT_ICON_SCAN_AREA = (170, 550, 300, 1150)
+DIG_SELECT_OCR_KEYWORDS = ('挖掘', '寶藏', '宝藏', '試飛', '试飞', '故障', '無人機', '无人机')
+CHAT_SHARE_SCAN_AREA = (120, 210, 880, 1440)
+
+
+def _poll_and_click_any(
+    task,
+    template_paths,
+    timeout: float = 1.0,
+    interval: float = 0.1,
+    threshold: float = 0.8,
+    scan_area=CHAT_SHARE_SCAN_AREA,
+) -> bool:
+    """Poll fresh screenshots up to timeout and tap the first matching template."""
+    task._raise_if_killed()
+    if not template_paths:
+        return False
+    if len(template_paths) == 1:
+        try:
+            return task.wait_and_click(
+                template_paths[0],
+                timeout=timeout,
+                interval=interval,
+                scan_area=scan_area,
+            )
+        except TypeError:
+            return task.wait_and_click(
+                template_paths[0],
+                timeout=timeout,
+                interval=interval,
+            )
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        task._raise_if_killed()
+        img = task.driver.screenshot()
+        if img is not None:
+            for path in template_paths:
+                pos = task.matcher.find_template(
+                    img, path, threshold=threshold, scan_area=scan_area
+                )
+                if pos is not None:
+                    task.driver.tap(pos[0], pos[1], jitter=3, sleep_time=0.2)
+                    return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        task._sleep(min(interval, remaining))
+
+
+def _open_alliance_chat_with_recovery(task, open_chat_task, deadline) -> bool:
+    """Ensure Alliance Chat is open, backing out of blocking screens up to 4 attempts."""
+    for _ in range(4):
+        task._raise_if_killed()
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        if open_chat_task.run():
+            return True
+        screen = task.driver.screenshot()
+        if screen is not None:
+            pos = task.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'go_back_btn.png'), threshold=0.8
+            )
+            if pos is not None:
+                task.driver.tap(pos[0], pos[1])
+        remaining = (deadline - time.monotonic()) if deadline is not None else 0.3
+        if remaining <= 0:
+            return False
+        task._sleep(min(0.3, remaining))
+    return False
+
+
+def _search_chat_for_share_frame(
+    task,
+    open_chat_task,
+    template_paths,
+    max_scrolls: int = 20,
+    deadline=None,
+    scan_area=CHAT_SHARE_SCAN_AREA,
+    max_banner_dismisses: int = 10,
+) -> bool:
+    """Check current chat page and scroll up to max_scrolls times to find and tap a share card."""
+    notif_close_path = os.path.join(ASSETS_DIR, 'notification_close_btn.jpg')
+    scrolls_done = 0
+    banner_dismisses = 0
+    while True:
+        task._raise_if_killed()
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            poll_timeout = min(1.0, remaining)
+        else:
+            poll_timeout = 1.0
+
+        if _poll_and_click_any(
+            task, template_paths, timeout=poll_timeout, interval=0.1, scan_area=scan_area
+        ):
+            return True
+
+        if banner_dismisses < max_banner_dismisses:
+            if deadline is not None:
+                close_timeout = min(0.5, deadline - time.monotonic())
+                if close_timeout <= 0:
+                    return False
+            else:
+                close_timeout = 0.5
+
+            if task.wait_and_click(notif_close_path, timeout=close_timeout):
+                banner_dismisses += 1
+                continue
+
+        if scrolls_done >= max_scrolls:
+            return False
+
+        if not open_chat_task.scrollUp():
+            return False
+        scrolls_done += 1
+
+
 class DigTask(BaseTask):
     """Digging task"""
-    def __init__(self, driver, dig_strategy='check_and_tap'):
-        super().__init__(driver)
+    def __init__(self, driver, dig_strategy='check_and_tap', kill_event=None):
+        super().__init__(driver, kill_event=kill_event)
         self.last_capture_id = None
         self.dig_strategy = dig_strategy
         self.capture_dump_dir = DUMP_DIR
+        self.dig_site_present = False
+        self._last_counter_snap_ts = None
         self.dig_detector = GameObjectDetector(os.path.join(MODEL_DIR, 'dig_model.onnx'))
 
-    def determine_dig_type(self, img, retry_cnt = 3) -> DigType:
-        res = self.dig_detector.detect(img)
-        if len(res) == 0:
-            time.sleep(0.3)
-            new_image = self.driver.screenshot()
-            if retry_cnt == 1:
-                return DigType.UN
-            return self.determine_dig_type(new_image, retry_cnt-1)
-        if res[0]['class_id'] == 0:
-            return DigType.Drone
-        elif res[0]['class_id'] == 1:
-            return DigType.Excavator
-        
-    def find_share_location_frame(self, img, retry_cnt = 3):
-        '''
-        Find the share location frame in the chat page by OCR
-        '''
+    def _detect_dig_object(self, img):
         if img is None:
-            img = self.driver.screenshot()
-        if retry_cnt == 0:
-            return None
-        ocr_results = self.ocr_engine._engine()(img)
-        if ocr_results.txts is None:
-            time.sleep(0.3)
-            return self.find_share_location_frame(self.driver.screenshot(), retry_cnt-1)
-        pos_shared_message = None
-        for text, box in zip(ocr_results.txts, ocr_results.boxes):
-            if '挖掘' in text:
-                pos_shared_message = box
-                break
-            elif '故障' in text:
-                pos_shared_message = box
-                break
-        if pos_shared_message is not None:
-            return pos_shared_message
-        
-    def navigate_to_dig_location(self) -> bool:
-        """
-        Open the chat and go to the dig location by tapping the shared location frame
-        """
-        # Open the chat page
-        open_chat_Task = GoToChatTask(self.driver)
-        retry_cnt = 0
+            return DigType.UN, None
+        res = self.dig_detector.detect(img)
+        if not res:
+            return DigType.UN, None
+        top = res[0]
+        cls_id = top.get('class_id')
+        box = top.get('box')
+        center = None
+        if box and len(box) == 4:
+            center = (int((box[0] + box[2]) // 2), int((box[1] + box[3]) // 2))
+        if cls_id == 0:
+            return DigType.Drone, center
+        if cls_id == 1:
+            return DigType.Excavator, center
+        return DigType.UN, None
 
-        while True:
-            res = open_chat_Task.run()
-            if not res:
-                if retry_cnt == 3:
-                    self._notify('[Dig Task] Could not open chat page')
-                    self.gather_captures('Open_chat_failed')
-                    return False
-                # Retry close and open chat
-                else:
-                    retry_cnt += 1
-                    screen = self.driver.screenshot()
-                    pos = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'go_back_btn.png'), threshold=0.8)
-                    if pos:
-                        self.driver.tap(pos[0], pos[1])
-            else:
-                break
-        # Find the share location frame
-        tried_count = 0
-        while(True):
-            if open_chat_Task.isChatPage() == False:
-                self._notify('[Dig Task] Chat page is not opened, re-opening chat page')
-                open_chat_Task.run()
-            if tried_count == 20:
-                self._notify('[Dig Task] failed to find location share frame')
-                self.gather_captures('Find_location_share_failed')
-                return False
-            tried_count += 1
-            # pos_shared_click_res = self.wait_and_click(os.path.join(ASSETS_DIR, 'location_share_frame.png'), timeout=1)
-            chat_image = self.driver.screenshot()
-            pos_shared_message = self.find_share_location_frame(chat_image)
-            if pos_shared_message is not None:
-                self.driver.tap(pos_shared_message[0][0], pos_shared_message[0][1])
-            # if pos_shared_click_res:
-            #     time.sleep(0.5)
-            #     img = self.driver.screenshot()
-            #     if self.determine_dig_type(img) == DigType.UN:
-            #         return self.navigate_to_dig_location()
+    def determine_dig_type(self, img) -> DigType:
+        dig_type, _ = self._detect_dig_object(img)
+        return dig_type
+
+    def navigate_to_dig_location(
+        self,
+        max_nav_attempts: int = 3,
+        timeout: float = 90.0,
+        load_timeout: float = 6.0,
+    ) -> bool:
+        """
+        Navigate to the dig location by fast-matching the share card right after
+        tapping the notification, falling back to Alliance Chat scroll search.
+        """
+        self._raise_if_killed()
+        deadline = time.monotonic() + timeout
+        dig_share_paths = [os.path.join(ASSETS_DIR, f) for f in DIG_SHARE_FRAME_TEMPLATES]
+
+        def _wait_for_dig_object_loaded() -> bool:
+            load_deadline = min(deadline, time.monotonic() + load_timeout)
+            while True:
+                self._raise_if_killed()
+                self._sleep(0.5)
                 img = self.driver.screenshot()
-                if self.determine_dig_type(img) == DigType.UN:
-                    continue
+                if img is not None and self.determine_dig_type(img) != DigType.UN:
+                    return True
+                if time.monotonic() >= load_deadline:
+                    return False
+
+        # Step 1 (Fast 1s match right after tapping notification)
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and _poll_and_click_any(
+            self,
+            dig_share_paths,
+            timeout=min(1.0, remaining),
+            interval=0.1,
+            scan_area=CHAT_SHARE_SCAN_AREA,
+        ):
+            if _wait_for_dig_object_loaded():
                 self._notify('[Dig task] Navigated to the dig location')
                 return True
-            else:
-                if open_chat_Task.isChatPage():
-                    open_chat_Task.scrollUp()
-                continue
-    def find_dig_site_location(self, img):
-        """
-        Find the dig site location in the screen
-        """
-        pass
 
-    def go_to_dig(self):
+        # Step 2 (Fallback: open Alliance Chat and search history)
+        open_chat_task = GoToChatTask(self.driver)
+        if hasattr(open_chat_task, 'set_kill_event'):
+            open_chat_task.set_kill_event(getattr(self, '_kill_event', None))
+
+        for _ in range(max_nav_attempts):
+            self._raise_if_killed()
+            if time.monotonic() >= deadline:
+                break
+
+            if not _open_alliance_chat_with_recovery(self, open_chat_task, deadline):
+                self._notify('[Dig Task] Could not open chat page')
+                self.gather_captures()
+                return False
+
+            if _search_chat_for_share_frame(
+                self,
+                open_chat_task,
+                dig_share_paths,
+                max_scrolls=20,
+                deadline=deadline,
+                scan_area=CHAT_SHARE_SCAN_AREA,
+            ):
+                if _wait_for_dig_object_loaded():
+                    self._notify('[Dig task] Navigated to the dig location')
+                    return True
+
+        # Clean up chat screen if still open before returning failure
+        self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=1)
+        self._notify('[Dig Task] failed to find location share frame')
+        self.gather_captures()
+        return False
+
+    def go_to_dig(
+        self,
+        max_attempts: int = 3,
+        timeout: float = 45.0,
+        detect_timeout: float = 6.0,
+    ) -> bool:
         """
         This function is expected to call after navigation to the excavator
         """
-        # detect exvactor
-        img = self.driver.screenshot()
-        dig_type = self.determine_dig_type(img)
-        if dig_type == DigType.UN:
-            if self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'share_btn.png')) is not None:
-                self._notify('[Dig Task] Already collected for this task')
+        self.dig_site_present = False
+        deadline = time.monotonic() + timeout
+        share_btn_path = os.path.join(ASSETS_DIR, 'share_btn.png')
+
+        for attempt in range(max_attempts):
+            self._raise_if_killed()
+            if time.monotonic() >= deadline:
+                break
+
+            detect_deadline = min(deadline, time.monotonic() + max(0.0, float(detect_timeout)))
+            dig_type = DigType.UN
+            center = None
+            last_img = None
+
+            while True:
+                self._raise_if_killed()
+                img = self.driver.screenshot()
+                if img is not None:
+                    last_img = img
+                    dig_type, center = self._detect_dig_object(img)
+                    if dig_type != DigType.UN:
+                        break
+                    if self.matcher.find_template(img, share_btn_path) is not None:
+                        self.dig_site_present = False
+                        self._notify('[Dig Task] Already collected for this task')
+                        return False
+
+                remaining = detect_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._sleep(min(0.5, remaining))
+
+            if dig_type == DigType.UN:
+                self.dig_site_present = False
+                self._notify('[Dig Task] No dig object found in go_to_dig')
+                if last_img is not None:
+                    self._image_notify('Failed screen', last_img)
                 return False
-            self._notify('[Dig Task] No dig object found in go_to_dig')
-            self._image_notify('Failed screen', self.driver.screenshot())
 
-            return False
-        self._notify(f'[Dig Task] Go to {'Excavator' if dig_type is DigType.Excavator else 'Drone'}')
-        # the excavator is always in the centor
-        # add some buffer time for navigation
-        time.sleep(0.5)
-        self.driver.tap(450, 740, jitter=3, sleep_time=1)
-        time.sleep(0.5)
-        img = self.driver.screenshot()
-        # Case: multiple objects in the screen, dialog pop up, need to tap the dig site
-        if dig_type == DigType.Excavator:
-            row_dig_site_pos = self.ocr_engine.get_text_position(img, '寶藏', scan_area=(183, 600, 726, 972))
-            if row_dig_site_pos is not None:
-                self.driver.tap(row_dig_site_pos[0][0], row_dig_site_pos[0][1], jitter=3, sleep_time=1)
-        elif dig_type == DigType.Drone:
-            row_dig_site_pos = self.ocr_engine.get_text_position(img, '故障', scan_area=(183, 600, 726, 972))
-            if row_dig_site_pos is not None:
-                self.driver.tap(row_dig_site_pos[0][0], row_dig_site_pos[0][1], jitter=3, sleep_time=1)
-        # sometimes the next scene loaded extremely slow...
-        # while(not self.wait_and_click(os.path.join(ASSETS_DIR, 'dig_btn.png'), timeout=2) and not self.wait_and_click(os.path.join(ASSETS_DIR, 'fix_btn.png'), timeout=2)):
-        dig_btn_pos = None
-        tried_times = 0
-        while(dig_btn_pos is None):
-            if tried_times == 3:
-                # self._notify('[Dig Task] Stuck at sending out squad... Re-trying')
-                # # self._image_notify('Failed screen', self.driver.screenshot())
-                # self.gather_captures('Send_out_squad_failed')
-                # self.navigate_to_dig_location()
-                self._notify('[Dig Task] Failed to find dig button after 3 tries')
-                self.gather_captures('Find_dig_btn_failed')
+            self.dig_site_present = True
+            dig_label = 'Excavator' if dig_type is DigType.Excavator else 'Drone'
+            self._notify(f'[Dig Task] Go to {dig_label}')
+            tap_x, tap_y = center if center is not None else (450, 740)
+            self.driver.tap(tap_x, tap_y, jitter=3, sleep_time=1)
+
+            btn_template = os.path.join(
+                ASSETS_DIR,
+                'dig_btn.png' if dig_type == DigType.Excavator else 'fix_btn.png',
+            )
+            dig_btn_pos = None
+            for _ in range(15):
+                self._raise_if_killed()
+                if time.monotonic() >= deadline:
+                    break
+                img = self.driver.screenshot()
+                if img is not None:
+                    dig_btn_pos = self.matcher.find_template(
+                        img, btn_template, threshold=0.85, scan_area=(200, 800, 700, 1500)
+                    )
+                    if dig_btn_pos is not None:
+                        break
+                    if self._handle_target_select_popup(img, allow_ocr_fallback=True):
+                        self._sleep(0.3)
+                        continue
+                self._sleep(0.3)
+
+            if dig_btn_pos is None:
+                self._notify(f'[Dig Task] Stuck at sending out squad... (attempt {attempt + 1}/{max_attempts})')
+                fail_img = self.driver.screenshot()
+                if fail_img is not None:
+                    self._image_notify('Failed screen', fail_img)
+                continue
+
+            self.driver.tap(dig_btn_pos[0], dig_btn_pos[1])
+
+            # Send the squad out; if no squad is available, stay at the dig site to collect treasure
+            if not self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=7):
+                screen = self.driver.screenshot()
+                if screen is not None:
+                    self._image_notify('Failed screen: ', screen)
+                    self.gather_captures()
+                    if (self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'dig_btn.png'), threshold=0.85, scan_area=(200, 800, 700, 1500)) is not None
+                            or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'fix_btn.png'), threshold=0.85, scan_area=(200, 800, 700, 1500)) is not None
+                            or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'go_back_btn.png'), threshold=0.8) is not None):
+                        self.driver.press_back()
+                self._notify('[Dig Task] Could not send squad — staying at dig site to collect treasure')
                 return False
-            tried_times += 1
-            img = self.driver.screenshot()
-            if dig_type == DigType.Excavator:
-                dig_btn_pos = self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'dig_btn.png'), threshold = 0.95, scan_area = (200, 800, 700, 1500))
-            else:
-                dig_btn_pos = self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'fix_btn.png'), threshold = 0.95, scan_area = (200, 800, 700, 1500))
-            time.sleep(0.3)
 
-        self.driver.tap(dig_btn_pos[0], dig_btn_pos[1])
+            return True
 
-        # send the sqaud out, here we do not select team, but there must be one team available
-        if not self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=7):
-            self._notify('Could not send out Squad, please check if there is at least 1 squad available')
+        if self.dig_site_present:
             screen = self.driver.screenshot()
-            # self._image_notify('Failed screen: ', screen)
-            self.gather_captures('Send_out_squad_failed')
-            if self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'dig_btn.png'), threshold=0.92, scan_area = (200, 800, 700, 1500)) is not None or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'fix_btn.png'), threshold=0.92, scan_area = (200, 800, 700, 1500)) is not None:
+            if screen is not None and (
+                self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'dig_btn.png'), threshold=0.85, scan_area=(200, 800, 700, 1500)) is not None
+                or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'fix_btn.png'), threshold=0.85, scan_area=(200, 800, 700, 1500)) is not None
+                or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'go_back_btn.png'), threshold=0.8) is not None
+            ):
                 self.driver.press_back()
+            self._notify('[Dig Task] Could not send squad — staying at dig site to collect treasure')
+        return False
+
+    def get_counter_seconds(self, max_wait: float = 60.0) -> int:
+        gift_scan_area = (370, 600, 510, 770)
+        gift_path = os.path.join(ASSETS_DIR, 'gift_available.png')
+        lower_white = np.array([240, 240, 245])  # BGR order
+        upper_white = np.array([255, 255, 255])
+        deadline = time.monotonic() + max_wait
+
+        while True:
+            self._raise_if_killed()
+            current_frame = self.driver.screenshot()
+            if current_frame is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return -1
+                self._sleep(min(1.0, remaining))
+                continue
+            self._last_counter_snap_ts = time.monotonic()
+
+            # Filter white timer text from overlapping player names
+            mask = cv2.inRange(current_frame, lower_white, upper_white)
+            binary_img = cv2.bitwise_not(mask)
+            txts = self.ocr_engine.extract_texts(binary_img, gift_scan_area)
+            seconds = self.extract_digits_from_txts(txts)
+
+            if len(txts) > 0 and seconds != -1:
+                return seconds
+
+            if self.matcher.find_template(
+                current_frame, gift_path, scan_area=gift_scan_area
+            ) is not None:
+                return 0
+
+            if self.determine_dig_type(current_frame) == DigType.UN:
+                self._notify('[Dig Task] Cannot find the target')
+                self._image_notify('Failed screen', current_frame)
+                return -1
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._notify('[Dig Task] Timed out reading dig countdown timer')
+                self._image_notify('Failed screen', current_frame)
+                return -1
+
+            self._sleep(min(1.0, remaining))
+
+    def _try_rescue_gift(self, img=None, timeout: float = 1.5) -> bool:
+        """Check if gift_available.png is visible and tap it before giving up."""
+        gift_scan_area = (370, 600, 510, 770)
+        gift_path = os.path.join(ASSETS_DIR, 'gift_available.png')
+        if img is not None:
+            pos = self.matcher.find_template(img, gift_path, scan_area=gift_scan_area)
+            if pos is not None:
+                self.driver.tap(pos[0], pos[1], jitter=4, sleep_time=0.2)
+                self._sleep(0.5)
+                return True
+        if timeout > 0 and self.wait_and_click(
+            gift_path, timeout=timeout, interval=0.1, scan_area=gift_scan_area
+        ):
+            self._sleep(0.5)
+            return True
+        return False
+
+    def _has_dig_result(self, img, scan_area=None) -> bool:
+        if img is None:
+            return False
+        double_path = os.path.join(ASSETS_DIR, 'dig_result_double.png')
+        normal_path = os.path.join(ASSETS_DIR, 'dig_result_normal.png')
+        if scan_area is None:
+            return (
+                self.matcher.find_template(img, double_path) is not None
+                or self.matcher.find_template(img, normal_path) is not None
+            )
+        return (
+            self.matcher.find_template(img, double_path, scan_area=scan_area) is not None
+            or self.matcher.find_template(img, normal_path, scan_area=scan_area) is not None
+        )
+
+    def _handle_target_select_popup(
+        self,
+        img,
+        allow_ocr_fallback: bool = True,
+        fast_tap: bool = False,
+    ) -> bool:
+        """Dismiss the overlapping-target '您想選擇?' menu by tapping the dig option."""
+        if img is None:
             return False
 
+        title_path = os.path.join(ASSETS_DIR, 'dig_select_popup_title.png')
+        title_pos = self.matcher.find_template(
+            img, title_path, threshold=0.78, scan_area=DIG_SELECT_TITLE_SCAN_AREA
+        )
+        if title_pos is None:
+            return False
+
+        def _do_tap(x: int, y: int):
+            if fast_tap:
+                self._fast_tap(x, y, jitter=4)
+            else:
+                self.driver.tap(x, y, jitter=4, sleep_time=0.3)
+
+        # Fast path (~1.6ms): opaque treasure map icon on the Excavator option row
+        icon_path = os.path.join(ASSETS_DIR, 'dig_select_option_excavator.png')
+        icon_pos = self.matcher.find_template(
+            img, icon_path, threshold=0.78, scan_area=DIG_SELECT_ICON_SCAN_AREA
+        )
+        if icon_pos is not None:
+            tap_x, tap_y = icon_pos[0] + 120, icon_pos[1]
+            print(f"[Dig Task] Target selection popup detected — tapping Excavator option at ({tap_x}, {tap_y})")
+            _do_tap(tap_x, tap_y)
+            return True
+
+        # OCR fallback (for Drone '試飛故障' or other wording) — disabled inside tight pre_tap loop
+        img_shape = getattr(img, 'shape', None)
+        img_h = int(img_shape[0]) if img_shape and len(img_shape) >= 2 else 1600
+        img_w = int(img_shape[1]) if img_shape and len(img_shape) >= 2 else 900
+        if allow_ocr_fallback and getattr(self, 'ocr', None) is not None and img_shape is not None:
+            y1 = max(0, min(img_h - 1, int(title_pos[1]) + 20))
+            y2 = max(y1 + 1, min(img_h, int(title_pos[1]) + 380))
+            x1 = max(0, min(img_w - 1, 170))
+            x2 = max(x1 + 1, min(img_w, 730))
+            crop = img[y1:y2, x1:x2]
+            if getattr(crop, 'size', 0) > 0:
+                for kw in DIG_SELECT_OCR_KEYWORDS:
+                    box = self.ocr.get_text_position(crop, kw)
+                    if box is not None and len(box) == 4:
+                        tap_x = x1 + int((box[0] + box[2]) // 2)
+                        tap_y = y1 + int((box[1] + box[3]) // 2)
+                        print(
+                            f"[Dig Task] Target selection popup detected — OCR matched '{kw}' "
+                            f"at ({tap_x}, {tap_y})"
+                        )
+                        _do_tap(tap_x, tap_y)
+                        return True
+
+        # Last-resort fast fallback (e.g. Drone inside 0.3s pre_tap window):
+        # save capture for future template tuning and tap Row 1 directly below title.
+        try:
+            save_capture(img, 'dig_select_unknown', self.capture_dump_dir)
+        except Exception:
+            pass
+        tap_x = int(title_pos[0])
+        tap_y = min(img_h - 1, int(title_pos[1]) + 78)
+        print(
+            f"[Dig Task] Target selection popup detected (unmatched icon) — "
+            f"tapping Row 1 at ({tap_x}, {tap_y})"
+        )
+        _do_tap(tap_x, tap_y)
         return True
 
-    def get_counter_seconds(self):
-        gift_scan_area = (370,600,510,770)
+    def _fast_tap(self, x: int, y: int, jitter: int = 8):
+        try:
+            return self.driver.tap(
+                x, y, jitter=jitter, sleep_time=0, hold_time=random.uniform(0.035, 0.045)
+            )
+        except TypeError:
+            return self.driver.tap(x, y, jitter=jitter, sleep_time=0)
 
-        current_frame = self.driver.screenshot()
-        lower_white = np.array([240, 240, 245]) # BGR order
-        upper_white = np.array([255, 255, 255])
-        # there can be other players names overlapping the gift timer, but the color is different
-        # the color of the gift timer is white, so we can use the color to filter out the other players names
-        mask = cv2.inRange(current_frame, lower_white, upper_white)
-        binary_img = cv2.bitwise_not(mask)
-        txts = self.ocr_engine.extract_texts(binary_img, gift_scan_area)
-        
-        seconds = self.extract_digits_from_txts(txts)
-        # if the dig has not started yet, wait for a while
-        if len(txts) == 0 or seconds == -1:
-            if self.determine_dig_type(current_frame) != DigType.UN:
-                time.sleep(5)
-                return self.get_counter_seconds()
-            else:
-                self._notify('[Dig Task] Cannot find the target')
-                self._image_notify('Failed screen', self.driver.screenshot())
-                return -1
-        return seconds
-
-
-    def wait_and_collect_gift(self, pre_tap_times = 15):
+    def wait_and_collect_gift(
+        self,
+        timeout: float = 300.0,
+        pre_tap_lead: float = 1.5,
+        pre_tap_duration: float = 4.0,
+    ) -> bool:
+        self._raise_if_killed()
         self._notify("[Dig Task] Waiting for gift to be available")
-        gift_scan_area = (370,600,510,770)
-        gift_name_scan_area = (320,800,660,870)
+        gift_scan_area = (370, 600, 510, 770)
+        gift_path = os.path.join(ASSETS_DIR, 'gift_available.png')
+        deadline = time.monotonic() + timeout
+
         if self.dig_strategy == 'pre_tap':
-            while(True):
-                seconds = self.get_counter_seconds()
-                if seconds == -1:
+            prev_seconds = None
+            prev_snap_ts = None
+            while True:
+                self._raise_if_killed()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if self._try_rescue_gift(timeout=1.0):
+                        return True
+                    self._notify('[Dig Task] Timed out waiting for gift (pre_tap)')
                     return False
 
-                elif seconds <= 5:
-                    self._notify(f"[!] Pre-tapping {pre_tap_times} times before the gift is ready.")
-                    if seconds > 1:
-                        time.sleep(seconds - 1)
-                    for i in range(pre_tap_times):
-                        self.driver.tap(445, 730, jitter=2, sleep_time=0.1)
-                    # In case pre-tap ended too early
-                    self.wait_and_click(os.path.join(ASSETS_DIR, 'gift_available.png'), timeout=2, interval=0.07, scan_area=gift_scan_area)   
+                self._last_counter_snap_ts = None
+                seconds = self.get_counter_seconds(max_wait=min(60.0, remaining))
+                if seconds == -1:
+                    if self._try_rescue_gift(timeout=1.0):
+                        return True
+                    return False
+
+                snap_ts = getattr(self, '_last_counter_snap_ts', None)
+                now_read = snap_ts if snap_ts is not None else time.monotonic()
+
+                # Guard against single-frame OCR misreads (e.g. '18' read as '1' after '22')
+                if (
+                    0 < seconds <= 5
+                    and prev_seconds is not None
+                    and prev_snap_ts is not None
+                ):
+                    dt = max(0.0, now_read - prev_snap_ts)
+                    if prev_seconds - seconds > max(10.0, dt * 2.5 + 4.0):
+                        print(
+                            f"[Dig Task] Suspicious OCR countdown drop "
+                            f"({prev_seconds}s -> {seconds}s in {dt:.1f}s) — re-verifying"
+                        )
+                        confirm_remaining = deadline - time.monotonic()
+                        if confirm_remaining > 0:
+                            self._last_counter_snap_ts = None
+                            confirm = self.get_counter_seconds(
+                                max_wait=min(3.0, confirm_remaining)
+                            )
+                            if confirm != -1:
+                                seconds = confirm
+                                snap_ts = getattr(self, '_last_counter_snap_ts', None)
+                                now_read = snap_ts if snap_ts is not None else time.monotonic()
+
+                if seconds <= 5:
+                    elapsed = max(0.0, time.monotonic() - snap_ts) if snap_ts is not None else 0.0
+                    wait_before_tap = max(0.0, (seconds - pre_tap_lead) - elapsed)
+                    self._notify(
+                        f"[!] Pre-tapping for {pre_tap_duration:.1f}s "
+                        f"(lead {pre_tap_lead:.1f}s before gift is ready)."
+                    )
+                    gift_early_pos = None
+                    wait_start = time.monotonic()
+                    if wait_before_tap > 0:
+                        wait_end = wait_start + wait_before_tap
+                        while True:
+                            self._raise_if_killed()
+                            now_wait = time.monotonic()
+                            rem_wait = wait_end - now_wait
+                            if rem_wait <= 0:
+                                break
+                            t_poll = now_wait
+                            poll_img = self.driver.screenshot()
+                            if poll_img is not None:
+                                pos = self.matcher.find_template(
+                                    poll_img, gift_path, scan_area=gift_scan_area
+                                )
+                                if pos is not None:
+                                    gift_early_pos = pos
+                                    print(
+                                        f"[Dig Task] gift_available appeared early during pre-tap wait "
+                                        f"at {pos} ({rem_wait:.2f}s ahead)"
+                                    )
+                                    break
+                            poll_sleep = min(0.05, rem_wait) - (time.monotonic() - t_poll)
+                            if poll_sleep > 0:
+                                self._sleep(poll_sleep)
+                    actual_waited = max(0.0, time.monotonic() - wait_start)
+                    time_to_zero = (
+                        0.0
+                        if gift_early_pos is not None
+                        else max(0.0, seconds - elapsed - actual_waited)
+                    )
+                    tap_x, tap_y = gift_early_pos if gift_early_pos is not None else (445, 730)
+                    tap_start = time.monotonic()
+                    tap_end = tap_start + pre_tap_duration
+                    check_result_after = tap_start + max(0.0, time_to_zero - 0.5)
+                    tap_count = 0
+                    check_count = 0
+                    early_stop = False
+                    while True:
+                        self._raise_if_killed()
+                        self._fast_tap(tap_x, tap_y, jitter=8)
+                        tap_count += 1
+                        now_tap = time.monotonic()
+                        left = tap_end - now_tap
+                        if left <= 0:
+                            break
+                        gap = min(random.uniform(0.025, 0.055), left)
+                        if now_tap >= check_result_after:
+                            t_chk = time.monotonic()
+                            chk_img = self.driver.screenshot()
+                            check_count += 1
+                            if self._has_dig_result(chk_img, scan_area=DIG_RESULT_SCAN_AREA):
+                                early_stop = True
+                                print("[Dig Task] Reward popup detected during pre-tap — stopping burst early")
+                                break
+                            self._handle_target_select_popup(
+                                chk_img, allow_ocr_fallback=False, fast_tap=True
+                            )
+                            gap = max(0.0, gap - (time.monotonic() - t_chk))
+                        if gap > 0:
+                            self._sleep(gap)
+                    print(
+                        f"[Dig Task] pre_tap burst finished: taps={tap_count}, "
+                        f"checks={check_count}, duration={time.monotonic() - tap_start:.2f}s, "
+                        f"early_stop={early_stop}"
+                    )
                     return True
-                else:
-                    time.sleep(4)                            
+
+                prev_seconds = seconds
+                prev_snap_ts = now_read
+                elapsed = max(0.0, time.monotonic() - snap_ts) if snap_ts is not None else 0.0
+                effective_seconds = max(0.0, seconds - elapsed)
+                wait_step = min(4.0, max(0.5, effective_seconds - 5.0), remaining)
+                self._sleep(wait_step)
         else:
-            cnt = 0                    
-            while(not self.wait_and_click(os.path.join(ASSETS_DIR, 'gift_available.png'), timeout=5, interval=0.07, scan_area=gift_scan_area)):
-                # Sometimes others collect the gift too fast that the share button will not be available, so that this loop may become deal lock
-                if (cnt % 10 == 0):
+            cnt = 0
+            while True:
+                self._raise_if_killed()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._notify('[Dig Task] Timed out waiting for gift (check_and_tap)')
+                    return False
+
+                if self.wait_and_click(
+                    os.path.join(ASSETS_DIR, 'gift_available.png'),
+                    timeout=min(5.0, remaining),
+                    interval=0.07,
+                    scan_area=gift_scan_area,
+                ):
+                    self._sleep(0.3)
+                    post_img = self.driver.screenshot()
+                    if self._handle_target_select_popup(post_img, allow_ocr_fallback=True):
+                        self._sleep(0.3)
+                    else:
+                        self._sleep(0.2)
+                    return True
+
+                # Periodically check if others already collected the gift so we don't deadlock
+                if cnt % 10 == 0:
                     img = self.driver.screenshot()
-                    if  self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'share_btn.png'),  scan_area=gift_scan_area) is not None or self.determine_dig_type(img) == DigType.UN:
-                        if self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'gift_available.png'),  scan_area=gift_scan_area) is not None:
+                    if img is not None and (
+                        self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'share_btn.png'), scan_area=gift_scan_area) is not None
+                        or self.determine_dig_type(img) == DigType.UN
+                    ):
+                        if self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'gift_available.png'), scan_area=gift_scan_area) is not None:
+                            cnt += 1
                             continue
                         self._notify('[Dig Task] gift collected before able to collect')
                         save_capture(img, 'dig_capture', self.capture_dump_dir)
                         self._image_notify('current frame', img)
                         return False
                 cnt += 1
-            time.sleep(0.5)
-            return True
 
-    def determine_result(self):
+    def determine_result(self) -> bool:
+        self._raise_if_killed()
+        self._sleep(0.3)
         img = self.driver.screenshot()
-        if self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'dig_result_double.png')) is not None or self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'dig_result_normal.png')) is not None:
+        collected = self._has_dig_result(img)
+        if not collected:
+            if self._handle_target_select_popup(img, allow_ocr_fallback=True):
+                self._sleep(0.4)
+                img = self.driver.screenshot()
+                collected = self._has_dig_result(img)
+        if not collected:
+            if self._try_rescue_gift(img=img, timeout=1.5):
+                self._notify('[Dig Task] gift_available still present — tapped to collect')
+                img = self.driver.screenshot()
+                collected = self._has_dig_result(img)
+
+        if collected:
             self._notify('[Dig Task] Gift collected successfully')
             self.last_capture_id = save_capture(img)
             self.driver.press_back()
-            time.sleep(0.3)
+            self._sleep(0.3)
         else:
             self._notify('[Dig Task] Gift collect failed')
+            if img is not None:
+                save_capture(img, 'dig_fail', self.capture_dump_dir)
+                self._image_notify('[Dig Task] Gift collect failed screen', img)
             self.last_capture_id = None
-        img = self.driver.screenshot()
 
-        close_btn_pos = self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'dig_result_page_close_btn.png'), threshold=0.8, scan_area=(787, 144, 882, 248))
-        if close_btn_pos is not None:
-            self.driver.tap(close_btn_pos[0], close_btn_pos[1], jitter=1, sleep_time=0.1)
-                                    
-        share_location_close_btn_pos = self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'share_location_close_btn.png'), threshold=0.8, scan_area=(776, 252, 874, 354))
-        if share_location_close_btn_pos is not None:
-            self.driver.tap(share_location_close_btn_pos[0], share_location_close_btn_pos[1], jitter=1, sleep_time=0.1)
-        time.sleep(0.3)
-        if self.last_capture_id == None:
-            return False
-        else:
-            return True
-
-    def gather_captures(self, title='dig_capture'):
-        """Take a bunch of screenshots for training idenfication models"""
-        """Each call will take 2 screens"""
-        for i in range(1):
+        # Dismiss stacked overlays (e.g. item tooltip + reward popup + Share modal)
+        # using a fresh screenshot per tap so we never click stale coords onto the map.
+        for _ in range(4):
+            self._raise_if_killed()
             img = self.driver.screenshot()
-            save_capture(img, title, self.capture_dump_dir)
+            if img is None:
+                break
+            close_btn_pos = self.matcher.find_template(
+                img, os.path.join(ASSETS_DIR, 'dig_result_page_close_btn.png'),
+                threshold=0.8, scan_area=(787, 144, 882, 248)
+            )
+            if close_btn_pos is not None:
+                self.driver.tap(close_btn_pos[0], close_btn_pos[1], jitter=1, sleep_time=0.1)
+                self._sleep(0.3)
+                continue
 
-    def extract_digits_from_txts(self, txts):
-        cnt = 0
-        res = -1
+            general_close_btn_pos = self.matcher.find_template(
+                img, os.path.join(ASSETS_DIR, 'general_close_btn.png'),
+                threshold=0.8, scan_area=(776, 252, 874, 354)
+            )
+            if general_close_btn_pos is not None:
+                self.driver.tap(general_close_btn_pos[0], general_close_btn_pos[1], jitter=1, sleep_time=0.1)
+                self._sleep(0.3)
+                continue
+            break
+        self._sleep(0.3)
+        return self.last_capture_id is not None
+
+    def gather_captures(self):
+        """Take a screenshot for training identification models."""
+        img = self.driver.screenshot()
+        if img is not None:
+            save_capture(img, 'dig_capture', self.capture_dump_dir)
+
+    def extract_digits_from_txts(self, txts) -> int:
         for txt in txts:
-            if txt.isdigit():
-                cnt += 1
-                res = int(txt)
-            else:
-                if txt.find(":") != -1:
-                    # We directly return a large value here, because the time is still enough
-                    return 60
-                    # cnt += 1
-                    # buf = txt.split(':')
-                    # if len(buf) == 3:
-                    #     res = 3600 * int(buf[0]) + 60 * int(buf[1]) + int(buf[2])
-                    # elif len(buf) == 2:
-                    #     res = 60 * int(buf[0]) + int(buf[1])
+            cleaned = txt.strip()
+            m = re.search(r'(\d{1,2})\s*:\s*(\d{2})(?:\s*:\s*(\d{2}))?', cleaned)
+            if m:
+                if m.group(3) is not None:
+                    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+                return int(m.group(1)) * 60 + int(m.group(2))
 
-        if cnt == 1:
-            return res
-        else:
-            return -1
+        nums = []
+        for txt in txts:
+            cleaned = txt.strip()
+            if cleaned.isdigit():
+                nums.append(int(cleaned))
+        if len(nums) == 1:
+            return nums[0]
+        return -1
+
     def run_new(self, trigger_pos=None):
+        self._raise_if_killed()
+        self.dig_site_present = False
         icon_dig = os.path.join(ASSETS_DIR, 'extravacator_notification.png')
         pos = trigger_pos if trigger_pos is not None else self.check_exists(icon_dig, threshold=0.8)
-        if pos:
-            self._notify("[*] Starting: Digging Task... - strategy: " + self.dig_strategy)
+        if pos is None:
+            return False
 
+        navigated = False
+        succeeded = False
+        try:
+            self._notify("[*] Starting: Digging Task... - strategy: " + self.dig_strategy)
             self.driver.tap(pos[0], pos[1], jitter=3, sleep_time=0.3)
-        if not self.navigate_to_dig_location():
-            return False
-        self.go_to_dig()
-        if not self.wait_and_collect_gift():
-            return False
-        self.determine_result()
-        send_chat_flower_task = SendChatFlowerTask(self.driver)
-        send_chat_flower_task.run()
-        return True
+            navigated = True
+
+            if not self.navigate_to_dig_location():
+                return False
+            sent = self.go_to_dig()
+            if not sent and not getattr(self, 'dig_site_present', False):
+                return False
+            if not self.wait_and_collect_gift():
+                return False
+            if not self.determine_result():
+                return False
+            send_chat_flower_task = SendChatFlowerTask(self.driver)
+            if hasattr(send_chat_flower_task, 'set_kill_event'):
+                send_chat_flower_task.set_kill_event(getattr(self, '_kill_event', None))
+            if getattr(self, '_notifier', None) and hasattr(send_chat_flower_task, 'set_notifier'):
+                send_chat_flower_task.set_notifier(self._notifier)
+            send_chat_flower_task.run()
+            succeeded = True
+            return True
+        finally:
+            if navigated and not succeeded:
+                self.return_to_home()
+
     def run(self, trigger_pos=None):
         return self.run_new(trigger_pos)
-   
-class TestTask(BaseTask):
-    """Test task for debugging purposes"""
-    def run(self):
-        print("[*] Starting: Test Task...")
-        # Implement test logic here
-        self.driver.press_back()
-        return True
 
 class LuckyGiftTask(BaseTask):
-    def __init__(self, driver):
-        super().__init__(driver)
+    def __init__(self, driver, kill_event=None):
+        super().__init__(driver, kill_event=kill_event)
         self.last_capture_id = None
 
-    def run(self, trigger_pos=None):
+    def run(self, trigger_pos=None, timeout: float = 60.0):
         self._raise_if_killed()
-        # print("[*] Starting: Help alliance...")
+        self.last_capture_id = None
         if trigger_pos is not None:
-            self.driver.tap(trigger_pos[0], trigger_pos[1])
+            self.driver.tap(trigger_pos[0], trigger_pos[1], jitter=3, sleep_time=0.3)
             lucky_gift_notification_res = True
         else:
-            lucky_gift_notification_res = self.wait_and_click(os.path.join(ASSETS_DIR, 'lucky_gift_notification.png'), 0.1)
-        if lucky_gift_notification_res:
+            lucky_gift_notification_res = self.wait_and_click(
+                os.path.join(ASSETS_DIR, 'lucky_gift_notification.png'), 0.1
+            )
+        if not lucky_gift_notification_res:
+            return False
+
+        navigated = True
+        succeeded = False
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        share_paths = [os.path.join(ASSETS_DIR, 'lucky_gift_share_frame.png')]
+        try:
             self._notify('[*] Started collecting Lucky gift')
-            shared_click_res = self.wait_and_click(os.path.join(ASSETS_DIR, 'lucky_gift_share_frame.png'), timeout=5)
+
+            # Step 1: Fast 1s match right after tapping notification
+            remaining = deadline - time.monotonic()
+            shared_click_res = False
+            if remaining > 0:
+                shared_click_res = _poll_and_click_any(
+                    self,
+                    share_paths,
+                    timeout=min(1.0, remaining),
+                    interval=0.1,
+                    scan_area=CHAT_SHARE_SCAN_AREA,
+                )
+
+            # Step 2: Fallback — open Alliance Chat and scroll up to 20 times
+            if not shared_click_res and time.monotonic() < deadline:
+                open_chat_task = GoToChatTask(self.driver)
+                if hasattr(open_chat_task, 'set_kill_event'):
+                    open_chat_task.set_kill_event(getattr(self, '_kill_event', None))
+                if _open_alliance_chat_with_recovery(self, open_chat_task, deadline):
+                    shared_click_res = _search_chat_for_share_frame(
+                        self,
+                        open_chat_task,
+                        share_paths,
+                        max_scrolls=20,
+                        deadline=deadline,
+                        scan_area=CHAT_SHARE_SCAN_AREA,
+                    )
+
+            # Step 3: Open red packet
             if shared_click_res:
                 open_click_res = self.wait_and_click(os.path.join(ASSETS_DIR, 'gift_open_btn.png'), timeout=5)
                 if open_click_res:
                     # The gift is already opened — like if the button is there,
                     # but capture and record even if it isn't.
                     self.wait_and_click(os.path.join(ASSETS_DIR, 'like_btn.png'), timeout=2)
-                    self.last_capture_id = save_capture(self.driver.screenshot(), prefix='lucky_gift')
-                    self.wait_and_click(os.path.join(ASSETS_DIR, 'lucky_gift_list_exit.jpg'), timeout=2)
-                    self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=2)
+                    cap_img = self.driver.screenshot()
+                    if cap_img is not None:
+                        self.last_capture_id = save_capture(cap_img, prefix='lucky_gift')
+                    exited_list = self.wait_and_click(os.path.join(ASSETS_DIR, 'lucky_gift_list_exit.jpg'), timeout=2)
+                    exited_chat = self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=2)
+                    if not exited_list or not exited_chat:
+                        self.return_to_home()
                     self._notify('[+] Lucky gift collected.')
+                    succeeded = True
                     return True
-        return False
+            return False
+        finally:
+            if navigated and not succeeded:
+                self.return_to_home()
+
+DEFAULT_RALLY_SQUADS = {
+    'DE': (2, 3),
+    'DS': (2, 3),
+    'DW': (1,),
+    'ZB': (1,),
+}
+ZB_ANY_SQUAD_MAX_LEVEL = 60
+ALL_SQUAD_IDS = (1, 2, 3, 4)
+
+
+def parse_rally_squads(pref, rally_name=None):
+    """Parse configured rally squads into a tuple of unique ints in {1, 2, 3, 4}.
+
+    Accepts list/tuple of ints or comma/'，'-separated string; rejects bools and
+    out-of-range values. Falls back to DEFAULT_RALLY_SQUADS[name] (or (1,)) when
+    missing, empty, or invalid."""
+    name = rally_name
+    if name is None and isinstance(pref, dict):
+        name = pref.get('name')
+    key = str(name).strip().upper() if name is not None else ''
+    default = DEFAULT_RALLY_SQUADS.get(key, (1,))
+
+    if not isinstance(pref, dict):
+        return default
+    raw = pref.get('squads')
+    if raw is None:
+        return default
+
+    if isinstance(raw, str):
+        items = [p.strip() for p in re.split(r'[,，\s]+', raw.strip()) if p.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return default
+
+    cleaned = []
+    for item in items:
+        if isinstance(item, bool):
+            continue
+        try:
+            val = int(item)
+        except (TypeError, ValueError):
+            continue
+        if val in (1, 2, 3, 4) and val not in cleaned:
+            cleaned.append(val)
+
+    return tuple(cleaned) if cleaned else default
+
+
+def parse_zb_any_squad_max_level(pref) -> int:
+    """Parse ZB any_squad_max_level (default ZB_ANY_SQUAD_MAX_LEVEL=60; 0 disables)."""
+    if (
+        not isinstance(pref, dict)
+        or 'any_squad_max_level' not in pref
+        or pref['any_squad_max_level'] is None
+    ):
+        return ZB_ANY_SQUAD_MAX_LEVEL
+    raw = pref['any_squad_max_level']
+    if isinstance(raw, bool):
+        return ZB_ANY_SQUAD_MAX_LEVEL
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return ZB_ANY_SQUAD_MAX_LEVEL
+
+
+def get_zb_allowed_squads(pref, monster_level: int):
+    """Return allowed squads for a Zombie Boss rally of monster_level.
+
+    When any_max = parse_zb_any_squad_max_level(pref) > 0 and 0 < level <= any_max,
+    any squad (1..4) may join, prioritizing configured squads first. Otherwise,
+    strictly enforce configured ZB squads (default (1,))."""
+    base = parse_rally_squads(pref, 'ZB')
+    any_max = parse_zb_any_squad_max_level(pref)
+    try:
+        lv = int(monster_level)
+    except (TypeError, ValueError):
+        return base
+    if any_max > 0 and 0 < lv <= any_max:
+        return tuple(dict.fromkeys(base + ALL_SQUAD_IDS))
+    return base
+
+
+def parse_rally_level_range(pref):
+    """Parse rally preference level into (min_level, max_level).
+
+    Supports:
+    - {'min_level': a, 'max_level': b}
+    - {'level': [a, b]} or {'level': (a, b)}
+    - {'level': 'a,b'} or {'level': 'a，b'}
+    - {'level': N} -> (1, N) if N > 0 else (0, 0)
+    """
+    if not isinstance(pref, dict):
+        return 0, 0
+    if 'min_level' in pref and 'max_level' in pref:
+        try:
+            return int(pref['min_level']), int(pref['max_level'])
+        except (TypeError, ValueError):
+            return 0, 0
+    raw = pref.get('level', 0)
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        try:
+            return int(raw[0]), int(raw[1])
+        except (TypeError, ValueError):
+            return 0, 0
+    if isinstance(raw, str) and (',' in raw or '，' in raw):
+        parts = re.split(r'[,，]', raw, maxsplit=1)
+        if len(parts) == 2:
+            try:
+                return int(parts[0].strip()), int(parts[1].strip())
+            except ValueError:
+                return 0, 0
+    try:
+        val = int(raw or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+    return (1, val) if val > 0 else (0, 0)
+
 
 class JoinRallyTask(BaseTask):
-    def __init__(self, driver, rally_preference = None):
-        super().__init__(driver)
-        self._rally_preference = rally_preference
+    def __init__(self, driver, rally_preference=None, kill_event=None):
+        super().__init__(driver, kill_event=kill_event)
+        self._rally_preference = rally_preference if rally_preference is not None else []
         self.last_join_info = None
+        self.last_joined_type = None
+        self.dispatched_squad = None
+        self._last_join_positions = []
+
+    def _has_enabled_preference(self) -> bool:
+        return any(pref.get('enabled') for pref in (self._rally_preference or []))
+
+    def _has_dispatch_badges(self, screen) -> bool:
+        if screen is None:
+            return False
+        return (
+            self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'squad_idle_zz.png'),
+                threshold=0.78, scan_area=DISPATCH_BADGES_AREA,
+            ) is not None
+            or self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'squad_busy_arrow.png'),
+                threshold=0.78, scan_area=DISPATCH_BADGES_AREA,
+            ) is not None
+        )
+
+    def _wait_for_send_out_screen(self, timeout: float = 5.0, badge_settle_timeout: float = 0.8):
+        """Poll until send_out_btn.png appears on the Dispatch screen (without tapping),
+        waiting briefly for the bottom squad-badge bar to finish sliding in."""
+        send_out_path = os.path.join(ASSETS_DIR, 'send_out_btn.png')
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            self._raise_if_killed()
+            screen = self.driver.screenshot()
+            if screen is not None:
+                if self.matcher.find_template(screen, send_out_path, threshold=0.82) is not None:
+                    if self._has_dispatch_badges(screen):
+                        return screen
+                    settle_deadline = min(deadline, time.monotonic() + max(0.0, float(badge_settle_timeout)))
+                    latest = screen
+                    while True:
+                        self._raise_if_killed()
+                        remaining_settle = settle_deadline - time.monotonic()
+                        if remaining_settle <= 0:
+                            return latest
+                        self._sleep(min(0.15, remaining_settle))
+                        fresh = self.driver.screenshot()
+                        if fresh is not None:
+                            latest = fresh
+                            if self._has_dispatch_badges(fresh):
+                                return fresh
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self._sleep(min(0.4, remaining))
+
+    def _dismiss_profile_card_if_present(self):
+        screen_tap_join = self.driver.screenshot()
+        if screen_tap_join is not None and self.ocr_engine.check_text_exists(screen_tap_join, '名片', (200, 0, 350, 100)):
+            # Rally filled before joining and tapped through to profile card; dismiss it
+            self.driver.tap(850, 25)
+            self._sleep(0.3)
+            self.driver.tap(50, 1500)
 
     def analyze_rally_info(self):
         frames = [30, 225, 862, 615, 36, 644, 860, 1025]
-        # get the info of the first rally
         res = []
+        self._last_join_positions = []
         for i in range(2):
             tried_count = 0
-            ocr_res = []
             monster_type = MonsterType.UN
             monster_level = 0
             team_lead = ''
-            while(True):
-                if tried_count == 20:
-                    return []
+            scan_area = tuple(frames[4 * i:4 * (i + 1)])
+            while tried_count < 3:
+                self._raise_if_killed()
                 tried_count += 1
                 screen = self.driver.screenshot()
-            
-                #['攻擊', '[DGET]东方虎3', '集結中...', '00:00:59', 'Lv.26', '末日精英', '單位/上限[1/5]', '距離12公里']
-                ocr_res = self.ocr_engine.extract_texts(screen, frames[4*i:4*(i+1)])
+                if screen is None:
+                    self._sleep(0.3)
+                    continue
+
+                # ['攻擊', '[DGET]东方虎3', '集結中...', '00:00:59', 'Lv.26', '末日精英', '單位/上限[1/5]', '距離12公里']
+                ocr_res = self.ocr_engine.extract_texts(screen, scan_area)
                 if len(ocr_res) == 0:
+                    print(f"[Rally] Slot {i}: empty OCR")
                     break
+                ds_name = get_rally_ds_name()
                 for txt in ocr_res:
                     if '末日精英' in txt:
                         monster_type = MonsterType.DE
+                    elif ds_name and ds_name in txt:
+                        monster_type = MonsterType.DS
                     elif '末日遊蕩者' in txt:
                         monster_type = MonsterType.DW
                     elif '喪屍首領' in txt:
                         monster_type = MonsterType.ZB
-                
+
                 for txt in ocr_res:
-                    if 'Lv' in txt:
-                        try:
-                            monster_level = int(txt[3:])
-                        except ValueError:
-                            print('[Analyze rally info] parsing level error')
-                            continue
+                    m = re.search(r'Lv\.?\s*(\d+)', txt, re.IGNORECASE)
+                    if m:
+                        monster_level = int(m.group(1))
+                        break
 
                 if monster_level != 0 and monster_type != MonsterType.UN:
-                    team_lead = ocr_res[1]
-                    match_res = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'join_party_btn.png'), scan_area=frames[4*i:4*(i+1)])
-                    if match_res:
-                        res.append((monster_type, monster_level, True, team_lead))
-                    else:
-                        res.append((monster_type, monster_level, False, team_lead))
+                    team_lead = ocr_res[1] if len(ocr_res) > 1 else ''
+                    match_res = self.matcher.find_template(
+                        screen, os.path.join(ASSETS_DIR, 'join_party_btn.png'), scan_area=scan_area
+                    )
+                    joinable = match_res is not None
+                    print(
+                        f"[Rally] Slot {i}: raw={ocr_res} -> type={monster_type.name}, "
+                        f"lv={monster_level}, joinable={joinable}, lead={team_lead!r}"
+                    )
+                    res.append((monster_type, monster_level, joinable, team_lead))
+                    self._last_join_positions.append(match_res)
                     break
-                time.sleep(0.3)
-                
+                print(
+                    f"[Rally] Slot {i} attempt {tried_count}/3: raw={ocr_res} -> "
+                    f"incomplete (type={monster_type.name}, lv={monster_level})"
+                )
+                self._sleep(0.3)
+
         return res
 
-    def run(self, trigger_pos=None):
+    def _wait_for_war_page(self, timeout: float = 2.0) -> bool:
+        go_back_path = os.path.join(ASSETS_DIR, 'go_back_btn.png')
+        deadline = time.monotonic() + timeout
+        while True:
+            self._raise_if_killed()
+            if self.check_exists(go_back_path, threshold=0.8) is not None:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._sleep(min(0.25, remaining))
+
+    def run(self, trigger_pos=None, available_squads=None, returning_squads=None):
         self._raise_if_killed()
+        self.last_joined_type = None
+        self.dispatched_squad = None
+        ret_squads = set(returning_squads) if returning_squads else set()
+        if not self._has_enabled_preference():
+            print("[Rally] Skipping: no rally preference enabled")
+            return False
+
         # Manual /run rally: look for the notification ourselves; the engine's
         # cycle passes the position it already found (same scan area).
         if trigger_pos is None:
-            trigger_pos = self.check_exists(os.path.join(ASSETS_DIR, 'party_notification_btn.png'),
-                                            threshold=0.8, scan_area=(770, 966, 872, 1072))
+            trigger_pos = self.check_exists(
+                os.path.join(ASSETS_DIR, 'party_notification_btn.png'),
+                threshold=0.8,
+                scan_area=(770, 966, 872, 1072),
+            )
         if trigger_pos is None:
             return False
 
         first_rally_pos = (460, 460)
         second_rally_pos = (460, 870)
         rally_join_btns = [first_rally_pos, second_rally_pos]
-        # self._notify('[*] Checking Rallies...')
-        self.driver.tap(trigger_pos[0], trigger_pos[1])
-        time.sleep(0.5)
-        analyze_rally_res = self.analyze_rally_info()
-        current_target = -1
-        join_whitelist = False
-        for i in range(len(analyze_rally_res)):
-            # self._notify(f'Found {analyze_rally_res[i][0].value}, {analyze_rally_res[i][1]}, {"Joinable" if analyze_rally_res[i][2] else "Full"}')
-            if join_whitelist:
-                break
-            if analyze_rally_res[i][0] is MonsterType.DE and analyze_rally_res[i][2]:
-                for pref in self._rally_preference:
-                    if pref['name'] == 'DE' and pref['enabled']:
-                        if pref['whitelist'] is not None:
-                            for name in pref['whitelist']:
-                                if name in analyze_rally_res[i][3]:
-                                    join_whitelist = True
-                                    current_target = i
-                        if join_whitelist:
-                            break
-                        if current_target != -1:
-                            if analyze_rally_res[current_target][0] is MonsterType.DE:
-                                if analyze_rally_res[i][1] <= pref['level'] and analyze_rally_res[i][1] > analyze_rally_res[current_target][1]:
-                                    current_target = i
-                        else:
-                            current_target = i
-            elif analyze_rally_res[i][0] is MonsterType.DW and analyze_rally_res[i][2]:
-                for pref in self._rally_preference:
-                    if pref['name'] == 'DW' and pref['enabled']:
-                        if pref['whitelist'] is not None:
-                            for name in pref['whitelist']:
-                                if name in analyze_rally_res[i][3]:
-                                    join_whitelist = True
-                                    current_target = i
-                        if join_whitelist:
-                            break
-                        if current_target != -1:
-                            if analyze_rally_res[current_target][0] is MonsterType.DW:
-                                if analyze_rally_res[i][1] <= pref['level'] and analyze_rally_res[i][1] > analyze_rally_res[current_target][1]:
-                                    current_target = i
-                            elif analyze_rally_res[current_target][0] is MonsterType.DE:
-                                if analyze_rally_res[i][1] <= pref['level']:
-                                    current_target = i
-                        else:
-                            if analyze_rally_res[i][1] <= pref['level']:
-                                current_target = i
-            elif analyze_rally_res[i][0] is MonsterType.ZB and analyze_rally_res[i][2]:
-                for pref in self._rally_preference:
-                    if pref['name'] == 'ZB' and pref['enabled']:
-                        if pref['whitelist'] is not None:
-                            for name in pref['whitelist']:
-                                if name in analyze_rally_res[i][3]:
-                                    join_whitelist = True
-                                    current_target = i
-                        if join_whitelist:
-                            break
-                        if current_target != -1:
-                            if analyze_rally_res[current_target][0] is MonsterType.ZB:
-                                if analyze_rally_res[i][1] <= pref['level'] and analyze_rally_res[i][1] > analyze_rally_res[current_target][1]:
-                                    current_target = i
-                            else:
-                                if analyze_rally_res[i][1] <= pref['level']:
-                                    current_target = i
-                        else:
-                            if analyze_rally_res[i][1] <= pref['level']:
-                                current_target = i
-            
-        if current_target != -1:
-            self.driver.tap(rally_join_btns[current_target][0], rally_join_btns[current_target][1])
-            
-            if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=5):
-                monster = analyze_rally_res[current_target]
-                self.last_join_info = f'{monster[0].value} Lv.{monster[1]}'
-                self._notify(f'Joining rally: {monster[0].value}, Lv.{monster[1]}, lead: {monster[3]}')
-                return monster
-            else:
-                screen_tap_join = self.driver.screenshot()
-                if self.ocr_engine.check_text_exists(screen_tap_join, '名片', (200, 0, 350, 100)):
-                    # the rally is full before able to join, need to exit here
-                    self.driver.tap(850, 25)
-                    time.sleep(0.3)
-                    self.driver.tap(50, 1500)
+        navigated = False
+        succeeded = False
+        try:
+            self.driver.tap(trigger_pos[0], trigger_pos[1])
+            navigated = True
+            self._sleep(0.5)
+            if not self._wait_for_war_page(timeout=2.0):
+                print(f"[Rally] War page did not open after tapping {trigger_pos}")
                 return False
-        self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=2)
-        return False
+            analyze_rally_res = self.analyze_rally_info()
+            prefs = self._rally_preference or []
+            current_target = -1
+            target_squads = (1,)
+            target_zb_any_max = ZB_ANY_SQUAD_MAX_LEVEL
+            join_whitelist = False
+            for i in range(len(analyze_rally_res)):
+                if join_whitelist:
+                    break
+                m_type, m_level, joinable, m_lead = analyze_rally_res[i]
+                if not joinable:
+                    continue
+
+                if m_type is MonsterType.DE:
+                    for pref in prefs:
+                        if pref.get('name') == 'DE' and pref.get('enabled'):
+                            allowed_squads = parse_rally_squads(pref, 'DE')
+                            if available_squads is not None and not any(
+                                s in available_squads or s in ret_squads for s in allowed_squads
+                            ):
+                                continue
+                            for name in (pref.get('whitelist') or []):
+                                if isinstance(name, str) and name.strip() and name in m_lead:
+                                    join_whitelist = True
+                                    current_target = i
+                                    target_squads = allowed_squads
+                                    break
+                            if join_whitelist:
+                                break
+                            min_lv, max_lv = parse_rally_level_range(pref)
+                            if min_lv <= m_level <= max_lv:
+                                if current_target != -1:
+                                    if analyze_rally_res[current_target][0] is MonsterType.DE:
+                                        if m_level > analyze_rally_res[current_target][1]:
+                                            current_target = i
+                                            target_squads = allowed_squads
+                                    elif analyze_rally_res[current_target][0] is MonsterType.DS:
+                                        current_target = i
+                                        target_squads = allowed_squads
+                                else:
+                                    current_target = i
+                                    target_squads = allowed_squads
+                elif m_type is MonsterType.DS:
+                    for pref in prefs:
+                        if pref.get('name') == 'DS' and pref.get('enabled'):
+                            allowed_squads = parse_rally_squads(pref, 'DS')
+                            if available_squads is not None and not any(
+                                s in available_squads or s in ret_squads for s in allowed_squads
+                            ):
+                                continue
+                            for name in (pref.get('whitelist') or []):
+                                if isinstance(name, str) and name.strip() and name in m_lead:
+                                    join_whitelist = True
+                                    current_target = i
+                                    target_squads = allowed_squads
+                                    break
+                            if join_whitelist:
+                                break
+                            min_lv, max_lv = parse_rally_level_range(pref)
+                            if min_lv <= m_level <= max_lv:
+                                if current_target != -1:
+                                    if analyze_rally_res[current_target][0] is MonsterType.DS:
+                                        if m_level > analyze_rally_res[current_target][1]:
+                                            current_target = i
+                                            target_squads = allowed_squads
+                                else:
+                                    current_target = i
+                                    target_squads = allowed_squads
+                elif m_type is MonsterType.DW:
+                    for pref in prefs:
+                        if pref.get('name') == 'DW' and pref.get('enabled'):
+                            allowed_squads = parse_rally_squads(pref, 'DW')
+                            if available_squads is not None and not any(s in available_squads for s in allowed_squads):
+                                continue
+                            for name in (pref.get('whitelist') or []):
+                                if isinstance(name, str) and name.strip() and name in m_lead:
+                                    join_whitelist = True
+                                    current_target = i
+                                    target_squads = allowed_squads
+                                    break
+                            if join_whitelist:
+                                break
+                            min_lv, max_lv = parse_rally_level_range(pref)
+                            if min_lv <= m_level <= max_lv:
+                                if current_target != -1:
+                                    if analyze_rally_res[current_target][0] is MonsterType.DW:
+                                        if m_level > analyze_rally_res[current_target][1]:
+                                            current_target = i
+                                            target_squads = allowed_squads
+                                    elif analyze_rally_res[current_target][0] in (MonsterType.DE, MonsterType.DS):
+                                        current_target = i
+                                        target_squads = allowed_squads
+                                else:
+                                    current_target = i
+                                    target_squads = allowed_squads
+                elif m_type is MonsterType.ZB:
+                    for pref in prefs:
+                        if pref.get('name') == 'ZB' and pref.get('enabled'):
+                            any_max = parse_zb_any_squad_max_level(pref)
+                            allowed_squads = get_zb_allowed_squads(pref, m_level)
+                            if available_squads is not None:
+                                if any_max > 0 and m_level <= any_max:
+                                    if not any(
+                                        s in available_squads or s in ret_squads for s in allowed_squads
+                                    ):
+                                        continue
+                                else:
+                                    if not any(s in available_squads for s in allowed_squads):
+                                        continue
+                            for name in (pref.get('whitelist') or []):
+                                if isinstance(name, str) and name.strip() and name in m_lead:
+                                    join_whitelist = True
+                                    current_target = i
+                                    target_squads = allowed_squads
+                                    target_zb_any_max = any_max
+                                    break
+                            if join_whitelist:
+                                break
+                            _, max_level = parse_rally_level_range(pref)
+                            if current_target != -1:
+                                if analyze_rally_res[current_target][0] is MonsterType.ZB:
+                                    if m_level <= max_level and m_level > analyze_rally_res[current_target][1]:
+                                        current_target = i
+                                        target_squads = allowed_squads
+                                        target_zb_any_max = any_max
+                                else:
+                                    if m_level <= max_level:
+                                        current_target = i
+                                        target_squads = allowed_squads
+                                        target_zb_any_max = any_max
+                            else:
+                                if m_level <= max_level:
+                                    current_target = i
+                                    target_squads = allowed_squads
+                                    target_zb_any_max = any_max
+
+            if current_target != -1:
+                monster = analyze_rally_res[current_target]
+                join_pos = (
+                    self._last_join_positions[current_target]
+                    if current_target < len(self._last_join_positions) and self._last_join_positions[current_target] is not None
+                    else rally_join_btns[current_target]
+                )
+                print(
+                    f"[Rally] Tapping join at {join_pos} for {monster[0].value} "
+                    f"Lv.{monster[1]} (lead={monster[3]!r})"
+                )
+                self.driver.tap(join_pos[0], join_pos[1])
+
+                is_zb_low = (
+                    monster[0] is MonsterType.ZB
+                    and target_zb_any_max > 0
+                    and monster[1] <= target_zb_any_max
+                )
+                direct_send = (
+                    (is_zb_low and (available_squads is None or bool(available_squads)))
+                    or (
+                        not is_zb_low
+                        and target_squads == (1,)
+                        and (available_squads is None or 1 in available_squads)
+                    )
+                )
+                if not direct_send:
+                    disp = self._wait_for_send_out_screen(timeout=5.0)
+                    if disp is None:
+                        print(f"[Rally] Timed out waiting for send_out_btn.png after tapping {join_pos}")
+                        self._dismiss_profile_card_if_present()
+                        return False
+
+                    chosen = None
+                    if is_zb_low:
+                        ret_candidates = [s for s in ALL_SQUAD_IDS if s in ret_squads]
+                        if ret_candidates:
+                            sid = min(ret_candidates)
+                            slot = DISPATCH_SQUAD_SLOTS.get(sid)
+                            if slot is not None:
+                                chosen = (sid, slot[1])
+                    else:
+                        idle_path = os.path.join(ASSETS_DIR, 'squad_idle_zz.png')
+                        busy_path = os.path.join(ASSETS_DIR, 'squad_busy_arrow.png')
+                        # Pass 1 (prefer IDLE)
+                        for sid in target_squads:
+                            slot = DISPATCH_SQUAD_SLOTS.get(sid)
+                            if slot is None:
+                                continue
+                            _, cx = slot
+                            badge_area = (cx - 75, 1390, cx + 75, 1450)
+                            is_idle = self.matcher.find_template(
+                                disp, idle_path, threshold=0.78, scan_area=badge_area
+                            ) is not None
+                            is_busy = self.matcher.find_template(
+                                disp, busy_path, threshold=0.78, scan_area=badge_area
+                            ) is not None
+                            if is_idle and not is_busy:
+                                chosen = (sid, cx)
+                                break
+
+                        # Pass 2 (fallback to RETURNING for DE/DS)
+                        if chosen is None and monster[0] in (MonsterType.DE, MonsterType.DS):
+                            for sid in target_squads:
+                                if sid in ret_squads:
+                                    slot = DISPATCH_SQUAD_SLOTS.get(sid)
+                                    if slot is not None:
+                                        chosen = (sid, slot[1])
+                                        break
+
+                    if chosen is None:
+                        print(
+                            f"[Rally] Skipping {monster[0].name} rally: "
+                            f"configured squads {target_squads} are all busy"
+                        )
+                        return False
+
+                    chosen_sid, cx = chosen
+                    self.driver.tap(cx, 1445, jitter=2, sleep_time=0.2)
+                    self._sleep(0.3)
+                    if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=3):
+                        self.dispatched_squad = chosen_sid
+                        self.last_joined_type = monster[0]
+                        self.last_join_info = f'{monster[0].value} Lv.{monster[1]}'
+                        print(
+                            f"[Rally] Joined {monster[0].name} rally with Squad {chosen_sid}: "
+                            f"{monster[0].value} Lv.{monster[1]}, lead={monster[3]!r}"
+                        )
+                        self._notify(
+                            f'Joining rally: {monster[0].value}, Lv.{monster[1]}, '
+                            f'lead: {monster[3]} (Squad {chosen_sid})'
+                        )
+                        succeeded = True
+                        return monster
+                    print(
+                        f"[Rally] Timed out tapping send_out_btn.png for "
+                        f"{monster[0].name} Squad {chosen_sid}"
+                    )
+                    return False
+
+                if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=5):
+                    if is_zb_low:
+                        idle_candidates = [s for s in ALL_SQUAD_IDS if available_squads and s in available_squads]
+                        self.dispatched_squad = min(idle_candidates) if idle_candidates else 1
+                    else:
+                        self.dispatched_squad = 1
+                    self.last_joined_type = monster[0]
+                    self.last_join_info = f'{monster[0].value} Lv.{monster[1]}'
+                    print(f"[Rally] Joined rally: {monster[0].value} Lv.{monster[1]}, lead={monster[3]!r}")
+                    self._notify(f'Joining rally: {monster[0].value}, Lv.{monster[1]}, lead: {monster[3]}')
+                    succeeded = True
+                    return monster
+                else:
+                    print(f"[Rally] Timed out waiting for send_out_btn.png after tapping {join_pos}")
+                    self._dismiss_profile_card_if_present()
+                    return False
+
+            print(f"[Rally] No matching joinable rally found (parsed {len(analyze_rally_res)} slot(s))")
+            return False
+        finally:
+            if navigated and not succeeded:
+                self.return_to_home()
 
 class CongratulationsTask(BaseTask):
     """When members' base is upgraded, need to collect the congratulation gift"""
@@ -689,76 +1792,1507 @@ class CongratulationsTask(BaseTask):
         if trigger_pos is not None:
             self.driver.tap(trigger_pos[0], trigger_pos[1])
         else:
-            congrats_notification_pos = self.check_exists(os.path.join(ASSETS_DIR, 'congrats_notification.png'), threshold=0.8, scan_area=(600,1300,750,1480))
+            congrats_notification_pos = self.check_exists(
+                os.path.join(ASSETS_DIR, 'congrats_notification.png'),
+                threshold=0.8,
+                scan_area=(600, 1300, 750, 1480),
+            )
             if congrats_notification_pos:
                 self.driver.tap(congrats_notification_pos[0], congrats_notification_pos[1])
             else:
                 return False
-        
-        res = self.wait_and_click(os.path.join(ASSETS_DIR, 'congrats_btn.png'), timeout=5)
-        if res:
-            # print('Helped alliance')
-            self._notify("[+] Congratulations gift collected.")
-            return True
+
+        navigated = True
+        succeeded = False
+        try:
+            res = self.wait_and_click(os.path.join(ASSETS_DIR, 'congrats_btn.png'), timeout=5)
+            if res:
+                self._notify("[+] Congratulations gift collected.")
+                succeeded = True
+                return True
+            return False
+        finally:
+            if navigated and not succeeded:
+                self.return_to_home()
+
+
+# ---- Gold Gathering & Squad Avatar Tracking (900x1600 portrait geometry) ----
+SEARCH_BTN_AREA = (0, 1180, 130, 1310)
+SEARCH_CONFIRM_AREA = (280, 1420, 620, 1580)
+SEARCH_CONFIRM_POS = (449, 1495)
+SEARCH_GATHER_TAB_POS = (450, 782)
+SEARCH_GATHER_TAB_OCR_AREA = (0, 720, 900, 860)
+SEARCH_GATHER_TAB_KEYWORDS = ('採集', '采集')
+SEARCH_FARM_CARD_POS = (450, 985)
+SEARCH_GOLD_CARD_POS = (731, 985)
+SEARCH_LEVEL_OCR_AREA = (350, 1300, 550, 1350)
+SEARCH_MINUS_POS = (180, 1381)
+SEARCH_PLUS_POS = (720, 1381)
+GATHER_MINE_BTN_AREA = (150, 450, 750, 1300)
+GATHER_CONFLICT_CANCEL_AREA = (140, 1030, 460, 1180)
+GATHER_CONFLICT_CANCEL_POS = (296, 1103)
+GATHER_CONFLICT_CONFIRM_POS = (602, 1103)
+GATHER_MODAL_TEXT_AREA = (60, 560, 840, 860)
+GATHER_BLACK_ZONE_KEYWORDS = ('黑色區域', '黑色区域', '繼續前往採集', '继续前往采集')
+DISPATCH_BADGES_AREA = (80, 1385, 820, 1455)
+DISPATCH_TIME_OCR_AREA = (180, 1040, 760, 1290)
+SQUAD_RECALL_X_RANGE = (245, 325)
+SQUAD_RECALL_FALLBACK_X = 285
+SQUAD_RECALL_AVATAR_AREA = (10, 340, 115, 760)
+GATHERING_STATUS_KEYWORDS = ('採集中', '采集中')
+RECALL_MIN_REMAINING_SECONDS = 600  # Skip recalling if remaining gather time < 10 minutes
+# squad_id -> (badge_x1, card_center_x) on Dispatch bottom bar (y center = 1445)
+DISPATCH_SQUAD_SLOTS = {
+    1: (96, 171),
+    2: (282, 357),
+    3: (468, 543),
+    4: (653, 728),
+}
+DISPATCH_HERO_SLOT_XS = (195, 305, 415, 525, 635)
+
+
+DISPATCH_BOTTOM_PORTRAIT_Y1 = 1355
+DISPATCH_BOTTOM_PORTRAIT_Y2 = 1485
+DISPATCH_BOTTOM_PORTRAIT_WIDTH = 160
+DISPATCH_HERO_FACE_SCALES = (0.85, 1.0, 1.15, 1.3)
+DISPATCH_HERO_BOTTOM_MATCH_MIN = 0.45
+
+
+def extract_hero_leader_template(disp_screen, squad_id=None):
+    """Extract the squad's representative hero face from the Dispatch screen
+    [718:766, x0:x0+70] and resize to 58x40 (0.84x) for World Map sidebar matching.
+
+    When multiple hero slots are occupied and ``squad_id`` is provided, compares
+    each occupied hero's inner face crop against that squad's bottom tab portrait
+    (DISPATCH_SQUAD_SLOTS[squad_id]) and picks the best-matching hero — handling
+    formations where the displayed leader is not in hero slot 1. Falls back to
+    the first occupied hero slot when ``squad_id`` is None, only one slot is
+    occupied, or no slot meets DISPATCH_HERO_BOTTOM_MATCH_MIN.
+    """
+    if disp_screen is None or not hasattr(disp_screen, 'shape') or len(disp_screen.shape) < 2:
+        return None
+    h, w = disp_screen.shape[:2]
+    if h < 766 or w < 265:
+        return None
+
+    occupied = []
+    for x0 in DISPATCH_HERO_SLOT_XS:
+        if x0 + 70 > w:
+            continue
+        crop = disp_screen[718:766, x0:x0 + 70]
+        if crop.size > 0 and float(crop.std()) >= 25.0:
+            occupied.append((x0, crop))
+
+    if not occupied:
+        return None
+
+    chosen_crop = occupied[0][1]
+    if (
+        len(occupied) > 1
+        and squad_id in DISPATCH_SQUAD_SLOTS
+        and h >= DISPATCH_BOTTOM_PORTRAIT_Y2
+    ):
+        sx1, _ = DISPATCH_SQUAD_SLOTS[squad_id]
+        bx1 = max(0, sx1)
+        bx2 = min(w, sx1 + DISPATCH_BOTTOM_PORTRAIT_WIDTH)
+        bottom_roi = disp_screen[DISPATCH_BOTTOM_PORTRAIT_Y1:DISPATCH_BOTTOM_PORTRAIT_Y2, bx1:bx2]
+        if bottom_roi.size > 0 and float(bottom_roi.std()) >= 15.0:
+            best_score = -1.0
+            best_crop = None
+            for x0, crop in occupied:
+                fx1 = min(w, x0 + 18)
+                fx2 = min(w, x0 + 74)
+                if fx2 - fx1 < 16:
+                    continue
+                face = disp_screen[715:768, fx1:fx2]
+                if face.size == 0 or float(face.std()) < 15.0:
+                    continue
+                slot_best = -1.0
+                for scale in DISPATCH_HERO_FACE_SCALES:
+                    tw = max(8, int(face.shape[1] * scale))
+                    th = max(8, int(face.shape[0] * scale))
+                    if tw >= bottom_roi.shape[1] or th >= bottom_roi.shape[0]:
+                        continue
+                    scaled = cv2.resize(face, (tw, th), interpolation=cv2.INTER_AREA)
+                    res = cv2.matchTemplate(bottom_roi, scaled, cv2.TM_CCOEFF_NORMED)
+                    _, val, _, _ = cv2.minMaxLoc(res)
+                    if np.isfinite(val) and val > slot_best:
+                        slot_best = float(val)
+                if slot_best > best_score:
+                    best_score = slot_best
+                    best_crop = crop
+            if best_crop is not None and best_score >= DISPATCH_HERO_BOTTOM_MATCH_MIN:
+                chosen_crop = best_crop
+
+    return cv2.resize(chosen_crop, (58, 40), interpolation=cv2.INTER_AREA).copy()
+
+
+def build_squad_preview_image(templates: dict, states: dict, squad_ids=(1, 2, 3, 4)):
+    """Build a compact (120 * len(squad_ids))x130 BGR strip showing leader portraits
+    and IDLE/BUSY status labels for Telegram visual confirmation."""
+    if not squad_ids or (not templates and not states):
+        return None
+
+    tile_w, tile_h = 120, 130
+    canvas = np.full((tile_h, tile_w * len(squad_ids), 3), (30, 34, 42), dtype=np.uint8)
+
+    for idx, sid in enumerate(squad_ids):
+        x0 = idx * tile_w
+        raw_state = (states or {}).get(sid)
+        state_name = (
+            raw_state.name if hasattr(raw_state, 'name')
+            else (str(raw_state) if raw_state is not None else 'UNKNOWN')
+        ).upper()
+        if state_name == 'IDLE':
+            status_txt = 'IDLE'
+            accent = (80, 200, 90)  # green (BGR)
+        elif state_name == 'UNKNOWN':
+            status_txt = 'N/A'
+            accent = (150, 150, 150)
         else:
+            status_txt = 'BUSY'
+            accent = (60, 170, 255)  # amber/orange (BGR)
+
+        # Tile frame
+        cv2.rectangle(canvas, (x0 + 5, 5), (x0 + tile_w - 6, tile_h - 6), (60, 66, 78), 1)
+
+        # Portrait box (76x76)
+        px1, py1, psize = x0 + 22, 14, 76
+        tmpl = (templates or {}).get(sid)
+        if tmpl is not None and hasattr(tmpl, 'shape') and tmpl.size > 0:
+            bgr = cv2.cvtColor(tmpl, cv2.COLOR_GRAY2BGR) if tmpl.ndim == 2 else tmpl
+            portrait = cv2.resize(bgr, (psize, psize), interpolation=cv2.INTER_AREA)
+            canvas[py1:py1 + psize, px1:px1 + psize] = portrait
+            cv2.rectangle(canvas, (px1, py1), (px1 + psize, py1 + psize), accent, 2)
+        else:
+            cv2.rectangle(canvas, (px1, py1), (px1 + psize, py1 + psize), (45, 50, 60), -1)
+            cv2.rectangle(canvas, (px1, py1), (px1 + psize, py1 + psize), accent, 2)
+            cv2.putText(
+                canvas, '?', (px1 + 27, py1 + 50),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.1, (180, 185, 195), 2, cv2.LINE_AA
+            )
+
+        label = f'S{sid}: {status_txt}'
+        (tw, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
+        tx = x0 + max(8, (tile_w - tw) // 2)
+        cv2.putText(
+            canvas, label, (tx, 114),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.48, accent, 1, cv2.LINE_AA
+        )
+
+    return canvas
+
+
+class GatherGoldTask(BaseTask):
+    """Search for Gold Mines (Lv.10 -> Lv.7) on the World Map and dispatch an
+    idle configured squad (default Squads 2 & 3, leaving Squad 1 free)."""
+
+    def __init__(
+        self,
+        driver,
+        gather_squads=None,
+        gather_levels=None,
+        on_avatar_learned=None,
+        kill_event=None,
+    ):
+        super().__init__(driver, kill_event=kill_event)
+        self.gather_squads = list(gather_squads) if gather_squads is not None else [2, 3]
+        self.gather_levels = list(gather_levels) if gather_levels is not None else [10, 9, 8, 7]
+        self._on_avatar_learned = on_avatar_learned
+        self.last_gather_info = None
+        self.dispatched_squad = None
+        self.last_badge_diag = {}
+        self.last_failure_reason = None
+        self._current_search_level = None
+
+    def _cleanup_gather_ui(self):
+        """Best-effort close of Conflict/Search/Mine/Dispatch overlays, then unwind home."""
+        try:
+            search_btn_path = os.path.join(ASSETS_DIR, 'search_btn.png')
+            base_btn_path = os.path.join(ASSETS_DIR, 'base_btn.png')
+            world_btn_path = os.path.join(ASSETS_DIR, 'world_btn.png')
+            conflict_cancel_path = os.path.join(ASSETS_DIR, 'gather_conflict_cancel_btn.png')
+            overlay_checks = (
+                (os.path.join(ASSETS_DIR, 'send_out_btn.png'), 0.80, None),
+                (os.path.join(ASSETS_DIR, 'gather_mine_btn.png'), 0.78, GATHER_MINE_BTN_AREA),
+                (os.path.join(ASSETS_DIR, 'search_confirm_btn.png'), 0.78, SEARCH_CONFIRM_AREA),
+            )
+            for _ in range(4):
+                screen = self.driver.screenshot()
+                if screen is None:
+                    break
+                if (
+                    self.matcher.find_template(
+                        screen, search_btn_path, threshold=0.80, scan_area=SEARCH_BTN_AREA
+                    ) is not None
+                    or self.matcher.find_template(screen, base_btn_path, threshold=0.82) is not None
+                    or self.matcher.find_template(screen, world_btn_path, threshold=0.82) is not None
+                ):
+                    return
+                conflict_pos = self.matcher.find_template(
+                    screen, conflict_cancel_path, threshold=0.80, scan_area=GATHER_CONFLICT_CANCEL_AREA
+                )
+                if conflict_pos is not None:
+                    self.driver.tap(conflict_pos[0], conflict_pos[1], jitter=2, sleep_time=0.2)
+                    time.sleep(0.3)
+                    continue
+                closed_any = False
+                for tmpl_path, thresh, area in overlay_checks:
+                    if self.matcher.find_template(
+                        screen, tmpl_path, threshold=thresh, scan_area=area
+                    ) is not None:
+                        self.driver.press_back()
+                        time.sleep(0.3)
+                        closed_any = True
+                        break
+                if closed_any:
+                    continue
+                if hasattr(self.driver, 'press_back'):
+                    # Fallback for unrecognized gather overlays (e.g. Dispatch screen
+                    # when all squads are busy and send_out_btn is disabled/dimmed).
+                    self.driver.press_back()
+                    time.sleep(0.4)
+                else:
+                    break
+        except Exception:
+            pass
+        self.return_to_home()
+
+    def _poll_template(self, template_path: str, timeout: float, threshold: float = 0.80, scan_area=None, interval: float = 0.3):
+        deadline = time.monotonic() + timeout
+        while True:
+            self._raise_if_killed()
+            screen = self.driver.screenshot()
+            if screen is not None:
+                pos = self.matcher.find_template(
+                    screen, template_path, threshold=threshold, scan_area=scan_area
+                )
+                if pos is not None:
+                    return pos
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self._sleep(min(interval, remaining))
+
+    def _ensure_world_map(self, timeout: float = 3.0, interval: float = 0.5):
+        """Ensure World Map is open and return search_btn position, else None.
+
+        Polls briefly for search_btn.png or world_btn.png so transient post-launch
+        animations or auto-dismissing overlays do not immediately abort gather.
+        """
+        search_btn_path = os.path.join(ASSETS_DIR, 'search_btn.png')
+        world_btn_path = os.path.join(ASSETS_DIR, 'world_btn.png')
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            self._raise_if_killed()
+            screen = self.driver.screenshot()
+            if screen is not None:
+                pos = self.matcher.find_template(
+                    screen, search_btn_path, threshold=0.80, scan_area=SEARCH_BTN_AREA
+                )
+                if pos is not None:
+                    return pos
+
+                world_pos = self.matcher.find_template(screen, world_btn_path, threshold=0.82)
+                if world_pos is not None:
+                    self.driver.tap(world_pos[0], world_pos[1])
+                    return self._poll_template(
+                        search_btn_path,
+                        timeout=4.0,
+                        threshold=0.80,
+                        scan_area=SEARCH_BTN_AREA,
+                        interval=0.4,
+                    )
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self._sleep(min(interval, remaining))
+
+    def _tap_gather_tab(self, attempts: int = 2) -> bool:
+        """Locate and tap the Gather ('採集'/'采集') tab in the Search popup via OCR."""
+        for attempt in range(max(1, int(attempts))):
+            self._raise_if_killed()
+            screen = self.driver.screenshot()
+            if screen is not None:
+                for kw in SEARCH_GATHER_TAB_KEYWORDS:
+                    box = self.ocr_engine.get_text_position(
+                        screen, kw, scan_area=SEARCH_GATHER_TAB_OCR_AREA
+                    )
+                    if box is not None and len(box) == 4:
+                        cx = int((box[0] + box[2]) // 2)
+                        cy = int((box[1] + box[3]) // 2)
+                        self.driver.tap(cx, cy, jitter=2, sleep_time=0.2)
+                        return True
+            if attempt + 1 < attempts:
+                self._sleep(0.3)
+        print("[-] [Gather] Could not locate Gather tab via OCR — skipping tap")
+        return False
+
+    def _select_gather_gold_card(self) -> bool:
+        """Locate the Gather tab via OCR, then tap the Gold Mine card inside the Search popup."""
+        if not self._tap_gather_tab():
+            return False
+        self._sleep(0.2)
+        self.driver.tap(SEARCH_GOLD_CARD_POS[0], SEARCH_GOLD_CARD_POS[1], jitter=2, sleep_time=0.2)
+        self._sleep(0.2)
+        return True
+
+    def _open_search_popup(self) -> bool:
+        confirm_path = os.path.join(ASSETS_DIR, 'search_confirm_btn.png')
+        if self.check_exists(confirm_path, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is not None:
+            return True
+        search_pos = self.check_exists(
+            os.path.join(ASSETS_DIR, 'search_btn.png'), threshold=0.80, scan_area=SEARCH_BTN_AREA
+        )
+        if search_pos is None:
+            return False
+        self.driver.tap(search_pos[0], search_pos[1])
+        if self._poll_template(confirm_path, timeout=4.0, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is None:
+            return False
+        if self._select_gather_gold_card() is False:
+            return False
+        return True
+
+    def _adjust_search_level(self, target_lv: int, current_lv=None):
+        """Adjust search slider to target_lv using direct +/- taps.
+
+        Only runs OCR when current_lv is None (first search); returns target_lv
+        so subsequent level steps require zero OCR."""
+        if current_lv is None:
+            screen = self.driver.screenshot()
+            if screen is None:
+                return None
+            txts = self.ocr_engine.extract_texts(screen, SEARCH_LEVEL_OCR_AREA)
+            cur_lv = None
+            for txt in txts:
+                m = re.search(r'(\d+)', txt)
+                if m:
+                    parsed = int(m.group(1))
+                    if 1 <= parsed <= 15:
+                        cur_lv = parsed
+                        break
+            print(f"[Gather] Search level OCR={txts} -> cur={cur_lv}, target={target_lv}")
+            if cur_lv is None:
+                print(
+                    f"[Gather] Warning: could not parse current search level from OCR={txts} "
+                    f"— tapping '+' 9x to reach Lv.10 then stepping to Lv.{target_lv}"
+                )
+                for _ in range(9):
+                    self._raise_if_killed()
+                    self.driver.tap(SEARCH_PLUS_POS[0], SEARCH_PLUS_POS[1], jitter=2, sleep_time=0.08)
+                for _ in range(max(0, 10 - target_lv)):
+                    self._raise_if_killed()
+                    self.driver.tap(SEARCH_MINUS_POS[0], SEARCH_MINUS_POS[1], jitter=2, sleep_time=0.15)
+                return target_lv
+        else:
+            cur_lv = current_lv
+
+        if cur_lv != target_lv:
+            diff = target_lv - cur_lv
+            steps = min(abs(diff), 10)
+            btn_pos = SEARCH_PLUS_POS if diff > 0 else SEARCH_MINUS_POS
+            for _ in range(steps):
+                self._raise_if_killed()
+                self.driver.tap(btn_pos[0], btn_pos[1], jitter=2, sleep_time=0.15)
+        return target_lv
+
+    def _has_dispatch_badges(self, screen) -> bool:
+        if screen is None:
+            return False
+        return (
+            self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'squad_idle_zz.png'),
+                threshold=0.78, scan_area=DISPATCH_BADGES_AREA,
+            ) is not None
+            or self.matcher.find_template(
+                screen, os.path.join(ASSETS_DIR, 'squad_busy_arrow.png'),
+                threshold=0.78, scan_area=DISPATCH_BADGES_AREA,
+            ) is not None
+        )
+
+    def _is_dispatch_screen(self, screen) -> bool:
+        if screen is None:
+            return False
+        return (
+            self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'send_out_btn.png'), threshold=0.80) is not None
+            or self._has_dispatch_badges(screen)
+        )
+
+    def _wait_for_dispatch_screen(self, timeout: float = 4.0, badge_settle_timeout: float = 0.8):
+        cancel_path = os.path.join(ASSETS_DIR, 'gather_conflict_cancel_btn.png')
+        confirmed_black_zone = False
+        deadline = time.monotonic() + timeout
+
+        def _settle_after_badges(frame):
+            if badge_settle_timeout and float(badge_settle_timeout) > 0:
+                self._sleep(0.3)
+                fresh = self.driver.screenshot()
+                if fresh is not None:
+                    return fresh
+            return frame
+
+        while True:
+            self._raise_if_killed()
+            disp = self.driver.screenshot()
+            if self._is_dispatch_screen(disp):
+                if self._has_dispatch_badges(disp):
+                    return _settle_after_badges(disp)
+                settle_deadline = min(deadline, time.monotonic() + max(0.0, float(badge_settle_timeout)))
+                latest = disp
+                while True:
+                    self._raise_if_killed()
+                    remaining_settle = settle_deadline - time.monotonic()
+                    if remaining_settle <= 0:
+                        return latest
+                    self._sleep(min(0.15, remaining_settle))
+                    fresh = self.driver.screenshot()
+                    if fresh is not None:
+                        latest = fresh
+                        if self._has_dispatch_badges(fresh):
+                            return _settle_after_badges(fresh)
+            if disp is not None:
+                cancel_pos = self.matcher.find_template(
+                    disp, cancel_path, threshold=0.80, scan_area=GATHER_CONFLICT_CANCEL_AREA
+                )
+                if cancel_pos is not None:
+                    texts = self.ocr_engine.extract_texts(disp, GATHER_MODAL_TEXT_AREA)
+                    joined = ' '.join(texts)
+                    if not confirmed_black_zone and any(kw in joined for kw in GATHER_BLACK_ZONE_KEYWORDS):
+                        print("[Gather] Black-zone modal before Dispatch — tapping confirm (602, 1103)")
+                        self.driver.tap(
+                            GATHER_CONFLICT_CONFIRM_POS[0],
+                            GATHER_CONFLICT_CONFIRM_POS[1],
+                            jitter=2,
+                            sleep_time=0.2,
+                        )
+                        confirmed_black_zone = True
+                        deadline = max(deadline, time.monotonic() + 3.0)
+                        self._sleep(0.4)
+                        continue
+                    print("[Gather] Conflict modal before Dispatch — tapping cancel")
+                    self.driver.tap(cancel_pos[0], cancel_pos[1], jitter=2, sleep_time=0.2)
+                    self._sleep(0.3)
+                    return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self._sleep(min(0.3, remaining))
+
+    def _dismiss_march_conflict(self) -> bool:
+        """Handle post-send_out_btn confirmation modals (zero OCR on normal dispatches).
+
+        - Black-zone warning: tap green 確定 (602, 1103) and re-check in case an
+          other-commander conflict follows or the modal did not dismiss.
+        - Other-commander conflict (or persistent/unverifiable modal): tap yellow
+          取消 when visible and return True so the caller retries/unwinds."""
+        cancel_path = os.path.join(ASSETS_DIR, 'gather_conflict_cancel_btn.png')
+        for _ in range(2):
+            self._sleep(0.6)
+            screen = self.driver.screenshot()
+            if screen is None:
+                print("[Gather] Screenshot failed while checking march conflict modal")
+                return True
+            cancel_pos = self.matcher.find_template(
+                screen,
+                cancel_path,
+                threshold=0.80,
+                scan_area=GATHER_CONFLICT_CANCEL_AREA,
+            )
+            if cancel_pos is None:
+                return False
+
+            texts = self.ocr_engine.extract_texts(screen, GATHER_MODAL_TEXT_AREA)
+            joined = ' '.join(texts)
+            if any(kw in joined for kw in GATHER_BLACK_ZONE_KEYWORDS):
+                print("[Gather] Black-zone gathering warning detected — tapping confirm (602, 1103)")
+                self.driver.tap(
+                    GATHER_CONFLICT_CONFIRM_POS[0],
+                    GATHER_CONFLICT_CONFIRM_POS[1],
+                    jitter=2,
+                    sleep_time=0.2,
+                )
+                continue
+
+            print("[Gather] March conflict modal detected — tapping cancel")
+            self.driver.tap(cancel_pos[0], cancel_pos[1], jitter=2, sleep_time=0.2)
+            self._sleep(0.4)
+            return True
+
+        # Re-check after final confirm tap: if still visible or unverifiable, report blocked
+        self._sleep(0.6)
+        screen = self.driver.screenshot()
+        if screen is None:
+            print("[Gather] Screenshot failed re-checking march conflict modal")
+            return True
+        cancel_pos = self.matcher.find_template(
+            screen,
+            cancel_path,
+            threshold=0.80,
+            scan_area=GATHER_CONFLICT_CANCEL_AREA,
+        )
+        if cancel_pos is not None:
+            print("[Gather] Modal persisted after confirm taps — tapping cancel")
+            self.driver.tap(cancel_pos[0], cancel_pos[1], jitter=2, sleep_time=0.2)
+            self._sleep(0.4)
+            return True
+        return False
+
+    def _close_dispatch_to_world(self):
+        """After cancelling a march conflict, dismiss Dispatch/Mine overlays back to World Map."""
+        search_btn_path = os.path.join(ASSETS_DIR, 'search_btn.png')
+        send_out_path = os.path.join(ASSETS_DIR, 'send_out_btn.png')
+        gather_btn_path = os.path.join(ASSETS_DIR, 'gather_mine_btn.png')
+        for _ in range(2):
+            self._raise_if_killed()
+            screen = self.driver.screenshot()
+            if screen is None:
+                break
+            if self.matcher.find_template(
+                screen, search_btn_path, threshold=0.80, scan_area=SEARCH_BTN_AREA
+            ) is not None:
+                return
+            if (self.matcher.find_template(screen, send_out_path, threshold=0.80) is not None
+                    or self.matcher.find_template(screen, gather_btn_path, threshold=0.78, scan_area=GATHER_MINE_BTN_AREA) is not None):
+                self.driver.press_back()
+                self._sleep(0.3)
+            else:
+                break
+
+    def _open_mine_dispatch_for_level(self, target_lv: int, current_lv=None):
+        """Search a single gold mine level and open its Dispatch screen, or return None."""
+        gather_btn_path = os.path.join(ASSETS_DIR, 'gather_mine_btn.png')
+
+        self._raise_if_killed()
+        if not self._open_search_popup():
+            return None
+
+        cur_lv = current_lv if current_lv is not None else self._current_search_level
+        adjusted_lv = self._adjust_search_level(target_lv, current_lv=cur_lv)
+        if adjusted_lv is None:
+            print(f"[Gather] Screenshot failed while adjusting search level to Lv.{target_lv}")
+            return None
+        self._current_search_level = adjusted_lv
+        self.driver.tap(SEARCH_CONFIRM_POS[0], SEARCH_CONFIRM_POS[1], jitter=2, sleep_time=0.3)
+
+        gather_pos = self._poll_template(
+            gather_btn_path, timeout=2.5, threshold=0.78, scan_area=GATHER_MINE_BTN_AREA, interval=0.3
+        )
+        if gather_pos is None:
+            print(f"[Gather] Lv.{target_lv} gold mine not found, trying lower level...")
+            return None
+
+        self.driver.tap(gather_pos[0], gather_pos[1], jitter=2, sleep_time=0.3)
+        disp = self._wait_for_dispatch_screen(timeout=4.0)
+        if disp is None:
+            print(f"[Gather] Dispatch screen did not open for Lv.{target_lv}, trying lower level...")
+            self._close_dispatch_to_world()
+            return None
+        return disp
+
+    def _notify_avatar_learned(self, squad_id: int, tmpl):
+        if tmpl is None or self._on_avatar_learned is None:
+            return
+        try:
+            self._on_avatar_learned(squad_id, tmpl)
+        except Exception as e:
+            print(f"[-] Avatar learned callback error for Squad {squad_id}: {e}")
+
+    def _scan_dispatch_badges(self, disp, idle_path: str, busy_path: str):
+        """Scan configured gather_squads on `disp`; return (selected_squad, badge_diag)."""
+        selected_squad = None
+        badge_diag = {}
+        for squad_id in self.gather_squads:
+            self._raise_if_killed()
+            slot = DISPATCH_SQUAD_SLOTS.get(squad_id)
+            if slot is None:
+                continue
+            sx1, cx = slot
+            badge_roi = (sx1 - 6, 1388, sx1 + 56, 1452)
+            is_idle = self.matcher.find_template(disp, idle_path, threshold=0.78, scan_area=badge_roi) is not None
+            is_busy = self.matcher.find_template(disp, busy_path, threshold=0.78, scan_area=badge_roi) is not None
+            badge_diag[squad_id] = (is_idle, is_busy)
+            if is_idle and not is_busy:
+                selected_squad = (squad_id, cx)
+                break
+        return selected_squad, badge_diag
+
+    def run(self, trigger_pos=None) -> bool:
+        self._raise_if_killed()
+        self.last_gather_info = None
+        self.dispatched_squad = None
+        self.last_badge_diag = {}
+        self.last_failure_reason = None
+        self._current_search_level = None
+
+        search_pos = self._ensure_world_map()
+        if search_pos is None:
+            self.last_failure_reason = 'search_btn_not_found'
+            print('[-] [Gather] World map search_btn not found — aborting gather')
             return False
 
-class SquadHandleTask(BaseTask):
-    hero_names = ['adam', 'dva',  'kali', 'kimberly', 'lucius', 'mason', 'mcgregpor', 'murphy', 'scarlet', 'williams']
-    class SquadState(Enum):
-        UNKNOWN = 0
-        DIGGING = 1
-        IDLE = 2
-        RALLYING = 3
-        RETURNING = 4
-        RETURNING_DIED = 5
-    def go_to_world_scene(self):
-        self.wait_and_click(os.path.join(ASSETS_DIR, 'world_btn.png'), timeout=0.71)
-        while not self.check_exists(os.path.join(ASSETS_DIR, 'base_btn.png')):
-            time.sleep(0.2)
-    def _is_sendout_btn_exist(self, img):
-        return self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'send_out_btn.png'), threshold=0.8, scan_area=(322, 1158, 586, 1263)) is not None
+        navigated = False
+        succeeded = False
+        max_conflicts_per_level = 2
+        idle_path = os.path.join(ASSETS_DIR, 'squad_idle_zz.png')
+        busy_path = os.path.join(ASSETS_DIR, 'squad_busy_arrow.png')
+        send_out_path = os.path.join(ASSETS_DIR, 'send_out_btn.png')
+        confirm_path = os.path.join(ASSETS_DIR, 'search_confirm_btn.png')
 
-    def _extract_squad_state(self):
-        img = self.driver.screenshot()
-        for i, leader_name in enumerate(self.sq_leaders):
-            if leader_name != '':
-                if self.matcher.find_template(img, os.path.join(ASSETS_DIR, f'sq_status_{leader_name}_alive.png'), scan_area=self.sq_state_coordinates) is not None:
-                    self.sq_states[i] = self.SquadState.RALLYING
-                elif self.matcher.find_template(img, os.path.join(ASSETS_DIR, f'sq_status_{leader_name}_die.png'), scan_area=self.sq_state_coordinates) is not None:
-                    self.sq_states[i] = self.SquadState.RETURNING_DIED
-                else:
-                    self.sq_states[i] = self.SquadState.IDLE
-    def _get_sq_leader_name(self, img, squad_index):
-        for hero_name in self.hero_names:
-            if self.matcher.find_template(img, os.path.join(ASSETS_DIR, f'sq_lead_{hero_name}'), threshold=0.8, scan_area=self.sq_sendout_coordinates[squad_index]) is not None:
-                return hero_name
-        return ''
-    
-    def _extract_squad_leaders(self):
-        img = self.driver.screenshot()
-        if self._is_sendout_btn_exist(img):
-            for i in range(4):
-                leader_name = self.sq_leaders[i]
-                detected_leader_name = self._get_sq_leader_name(img, i)
-                if leader_name == '':
-                    # Need to detect the leader
-                    self.sq_leaders[i] = detected_leader_name
+        try:
+            self.driver.tap(search_pos[0], search_pos[1])
+            navigated = True
+            if self._poll_template(confirm_path, timeout=4.0, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is None:
+                print("[Gather] Search popup did not open on attempt 1 — retrying...")
+                self._close_dispatch_to_world()
+                self.return_to_home()
+                search_pos = self._ensure_world_map()
+                if search_pos is None:
+                    self.last_failure_reason = 'search_popup_not_opened'
+                    print("[Gather] Search popup did not open")
+                    return False
+                self.driver.tap(search_pos[0], search_pos[1])
+                if self._poll_template(confirm_path, timeout=4.0, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is None:
+                    self.last_failure_reason = 'search_popup_not_opened'
+                    print("[Gather] Search popup did not open")
+                    return False
 
-                else:
-                    # Need to check if the leader is correct
-                    if detected_leader_name != leader_name:
-                        self.sq_leaders[i] = detected_leader_name
-                        
-    def __init__(self):
-        self.sq_states = [self.SquadState.UNKNOWN for i in range(4)]
-        self.sq_sendout_coordinates = [(86, 1341, 252, 1509), (268, 1332, 442, 1511), (454, 1337, 626, 1514), (645, 1334, 815, 1511)]
-        self.sq_state_coordinates = (4, 278, 334, 744)
-        self.sq_leaders = ['' for i in range(4)]
-    def run(self, trigger_pos=None):
-        # Update internal squad current states
-        # Navigate to world scene if not in
-        self.go_to_world_scene()
-        self._extract_squad_state()
+            if self._select_gather_gold_card() is False:
+                self.last_failure_reason = 'gather_tab_not_found'
+                return False
 
+            for target_lv in self.gather_levels:
+                for attempt in range(max_conflicts_per_level):
+                    self._raise_if_killed()
+                    disp = self._open_mine_dispatch_for_level(target_lv)
+                    if disp is None:
+                        break
+
+                    selected_squad, badge_diag = self._scan_dispatch_badges(disp, idle_path, busy_path)
+                    self.last_badge_diag = dict(badge_diag)
+
+                    if selected_squad is None and any(
+                        not idle and not busy for idle, busy in badge_diag.values()
+                    ):
+                        self._sleep(0.4)
+                        fresh_disp = self.driver.screenshot()
+                        if fresh_disp is not None:
+                            selected_squad, badge_diag = self._scan_dispatch_badges(
+                                fresh_disp, idle_path, busy_path
+                            )
+                            self.last_badge_diag = dict(badge_diag)
+
+                    if selected_squad is None:
+                        self.last_failure_reason = 'all_busy'
+                        diag_str = ', '.join(
+                            f'S{sid}:(idle={idle},busy={busy})'
+                            for sid, (idle, busy) in badge_diag.items()
+                        )
+                        print(f"[Gather] Configured squads {self.gather_squads} are all busy [{diag_str}]")
+                        return False
+
+                    squad_id, cx = selected_squad
+                    self.driver.tap(cx, 1445, jitter=2, sleep_time=0.2)
+                    self._sleep(0.4)
+                    disp_after = self.driver.screenshot()
+                    self._notify_avatar_learned(
+                        squad_id, extract_hero_leader_template(disp_after, squad_id=squad_id)
+                    )
+
+                    if not self.wait_and_click(send_out_path, timeout=3):
+                        self.last_failure_reason = 'send_out_btn_not_found'
+                        print(f"[Gather] Failed to tap send_out_btn for Squad {squad_id}")
+                        return False
+
+                    if self._dismiss_march_conflict():
+                        print(
+                            f"[Gather] Conflict on Lv.{target_lv} gold mine "
+                            f"(attempt {attempt + 1}/{max_conflicts_per_level}) — re-searching..."
+                        )
+                        self._close_dispatch_to_world()
+                        continue
+
+                    self.dispatched_squad = squad_id
+                    self.last_gather_info = f'Squad {squad_id} -> Gold Lv.{target_lv}'
+                    print(f"[Gather] Dispatched {self.last_gather_info}")
+                    self._notify(f'⛏️ Squad {squad_id} sent to Lv.{target_lv} Gold Mine')
+                    succeeded = True
+                    return True
+
+            self.last_failure_reason = 'no_mine_found'
+            print(f"[Gather] No available gold mine found (levels={self.gather_levels})")
+            return False
+        finally:
+            if navigated and not succeeded:
+                self._cleanup_gather_ui()
+
+
+class LearnSquadsTask(GatherGoldTask):
+    """Fast 採集 → 農田 flow (1-shot OCR to reach Lv.10, then direct taps)
+    to open Dispatch screen (never dispatching) and capture leader avatars for
+    Squads 1, 2, 3, 4."""
+
+    def __init__(
+        self,
+        driver,
+        gather_levels=None,
+        on_avatar_learned=None,
+        kill_event=None,
+        squad_ids=(1, 2, 3, 4),
+    ):
+        self.squad_ids = tuple(squad_ids)
+        super().__init__(
+            driver,
+            gather_squads=list(self.squad_ids),
+            gather_levels=gather_levels,
+            on_avatar_learned=on_avatar_learned,
+            kill_event=kill_event,
+        )
+
+    def _select_gather_farm_card(self) -> bool:
+        """Locate the Gather tab via OCR, then tap the Farm (農田) card inside the Search popup."""
+        if not self._tap_gather_tab():
+            return False
+        self._sleep(0.2)
+        self.driver.tap(SEARCH_FARM_CARD_POS[0], SEARCH_FARM_CARD_POS[1], jitter=2, sleep_time=0.2)
+        self._sleep(0.2)
         return True
+
+    def _open_farm_dispatch(self):
+        """OCR current Farm slider level once to set Lv.10 (fallback +9 on OCR miss),
+        then search up to 5 levels (10 -> 9 -> 8 -> 7 -> 6) with direct taps, tap
+        gather_mine_btn.png, and wait for Dispatch screen."""
+        confirm_path = os.path.join(ASSETS_DIR, 'search_confirm_btn.png')
+        gather_btn_path = os.path.join(ASSETS_DIR, 'gather_mine_btn.png')
+
+        # OCR current slider level once and adjust directly to Lv.10 (falls back to +9 on OCR miss)
+        if self._adjust_search_level(10, current_lv=None) is None:
+            print("[LearnSquads] Screenshot failed while adjusting Farm search level")
+            return None
+
+        for step in range(5):
+            self._raise_if_killed()
+            print(f"[LearnSquads] Farm search step {step + 1}/5...")
+            if step > 0:
+                if self.check_exists(confirm_path, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is None:
+                    search_pos = self.check_exists(
+                        os.path.join(ASSETS_DIR, 'search_btn.png'), threshold=0.80, scan_area=SEARCH_BTN_AREA
+                    )
+                    if search_pos is None:
+                        return None
+                    self.driver.tap(search_pos[0], search_pos[1])
+                    if self._poll_template(confirm_path, timeout=4.0, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is None:
+                        return None
+                    if self._select_gather_farm_card() is False:
+                        return None
+                self.driver.tap(SEARCH_MINUS_POS[0], SEARCH_MINUS_POS[1], jitter=2, sleep_time=0.15)
+
+            self.driver.tap(SEARCH_CONFIRM_POS[0], SEARCH_CONFIRM_POS[1], jitter=2, sleep_time=0.3)
+            gather_pos = self._poll_template(
+                gather_btn_path, timeout=1.5, threshold=0.78, scan_area=GATHER_MINE_BTN_AREA, interval=0.3
+            )
+            if gather_pos is None:
+                if self.check_exists(confirm_path, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is not None:
+                    print(
+                        f"[LearnSquads] Farm search step {step + 1}/5: search popup remained open "
+                        "(no farm at this level), stepping down..."
+                    )
+                else:
+                    print(
+                        f"[LearnSquads] Farm search step {step + 1}/5: search popup closed without "
+                        "gather_mine_btn — tapping center (450, 800)"
+                    )
+                    self.driver.tap(450, 800, jitter=2, sleep_time=0.3)
+                    gather_pos = self._poll_template(
+                        gather_btn_path, timeout=1.2, threshold=0.78, scan_area=GATHER_MINE_BTN_AREA, interval=0.3
+                    )
+            if gather_pos is None:
+                continue
+
+            self.driver.tap(gather_pos[0], gather_pos[1], jitter=2, sleep_time=0.3)
+            disp = self._wait_for_dispatch_screen(timeout=4.0)
+            if disp is not None:
+                return disp
+            self._close_dispatch_to_world()
+        return None
+
+    def run(self, trigger_pos=None):
+        self._raise_if_killed()
+        learned = {}
+
+        search_pos = self._ensure_world_map()
+        if search_pos is None:
+            return learned
+
+        navigated = False
+        try:
+            self.driver.tap(search_pos[0], search_pos[1])
+            navigated = True
+            confirm_path = os.path.join(ASSETS_DIR, 'search_confirm_btn.png')
+            if self._poll_template(confirm_path, timeout=4.0, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is None:
+                print("[LearnSquads] Search popup did not open")
+                return learned
+
+            if self._select_gather_farm_card() is False:
+                return learned
+            disp = self._open_farm_dispatch()
+            if disp is None:
+                print("[LearnSquads] Could not open Dispatch screen")
+                return learned
+
+            idle_path = os.path.join(ASSETS_DIR, 'squad_idle_zz.png')
+            prev_hero = extract_hero_leader_template(disp)
+
+            for sid in self.squad_ids:
+                self._raise_if_killed()
+                slot = DISPATCH_SQUAD_SLOTS.get(sid)
+                if slot is None:
+                    continue
+                sx1, cx = slot
+                badge_roi = (sx1 - 6, 1388, sx1 + 56, 1452)
+                is_idle = self.matcher.find_template(disp, idle_path, threshold=0.78, scan_area=badge_roi) is not None
+
+                self.driver.tap(cx, 1445, jitter=2, sleep_time=0.2)
+                self._sleep(0.4)
+                after = self.driver.screenshot()
+                if not self._is_dispatch_screen(after):
+                    continue
+                tmpl = extract_hero_leader_template(after, squad_id=sid)
+                if tmpl is None:
+                    continue
+
+                hero_changed = (
+                    prev_hero is None
+                    or float(np.mean(np.abs(tmpl.astype(np.int16) - prev_hero.astype(np.int16)))) > 5.0
+                )
+                if is_idle or hero_changed:
+                    learned[sid] = tmpl
+                    prev_hero = tmpl
+                    self._notify_avatar_learned(sid, tmpl)
+                    print(f"[LearnSquads] Captured Squad {sid} leader avatar")
+
+            return learned
+        finally:
+            if navigated:
+                self._cleanup_gather_ui()
+
+
+MAX_DISPATCH_GATHER_SECONDS = 24 * 3600  # 24h: no gold mine gather lasts > 24h
+MAX_DISPATCH_MARCH_SECONDS = 3600        # 1h: gold mine march is seconds to a few minutes
+
+
+def parse_hms_seconds(text: str):
+    """Parse an HH:MM:SS duration string into total seconds, or return None."""
+    if not text:
+        return None
+    m = re.search(r'(\d{1,2})\s*:\s*(\d{2})\s*:\s*(\d{2})', str(text))
+    if not m:
+        return None
+    h, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if mm >= 60 or ss >= 60:
+        return None
+    return h * 3600 + mm * 60 + ss
+
+
+def extract_dispatch_durations(txts):
+    """Parse (gather_seconds, march_seconds) from Dispatch screen OCR texts.
+
+    Collects valid HH:MM:SS matches in order (ignoring YYYY-MM-DD HH:MM timestamps
+    which only contain one colon). Returns (None, 0) if no valid gather duration
+    is found or if gather duration exceeds MAX_DISPATCH_GATHER_SECONDS. Anomalous
+    march durations (> MAX_DISPATCH_MARCH_SECONDS, e.g. upside-down OCR like
+    '97:00:00') are discarded as 0 so they never inflate projected finish time."""
+    durations = []
+    for txt in (txts or []):
+        for m in re.finditer(r'(\d{1,2})\s*:\s*(\d{2})\s*:\s*(\d{2})', str(txt)):
+            h, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if mm >= 60 or ss >= 60:
+                continue
+            durations.append(h * 3600 + mm * 60 + ss)
+    if not durations:
+        return None, 0
+    gather_sec = durations[0]
+    if gather_sec > MAX_DISPATCH_GATHER_SECONDS:
+        return None, 0
+    march_sec = durations[1] if len(durations) >= 2 else 0
+    if march_sec > MAX_DISPATCH_MARCH_SECONDS:
+        print(
+            f"[MondayGather] Warning: ignoring implausible march duration {march_sec}s "
+            f"(>{MAX_DISPATCH_MARCH_SECONDS}s) from OCR={txts}"
+        )
+        march_sec = 0
+    return gather_sec, march_sec
+
+
+def read_sidebar_status_and_remaining(screen, avatar_pos, ocr_engine):
+    """Read both status text (e.g. '採集中') and remaining HH:MM:SS seconds from
+    the World Map sidebar right of squad avatar center (cx, cy).
+
+    Uses widened vertical ROI (95, cy-42, 255, cy+48) so both 69x69 and 58x40
+    learned avatars capture both status and countdown cleanly."""
+    if (screen is None or avatar_pos is None or ocr_engine is None
+            or not hasattr(screen, 'shape') or len(screen.shape) < 2):
+        return '', None
+    h, w = screen.shape[:2]
+    _, cy = int(avatar_pos[0]), int(avatar_pos[1])
+    x1 = min(95, w)
+    x2 = min(255, w)
+    y1 = max(0, cy - 42)
+    y2 = min(h, cy + 48)
+    if x2 <= x1 or y2 <= y1:
+        return '', None
+    txts = ocr_engine.extract_texts(screen, (x1, y1, x2, y2)) or []
+    joined = ' '.join(str(t) for t in txts)
+    rem = None
+    for txt in txts:
+        sec = parse_hms_seconds(txt)
+        if sec is not None:
+            rem = sec
+            break
+    return joined, rem
+
+
+def read_sidebar_remaining_seconds(screen, avatar_pos, ocr_engine):
+    """Read remaining HH:MM:SS seconds from the World Map sidebar timer to the
+    right of squad avatar center (cx, cy). Returns seconds or None."""
+    _, rem = read_sidebar_status_and_remaining(screen, avatar_pos, ocr_engine)
+    return rem
+
+
+class MondayGatherTask(GatherGoldTask):
+    """Overnight VS-prep gold gather: redirect target_squad (even if currently
+    busy) to a Gold Mine whose gather + march duration finishes after target_dt
+    (in PC local time)."""
+
+    def __init__(
+        self,
+        driver,
+        target_squad: int,
+        target_dt: datetime,
+        gather_levels=None,
+        on_avatar_learned=None,
+        kill_event=None,
+        now_fn=None,
+    ):
+        self.target_squad = int(target_squad)
+        self.target_dt = target_dt
+        self._now_fn = now_fn or datetime.now
+        super().__init__(
+            driver,
+            gather_squads=[self.target_squad],
+            gather_levels=gather_levels,
+            on_avatar_learned=on_avatar_learned,
+            kill_event=kill_event,
+        )
+
+    def run(self, trigger_pos=None) -> bool:
+        self._raise_if_killed()
+        self.last_gather_info = None
+        self.dispatched_squad = None
+        self.last_badge_diag = {}
+        self._current_search_level = None
+
+        slot = DISPATCH_SQUAD_SLOTS.get(self.target_squad)
+        if slot is None:
+            print(f"[MondayGather] Invalid target_squad={self.target_squad}")
+            return False
+        _, cx = slot
+
+        search_pos = self._ensure_world_map()
+        if search_pos is None:
+            return False
+
+        navigated = False
+        succeeded = False
+        max_conflicts_per_level = 2
+        send_out_path = os.path.join(ASSETS_DIR, 'send_out_btn.png')
+        confirm_path = os.path.join(ASSETS_DIR, 'search_confirm_btn.png')
+
+        try:
+            self.driver.tap(search_pos[0], search_pos[1])
+            navigated = True
+            if self._poll_template(confirm_path, timeout=4.0, threshold=0.78, scan_area=SEARCH_CONFIRM_AREA) is None:
+                print("[MondayGather] Search popup did not open")
+                return False
+
+            if self._select_gather_gold_card() is False:
+                return False
+
+            for target_lv in self.gather_levels:
+                for attempt in range(max_conflicts_per_level):
+                    self._raise_if_killed()
+                    disp = self._open_mine_dispatch_for_level(target_lv)
+                    if disp is None:
+                        break
+
+                    # Select target squad directly regardless of idle/busy badge
+                    self.driver.tap(cx, 1445, jitter=2, sleep_time=0.2)
+                    self._sleep(0.4)
+                    disp_after = self.driver.screenshot()
+                    self._notify_avatar_learned(
+                        self.target_squad,
+                        extract_hero_leader_template(disp_after, squad_id=self.target_squad),
+                    )
+                    if disp_after is None:
+                        print(f"[MondayGather] Screenshot failed on Dispatch for Squad {self.target_squad}")
+                        self._close_dispatch_to_world()
+                        break
+
+                    txts = self.ocr_engine.extract_texts(disp_after, DISPATCH_TIME_OCR_AREA)
+                    gather_sec, march_sec = extract_dispatch_durations(txts)
+                    if gather_sec is None:
+                        print(
+                            f"[MondayGather] Warning: could not parse duration from OCR={txts} "
+                            f"on Lv.{target_lv}"
+                        )
+                        self._close_dispatch_to_world()
+                        break
+
+                    projected_finish = self._now_fn() + timedelta(seconds=gather_sec + march_sec)
+                    print(
+                        f"[MondayGather] Squad {self.target_squad} on Lv.{target_lv} Gold: "
+                        f"gather={gather_sec}s + march={march_sec}s -> est "
+                        f"{projected_finish:%Y-%m-%d %H:%M} (target {self.target_dt:%Y-%m-%d %H:%M})"
+                    )
+                    if projected_finish <= self.target_dt:
+                        print(f"[MondayGather] Lv.{target_lv} finishes too early — trying next level...")
+                        self._close_dispatch_to_world()
+                        break
+
+                    if not self.wait_and_click(send_out_path, timeout=3):
+                        print(f"[MondayGather] Failed to tap send_out_btn for Squad {self.target_squad}")
+                        return False
+
+                    if self._dismiss_march_conflict():
+                        print(
+                            f"[MondayGather] Conflict on Lv.{target_lv} gold mine "
+                            f"(attempt {attempt + 1}/{max_conflicts_per_level}) — re-searching..."
+                        )
+                        self._close_dispatch_to_world()
+                        continue
+
+                    self.dispatched_squad = self.target_squad
+                    self.last_gather_info = (
+                        f'Monday Squad {self.target_squad} -> Gold Lv.{target_lv} '
+                        f'(est {projected_finish:%H:%M})'
+                    )
+                    print(f"[MondayGather] Dispatched {self.last_gather_info}")
+                    self._notify(
+                        f'🌙 Monday Gather: Squad {self.target_squad} -> Lv.{target_lv} '
+                        f'Gold Mine (est. finish {projected_finish:%H:%M})'
+                    )
+                    succeeded = True
+                    return True
+
+            print(
+                f"[MondayGather] No qualifying gold mine found for Squad {self.target_squad} "
+                f"(levels={self.gather_levels})"
+            )
+            return False
+        finally:
+            if navigated and not succeeded:
+                self._cleanup_gather_ui()
+
+
+class RecallGatheringSquadTask(BaseTask):
+    """Tap a gathering squad's blue recall button on the World Map sidebar."""
+
+    def __init__(
+        self,
+        driver,
+        squad_id: int,
+        avatar_pos,
+        screen=None,
+        avatar_template=None,
+        kill_event=None,
+        reason: str = '',
+        min_remaining_seconds: int = RECALL_MIN_REMAINING_SECONDS,
+    ):
+        super().__init__(driver, kill_event=kill_event)
+        self.squad_id = int(squad_id)
+        self.avatar_pos = avatar_pos
+        self._initial_screen = screen
+        self._avatar_template = avatar_template
+        self.reason = (reason or '').strip()
+        self.min_remaining_seconds = max(0, int(min_remaining_seconds or 0))
+
+    def run(self, trigger_pos=None) -> bool:
+        self._raise_if_killed()
+        if self._avatar_template is not None:
+            img = self.driver.screenshot()
+            if img is None:
+                return False
+            live_pos = self.matcher.find_template_img(
+                img,
+                self._avatar_template,
+                threshold=0.80,
+                scan_area=SQUAD_RECALL_AVATAR_AREA,
+            )
+            if live_pos is None:
+                print(f"[Recall] Squad {self.squad_id} no longer on sidebar (already returned) — skipping tap")
+                return False
+            avatar_center = (int(live_pos[0]), int(live_pos[1]))
+        else:
+            img = self._initial_screen if self._initial_screen is not None else self.driver.screenshot()
+            if img is None or self.avatar_pos is None:
+                return False
+            avatar_center = (int(self.avatar_pos[0]), int(self.avatar_pos[1]))
+
+        # Always confirm via OCR that this squad is currently gathering before tapping recall
+        status_txt, rem_sec = read_sidebar_status_and_remaining(img, avatar_center, self.ocr_engine)
+        if not any(kw in status_txt for kw in GATHERING_STATUS_KEYWORDS):
+            print(
+                f"[Recall] Squad {self.squad_id} sidebar status={status_txt!r} "
+                "is not gathering — skipping recall tap"
+            )
+            return False
+        if (
+            self.min_remaining_seconds > 0
+            and rem_sec is not None
+            and rem_sec < self.min_remaining_seconds
+        ):
+            print(
+                f"[Recall] Squad {self.squad_id} remaining time {rem_sec}s "
+                f"(< {self.min_remaining_seconds}s) — skipping recall tap"
+            )
+            return False
+
+        _, cy = avatar_center
+        h = img.shape[0]
+        recall_area = (
+            SQUAD_RECALL_X_RANGE[0],
+            max(0, cy - 30),
+            SQUAD_RECALL_X_RANGE[1],
+            min(h, cy + 45),
+        )
+        recall_pos = self.matcher.find_template(
+            img,
+            os.path.join(ASSETS_DIR, 'squad_recall_btn.png'),
+            threshold=0.80,
+            scan_area=recall_area,
+        )
+        tap_pos = recall_pos if recall_pos is not None else (SQUAD_RECALL_FALLBACK_X, cy)
+        print(f"[Recall] Tapping recall for Squad {self.squad_id} at {tap_pos} (matched={recall_pos is not None})")
+        self.driver.tap(tap_pos[0], tap_pos[1], jitter=2, sleep_time=0.3)
+        msg = (
+            f"↩️ Recalled gathering Squad {self.squad_id} ({self.reason})"
+            if self.reason
+            else f"↩️ Recalled gathering Squad {self.squad_id}"
+        )
+        self._notify(msg)
+        return True
+
+
+ALLIANCE_ENTRY_TEMPLATE = 'alliance_entry.png'
+ALLIANCE_TECH_LIKE_ICON_TEMPLATE = 'alliance_tech_like_icon.png'
+CONTRIBUTE_BTN_TEMPLATE = 'contribute_btn.png'
+GENERAL_CLOSE_BTN_TEMPLATE = 'general_close_btn.png'
+ALLIANCE_MENU_BUTTONS_AREA = (40, 700, 860, 1420)
+ALLIANCE_TECH_TREE_AREA = (45, 320, 855, 1130)
+ALLIANCE_TECH_COUNT_OCR_AREA = (450, 1080, 820, 1160)
+ALLIANCE_TECH_CONTRIBUTE_BTN_AREA = (450, 1130, 820, 1280)
+ALLIANCE_TECH_DETAIL_CLOSE_AREA = (760, 235, 895, 340)
+ALLIANCE_TECH_PAGE_CLOSE_AREA = (760, 140, 895, 240)
+ALLIANCE_TECH_MAX_DONATIONS = 50
+
+
+def parse_alliance_tech_donations(texts):
+    """Parse remaining/total normal alliance tech donations (e.g. '捐献次数:14/30').
+
+    Returns (remaining, total) where either may be None if not recognized.
+    """
+    if not texts:
+        return None, None
+    candidates = [str(t) for t in texts if t is not None]
+    joined = ' '.join(candidates)
+    for text in candidates + [joined]:
+        m = re.search(r'(\d+)\s*/\s*(\d+)', text)
+        if m:
+            rem = int(m.group(1))
+            tot = int(m.group(2))
+            if 0 < tot <= ALLIANCE_TECH_MAX_DONATIONS and 0 <= rem <= tot:
+                return rem, tot
+    for text in candidates + [joined]:
+        m = re.search(r'(?:捐献次数|捐獻次數|次数|次數)\D*(\d+)', text)
+        if m:
+            rem = int(m.group(1))
+            if 0 <= rem <= ALLIANCE_TECH_MAX_DONATIONS:
+                return rem, None
+    return None, None
+
+
+class AllianceDonateTask(BaseTask):
+    """Open Alliance -> 同盟科技 -> recommended tech -> normal donations only, then return to home/world."""
+
+    def __init__(self, driver, kill_event=None):
+        super().__init__(driver, kill_event=kill_event)
+        self.last_donated_count = 0
+        self.last_remaining_before = None
+        self.last_total = None
+        self.last_donate_info = None
+
+    def _find_ocr_center(self, screen, target_text: str, scan_area=None):
+        if screen is None or not target_text or self.ocr_engine is None:
+            return None
+        needle = str(target_text).strip().lower()
+        if not needle:
+            return None
+        run_ocr = getattr(self.ocr_engine, '_run_ocr', None)
+        if callable(run_ocr):
+            from vision.ocr import _box_to_xyxy, _crop_image
+            cropped, off_x, off_y = _crop_image(screen, scan_area)
+            if cropped is not None:
+                try:
+                    res = run_ocr(cropped)
+                except Exception as exc:
+                    print(f"[-] [Donate] OCR failed: {exc}")
+                    res = None
+                txts = getattr(res, 'txts', None) if res is not None else None
+                boxes = getattr(res, 'boxes', None) if res is not None else None
+                if txts is not None and boxes is not None:
+                    for text, box in zip(txts, boxes):
+                        if needle in str(text).lower():
+                            xyxy = _box_to_xyxy(box, off_x, off_y)
+                            if xyxy is not None:
+                                return ((xyxy[0] + xyxy[2]) // 2, (xyxy[1] + xyxy[3]) // 2)
+                    return None
+        get_pos = getattr(self.ocr_engine, 'get_text_position', None)
+        if callable(get_pos):
+            xyxy = get_pos(screen, target_text, scan_area=scan_area)
+            if xyxy is not None and len(xyxy) == 4:
+                return ((int(xyxy[0]) + int(xyxy[2])) // 2, (int(xyxy[1]) + int(xyxy[3])) // 2)
+        return None
+
+    def _poll_ocr_any_center(self, target_texts, scan_area=None, timeout: float = 4.0, interval: float = 0.4):
+        targets = [str(t) for t in (target_texts or ()) if str(t).strip()]
+        if not targets or self.ocr_engine is None:
+            return None
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            self._raise_if_killed()
+            screen = self.driver.screenshot()
+            if screen is not None:
+                for target in targets:
+                    pos = self._find_ocr_center(screen, target, scan_area=scan_area)
+                    if pos is not None:
+                        return pos
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self._sleep(min(interval, remaining))
+
+    def _poll_template_with_screen(
+        self,
+        template_path: str,
+        timeout: float = 3.5,
+        threshold: float = 0.82,
+        scan_area=None,
+        interval: float = 0.4,
+        use_color: bool = False,
+    ):
+        if not template_path or not os.path.isfile(template_path):
+            return None, None
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        last_screen = None
+        while True:
+            self._raise_if_killed()
+            screen = self.driver.screenshot()
+            if screen is not None:
+                last_screen = screen
+                if use_color and hasattr(self.matcher, 'find_template_color'):
+                    pos = self.matcher.find_template_color(
+                        screen, template_path, threshold=threshold, scan_area=scan_area
+                    )
+                else:
+                    pos = self.matcher.find_template(
+                        screen, template_path, threshold=threshold, scan_area=scan_area
+                    )
+                if pos is not None:
+                    return pos, screen
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, last_screen
+            self._sleep(min(interval, remaining))
+
+    def _cleanup_to_home(self, opened_detail: bool, opened_tech: bool, opened_alliance: bool) -> bool:
+        """Best-effort unwind from Alliance Tech modals/menu back to Base/World.
+
+        Never checks kill_event and never raises so cleanup cannot mask errors or TaskKilled.
+        """
+        if not (opened_detail or opened_tech or opened_alliance):
+            return True
+        close_path = os.path.join(ASSETS_DIR, GENERAL_CLOSE_BTN_TEMPLATE)
+        back_path = os.path.join(ASSETS_DIR, 'go_back_btn.png')
+        base_path = os.path.join(ASSETS_DIR, 'base_btn.png')
+        world_path = os.path.join(ASSETS_DIR, 'world_btn.png')
+        has_close = os.path.isfile(close_path)
+
+        try:
+            if opened_detail and has_close:
+                screen = self.driver.screenshot()
+                if screen is not None:
+                    pos = self.matcher.find_template(
+                        screen, close_path, threshold=0.80, scan_area=ALLIANCE_TECH_DETAIL_CLOSE_AREA
+                    )
+                    if pos is not None:
+                        self.driver.tap(pos[0], pos[1])
+                        time.sleep(0.5)
+
+            if opened_tech and has_close:
+                screen = self.driver.screenshot()
+                if screen is not None:
+                    pos = self.matcher.find_template(
+                        screen, close_path, threshold=0.80, scan_area=ALLIANCE_TECH_PAGE_CLOSE_AREA
+                    )
+                    if pos is not None:
+                        self.driver.tap(pos[0], pos[1])
+                        time.sleep(0.6)
+
+            for _ in range(5):
+                screen = self.driver.screenshot()
+                if screen is None:
+                    break
+                if has_close:
+                    close_pos = self.matcher.find_template(screen, close_path, threshold=0.80)
+                    if close_pos is not None:
+                        self.driver.tap(close_pos[0], close_pos[1])
+                        time.sleep(0.5)
+                        continue
+                back_pos = self.matcher.find_template(screen, back_path, threshold=0.80)
+                if back_pos is not None:
+                    self.driver.tap(back_pos[0], back_pos[1])
+                    time.sleep(0.5)
+                    continue
+                if (
+                    self.matcher.find_template(screen, base_path, threshold=0.82) is not None
+                    or self.matcher.find_template(screen, world_path, threshold=0.82) is not None
+                ):
+                    return True
+                if hasattr(self.driver, 'press_back'):
+                    self.driver.press_back()
+                    time.sleep(0.5)
+                else:
+                    break
+        except Exception as exc:
+            print(f"[-] [Donate] Cleanup error: {exc}")
+            return False
+        return False
+
+    def run(self, trigger_pos=None) -> bool:
+        self._raise_if_killed()
+        self.last_donated_count = 0
+        self.last_remaining_before = None
+        self.last_total = None
+        self.last_donate_info = None
+
+        entry_path = os.path.join(ASSETS_DIR, ALLIANCE_ENTRY_TEMPLATE)
+        if trigger_pos is not None:
+            entry_pos = (int(trigger_pos[0]), int(trigger_pos[1]))
+        else:
+            if not os.path.isfile(entry_path):
+                print(f"[-] [Donate] Missing template: {entry_path}")
+                return False
+            screen = self.driver.screenshot()
+            if screen is None:
+                return False
+            entry_pos = self.matcher.find_template(screen, entry_path, threshold=0.80)
+            if entry_pos is None:
+                print('[-] [Donate] alliance_entry.png not found on screen.')
+                return False
+
+        opened_alliance = False
+        opened_tech = False
+        opened_detail = False
+        try:
+            print(f"[*] [Donate] Tapping alliance_entry at {entry_pos}...")
+            self.driver.tap(entry_pos[0], entry_pos[1])
+            opened_alliance = True
+            self._sleep(1.5)
+
+            tech_pos = self._poll_ocr_any_center(
+                ('同盟科技',),
+                scan_area=ALLIANCE_MENU_BUTTONS_AREA,
+                timeout=4.0,
+                interval=0.4,
+            )
+            if tech_pos is None:
+                print('[-] [Donate] 同盟科技 not found via OCR.')
+                return False
+
+            print(f"[*] [Donate] Tapping 同盟科技 at {tech_pos}...")
+            self.driver.tap(tech_pos[0], tech_pos[1])
+            opened_tech = True
+            self._sleep(1.2)
+
+            like_path = os.path.join(ASSETS_DIR, ALLIANCE_TECH_LIKE_ICON_TEMPLATE)
+            like_pos, _ = self._poll_template_with_screen(
+                like_path,
+                timeout=3.5,
+                threshold=0.82,
+                scan_area=ALLIANCE_TECH_TREE_AREA,
+                interval=0.4,
+            )
+            if like_pos is None:
+                print('[-] [Donate] Recommended tech thumbs-up icon not found.')
+                return False
+
+            print(f"[*] [Donate] Tapping recommended tech icon at {like_pos}...")
+            self.driver.tap(like_pos[0], like_pos[1])
+            opened_detail = True
+            self._sleep(1.0)
+
+            contribute_path = os.path.join(ASSETS_DIR, CONTRIBUTE_BTN_TEMPLATE)
+            contribute_pos, detail_screen = self._poll_template_with_screen(
+                contribute_path,
+                timeout=3.0,
+                threshold=0.85,
+                scan_area=ALLIANCE_TECH_CONTRIBUTE_BTN_AREA,
+                interval=0.4,
+                use_color=True,
+            )
+            if detail_screen is None:
+                detail_screen = self.driver.screenshot()
+
+            txts = []
+            if detail_screen is not None and self.ocr_engine is not None and hasattr(self.ocr_engine, 'extract_texts'):
+                try:
+                    txts = self.ocr_engine.extract_texts(detail_screen, ALLIANCE_TECH_COUNT_OCR_AREA) or []
+                except Exception as exc:
+                    print(f"[-] [Donate] Donation count OCR error: {exc}")
+
+            remaining, total = parse_alliance_tech_donations(txts)
+            self.last_remaining_before = remaining
+            self.last_total = total
+            print(
+                f"[*] [Donate] Normal donations OCR={txts!r} -> "
+                f"{remaining}/{total if total is not None else '?'}"
+            )
+
+            if remaining is None:
+                print('[-] [Donate] Could not parse remaining normal donation count.')
+                return False
+
+            denom = f"/{total}" if total is not None else ''
+            if remaining == 0:
+                self.last_donated_count = 0
+                self.last_donate_info = f"0{denom}"
+                self._notify(f"🤝 Alliance Tech normal donate: 0{denom} remaining (already done).")
+                return True
+
+            if contribute_pos is None:
+                print('[-] [Donate] contribute_btn.png not matched — skipping normal donations.')
+                return False
+
+            print(f"[*] [Donate] Tapping contribute_btn at {contribute_pos} x{remaining}...")
+            for _ in range(remaining):
+                self._raise_if_killed()
+                self.driver.tap(contribute_pos[0], contribute_pos[1])
+                self.last_donated_count += 1
+                self._sleep(0.15)
+            self._sleep(0.5)
+
+            self.last_donate_info = f"{self.last_donated_count}{denom}"
+            self._notify(f"🤝 Alliance Tech normal donate: donated {self.last_donated_count}{denom}.")
+            return True
+        finally:
+            self._cleanup_to_home(opened_detail, opened_tech, opened_alliance)

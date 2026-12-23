@@ -1,0 +1,197 @@
+<#
+.SYNOPSIS
+    Cleanly stop and restart piggy-lastwar-bot (supervisor.py -s) on Windows.
+
+.EXAMPLE
+    .\reboot_lastwar_bot.ps1
+    Stops any running bot processes and starts supervisor.py -s in the current terminal (Ctrl+C to stop).
+
+.EXAMPLE
+    .\reboot_lastwar_bot.ps1 -Background
+    Stops any running bot processes, starts supervisor.py -s in a detached minimized window, and verifies startup logs.
+
+.EXAMPLE
+    .\reboot_lastwar_bot.ps1 -StopOnly
+    Stops all running supervisor.py / main.py / alt_main.py processes without restarting.
+#>
+[CmdletBinding()]
+param(
+    [Alias('Bg')]
+    [switch]$Background,
+    [switch]$StopOnly,
+    [switch]$NoAutoStart,
+    [string]$Reason = 'manual'
+)
+
+$ErrorActionPreference = 'Stop'
+
+$RepoRoot = $PSScriptRoot
+$PythonExe = Join-Path $RepoRoot 'venv\Scripts\python.exe'
+$SupervisorScript = Join-Path $RepoRoot 'supervisor.py'
+$SupervisorLogDir = Join-Path $RepoRoot 'logs'
+$SupervisorLogPath = Join-Path $SupervisorLogDir 'supervisor.log'
+$SupervisorLogMaxBytes = 5MB
+$SupervisorLogBackupCount = 5
+$SupervisorLogRetentionDays = 30
+
+function Invoke-SupervisorLogHousekeeping {
+    try {
+        if (-not (Test-Path $SupervisorLogDir)) {
+            return
+        }
+        if (Test-Path $SupervisorLogPath) {
+            $item = Get-Item $SupervisorLogPath -ErrorAction SilentlyContinue
+            if ($null -ne $item -and $item.Length -ge $SupervisorLogMaxBytes) {
+                $oldest = "$SupervisorLogPath.$SupervisorLogBackupCount"
+                if (Test-Path $oldest) {
+                    Remove-Item $oldest -Force -ErrorAction SilentlyContinue
+                }
+                for ($i = $SupervisorLogBackupCount - 1; $i -ge 1; $i--) {
+                    $src = "$SupervisorLogPath.$i"
+                    $dst = "$SupervisorLogPath.$($i + 1)"
+                    if (Test-Path $src) {
+                        Move-Item $src $dst -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                Move-Item $SupervisorLogPath "$SupervisorLogPath.1" -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $cutoff = (Get-Date).AddDays(-$SupervisorLogRetentionDays)
+        Get-ChildItem -Path $SupervisorLogDir -Filter 'supervisor.log.*' -File -ErrorAction SilentlyContinue |
+            Where-Object { ($_.Name -match '^supervisor\.log\.\d+$') -and ($_.LastWriteTime -lt $cutoff) } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    } catch {
+        Write-Warning "Failed supervisor log housekeeping: $_"
+    }
+}
+
+function Write-RebootLog {
+    param([string]$Message)
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $line = "[$ts] [reboot] $Message"
+    Write-Host "[reboot] $Message"
+    try {
+        if (-not (Test-Path $SupervisorLogDir)) {
+            New-Item -ItemType Directory -Path $SupervisorLogDir -Force | Out-Null
+        }
+        Invoke-SupervisorLogHousekeeping
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::AppendAllText($SupervisorLogPath, "$line$([Environment]::NewLine)", $utf8NoBom)
+    } catch {
+        Write-Warning "Failed to append reboot log to ${SupervisorLogPath}: $_"
+    }
+}
+
+if (-not (Test-Path $PythonExe)) {
+    throw "Python venv not found: $PythonExe"
+}
+if (-not (Test-Path $SupervisorScript)) {
+    throw "supervisor.py not found: $SupervisorScript"
+}
+
+$SupervisorPattern = '(^|[\s"\\/])supervisor\.py($|[\s"])'
+$ChildPattern = '(^|[\s"\\/])(main|alt_main)\.py($|[\s"])'
+$AllPattern = '(^|[\s"\\/])(supervisor|main|alt_main)\.py($|[\s"])'
+
+function Get-BotProcesses {
+    param([string]$Pattern = $AllPattern)
+    return @(
+        Get-CimInstance Win32_Process | Where-Object {
+            $_.Name -like 'python*' -and $_.CommandLine -and ($_.CommandLine -match $Pattern)
+        }
+    )
+}
+
+function Stop-BotProcesses {
+    param([string]$ModeLabel)
+    $existing = Get-BotProcesses -Pattern $AllPattern
+    if ($existing.Count -eq 0) {
+        Write-RebootLog "No existing bot processes found (mode=$ModeLabel, reason=$Reason)."
+        return
+    }
+
+    $supProcs = Get-BotProcesses -Pattern $SupervisorPattern
+    $childProcs = Get-BotProcesses -Pattern $ChildPattern
+    $supPids = ($supProcs | ForEach-Object { $_.ProcessId }) -join ','
+    $childPids = ($childProcs | ForEach-Object { $_.ProcessId }) -join ','
+    Write-RebootLog "Intentional stop of $($existing.Count) existing bot process(es) (mode=$ModeLabel, reason=$Reason, supervisor_pids=[$supPids], child_pids=[$childPids])."
+
+    # Stop supervisor.py first so it does not respawn children.
+    foreach ($p in $supProcs) {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    if ($supProcs.Count -gt 0) {
+        Start-Sleep -Seconds 1
+    }
+
+    # Stop any remaining main.py / alt_main.py processes.
+    $childProcs = Get-BotProcesses -Pattern $ChildPattern
+    foreach ($p in $childProcs) {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+
+    # Wait briefly for processes to exit cleanly.
+    $deadline = (Get-Date).AddSeconds(5)
+    do {
+        $leftover = Get-BotProcesses -Pattern $AllPattern
+        if ($leftover.Count -eq 0) {
+            break
+        }
+        Start-Sleep -Milliseconds 300
+    } while ((Get-Date) -lt $deadline)
+
+    $leftover = Get-BotProcesses -Pattern $AllPattern
+    if ($leftover.Count -gt 0) {
+        $leftPids = ($leftover | ForEach-Object { $_.ProcessId }) -join ','
+        Write-RebootLog "ERROR: Failed to stop $($leftover.Count) leftover bot process(es) (pids=[$leftPids])."
+        $leftover | Select-Object ProcessId, Name, CommandLine | Format-Table -AutoSize -Wrap
+        throw "Failed to stop $($leftover.Count) leftover bot process(es)."
+    }
+
+    Write-RebootLog 'All old bot processes stopped cleanly.'
+}
+
+$ModeLabel = if ($StopOnly) { 'StopOnly' } elseif ($Background) { 'Background' } else { 'Foreground' }
+
+Push-Location $RepoRoot
+try {
+    Stop-BotProcesses -ModeLabel $ModeLabel
+
+    if ($StopOnly) {
+        return
+    }
+
+    $supArgs = @('supervisor.py')
+    if (-not $NoAutoStart) {
+        $supArgs += '-s'
+    }
+
+    if ($Background) {
+        Write-RebootLog "Launching in background: $PythonExe $($supArgs -join ' ') (reason=$Reason)"
+        Start-Process -FilePath $PythonExe -ArgumentList $supArgs -WorkingDirectory $RepoRoot -WindowStyle Minimized | Out-Null
+        Start-Sleep -Seconds 5
+
+        $running = Get-BotProcesses -Pattern $AllPattern
+        $newSupPids = ($running | Where-Object { $_.CommandLine -match $SupervisorPattern } | ForEach-Object { $_.ProcessId }) -join ','
+        Write-RebootLog "Background launch verified (supervisor_pids=[$newSupPids], total_procs=$($running.Count))."
+
+        Write-Host "`n--- Running bot processes ---"
+        $running | Select-Object ProcessId, CommandLine | Format-Table -AutoSize -Wrap
+
+        $botLog = Join-Path $RepoRoot 'logs\bot.log'
+        if (Test-Path $botLog) {
+            Write-Host '--- logs/bot.log (tail 10) ---'
+            Get-Content $botLog -Tail 10 -Encoding UTF8
+        }
+        $altLog = Join-Path $RepoRoot 'logs_alt\alt_bot.log'
+        if (Test-Path $altLog) {
+            Write-Host '--- logs_alt/alt_bot.log (tail 10) ---'
+            Get-Content $altLog -Tail 10 -Encoding UTF8
+        }
+    } else {
+        Write-RebootLog "Starting in foreground (Ctrl+C to stop): $PythonExe $($supArgs -join ' ') (reason=$Reason)"
+        & $PythonExe @supArgs
+    }
+} finally {
+    Pop-Location
+}
