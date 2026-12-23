@@ -9,6 +9,7 @@ from typing import List, Optional, Tuple
 import cv2
 from rapidocr import RapidOCR
 import time
+import numpy as np
 
 
 class OCREngine:
@@ -23,6 +24,8 @@ class OCREngine:
     def __init__(self):
         self._ocr = None
         self._load_lock = threading.Lock()
+        self.SCREEN_WIDTH = 900
+        self.SCREEN_HEIGHT = 1600
 
     @classmethod
     def shared(cls) -> 'OCREngine':
@@ -64,20 +67,20 @@ class OCREngine:
         """Returns the bounding box of the target_text if found, else None."""
         if image is None:
             return None
+        if scan_area:
+            image = image[scan_area[1]:scan_area[3], scan_area[0]:scan_area[2]]
         result = self._engine()(image)
-        for text, box in zip(result.txts or [], result.boxes or []):
+        if result.txts is None or result.boxes is None:
+            return None
+
+        for text, box in zip(result.txts, result.boxes):
             if target_text in text:
                 if scan_area:
-                    # Adjust the box coordinates based on the scan area
-                    adjusted_box = [
-                        box[0] + scan_area[0],
-                        box[1] + scan_area[1],
-                        box[2] + scan_area[0],
-                        box[3] + scan_area[1]
-                    ]
-                    return adjusted_box
-                else:
-                    return box  # Return the bounding box of the first match
+                # box has shape (4, 2): [[x1, y1], [x2, y2], [x3, y3], [x4, y4]]
+                    offset = np.array([scan_area[0], scan_area[1]], dtype=box.dtype)
+                    return box + offset
+                return box
+           
         return None
 
 def measure_ocr_performance(image, iterations: int = 10) -> float:

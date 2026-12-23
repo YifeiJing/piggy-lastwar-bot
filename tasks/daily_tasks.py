@@ -52,10 +52,15 @@ class GoToChatTask(BaseTask):
         if self.isChatPage(): return True
         chat_btn_pos = (400, 1500)
         print("[*] Starting: Go to chat...")
-        
+        # here need to check if it is able to tap the chat button first
+        hero_btn_exists = self.check_exists(os.path.join(ASSETS_DIR, 'hero_btn.png'), threshold=0.8, scan_area=(20, 1200, 300, 1580))
+        if not hero_btn_exists:
+            self.driver.press_back()
+        time.sleep(0.5)
         self.driver.tap(chat_btn_pos[0], chat_btn_pos[1], jitter=3, sleep_time=0.3)
         time.sleep(0.5)
-        self.wait_and_click(os.path.join(ASSETS_DIR, 'chat_alliance_btn.png'), timeout=6)
+        self.wait_and_click(os.path.join(ASSETS_DIR, 'chat_alliance_btn.png'), timeout=1)
+        self.wait_and_click(os.path.join(ASSETS_DIR, 'notification_close_btn.jpg'), timeout=1)
         if self.isChatPage():
             print("[+] Chat page opened.")
             return True
@@ -201,7 +206,30 @@ class DigTask(BaseTask):
             return DigType.Drone
         elif res[0]['class_id'] == 1:
             return DigType.Excavator
-
+        
+    def find_share_location_frame(self, img, retry_cnt = 3):
+        '''
+        Find the share location frame in the chat page by OCR
+        '''
+        if img is None:
+            img = self.driver.screenshot()
+        if retry_cnt == 0:
+            return None
+        ocr_results = self.ocr_engine._engine()(img)
+        if ocr_results.txts is None:
+            time.sleep(0.3)
+            return self.find_share_location_frame(self.driver.screenshot(), retry_cnt-1)
+        pos_shared_message = None
+        for text, box in zip(ocr_results.txts, ocr_results.boxes):
+            if '挖掘' in text:
+                pos_shared_message = box
+                break
+            elif '故障' in text:
+                pos_shared_message = box
+                break
+        if pos_shared_message is not None:
+            return pos_shared_message
+        
     def navigate_to_dig_location(self) -> bool:
         """
         Open the chat and go to the dig location by tapping the shared location frame
@@ -215,7 +243,7 @@ class DigTask(BaseTask):
             if not res:
                 if retry_cnt == 3:
                     self._notify('[Dig Task] Could not open chat page')
-                    self.gather_captures()
+                    self.gather_captures('Open_chat_failed')
                     return False
                 # Retry close and open chat
                 else:
@@ -229,27 +257,38 @@ class DigTask(BaseTask):
         # Find the share location frame
         tried_count = 0
         while(True):
+            if open_chat_Task.isChatPage() == False:
+                self._notify('[Dig Task] Chat page is not opened, re-opening chat page')
+                open_chat_Task.run()
             if tried_count == 20:
                 self._notify('[Dig Task] failed to find location share frame')
-                self.gather_captures()
+                self.gather_captures('Find_location_share_failed')
                 return False
             tried_count += 1
-            pos_shared_click_res = self.wait_and_click(os.path.join(ASSETS_DIR, 'location_share_frame.png'), timeout=1)
-            if pos_shared_click_res:
-                time.sleep(0.5)
+            # pos_shared_click_res = self.wait_and_click(os.path.join(ASSETS_DIR, 'location_share_frame.png'), timeout=1)
+            chat_image = self.driver.screenshot()
+            pos_shared_message = self.find_share_location_frame(chat_image)
+            if pos_shared_message is not None:
+                self.driver.tap(pos_shared_message[0][0], pos_shared_message[0][1])
+            # if pos_shared_click_res:
+            #     time.sleep(0.5)
+            #     img = self.driver.screenshot()
+            #     if self.determine_dig_type(img) == DigType.UN:
+            #         return self.navigate_to_dig_location()
                 img = self.driver.screenshot()
                 if self.determine_dig_type(img) == DigType.UN:
-                    return self.navigate_to_dig_location()
+                    continue
                 self._notify('[Dig task] Navigated to the dig location')
                 return True
             else:
-                # The current page is already chat page, so there must be the shared location frame hidden in the history
-                # First find if there is any boradcast notification taking the reading space
-                if self.wait_and_click(os.path.join(ASSETS_DIR, 'notification_close_btn.jpg'), timeout=1):
-                    # try one more time
-                    continue
-                # if still not found the share frame, scroll up the chat page to check for the location share information
-                open_chat_Task.scrollUp()
+                if open_chat_Task.isChatPage():
+                    open_chat_Task.scrollUp()
+                continue
+    def find_dig_site_location(self, img):
+        """
+        Find the dig site location in the screen
+        """
+        pass
 
     def go_to_dig(self):
         """
@@ -271,16 +310,30 @@ class DigTask(BaseTask):
         # add some buffer time for navigation
         time.sleep(0.5)
         self.driver.tap(450, 740, jitter=3, sleep_time=1)
+        time.sleep(0.5)
+        img = self.driver.screenshot()
+        # Case: multiple objects in the screen, dialog pop up, need to tap the dig site
+        if dig_type == DigType.Excavator:
+            row_dig_site_pos = self.ocr_engine.get_text_position(img, '寶藏', scan_area=(183, 600, 726, 972))
+            if row_dig_site_pos is not None:
+                self.driver.tap(row_dig_site_pos[0][0], row_dig_site_pos[0][1], jitter=3, sleep_time=1)
+        elif dig_type == DigType.Drone:
+            row_dig_site_pos = self.ocr_engine.get_text_position(img, '故障', scan_area=(183, 600, 726, 972))
+            if row_dig_site_pos is not None:
+                self.driver.tap(row_dig_site_pos[0][0], row_dig_site_pos[0][1], jitter=3, sleep_time=1)
         # sometimes the next scene loaded extremely slow...
         # while(not self.wait_and_click(os.path.join(ASSETS_DIR, 'dig_btn.png'), timeout=2) and not self.wait_and_click(os.path.join(ASSETS_DIR, 'fix_btn.png'), timeout=2)):
         dig_btn_pos = None
         tried_times = 0
         while(dig_btn_pos is None):
-            if tried_times == 15:
-                self._notify('[Dig Task] Stuck at sending out squad... Re-trying')
-                self._image_notify('Failed screen', self.driver.screenshot())
-                self.navigate_to_dig_location()
-                return self.go_to_dig()
+            if tried_times == 3:
+                # self._notify('[Dig Task] Stuck at sending out squad... Re-trying')
+                # # self._image_notify('Failed screen', self.driver.screenshot())
+                # self.gather_captures('Send_out_squad_failed')
+                # self.navigate_to_dig_location()
+                self._notify('[Dig Task] Failed to find dig button after 3 tries')
+                self.gather_captures('Find_dig_btn_failed')
+                return False
             tried_times += 1
             img = self.driver.screenshot()
             if dig_type == DigType.Excavator:
@@ -295,8 +348,8 @@ class DigTask(BaseTask):
         if not self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=7):
             self._notify('Could not send out Squad, please check if there is at least 1 squad available')
             screen = self.driver.screenshot()
-            self._image_notify('Failed screen: ', screen)
-            self.gather_captures()
+            # self._image_notify('Failed screen: ', screen)
+            self.gather_captures('Send_out_squad_failed')
             if self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'dig_btn.png'), threshold=0.92, scan_area = (200, 800, 700, 1500)) is not None or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'fix_btn.png'), threshold=0.92, scan_area = (200, 800, 700, 1500)) is not None:
                 self.driver.press_back()
             return False
@@ -391,12 +444,12 @@ class DigTask(BaseTask):
         else:
             return True
 
-    def gather_captures(self):
+    def gather_captures(self, title='dig_capture'):
         """Take a bunch of screenshots for training idenfication models"""
         """Each call will take 2 screens"""
         for i in range(1):
             img = self.driver.screenshot()
-            save_capture(img, 'dig_capture', self.capture_dump_dir)
+            save_capture(img, title, self.capture_dump_dir)
 
     def extract_digits_from_txts(self, txts):
         cnt = 0
@@ -438,138 +491,7 @@ class DigTask(BaseTask):
         return True
     def run(self, trigger_pos=None):
         return self.run_new(trigger_pos)
-    def run_bk(self, trigger_pos=None):
-        start_time = time.perf_counter()
-        self._raise_if_killed()
-        icon_dig = os.path.join(ASSETS_DIR, 'extravacator_notification.png')
-        pos = trigger_pos if trigger_pos is not None else self.check_exists(icon_dig, threshold=0.8)
-        if pos:
-            self._notify("[*] Starting: Digging Task... - strategy: " + self.dig_strategy)
-
-            self.driver.tap(pos[0], pos[1], jitter=3, sleep_time=0.3)
-            # time.sleep(1)
-            # Once clicked the notification, the screen change to the chat page, so we need to find and click the shared location
-            # pos_shared_location = self.check_exists(os.path.join(ASSETS_DIR, 'location_share_frame.png'), threshold=0.8)
-            # print(f"Shared location position: {pos_shared_location}")
-            pos_shared_click_res = self.wait_and_click(os.path.join(ASSETS_DIR, 'location_share_frame.png'), timeout=5)
-            if pos_shared_click_res:
-                # self.driver.tap(pos_shared_location[0], pos_shared_location[1], jitter=3, sleep_time=0.3)
-                # Need to wait till the next screen is loaded, otherwise the dig button will not be found
-                while(self.check_exists(os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.8) is None):
-                    print("[*] Waiting for the dig button to appear...")
-                    time.sleep(1)
-                time.sleep(1)
-                # self.gather_captures()
-                # After clicking the shared location, the screen change to the world map with the extravacator at the center of the screen
-                # Here hard code the position because the dig button is hard to match, and the extravacator is always at the center of the screen, so we can calculate the position of the dig button based on the center of the screen
-                pos_dig_btn = (450, 740)
-                self.driver.tap(pos_dig_btn[0], pos_dig_btn[1], jitter=3, sleep_time=0.3)
-                # save_capture(self.driver.screenshot())
-                # self.gather_captures()
-                while(not self.wait_and_click(os.path.join(ASSETS_DIR, 'dig_btn.png'), timeout=2) and not self.wait_and_click(os.path.join(ASSETS_DIR, 'fix_btn.png'), timeout=2)):
-                    exit_stuck_task = ExitStuckStateTask(self.driver)
-                    if exit_stuck_task.run():
-                        self._notify('⚠️ Stuck state detected and exited during dig task.')
-                        time.sleep(0.5)
-                        go_to_chat_task = GoToChatTask(self.driver)
-                        if go_to_chat_task.run():
-                            time.sleep(0.5)
-                            self.wait_and_click(os.path.join(ASSETS_DIR, 'notification_close_btn.jpg'), timeout=1)
-                            if self.wait_and_click(os.path.join(ASSETS_DIR, 'location_share_frame.png'), timeout=2):
-                                time.sleep(1)
-                                self.driver.tap(pos_dig_btn[0], pos_dig_btn[1], jitter=3, sleep_time=0.3)
-                            else:
-                                save_capture(self.driver.screenshot())
-                                self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=2)
-                                self._notify('⚠️ Stuck state detected and recovery failed during dig task.')
-                                return False
-                        else:
-                            save_capture(self.driver.screenshot())
-                            self._notify('⚠️ Stuck state detected and recovery failed during dig task.')
-                            return False
-
-                    else:
-                        self._notify('⚠️ Stuck state detected and recovery failed during dig task.')
-                        return False
-                    
-
-                self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=5)
-                # Wait for the dig action to complete
-                cnt = 1
-                gift_collected = False
-                gift_scan_area = (370,600,510,770)
-                gift_name_scan_area = (320,800,660,870)
-                if self.dig_strategy == 'pre_tap':
-                    pre_tap_times = 15
-                    while(not gift_collected):
-                        current_frame = self.driver.screenshot()
-                        lower_white = np.array([240, 240, 245]) # BGR order
-                        upper_white = np.array([255, 255, 255])
-                        # there can be other players names overlapping the gift timer, but the color is different
-                        # the color of the gift timer is white, so we can use the color to filter out the other players names
-                        mask = cv2.inRange(current_frame, lower_white, upper_white)
-                        binary_img = cv2.bitwise_not(mask)
-                        txts = self.ocr_engine.extract_texts(binary_img, gift_scan_area)
-                        # self.gather_captures()
-                        seconds = self.extract_digits_from_txts(txts)
-                        if len(txts) == 0 or seconds == -1:
-                            current_time = time.perf_counter()
-                            time_elapsed = current_time - start_time
-                            if time_elapsed <= 30:
-                                time.sleep(5)
-                                continue
-                            else:
-                                break
-                        
-                        if seconds <= 5 and seconds != -1:
-                            self._notify(f"[!] Pre-tapping {pre_tap_times} times before the gift is ready.")
-                            if seconds > 1:
-                                time.sleep(seconds - 1)
-                            for i in range(pre_tap_times):
-                                self.driver.tap(445, 730, jitter=2, sleep_time=0.1)
-                            current_frame = self.driver.screenshot()
-                            close_btn_pos = self.matcher.find_template(current_frame, os.path.join(ASSETS_DIR, 'dig_result_page_close_btn.png'), threshold=0.8, scan_area=(787, 144, 882, 248))
-                            if close_btn_pos:
-                                self.last_capture_id = save_capture(self.driver.screenshot())
-                                self.driver.tap(close_btn_pos[0], close_btn_pos[1], jitter=1, sleep_time=0.1)
-                                gift_collected = True
-                                break
-                            share_location_close_btn_pos = self.matcher.find_template(current_frame, os.path.join(ASSETS_DIR, 'share_location_close_btn.png'), threshold=0.8, scan_area=(776, 252, 874, 354))
-                            if share_location_close_btn_pos:
-                                self._notify("Collected gift but not sure the collected one, because pre-tap opened the shared location page")
-                                self.driver.tap(share_location_close_btn_pos[0], share_location_close_btn_pos[1], jitter=1, sleep_time=0.1)
-                                self.last_capture_id = save_capture(self.driver.screenshot())
-                                gift_collected = True
-                                break
-                        time.sleep(4)
-                        
-                else:                        
-                    while(not self.wait_and_click(os.path.join(ASSETS_DIR, 'gift_available.png'), timeout=5, interval=0.07, scan_area=gift_scan_area)):
-                        # Sometimes others collect the gift too fast that the share button will not be available, so that this loop may become deal lock
-                        # self.gather_captures()
-                        if (cnt % 10 == 0 and (self.check_exists(os.path.join(ASSETS_DIR, 'share_btn.png'), scan_area=gift_scan_area) or (not self.check_text_exists("挖掘點", scan_area=gift_name_scan_area) and not self.check_text_exists("實驗無人機", scan_area=gift_name_scan_area)))):
-                            gift_collected = False
-                            break
-                        cnt += 1
-                if gift_collected:
-                    self._notify("[+] Gift collected.")
-                time.sleep(0.5)
-                # Save the reward screen for the activity log
-                if self.dig_strategy != 'pre_tap':
-                    self.last_capture_id = save_capture(self.driver.screenshot())
-                # Exit gift page
-                # self.driver.tap(450, 1300, jitter=3, sleep_time=0.3)
-                if gift_collected and self.dig_strategy != 'pre_tap':
-                    self.driver.press_back()
-                    time.sleep(0.5)
-                    send_chat_flower_task = SendChatFlowerTask(self.driver)
-                    send_chat_flower_task.run()
-                    time.sleep(0.5)
-                # self.wait_and_click(os.path.join(ASSETS_DIR, 'base_btn.png'), timeout=5)
-                return True
-
-        return False
-
+   
 class TestTask(BaseTask):
     """Test task for debugging purposes"""
     def run(self):
@@ -780,3 +702,63 @@ class CongratulationsTask(BaseTask):
             return True
         else:
             return False
+
+class SquadHandleTask(BaseTask):
+    hero_names = ['adam', 'dva',  'kali', 'kimberly', 'lucius', 'mason', 'mcgregpor', 'murphy', 'scarlet', 'williams']
+    class SquadState(Enum):
+        UNKNOWN = 0
+        DIGGING = 1
+        IDLE = 2
+        RALLYING = 3
+        RETURNING = 4
+        RETURNING_DIED = 5
+    def go_to_world_scene(self):
+        self.wait_and_click(os.path.join(ASSETS_DIR, 'world_btn.png'), timeout=0.71)
+        while not self.check_exists(os.path.join(ASSETS_DIR, 'base_btn.png')):
+            time.sleep(0.2)
+    def _is_sendout_btn_exist(self, img):
+        return self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'send_out_btn.png'), threshold=0.8, scan_area=(322, 1158, 586, 1263)) is not None
+
+    def _extract_squad_state(self):
+        img = self.driver.screenshot()
+        for i, leader_name in enumerate(self.sq_leaders):
+            if leader_name != '':
+                if self.matcher.find_template(img, os.path.join(ASSETS_DIR, f'sq_status_{leader_name}_alive.png'), scan_area=self.sq_state_coordinates) is not None:
+                    self.sq_states[i] = self.SquadState.RALLYING
+                elif self.matcher.find_template(img, os.path.join(ASSETS_DIR, f'sq_status_{leader_name}_die.png'), scan_area=self.sq_state_coordinates) is not None:
+                    self.sq_states[i] = self.SquadState.RETURNING_DIED
+                else:
+                    self.sq_states[i] = self.SquadState.IDLE
+    def _get_sq_leader_name(self, img, squad_index):
+        for hero_name in self.hero_names:
+            if self.matcher.find_template(img, os.path.join(ASSETS_DIR, f'sq_lead_{hero_name}'), threshold=0.8, scan_area=self.sq_sendout_coordinates[squad_index]) is not None:
+                return hero_name
+        return ''
+    
+    def _extract_squad_leaders(self):
+        img = self.driver.screenshot()
+        if self._is_sendout_btn_exist(img):
+            for i in range(4):
+                leader_name = self.sq_leaders[i]
+                detected_leader_name = self._get_sq_leader_name(img, i)
+                if leader_name == '':
+                    # Need to detect the leader
+                    self.sq_leaders[i] = detected_leader_name
+
+                else:
+                    # Need to check if the leader is correct
+                    if detected_leader_name != leader_name:
+                        self.sq_leaders[i] = detected_leader_name
+                        
+    def __init__(self):
+        self.sq_states = [self.SquadState.UNKNOWN for i in range(4)]
+        self.sq_sendout_coordinates = [(86, 1341, 252, 1509), (268, 1332, 442, 1511), (454, 1337, 626, 1514), (645, 1334, 815, 1511)]
+        self.sq_state_coordinates = (4, 278, 334, 744)
+        self.sq_leaders = ['' for i in range(4)]
+    def run(self, trigger_pos=None):
+        # Update internal squad current states
+        # Navigate to world scene if not in
+        self.go_to_world_scene()
+        self._extract_squad_state()
+
+        return True
