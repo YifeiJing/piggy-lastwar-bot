@@ -266,6 +266,9 @@ class ActivityLogger:
     def log_gather(self, info: Optional[str] = None) -> int:
         return self._insert('gather', None, info)
 
+    def log_donate(self, info: Optional[str] = None) -> int:
+        return self._insert('donate', None, info)
+
     def _insert(self, event: str, capture: Optional[str], info: Optional[str] = None) -> int:
         with self._lock:
             if self._closed:

@@ -2981,3 +2981,318 @@ class RecallGatheringSquadTask(BaseTask):
         )
         self._notify(msg)
         return True
+
+
+ALLIANCE_ENTRY_TEMPLATE = 'alliance_entry.png'
+ALLIANCE_TECH_LIKE_ICON_TEMPLATE = 'alliance_tech_like_icon.png'
+CONTRIBUTE_BTN_TEMPLATE = 'contribute_btn.png'
+GENERAL_CLOSE_BTN_TEMPLATE = 'general_close_btn.png'
+ALLIANCE_MENU_BUTTONS_AREA = (40, 700, 860, 1420)
+ALLIANCE_TECH_TREE_AREA = (45, 320, 855, 1130)
+ALLIANCE_TECH_COUNT_OCR_AREA = (450, 1080, 820, 1160)
+ALLIANCE_TECH_CONTRIBUTE_BTN_AREA = (450, 1130, 820, 1280)
+ALLIANCE_TECH_DETAIL_CLOSE_AREA = (760, 235, 895, 340)
+ALLIANCE_TECH_PAGE_CLOSE_AREA = (760, 140, 895, 240)
+ALLIANCE_TECH_MAX_DONATIONS = 50
+
+
+def parse_alliance_tech_donations(texts):
+    """Parse remaining/total normal alliance tech donations (e.g. '捐献次数:14/30').
+
+    Returns (remaining, total) where either may be None if not recognized.
+    """
+    if not texts:
+        return None, None
+    candidates = [str(t) for t in texts if t is not None]
+    joined = ' '.join(candidates)
+    for text in candidates + [joined]:
+        m = re.search(r'(\d+)\s*/\s*(\d+)', text)
+        if m:
+            rem = int(m.group(1))
+            tot = int(m.group(2))
+            if 0 < tot <= ALLIANCE_TECH_MAX_DONATIONS and 0 <= rem <= tot:
+                return rem, tot
+    for text in candidates + [joined]:
+        m = re.search(r'(?:捐献次数|捐獻次數|次数|次數)\D*(\d+)', text)
+        if m:
+            rem = int(m.group(1))
+            if 0 <= rem <= ALLIANCE_TECH_MAX_DONATIONS:
+                return rem, None
+    return None, None
+
+
+class AllianceDonateTask(BaseTask):
+    """Open Alliance -> 同盟科技 -> recommended tech -> normal donations only, then return to home/world."""
+
+    def __init__(self, driver, kill_event=None):
+        super().__init__(driver, kill_event=kill_event)
+        self.last_donated_count = 0
+        self.last_remaining_before = None
+        self.last_total = None
+        self.last_donate_info = None
+
+    def _find_ocr_center(self, screen, target_text: str, scan_area=None):
+        if screen is None or not target_text or self.ocr_engine is None:
+            return None
+        needle = str(target_text).strip().lower()
+        if not needle:
+            return None
+        run_ocr = getattr(self.ocr_engine, '_run_ocr', None)
+        if callable(run_ocr):
+            from vision.ocr import _box_to_xyxy, _crop_image
+            cropped, off_x, off_y = _crop_image(screen, scan_area)
+            if cropped is not None:
+                try:
+                    res = run_ocr(cropped)
+                except Exception as exc:
+                    print(f"[-] [Donate] OCR failed: {exc}")
+                    res = None
+                txts = getattr(res, 'txts', None) if res is not None else None
+                boxes = getattr(res, 'boxes', None) if res is not None else None
+                if txts is not None and boxes is not None:
+                    for text, box in zip(txts, boxes):
+                        if needle in str(text).lower():
+                            xyxy = _box_to_xyxy(box, off_x, off_y)
+                            if xyxy is not None:
+                                return ((xyxy[0] + xyxy[2]) // 2, (xyxy[1] + xyxy[3]) // 2)
+                    return None
+        get_pos = getattr(self.ocr_engine, 'get_text_position', None)
+        if callable(get_pos):
+            xyxy = get_pos(screen, target_text, scan_area=scan_area)
+            if xyxy is not None and len(xyxy) == 4:
+                return ((int(xyxy[0]) + int(xyxy[2])) // 2, (int(xyxy[1]) + int(xyxy[3])) // 2)
+        return None
+
+    def _poll_ocr_any_center(self, target_texts, scan_area=None, timeout: float = 4.0, interval: float = 0.4):
+        targets = [str(t) for t in (target_texts or ()) if str(t).strip()]
+        if not targets or self.ocr_engine is None:
+            return None
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            self._raise_if_killed()
+            screen = self.driver.screenshot()
+            if screen is not None:
+                for target in targets:
+                    pos = self._find_ocr_center(screen, target, scan_area=scan_area)
+                    if pos is not None:
+                        return pos
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self._sleep(min(interval, remaining))
+
+    def _poll_template_with_screen(
+        self,
+        template_path: str,
+        timeout: float = 3.5,
+        threshold: float = 0.82,
+        scan_area=None,
+        interval: float = 0.4,
+        use_color: bool = False,
+    ):
+        if not template_path or not os.path.isfile(template_path):
+            return None, None
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        last_screen = None
+        while True:
+            self._raise_if_killed()
+            screen = self.driver.screenshot()
+            if screen is not None:
+                last_screen = screen
+                if use_color and hasattr(self.matcher, 'find_template_color'):
+                    pos = self.matcher.find_template_color(
+                        screen, template_path, threshold=threshold, scan_area=scan_area
+                    )
+                else:
+                    pos = self.matcher.find_template(
+                        screen, template_path, threshold=threshold, scan_area=scan_area
+                    )
+                if pos is not None:
+                    return pos, screen
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, last_screen
+            self._sleep(min(interval, remaining))
+
+    def _cleanup_to_home(self, opened_detail: bool, opened_tech: bool, opened_alliance: bool) -> bool:
+        """Best-effort unwind from Alliance Tech modals/menu back to Base/World.
+
+        Never checks kill_event and never raises so cleanup cannot mask errors or TaskKilled.
+        """
+        if not (opened_detail or opened_tech or opened_alliance):
+            return True
+        close_path = os.path.join(ASSETS_DIR, GENERAL_CLOSE_BTN_TEMPLATE)
+        back_path = os.path.join(ASSETS_DIR, 'go_back_btn.png')
+        base_path = os.path.join(ASSETS_DIR, 'base_btn.png')
+        world_path = os.path.join(ASSETS_DIR, 'world_btn.png')
+        has_close = os.path.isfile(close_path)
+
+        try:
+            if opened_detail and has_close:
+                screen = self.driver.screenshot()
+                if screen is not None:
+                    pos = self.matcher.find_template(
+                        screen, close_path, threshold=0.80, scan_area=ALLIANCE_TECH_DETAIL_CLOSE_AREA
+                    )
+                    if pos is not None:
+                        self.driver.tap(pos[0], pos[1])
+                        time.sleep(0.5)
+
+            if opened_tech and has_close:
+                screen = self.driver.screenshot()
+                if screen is not None:
+                    pos = self.matcher.find_template(
+                        screen, close_path, threshold=0.80, scan_area=ALLIANCE_TECH_PAGE_CLOSE_AREA
+                    )
+                    if pos is not None:
+                        self.driver.tap(pos[0], pos[1])
+                        time.sleep(0.6)
+
+            for _ in range(5):
+                screen = self.driver.screenshot()
+                if screen is None:
+                    break
+                if has_close:
+                    close_pos = self.matcher.find_template(screen, close_path, threshold=0.80)
+                    if close_pos is not None:
+                        self.driver.tap(close_pos[0], close_pos[1])
+                        time.sleep(0.5)
+                        continue
+                back_pos = self.matcher.find_template(screen, back_path, threshold=0.80)
+                if back_pos is not None:
+                    self.driver.tap(back_pos[0], back_pos[1])
+                    time.sleep(0.5)
+                    continue
+                if (
+                    self.matcher.find_template(screen, base_path, threshold=0.82) is not None
+                    or self.matcher.find_template(screen, world_path, threshold=0.82) is not None
+                ):
+                    return True
+                if hasattr(self.driver, 'press_back'):
+                    self.driver.press_back()
+                    time.sleep(0.5)
+                else:
+                    break
+        except Exception as exc:
+            print(f"[-] [Donate] Cleanup error: {exc}")
+            return False
+        return False
+
+    def run(self, trigger_pos=None) -> bool:
+        self._raise_if_killed()
+        self.last_donated_count = 0
+        self.last_remaining_before = None
+        self.last_total = None
+        self.last_donate_info = None
+
+        entry_path = os.path.join(ASSETS_DIR, ALLIANCE_ENTRY_TEMPLATE)
+        if trigger_pos is not None:
+            entry_pos = (int(trigger_pos[0]), int(trigger_pos[1]))
+        else:
+            if not os.path.isfile(entry_path):
+                print(f"[-] [Donate] Missing template: {entry_path}")
+                return False
+            screen = self.driver.screenshot()
+            if screen is None:
+                return False
+            entry_pos = self.matcher.find_template(screen, entry_path, threshold=0.80)
+            if entry_pos is None:
+                print('[-] [Donate] alliance_entry.png not found on screen.')
+                return False
+
+        opened_alliance = False
+        opened_tech = False
+        opened_detail = False
+        try:
+            print(f"[*] [Donate] Tapping alliance_entry at {entry_pos}...")
+            self.driver.tap(entry_pos[0], entry_pos[1])
+            opened_alliance = True
+            self._sleep(1.5)
+
+            tech_pos = self._poll_ocr_any_center(
+                ('同盟科技',),
+                scan_area=ALLIANCE_MENU_BUTTONS_AREA,
+                timeout=4.0,
+                interval=0.4,
+            )
+            if tech_pos is None:
+                print('[-] [Donate] 同盟科技 not found via OCR.')
+                return False
+
+            print(f"[*] [Donate] Tapping 同盟科技 at {tech_pos}...")
+            self.driver.tap(tech_pos[0], tech_pos[1])
+            opened_tech = True
+            self._sleep(1.2)
+
+            like_path = os.path.join(ASSETS_DIR, ALLIANCE_TECH_LIKE_ICON_TEMPLATE)
+            like_pos, _ = self._poll_template_with_screen(
+                like_path,
+                timeout=3.5,
+                threshold=0.82,
+                scan_area=ALLIANCE_TECH_TREE_AREA,
+                interval=0.4,
+            )
+            if like_pos is None:
+                print('[-] [Donate] Recommended tech thumbs-up icon not found.')
+                return False
+
+            print(f"[*] [Donate] Tapping recommended tech icon at {like_pos}...")
+            self.driver.tap(like_pos[0], like_pos[1])
+            opened_detail = True
+            self._sleep(1.0)
+
+            contribute_path = os.path.join(ASSETS_DIR, CONTRIBUTE_BTN_TEMPLATE)
+            contribute_pos, detail_screen = self._poll_template_with_screen(
+                contribute_path,
+                timeout=3.0,
+                threshold=0.85,
+                scan_area=ALLIANCE_TECH_CONTRIBUTE_BTN_AREA,
+                interval=0.4,
+                use_color=True,
+            )
+            if detail_screen is None:
+                detail_screen = self.driver.screenshot()
+
+            txts = []
+            if detail_screen is not None and self.ocr_engine is not None and hasattr(self.ocr_engine, 'extract_texts'):
+                try:
+                    txts = self.ocr_engine.extract_texts(detail_screen, ALLIANCE_TECH_COUNT_OCR_AREA) or []
+                except Exception as exc:
+                    print(f"[-] [Donate] Donation count OCR error: {exc}")
+
+            remaining, total = parse_alliance_tech_donations(txts)
+            self.last_remaining_before = remaining
+            self.last_total = total
+            print(
+                f"[*] [Donate] Normal donations OCR={txts!r} -> "
+                f"{remaining}/{total if total is not None else '?'}"
+            )
+
+            if remaining is None:
+                print('[-] [Donate] Could not parse remaining normal donation count.')
+                return False
+
+            denom = f"/{total}" if total is not None else ''
+            if remaining == 0:
+                self.last_donated_count = 0
+                self.last_donate_info = f"0{denom}"
+                self._notify(f"🤝 Alliance Tech normal donate: 0{denom} remaining (already done).")
+                return True
+
+            if contribute_pos is None:
+                print('[-] [Donate] contribute_btn.png not matched — skipping normal donations.')
+                return False
+
+            print(f"[*] [Donate] Tapping contribute_btn at {contribute_pos} x{remaining}...")
+            for _ in range(remaining):
+                self._raise_if_killed()
+                self.driver.tap(contribute_pos[0], contribute_pos[1])
+                self.last_donated_count += 1
+                self._sleep(0.15)
+            self._sleep(0.5)
+
+            self.last_donate_info = f"{self.last_donated_count}{denom}"
+            self._notify(f"🤝 Alliance Tech normal donate: donated {self.last_donated_count}{denom}.")
+            return True
+        finally:
+            self._cleanup_to_home(opened_detail, opened_tech, opened_alliance)

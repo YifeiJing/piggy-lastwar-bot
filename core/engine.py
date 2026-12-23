@@ -20,6 +20,7 @@ from core.adb_driver import AdbDriver
 from core.cancel import TaskKilled, create_kill_event
 from core.logger import ActivityLogger, cleanup_old_files
 from tasks.daily_tasks import (
+    AllianceDonateTask,
     AllianceHelpTask,
     DEFAULT_RALLY_SQUADS,
     DigTask,
@@ -55,6 +56,7 @@ TASK_MAP = {
     'congratulations': CongratulationsTask,
     'gather': GatherGoldTask,
     'learn_squads': LearnSquadsTask,
+    'donate': AllianceDonateTask,
 }
 
 # Tasks that participate in the automatic cycle and can be toggled on/off.
@@ -108,6 +110,7 @@ class Stats:
         self.lucky_gift_count = 0
         self.congratulations_count = 0
         self.gather_count = 0
+        self.alliance_donate_count = 0
         self.rally_de_count = 0
         self.rally_ds_count = 0
         self.rally_dw_count = 0
@@ -117,6 +120,7 @@ class Stats:
         self.today_lucky_gift_count = 0
         self.today_congratulations_count = 0
         self.today_gather_count = 0
+        self.today_alliance_donate_count = 0
         self.today_rally_de_count = 0
         self.today_rally_ds_count = 0
         self.today_rally_dw_count = 0
@@ -133,6 +137,7 @@ class Stats:
         self.today_lucky_gift_count = 0
         self.today_congratulations_count = 0
         self.today_gather_count = 0
+        self.today_alliance_donate_count = 0
         self.today_rally_de_count = 0
         self.today_rally_ds_count = 0
         self.today_rally_dw_count = 0
@@ -169,6 +174,12 @@ class Stats:
         self.gather_count += 1
         self.today_gather_count += 1
 
+    def record_donate(self, count: int = 1):
+        self._rollover_if_new_day()
+        n = max(0, int(count or 0))
+        self.alliance_donate_count += n
+        self.today_alliance_donate_count += n
+
     def record_rally(self, monster_type):
         self._rollover_if_new_day()
         if monster_type is None:
@@ -198,6 +209,7 @@ class Stats:
             f"Lucky Gift Collected: {self.today_lucky_gift_count} | Total: {self.lucky_gift_count}\n"
             f"Congratulations Gifts Collected: {self.today_congratulations_count} | Total: {self.congratulations_count}\n"
             f"Gold Mines Gathered: {self.today_gather_count} | Total: {self.gather_count}\n"
+            f"Alliance Tech Donated (Normal): {self.today_alliance_donate_count} | Total: {self.alliance_donate_count}\n"
             f"Rallies Joined (Today): {today_rallies} (DE: {self.today_rally_de_count}, DS: {self.today_rally_ds_count}, DW: {self.today_rally_dw_count}, ZB: {self.today_rally_zb_count})\n"
             f"Rallies Joined (Total): {total_rallies} (DE: {self.rally_de_count}, DS: {self.rally_ds_count}, DW: {self.rally_dw_count}, ZB: {self.rally_zb_count})"
         )
@@ -217,6 +229,7 @@ class Stats:
             self.lucky_gift_count = 0
             self.congratulations_count = 0
             self.gather_count = 0
+            self.alliance_donate_count = 0
             self.rally_de_count = 0
             self.rally_ds_count = 0
             self.rally_dw_count = 0
@@ -270,6 +283,10 @@ class BotEngine:
     DAILY_DE_END_MINUTE = 30
     DAILY_DE_DEFAULT_TARGET = 40
     DAILY_DS_DEFAULT_TARGET = 0
+    DAILY_DONATE_HOUR = 5
+    DAILY_DONATE_MINUTE = 0
+    DAILY_DONATE_RETRY_COOLDOWN = 300.0
+    DAILY_DONATE_MAX_ATTEMPTS = 3
     SQUAD_IDS = (1, 2, 3, 4)
     SQUAD_SCAN_AREA = (10, 340, 115, 760)
     SQUAD_TEMPLATE_MIN_STD = 25.0
@@ -296,6 +313,7 @@ class BotEngine:
                  daily_de_enabled: Optional[bool] = None,
                  daily_de_target: Optional[int] = None,
                  daily_ds_target: Optional[int] = None,
+                 daily_alliance_donate: Optional[bool] = None,
                  settings_path: Optional[str] = None):
         self.user_id = user_id
         # JSON file where settings changed at runtime (Telegram) are saved so a
@@ -364,6 +382,11 @@ class BotEngine:
         self._daily_de_restore_gather = False
         self._daily_de_joined_count = 0
         self._daily_ds_target = self.DAILY_DS_DEFAULT_TARGET
+        self._daily_alliance_donate = True
+        self._daily_donate_done_date: Optional[str] = None
+        self._daily_donate_attempt_date: Optional[str] = None
+        self._daily_donate_attempts = 0
+        self._daily_donate_cooldown_until = 0.0
         self._consecutive_screenshot_failures = 0
         self._consecutive_errors = 0
         self._consecutive_stuck = 0
@@ -479,6 +502,13 @@ class BotEngine:
         else:
             self._daily_ds_target = self.DAILY_DS_DEFAULT_TARGET
 
+        if daily_alliance_donate is not None:
+            self._daily_alliance_donate = bool(daily_alliance_donate)
+        elif matched_acc and 'daily_alliance_donate' in matched_acc:
+            self._daily_alliance_donate = bool(matched_acc['daily_alliance_donate'])
+        else:
+            self._daily_alliance_donate = True
+
         raw_gather_squads = (
             gather_squads
             if gather_squads is not None
@@ -560,6 +590,7 @@ class BotEngine:
                 'daily_de_enabled': bool(self._daily_de_enabled),
                 'daily_de_target': int(self._daily_de_target),
                 'daily_ds_target': int(self._daily_ds_target),
+                'daily_alliance_donate': bool(self._daily_alliance_donate),
             }
 
     def _save_settings(self):
@@ -663,6 +694,9 @@ class BotEngine:
         ):
             self._daily_ds_target = raw_saved_ds_target
             applied.append('daily_ds_target')
+        if isinstance(data.get('daily_alliance_donate'), bool):
+            self._daily_alliance_donate = data['daily_alliance_donate']
+            applied.append('daily_alliance_donate')
         if applied:
             print(f"[*] Loaded saved settings from {path}: {', '.join(applied)}")
 
@@ -1634,6 +1668,27 @@ class BotEngine:
             f"Daily limit: {limit_str}"
         )
 
+    @property
+    def daily_alliance_donate(self) -> bool:
+        with self._config_lock:
+            return self._daily_alliance_donate
+
+    @_persist_settings_after
+    def set_daily_alliance_donate(self, enabled: bool) -> bool:
+        with self._config_lock:
+            self._daily_alliance_donate = bool(enabled)
+            if not enabled:
+                self._daily_donate_cooldown_until = 0.0
+        if enabled:
+            self._notify('🤝 Daily 05:00 Alliance Tech normal donate enabled.')
+        else:
+            self._notify('⏸️ Daily 05:00 Alliance Tech normal donate disabled.')
+        return True
+
+    @classmethod
+    def _is_daily_donate_window(cls, now: datetime) -> bool:
+        return now.hour == cls.DAILY_DONATE_HOUR and now.minute >= cls.DAILY_DONATE_MINUTE
+
     @classmethod
     def _is_daily_recall_window(cls, now: datetime) -> bool:
         return (
@@ -1826,6 +1881,8 @@ class BotEngine:
             daily_de_target = self._daily_de_target
             daily_de_active = self._daily_de_active_date
             daily_ds_target = self._daily_ds_target
+            daily_donate = self._daily_alliance_donate
+            daily_donate_done = self._daily_donate_done_date
         daily_de_joined = self._get_today_de_count()
         daily_ds_joined = self._get_today_ds_count()
 
@@ -1920,11 +1977,14 @@ class BotEngine:
 
             lines.append(f'{icon} {name} {desc}')
 
+        donate_icon = '✅' if daily_donate else '❌'
+        donate_suffix = ' [done today]' if daily_donate_done == today_fmt else ''
+        donate_line = f"{donate_icon} daily_donate (05:00): {'ON' if daily_donate else 'OFF'}{donate_suffix}"
         recover_icon = '✅' if mode != 'off' else '❌'
         recover_line = f"{recover_icon} recover: {mode}"
         if recent > 0:
             recover_line += f" ({recent}/{self.MAX_RESTARTS_PER_HOUR} restarts/hr)"
-        return 'Cycle tasks:\n' + '\n'.join(lines) + '\n' + recover_line
+        return 'Cycle tasks:\n' + '\n'.join(lines) + '\n' + donate_line + '\n' + recover_line
 
     def format_settings(self) -> str:
         lines = [
@@ -1955,6 +2015,7 @@ class BotEngine:
         self._monday_gather_cooldown_until = 0.0
         self._tuesday_recall_cooldown_until = 0.0
         self._daily_recall_cooldown_until = 0.0
+        self._daily_donate_cooldown_until = 0.0
         self.stop_event.clear()
         self.pause_event.clear()
         self.is_fresh_start = True
@@ -1999,6 +2060,9 @@ class BotEngine:
     @_persist_settings_after
     def enable_task(self, name: str):
         key = str(name).strip().lower()
+        if key in ('donate', 'daily_donate'):
+            self.set_daily_alliance_donate(True)
+            return
         if key == 'rally':
             self._notify(
                 "ℹ️ Direct '/enable rally' is disabled. Use '/enable de', '/enable ds', '/enable dw', "
@@ -2113,6 +2177,9 @@ class BotEngine:
     @_persist_settings_after
     def disable_task(self, name: str):
         key = str(name).strip().lower()
+        if key in ('donate', 'daily_donate'):
+            self.set_daily_alliance_donate(False)
+            return
         if key == 'rally':
             now_dis = self._now_fn()
             today_dis = now_dis.date().isoformat()
@@ -2477,6 +2544,8 @@ class BotEngine:
                     self.stats.record_lucky_gift()
                 elif name == 'congratulations':
                     self.stats.record_congratulations()
+                elif name == 'donate':
+                    self.stats.record_donate(getattr(task, 'last_donated_count', 0))
                 elif name == 'gather':
                     self.stats.record_gather()
                     dispatched = getattr(task, 'dispatched_squad', None)
@@ -2532,6 +2601,8 @@ class BotEngine:
             self.logger.log_congratulations(getattr(task, 'last_capture_id', None))
         elif name == 'gather':
             self.logger.log_gather(getattr(task, 'last_gather_info', None))
+        elif name == 'donate':
+            self.logger.log_donate(getattr(task, 'last_donate_info', None))
         elif name == 'launch':
             # Only record when the game was actually started, not every
             # cycle's "already running" check.
@@ -3603,6 +3674,80 @@ class BotEngine:
             )
             self._notify(f"⚔️ Daily auto-DE enabled ({de_lv_str}, {today_de}/{target_de}). {suffix}")
 
+    def _run_daily_donate_check(self, screen) -> bool:
+        """Daily 05:00 Alliance Tech normal donation check.
+
+        Runs once per calendar day during 05:00-05:59 local time when alliance_entry.png
+        is visible on the current screen. Retries up to DAILY_DONATE_MAX_ATTEMPTS on failure
+        with DAILY_DONATE_RETRY_COOLDOWN between attempts.
+        Returns True if the task was executed this cycle.
+        """
+        with self._config_lock:
+            enabled = self._daily_alliance_donate
+            done_date = self._daily_donate_done_date
+        if not enabled:
+            return False
+
+        now = self._now_fn()
+        if not self._is_daily_donate_window(now):
+            return False
+
+        today_key = now.date().isoformat()
+        if done_date == today_key:
+            return False
+
+        if time.monotonic() < self._daily_donate_cooldown_until:
+            return False
+
+        entry_path = os.path.join(ASSETS_DIR, 'alliance_entry.png')
+        if not os.path.isfile(entry_path):
+            return False
+        entry_pos = self.matcher.find_template(screen, entry_path, threshold=0.80)
+        if entry_pos is None:
+            return False
+
+        task = self._task_instances.get('donate')
+        if task is None:
+            return False
+
+        print(f"[Engine] Triggering daily 05:00 Alliance Tech normal donate at {entry_pos}")
+        self._reset_frozen_watchdog()
+        ok = task.run(trigger_pos=entry_pos)
+        if ok:
+            self._consecutive_stuck = 0
+            with self._config_lock:
+                self._daily_donate_done_date = today_key
+                self._daily_donate_attempt_date = today_key
+                self._daily_donate_attempts = 0
+                self._daily_donate_cooldown_until = 0.0
+            self.stats.record_donate(getattr(task, 'last_donated_count', 0))
+            self._record_task('donate', task)
+        else:
+            with self._config_lock:
+                if self._daily_donate_attempt_date != today_key:
+                    self._daily_donate_attempt_date = today_key
+                    self._daily_donate_attempts = 0
+                self._daily_donate_attempts += 1
+                attempts = self._daily_donate_attempts
+                if attempts >= self.DAILY_DONATE_MAX_ATTEMPTS:
+                    self._daily_donate_done_date = today_key
+                    self._daily_donate_cooldown_until = 0.0
+                else:
+                    self._daily_donate_cooldown_until = time.monotonic() + self.DAILY_DONATE_RETRY_COOLDOWN
+            if attempts >= self.DAILY_DONATE_MAX_ATTEMPTS:
+                self._notify(
+                    f"⚠️ Daily 05:00 Alliance Tech normal donate failed after "
+                    f"{self.DAILY_DONATE_MAX_ATTEMPTS} attempts — skipping until tomorrow."
+                )
+            else:
+                print(
+                    f"[-] Daily 05:00 Alliance Tech normal donate failed "
+                    f"(attempt {attempts}/{self.DAILY_DONATE_MAX_ATTEMPTS}) — retrying in "
+                    f"{int(self.DAILY_DONATE_RETRY_COOLDOWN)}s."
+                )
+        self._reset_frozen_watchdog()
+        return True
+
     def _maybe_cleanup_old_captures(self):
         now_mono = time.monotonic()
         if now_mono - self._last_capture_cleanup_ts < self.CAPTURE_CLEANUP_INTERVAL_SECONDS:
@@ -3880,6 +4025,11 @@ class BotEngine:
                     self._notify_capture(name, task)
                 self._reset_frozen_watchdog()
                 return  # one action per cycle; next cycle rescans
+
+            # Daily 05:00 Alliance Tech normal donation (lower priority than live
+            # notification triggers, independent of gather/rally toggles).
+            if self._run_daily_donate_check(screen):
+                return
 
             # All automatic gathering (Monday Gather weekly schedule, Saturday pause,
             # and normal idle-squad gathering) is gated by the master 'gather' toggle.

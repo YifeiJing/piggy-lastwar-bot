@@ -4132,5 +4132,181 @@ class TestReviewFixesTasks(unittest.TestCase):
         self.assertEqual(taps, [(806, 1529)])
 
 
+class TestAllianceDonateTask(unittest.TestCase):
+    def setUp(self):
+        kill_event.clear()
+
+    def tearDown(self):
+        kill_event.clear()
+
+    def test_parse_alliance_tech_donations(self):
+        self.assertEqual(dt_mod.parse_alliance_tech_donations(['捐献次数:14/30']), (14, 30))
+        self.assertEqual(dt_mod.parse_alliance_tech_donations(['捐獻次數：0/30']), (0, 30))
+        self.assertEqual(dt_mod.parse_alliance_tech_donations(['剩余', '20 / 30']), (20, 30))
+        self.assertEqual(dt_mod.parse_alliance_tech_donations(['捐献次数 8']), (8, None))
+        self.assertEqual(dt_mod.parse_alliance_tech_donations([]), (None, None))
+        self.assertEqual(dt_mod.parse_alliance_tech_donations(['999/1000']), (None, None))
+
+    def test_normal_donate_taps_exact_remaining_never_taps_rmd_and_unwinds_home(self):
+        from unittest import mock
+
+        f_home = np.full((1600, 900, 3), 10, dtype=np.uint8)
+        f_alliance = np.full((1600, 900, 3), 20, dtype=np.uint8)
+        f_tech = np.full((1600, 900, 3), 30, dtype=np.uint8)
+        f_detail = np.full((1600, 900, 3), 40, dtype=np.uint8)
+
+        state = {'screen': f_home}
+        taps = []
+
+        class FlowDriver:
+            def screenshot(self):
+                return state['screen']
+
+            def tap(self, x, y, **kw):
+                taps.append((x, y))
+                if (x, y) == (820, 1510):
+                    state['screen'] = f_alliance
+                elif (x, y) == (450, 900):
+                    state['screen'] = f_tech
+                elif (x, y) == (300, 600):
+                    state['screen'] = f_detail
+                elif (x, y) == (830, 290):
+                    state['screen'] = f_tech
+                elif (x, y) == (830, 190):
+                    state['screen'] = f_alliance
+                elif (x, y) == (70, 1500):
+                    state['screen'] = f_home
+
+            def press_back(self):
+                taps.append(('back',))
+
+        color_calls = []
+
+        class FlowMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                if screen is f_home and name == 'alliance_entry.png':
+                    return (820, 1510)
+                if screen is f_home and name == 'base_btn.png':
+                    return (100, 1500)
+                if screen is f_tech and name == 'alliance_tech_like_icon.png':
+                    return (300, 600)
+                if screen is f_detail and name == 'general_close_btn.png' and scan_area == dt_mod.ALLIANCE_TECH_DETAIL_CLOSE_AREA:
+                    return (830, 290)
+                if screen is f_tech and name == 'general_close_btn.png' and scan_area == dt_mod.ALLIANCE_TECH_PAGE_CLOSE_AREA:
+                    return (830, 190)
+                if screen is f_alliance and name == 'go_back_btn.png':
+                    return (70, 1500)
+                return None
+
+            def find_template_color(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                color_calls.append(name)
+                if screen is f_detail and name == 'contribute_btn.png':
+                    return (635, 1205)
+                return None
+
+        class FlowOCR:
+            def get_text_position(self, screen, text, scan_area=None):
+                if screen is f_alliance and text == '同盟科技':
+                    return (400, 880, 500, 920)
+                return None
+
+            def extract_texts(self, screen, scan_area=None):
+                if screen is f_detail and scan_area == dt_mod.ALLIANCE_TECH_COUNT_OCR_AREA:
+                    return ['捐献次数:4/30']
+                return []
+
+        msgs = []
+        task = dt_mod.AllianceDonateTask(FlowDriver())
+        task.matcher = FlowMatcher()
+        task.ocr_engine = FlowOCR()
+        task.set_notifier(msgs.append)
+        task._sleep = lambda _s: None
+
+        with mock.patch('tasks.daily_tasks.time.sleep'):
+            ok = task.run()
+
+        self.assertTrue(ok)
+        self.assertEqual(task.last_donated_count, 4)
+        self.assertEqual(task.last_remaining_before, 4)
+        self.assertEqual(task.last_total, 30)
+        self.assertEqual(task.last_donate_info, '4/30')
+        # Exact 4 taps on contribute_btn.png (normal) and NEVER any rmd lookup
+        self.assertEqual(taps.count((635, 1205)), 4)
+        self.assertEqual(color_calls, ['contribute_btn.png'])
+        # Unwound cleanly back to home
+        self.assertIs(state['screen'], f_home)
+        self.assertTrue(any('donated 4/30' in m for m in msgs))
+
+    def test_zero_remaining_succeeds_without_tapping_and_unwinds(self):
+        from unittest import mock
+
+        f_home = np.full((1600, 900, 3), 10, dtype=np.uint8)
+        f_detail = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        taps = []
+
+        class ZeroDriver:
+            def screenshot(self):
+                return f_detail if taps else f_home
+
+            def tap(self, x, y, **kw):
+                taps.append((x, y))
+
+        class ZeroMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                if name == 'alliance_tech_like_icon.png':
+                    return (300, 600)
+                if name == 'base_btn.png':
+                    return (100, 1500)
+                return None
+
+            def find_template_color(self, screen, template_path, threshold=0.8, scan_area=None):
+                return None  # green button grayed out / replaced when 0 remaining
+
+        class ZeroOCR:
+            def get_text_position(self, screen, text, scan_area=None):
+                return (400, 880, 500, 920) if text == '同盟科技' else None
+
+            def extract_texts(self, screen, scan_area=None):
+                return ['捐献次数:0/30']
+
+        task = dt_mod.AllianceDonateTask(ZeroDriver())
+        task.matcher = ZeroMatcher()
+        task.ocr_engine = ZeroOCR()
+        task._sleep = lambda _s: None
+        # Keep poll fast when contribute_btn is absent
+        orig_poll = task._poll_template_with_screen
+        task._poll_template_with_screen = lambda path, timeout=3.5, interval=0.4, **kw: orig_poll(
+            path, timeout=0.01, interval=0.005, **kw
+        )
+
+        with mock.patch('tasks.daily_tasks.time.sleep'):
+            ok = task.run(trigger_pos=(820, 1510))
+
+        self.assertTrue(ok)
+        self.assertEqual(task.last_donated_count, 0)
+        self.assertEqual(task.last_donate_info, '0/30')
+        # Only tapped entry, tech, like icon (no contribute taps)
+        self.assertEqual(taps, [(820, 1510), (450, 900), (300, 600)])
+
+    def test_kill_event_aborts_cleanly_and_still_runs_cleanup(self):
+        import threading
+        from unittest import mock
+
+        cleaned = []
+        task = dt_mod.AllianceDonateTask(FakeDriver())
+        task._cleanup_to_home = lambda d, t, a: cleaned.append((d, t, a)) or True
+        ev = threading.Event()
+        ev.set()
+        task.set_kill_event(ev)
+
+        with mock.patch('tasks.daily_tasks.time.sleep'):
+            with self.assertRaises(TaskKilled):
+                task.run(trigger_pos=(820, 1510))
+        self.assertEqual(cleaned, [])  # raised before opening any menu
+
+
 if __name__ == '__main__':
     unittest.main()

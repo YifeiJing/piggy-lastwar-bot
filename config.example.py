@@ -25,6 +25,8 @@ ACCOUNTS = [
         'dig_strategy': 'check_and_tap',
         # Recovery mode: 'off', 'safe' (press_back/reconnect only), or 'full' (also restarts app)
         'recover': 'safe',
+        # Daily 05:00 Alliance Tech normal donation (default True; toggle via /enable donate or /disable donate)
+        'daily_alliance_donate': True,
         'game_package': 'com.fun.lastwar.gp',
         'gather_preference': {
             'squads': [2, 3],

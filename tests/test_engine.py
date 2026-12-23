@@ -4550,6 +4550,177 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
             self.assertTrue(e._rally_preference[0]['enabled'])
             self.assertEqual(e._get_today_ds_count(), 0)
 
+    def test_daily_0500_alliance_donate_schedule_retry_toggle_and_persistence(self):
+        from datetime import datetime
+        from unittest import mock
+
+        frame = np.full((1600, 900, 3), 50, dtype=np.uint8)
+
+        class StaticDriver(FakeDriver):
+            def screenshot(self):
+                self.screenshots += 1
+                return frame
+
+        donate_calls = []
+
+        class FakeDonateTask:
+            def __init__(self, driver):
+                self.driver = driver
+                self.calls = donate_calls
+                self.next_result = True
+                self.last_donated_count = 12
+                self.last_donate_info = '12/30'
+
+            def set_notifier(self, fn):
+                pass
+
+            def set_photo_notifier(self, fn):
+                pass
+
+            def set_image_notifier(self, fn):
+                pass
+
+            def set_kill_event(self, ev):
+                pass
+
+            def run(self, trigger_pos=None):
+                self.calls.append(trigger_pos)
+                return self.next_result
+
+        class DonateMatcher:
+            def __init__(self):
+                self.show_help = False
+                self.show_alliance = True
+
+            def find_template(self, screen, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'base_btn.png':
+                    return (100, 1500)
+                if name == 'alliance_entry.png' and self.show_alliance:
+                    return (820, 1510)
+                if name == 'help_btn.png' and self.show_help:
+                    return (750, 1120)
+                return None
+
+        sp = os.path.join(self._tmp.name, 'settings_donate.json')
+        drv = StaticDriver()
+        clock = {'now': datetime(2026, 12, 23, 4, 59, 0)}
+
+        orig_donate_cls = engine_mod.TASK_MAP['donate']
+        orig_help_cls = engine_mod.TASK_MAP['help']
+        help_runs = []
+
+        class CountingHelpTask(FakeResultTask):
+            def run(self, *args, **kwargs):
+                help_runs.append(1)
+                return True
+
+        engine_mod.TASK_MAP['donate'] = FakeDonateTask
+        engine_mod.TASK_MAP['help'] = CountingHelpTask
+        try:
+            e = BotEngine(
+                drv, cycle_interval=0.1, logger=self.logger,
+                user_id='donate_test', enabled_tasks={'help'},  # gather disabled -> donate still runs!
+                settings_path=sp,
+            )
+            msgs = []
+            e.set_notifier(msgs.append)
+            e._now_fn = lambda: clock['now']
+            e.is_fresh_start = False
+            e._pending_world_nav = False
+            e._pending_squad_confirm = False
+            matcher = DonateMatcher()
+            e.matcher = matcher
+            donate_task = e._task_instances['donate']
+
+            with mock.patch.object(engine_mod, 'GameLaunchTask', lambda d: FakeResultTask(d, True)), \
+                 mock.patch.object(engine_mod, 'ExitStuckStateTask', lambda d: FakeResultTask(d, True)):
+                # 1. 04:59 -> before window, does NOT run
+                e._cycle_tasks()
+                self.assertEqual(donate_task.calls, [])
+                self.assertIn('✅ daily_donate (05:00): ON', e.format_tasks())
+
+                # 2. 05:00 with live help trigger -> help wins priority over daily donate
+                clock['now'] = datetime(2026, 12, 23, 5, 0, 0)
+                matcher.show_help = True
+                e._cycle_tasks()
+                self.assertEqual(len(help_runs), 1)
+                self.assertEqual(donate_task.calls, [])
+
+                # 3. 05:00 with no live trigger -> daily donate runs ONCE, records stats & DB
+                matcher.show_help = False
+                e._cycle_tasks()
+                self.assertEqual(donate_task.calls, [(820, 1510)])
+                self.assertEqual(e.stats.today_alliance_donate_count, 12)
+                self.assertEqual(e.stats.alliance_donate_count, 12)
+                self.assertIn('Alliance Tech Donated (Normal): 12 | Total: 12', e.stats.format_stats())
+                self.assertIn('[done today]', e.format_tasks())
+                recs = self.logger.fetch_all()
+                self.assertTrue(any(r['event'] == 'donate' and r['info'] == '12/30' for r in recs))
+
+                # 4. Still 05:05 same day -> does NOT run a second time
+                clock['now'] = datetime(2026, 12, 23, 5, 5, 0)
+                e._cycle_tasks()
+                self.assertEqual(len(donate_task.calls), 1)
+
+                # 5. Next day 05:00 with failure -> retries up to 3 times with cooldown, then stops for day
+                clock['now'] = datetime(2026, 12, 24, 5, 0, 0)
+                donate_task.next_result = False
+                e._cycle_tasks()
+                self.assertEqual(len(donate_task.calls), 2)
+                # Cooldown blocks immediate retry
+                e._cycle_tasks()
+                self.assertEqual(len(donate_task.calls), 2)
+                # Expire cooldown for attempts 2 and 3
+                e._daily_donate_cooldown_until = 0.0
+                e._cycle_tasks()
+                self.assertEqual(len(donate_task.calls), 3)
+                e._daily_donate_cooldown_until = 0.0
+                e._cycle_tasks()
+                self.assertEqual(len(donate_task.calls), 4)
+                self.assertTrue(any('failed after 3 attempts' in m for m in msgs))
+                # Marked done for 2026-12-24 -> no 4th attempt
+                e._daily_donate_cooldown_until = 0.0
+                e._cycle_tasks()
+                self.assertEqual(len(donate_task.calls), 4)
+
+                # 6. 06:00 on new day -> outside window, does NOT run
+                clock['now'] = datetime(2026, 12, 25, 6, 0, 0)
+                donate_task.next_result = True
+                e._cycle_tasks()
+                self.assertEqual(len(donate_task.calls), 4)
+
+                # 7. /disable donate persists and suppresses 05:00 run
+                e.disable_task('donate')
+                self.assertFalse(e.daily_alliance_donate)
+                self.assertIn('❌ daily_donate (05:00): OFF', e.format_tasks())
+                clock['now'] = datetime(2026, 12, 26, 5, 0, 0)
+                e._cycle_tasks()
+                self.assertEqual(len(donate_task.calls), 4)
+
+                # Reload from persisted settings_path -> stays False
+                e2 = BotEngine(
+                    drv, cycle_interval=0.1, logger=self.logger,
+                    user_id='donate_test', enabled_tasks={'help'},
+                    settings_path=sp,
+                )
+                self.assertFalse(e2.daily_alliance_donate)
+
+                # Re-enable via /enable donate -> persists True and runs at 05:00
+                e.enable_task('donate')
+                self.assertTrue(e.daily_alliance_donate)
+                e._cycle_tasks()
+                self.assertEqual(len(donate_task.calls), 5)
+
+                # 8. Manual /run donate works anytime (even outside 05:00)
+                clock['now'] = datetime(2026, 12, 26, 15, 0, 0)
+                e._run_task_once('donate')
+                self.assertEqual(len(donate_task.calls), 6)
+                self.assertEqual(e.stats.alliance_donate_count, 36)
+        finally:
+            engine_mod.TASK_MAP['donate'] = orig_donate_cls
+            engine_mod.TASK_MAP['help'] = orig_help_cls
+
 
 if __name__ == '__main__':
     unittest.main()
