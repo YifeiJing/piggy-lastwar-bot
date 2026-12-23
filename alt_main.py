@@ -98,12 +98,34 @@ CHAT_SHARE_LOCATION_BTN_TEMPLATE = 'chat_share_location_btn.png'
 CHAT_SEND_CONFIRM_BTN_TEMPLATE = 'chat_send_confirm_btn.png'
 ALLIANCE_ENTRY_TEMPLATE = 'alliance_entry.png'
 ALLIANCE_LIST_AREA = (180, 330, 880, 1420)
-ALLIANCE_HEADER_AREA = (0, 110, 900, 320)
+ALLIANCE_HEADER_AREA = (0, 0, 900, 340)
 ALLIANCE_CARD_ROW_HEIGHT = 210
 ALLIANCE_APPLY_MIN_X = 600
-ALLIANCE_APPLY_BUTTON_TEXTS = ('申请', '加入')
+ALLIANCE_APPLY_BUTTON_TEXTS = ('申请', '申請', '加入')
+ALLIANCE_JOIN_HEADER_KEYWORDS = (
+    '加入',
+    '搜索',
+    '搜尋',
+    '创建',
+    '創建',
+    '同盟列表',
+    '聯盟列表',
+    '推荐',
+    '推薦',
+)
+ALLIANCE_ALREADY_IN_KEYWORDS = (
+    '同盟科技',
+    '同盟礼物',
+    '同盟禮物',
+    '同盟成员',
+    '同盟成員',
+    '同盟战争',
+    '同盟戰爭',
+    '联盟科技',
+    '聯盟科技',
+)
 ALLIANCE_SCROLL_SWIPE = (450, 1150, 450, 550, 400)
-ALLIANCE_MAX_SCROLLS = 5
+ALLIANCE_MAX_SCROLLS = 8
 CRYSTAL_BOSS_ENTRY_TEMPLATE = 'crystal_boss_entry.png'
 CRYSTAL_BOSS_GOTO_TEMPLATE = 'crystal_boss_goto_btn.png'
 CRYSTAL_BOSS_ATTACK_TEMPLATE = 'crystal_boss_attack_btn.png'
@@ -797,46 +819,53 @@ def _handle_base_relocated(
         return False
 
 
-def _find_alliance_apply_pos(
+def _extract_ocr_entries(
     ocr_engine,
     screen,
-    target_alliance: str,
-    scan_area=ALLIANCE_LIST_AREA,
-) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int, int, int]]]:
-    """Locate target_alliance in the join-alliance list and its paired 申请/加入 button.
-
-    Returns (apply_center_or_None, target_box_xyxy_or_None) in full-screen coordinates.
-    """
-    if screen is None or not target_alliance or ocr_engine is None:
-        return None, None
-    needle = str(target_alliance).strip().lower()
-    if not needle:
-        return None, None
-
+    scan_area=None,
+) -> List[Tuple[str, Tuple[int, int, int, int]]]:
+    """Run OCR once on scan_area and return [(text, xyxy_in_full_screen), ...]."""
+    if screen is None or ocr_engine is None:
+        return []
     run_ocr = getattr(ocr_engine, '_run_ocr', None)
     if not callable(run_ocr):
-        return None, None
-
+        return []
     cropped, off_x, off_y = _crop_image(screen, scan_area)
     if cropped is None:
-        return None, None
-
+        return []
     try:
         res = run_ocr(cropped)
     except Exception as exc:
-        print(f"[-] [alt] Alliance list OCR failed: {exc}")
-        return None, None
-
+        print(f"[-] [alt] Alliance OCR failed: {exc}")
+        return []
     txts = getattr(res, 'txts', None) if res is not None else None
     boxes = getattr(res, 'boxes', None) if res is not None else None
     if txts is None or boxes is None:
-        return None, None
-
+        return []
     entries = []
     for text, box in zip(txts, boxes):
         xyxy = _box_to_xyxy(box, off_x, off_y)
         if xyxy is not None:
             entries.append((str(text).strip(), xyxy))
+    return entries
+
+
+def _scan_alliance_list(
+    ocr_engine,
+    screen,
+    target_alliance: str,
+    scan_area=ALLIANCE_LIST_AREA,
+) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int, int, int]], List[Tuple[str, Tuple[int, int, int, int]]]]:
+    """OCR the alliance list once and return (apply_pos, target_box, entries)."""
+    if screen is None or not target_alliance or ocr_engine is None:
+        return None, None, []
+    needle = str(target_alliance).strip().lower()
+    if not needle:
+        return None, None, []
+
+    entries = _extract_ocr_entries(ocr_engine, screen, scan_area=scan_area)
+    if not entries:
+        return None, None, []
 
     target_box = None
     for text, xyxy in entries:
@@ -845,7 +874,7 @@ def _find_alliance_apply_pos(
             break
 
     if target_box is None:
-        return None, None
+        return None, None, entries
 
     ty1 = target_box[1]
     best_btn = None
@@ -863,16 +892,59 @@ def _find_alliance_apply_pos(
                 best_dy = dy
                 best_btn = (cx, cy)
 
+    return best_btn, target_box, entries
+
+
+def _find_alliance_apply_pos(
+    ocr_engine,
+    screen,
+    target_alliance: str,
+    scan_area=ALLIANCE_LIST_AREA,
+) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int, int, int]]]:
+    """Locate target_alliance in the join-alliance list and its paired 申请/加入 button.
+
+    Returns (apply_center_or_None, target_box_xyxy_or_None) in full-screen coordinates.
+    """
+    best_btn, target_box, _entries = _scan_alliance_list(
+        ocr_engine, screen, target_alliance, scan_area=scan_area
+    )
     return best_btn, target_box
 
 
-def _is_join_alliance_screen(ocr_engine, screen) -> bool:
-    """Return True if the Join Alliance header/search UI is visible."""
+def _entries_indicate_join_list(entries) -> bool:
+    """Return True if OCR entries in the alliance list contain Apply/Join buttons."""
+    for text, xyxy in entries or ():
+        if not any(btn_kw in text for btn_kw in ALLIANCE_APPLY_BUTTON_TEXTS):
+            continue
+        cx = (xyxy[0] + xyxy[2]) // 2
+        if cx >= ALLIANCE_APPLY_MIN_X:
+            return True
+    return False
+
+
+def _entries_indicate_already_in_alliance(entries) -> bool:
+    """Return True if OCR entries contain in-alliance menu items (e.g. 同盟科技)."""
+    for text, _xyxy in entries or ():
+        if any(kw in text for kw in ALLIANCE_ALREADY_IN_KEYWORDS):
+            return True
+    return False
+
+
+def _is_join_alliance_screen(ocr_engine, screen, list_entries=None) -> bool:
+    """Return True if the Join Alliance header/search UI or list Apply buttons are visible."""
+    if _entries_indicate_join_list(list_entries):
+        return True
     if screen is None or ocr_engine is None:
         return False
-    return (
-        _find_ocr_target_center(ocr_engine, screen, '加入', scan_area=ALLIANCE_HEADER_AREA) is not None
-        or _find_ocr_target_center(ocr_engine, screen, '搜索同盟', scan_area=ALLIANCE_HEADER_AREA) is not None
+    if callable(getattr(ocr_engine, '_run_ocr', None)):
+        header_entries = _extract_ocr_entries(ocr_engine, screen, scan_area=ALLIANCE_HEADER_AREA)
+        for text, _xyxy in header_entries:
+            if any(kw in text for kw in ALLIANCE_JOIN_HEADER_KEYWORDS):
+                return True
+        return False
+    return any(
+        _find_ocr_target_center(ocr_engine, screen, kw, scan_area=ALLIANCE_HEADER_AREA) is not None
+        for kw in ('加入', '搜索同盟', '搜索')
     )
 
 
@@ -913,7 +985,7 @@ def _join_alliance(
                 print('[-] [alt] Screenshot failed inside alliance menu.')
                 return False, 'Screenshot failed'
 
-            apply_pos, target_box = _find_alliance_apply_pos(ocr_engine, screen, target)
+            apply_pos, target_box, list_entries = _scan_alliance_list(ocr_engine, screen, target)
             if apply_pos is not None:
                 print(f"[*] [alt] Found {target!r} (box={target_box}) — tapping 申请 at {apply_pos}...")
                 driver.tap(apply_pos[0], apply_pos[1])
@@ -935,12 +1007,51 @@ def _join_alliance(
                 )
                 return False, 'Apply button not found'
 
-            if scroll_idx == 0 and not _is_join_alliance_screen(ocr_engine, screen):
-                print(
-                    f"[-] [alt] Join Alliance screen not detected (already in an alliance?) "
-                    f"— skipping join {target!r}."
-                )
-                return False, 'Not on join screen'
+            if scroll_idx == 0:
+                if _entries_indicate_already_in_alliance(list_entries):
+                    print(
+                        f"[-] [alt] Already in an alliance (in-alliance menu detected) "
+                        f"— skipping join {target!r}."
+                    )
+                    return False, 'Not on join screen'
+                if not _is_join_alliance_screen(ocr_engine, screen, list_entries=list_entries):
+                    # Wait briefly once in case the alliance menu was still animating open.
+                    if _interruptible_sleep(1.5, stop_event):
+                        raise TaskKilled('alt cycle stopped waiting for join alliance screen')
+                    retry_screen = driver.screenshot()
+                    if retry_screen is not None:
+                        apply_pos, target_box, list_entries = _scan_alliance_list(
+                            ocr_engine, retry_screen, target
+                        )
+                        if apply_pos is not None:
+                            print(f"[*] [alt] Found {target!r} (box={target_box}) — tapping 申请 at {apply_pos}...")
+                            driver.tap(apply_pos[0], apply_pos[1])
+                            if _interruptible_sleep(1.5, stop_event):
+                                raise TaskKilled('alt cycle stopped after tapping alliance apply')
+                            print(f"[*] [alt] Applied to alliance {target!r}.")
+                            return True, 'Applied'
+                        if target_box is not None:
+                            if target_box[1] > 1180 and hasattr(driver, 'swipe'):
+                                print(f"[*] [alt] Found {target!r} near bottom edge ({target_box}) — scrolling slightly...")
+                                driver.swipe(450, 1200, 450, 800, 350)
+                                if _interruptible_sleep(1.0, stop_event):
+                                    raise TaskKilled('alt cycle stopped scrolling alliance card into view')
+                                continue
+                            print(
+                                f"[-] [alt] Found {target!r} at {target_box}, but no 申请 button "
+                                '(already applied or requirements not met).'
+                            )
+                            return False, 'Apply button not found'
+                        screen = retry_screen
+                    if _entries_indicate_already_in_alliance(list_entries) or not _is_join_alliance_screen(
+                        ocr_engine, screen, list_entries=list_entries
+                    ):
+                        sample_txts = [t for t, _ in list_entries[:6]]
+                        print(
+                            f"[-] [alt] Join Alliance screen not detected (already in an alliance? "
+                            f"list_ocr={sample_txts}) — skipping join {target!r}."
+                        )
+                        return False, 'Not on join screen'
 
             if scroll_idx < ALLIANCE_MAX_SCROLLS and hasattr(driver, 'swipe'):
                 x1, y1, x2, y2, dur = ALLIANCE_SCROLL_SWIPE

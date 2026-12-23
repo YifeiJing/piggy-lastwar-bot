@@ -2714,6 +2714,228 @@ class TestAltDynamicRescheduling(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(seen_join, ['DGET', ''])
 
+    def test_join_alliance_scrolls_when_dget_is_below_fold_and_header_ocr_misses(self):
+        """If DGET is not on page 1, list 申请 buttons still confirm join screen so it scrolls and re-OCRs."""
+        f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        f_page1 = np.full((1600, 900, 3), 2, dtype=np.uint8)
+        f_page2 = np.full((1600, 900, 3), 3, dtype=np.uint8)
+
+        class SeqDriver:
+            def __init__(self, frames):
+                self._frames = list(frames)
+                self._idx = 0
+                self.actions = []
+
+            def screenshot(self):
+                if self._idx < len(self._frames):
+                    f = self._frames[self._idx]
+                    self._idx += 1
+                    return f
+                return self._frames[-1]
+
+            def tap(self, x, y):
+                self.actions.append(('tap', x, y))
+
+            def swipe(self, x1, y1, x2, y2, dur=350):
+                self.actions.append(('swipe', x1, y1, x2, y2, dur))
+
+        class FrameMatcher:
+            def find_template(self, screen, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if screen is f_world and name in ('alliance_entry.png', 'base_btn.png'):
+                    return (817, 1138) if name == 'alliance_entry.png' else (100, 200)
+                return None
+
+        class _OCRRes:
+            def __init__(self, txts, boxes):
+                self.txts = txts
+                self.boxes = boxes
+
+        class ScrollOCR:
+            def _run_ocr(self, cropped):
+                val = int(cropped[0, 0, 0])
+                h = cropped.shape[0]
+                if val == 2 and h > 500:  # page 1 list area: other alliances + 申请, no DGET
+                    return _OCRRes(
+                        ['[AAA]Alpha', '申请', '[BBB]Beta', '申请'],
+                        [
+                            [[47, 36], [300, 36], [300, 76], [47, 76]],
+                            [[510, 138], [597, 138], [597, 191], [510, 191]],
+                            [[47, 491], [300, 491], [300, 533], [47, 533]],
+                            [[511, 593], [596, 593], [596, 647], [511, 647]],
+                        ],
+                    )
+                if val == 3 and h > 500:  # page 2 list area after scroll: DGET + 申请
+                    return _OCRRes(
+                        ['[DGET]莫忘Dont forget', '申请'],
+                        [
+                            [[47, 100], [406, 100], [406, 140], [47, 140]],
+                            [[510, 202], [597, 202], [597, 255], [510, 255]],
+                        ],
+                    )
+                # Header OCR returns empty to prove list 申请 buttons alone suffice.
+                return _OCRRes([], [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ('alliance_entry.png', 'base_btn.png', 'world_btn.png', 'go_back_btn.png'):
+                with open(os.path.join(tmp, name), 'wb') as f:
+                    f.write(b'')
+            driver = SeqDriver([f_world, f_page1, f_page2, f_world])
+            with mock.patch.object(alt_main, '_interruptible_sleep', return_value=False):
+                ok, status = alt_main._join_alliance(
+                    driver=driver,
+                    target_alliance='DGET',
+                    assets_dir=tmp,
+                    matcher=FrameMatcher(),
+                    ocr_engine=ScrollOCR(),
+                    stop_event=None,
+                )
+
+        self.assertTrue(ok)
+        self.assertEqual(status, 'Applied')
+        self.assertIn(('swipe', *alt_main.ALLIANCE_SCROLL_SWIPE), driver.actions)
+        # off_x=180, off_y=330 -> apply center (180+553, 330+228) = (733, 558)
+        self.assertIn(('tap', 733, 558), driver.actions)
+
+    def test_join_alliance_skips_scrolling_when_already_in_alliance_menu(self):
+        """If 同盟科技 is detected in alliance menu, skip without scrolling."""
+        f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        f_in_alliance = np.full((1600, 900, 3), 2, dtype=np.uint8)
+
+        class SeqDriver:
+            def __init__(self, frames):
+                self._frames = list(frames)
+                self._idx = 0
+                self.actions = []
+
+            def screenshot(self):
+                if self._idx < len(self._frames):
+                    f = self._frames[self._idx]
+                    self._idx += 1
+                    return f
+                return self._frames[-1]
+
+            def tap(self, x, y):
+                self.actions.append(('tap', x, y))
+
+            def swipe(self, x1, y1, x2, y2, dur=350):
+                self.actions.append(('swipe', x1, y1, x2, y2, dur))
+
+        class FrameMatcher:
+            def find_template(self, screen, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if screen is f_world and name in ('alliance_entry.png', 'base_btn.png'):
+                    return (817, 1138) if name == 'alliance_entry.png' else (100, 200)
+                return None
+
+        class _OCRRes:
+            def __init__(self, txts, boxes):
+                self.txts = txts
+                self.boxes = boxes
+
+        class InAllianceOCR:
+            def _run_ocr(self, cropped):
+                if int(cropped[0, 0, 0]) == 2:
+                    return _OCRRes(['同盟科技', '同盟礼物'], [[[100, 100], [200, 100], [200, 140], [100, 140]], [[300, 100], [400, 100], [400, 140], [300, 140]]])
+                return _OCRRes([], [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ('alliance_entry.png', 'base_btn.png', 'world_btn.png', 'go_back_btn.png'):
+                with open(os.path.join(tmp, name), 'wb') as f:
+                    f.write(b'')
+            driver = SeqDriver([f_world, f_in_alliance, f_world])
+            with mock.patch.object(alt_main, '_interruptible_sleep', return_value=False):
+                ok, status = alt_main._join_alliance(
+                    driver=driver,
+                    target_alliance='DGET',
+                    assets_dir=tmp,
+                    matcher=FrameMatcher(),
+                    ocr_engine=InAllianceOCR(),
+                    stop_event=None,
+                )
+
+        self.assertFalse(ok)
+        self.assertEqual(status, 'Not on join screen')
+        self.assertFalse(any(a[0] == 'swipe' for a in driver.actions))
+
+    def test_run_cycle_priority_share_location_then_join_dget_then_vs_records(self):
+        """After startup: share base location -> join_alliance (DGET) -> VS Records."""
+        order = []
+        f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
+
+        class FakeLaunchTask:
+            just_launched = False
+
+            def __init__(self, driver, **kwargs):
+                pass
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class RecordingVSTask:
+            def __init__(self, **kwargs):
+                pass
+
+            def run(self, due_slot):
+                order.append('vs_records')
+                return {'slot_name': due_slot['slot_name'], 'status': 'completed', 'images_sent': 1}
+
+        class RecordingGatherTask:
+            def __init__(self, driver, **kwargs):
+                self.dispatched_squad = None
+                self.last_gather_info = None
+                self.last_badge_diag = {}
+
+            def run(self, available_squads=None):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['relocate_notify_target'] = 'Olivia小明'
+            cfg.ACCOUNTS[1]['post_gather_wait'] = 0.0
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2]
+            cfg.ASSETS_DIR = tmp
+            for asset_name in ('base_btn.png', 'world_btn.png', 'go_back_btn.png'):
+                with open(os.path.join(cfg.ASSETS_DIR, asset_name), 'wb') as f:
+                    f.write(b'')
+
+            driver = _FakeDriver([f_world] * 8)
+
+            def fake_share(**kwargs):
+                order.append('share_location')
+                return True
+
+            def fake_join(**kwargs):
+                order.append(f"join:{kwargs['target_alliance']}")
+                return True, 'Applied'
+
+            with (
+                mock.patch.object(alt_main, '_interruptible_sleep', return_value=False),
+                mock.patch.object(alt_main, '_is_base_relocated_popup', return_value=False),
+                mock.patch.object(alt_main, '_share_location_via_chat', side_effect=fake_share),
+                mock.patch.object(alt_main, '_join_alliance', side_effect=fake_join),
+                mock.patch.object(
+                    alt_main,
+                    'resolve_due_vs_slot',
+                    return_value={'slot_name': 'daily', 'wait_seconds': 0.0, 'target_weekday': 1},
+                ),
+            ):
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=_FakeMatcher({}),
+                    ocr_engine=types.SimpleNamespace(extract_texts=lambda *a, **kw: []),
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=RecordingGatherTask,
+                    vs_task_cls=RecordingVSTask,
+                    force_share_location=True,
+                    join_alliance='DGET',
+                    report_fn=lambda _: None,
+                )
+
+        self.assertTrue(ok)
+        self.assertEqual(order, ['share_location', 'join:DGET', 'vs_records'])
+
     def test_tap_base_and_gold_mine_also_taps_purple_mine_when_configured(self):
         class BaseMatcher:
             def find_template(self, screen, template_path, threshold=0.82, scan_area=None):
