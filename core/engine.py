@@ -100,6 +100,7 @@ class TeamState(Enum):
     GATHERING = 5
     BUSY = 6
     RETURNING = 7
+    DEAD = 8
 
 
 class Stats:
@@ -309,6 +310,8 @@ class BotEngine:
     MAX_SQUAD_CONFIRM_BASE_ATTEMPTS = 3
     MAX_WORLD_NAV_ATTEMPTS = 4
     SQUAD_IDLE_MISS_THRESHOLD = 2
+    SQUAD_DEAD_SKULL_THRESHOLD = 0.82
+    SQUAD_DEAD_PORTRAIT_THRESHOLD = 0.65
     LOGOUT_OCR_KEYWORDS = (
         '其他裝置', '其他設備', '其他设备', '在其他', '異地', '异地',
         '重新登錄', '重新登录', '頂號', '顶号', 'another device', 'logged in',
@@ -1517,7 +1520,7 @@ class BotEngine:
         lines = ['Squad status:']
         for sid in self.SQUAD_IDS:
             st = states.get(sid, TeamState.IDLE)
-            icon = '🟢' if st is TeamState.IDLE else '🟠'
+            icon = '🟢' if st is TeamState.IDLE else ('💀' if st is TeamState.DEAD else '🟠')
             roles = [rname for rname in ('DW', 'ZB', 'DE', 'DS') if sid in rally_squads_map[rname]]
             if sid in gather_squads:
                 roles.append('Gather')
@@ -2910,14 +2913,81 @@ class BotEngine:
             return TeamState.BUSY, detail
         return fallback, detail
 
+    def _detect_dead_squads(self, screen, unmatched_sids, templates, sidebar_roi) -> dict:
+        """Detect dead/skull-overlaid squads on the World Map sidebar and identify
+        which unmatched squad each skull belongs to via masked outer-portrait NCC."""
+        if not unmatched_sids or screen is None or not hasattr(self.matcher, 'find_all_masked'):
+            return {}
+
+        skull_path = os.path.join(ASSETS_DIR, 'squad_dead_skull.png')
+        try:
+            skull_hits = self.matcher.find_all_masked(
+                screen,
+                skull_path,
+                threshold=self.SQUAD_DEAD_SKULL_THRESHOLD,
+                scan_area=sidebar_roi,
+            )
+        except Exception as e:
+            print(f"[-] Dead squad skull detection error: {e}")
+            return {}
+        if not skull_hits:
+            return {}
+
+        loaded = TemplateMatcher._load_masked_template(skull_path)
+        if loaded is None:
+            return {}
+        skull_gray, skull_mask = loaded
+        s_h, s_w = skull_gray.shape[:2]
+        visible_mask = cv2.erode(
+            np.where(skull_mask == 0, np.uint8(255), np.uint8(0)),
+            np.ones((3, 3), np.uint8),
+            iterations=1,
+        )
+
+        # Build candidate templates for unmatched squads
+        cand_templates = {}
+        for sid in unmatched_sids:
+            tmpl = templates.get(sid)
+            if tmpl is None and sid == 1:
+                tmpl = TemplateMatcher._load_template(
+                    os.path.join(ASSETS_DIR, 'quad_leader.png'), grayscale=True
+                )
+            if tmpl is not None:
+                cand_templates[sid] = tmpl
+
+        if not cand_templates:
+            return {}
+
+        img_h, img_w = screen.shape[:2]
+        scored_pairs = []
+        for hit_idx, (cx, cy, lx, ly, _skull_score) in enumerate(skull_hits):
+            if ly < 0 or lx < 0 or ly + s_h > img_h or lx + s_w > img_w:
+                continue
+            portrait = screen[ly:ly + s_h, lx:lx + s_w]
+            for sid, tmpl in cand_templates.items():
+                score = TemplateMatcher.match_masked_portrait(portrait, tmpl, visible_mask)
+                if score >= self.SQUAD_DEAD_PORTRAIT_THRESHOLD:
+                    scored_pairs.append((score, sid, hit_idx, (cx, cy)))
+
+        scored_pairs.sort(key=lambda item: item[0], reverse=True)
+        assigned: dict = {}
+        used_hits = set()
+        for _score, sid, hit_idx, pos in scored_pairs:
+            if sid in assigned or hit_idx in used_hits:
+                continue
+            assigned[sid] = pos
+            used_hits.add(hit_idx)
+        return assigned
+
     def _update_squad_state(self, screen, force_ocr: bool = False):
         sidebar_roi = self.SQUAD_SCAN_AREA
         now_mono = time.monotonic()
         with self._config_lock:
             templates = dict(self._squad_templates)
         with self._squad_lock:
+            alive_hits = {}
+            unmatched_sids = []
             for sid in self.SQUAD_IDS:
-                prev = self.squad_states.get(sid, TeamState.IDLE)
                 tmpl = templates.get(sid)
                 if tmpl is not None and hasattr(self.matcher, 'find_template_img'):
                     pos = self.matcher.find_template_img(
@@ -2929,44 +2999,70 @@ class BotEngine:
                     )
                 else:
                     pos = None
-
+                alive_hits[sid] = pos
                 if pos is None:
-                    if prev is TeamState.IDLE:
-                        new_state = TeamState.IDLE
-                        self._squad_miss_counts[sid] = 0
-                        self.squad_status_details[sid] = ''
-                        self._squad_ocr_checked_at[sid] = 0.0
-                    else:
-                        misses = self._squad_miss_counts.get(sid, 0) + 1
-                        self._squad_miss_counts[sid] = misses
-                        if misses >= self.SQUAD_IDLE_MISS_THRESHOLD:
+                    unmatched_sids.append(sid)
+
+            dead_hits = (
+                self._detect_dead_squads(screen, unmatched_sids, templates, sidebar_roi)
+                if unmatched_sids else {}
+            )
+
+            for sid in self.SQUAD_IDS:
+                prev = self.squad_states.get(sid, TeamState.IDLE)
+                if sid in dead_hits:
+                    pos = dead_hits[sid]
+                    self._squad_miss_counts[sid] = 0
+                    age = now_mono - self._squad_ocr_checked_at.get(sid, 0.0)
+                    need_ocr = (
+                        force_ocr
+                        or prev is not TeamState.DEAD
+                        or age >= self.SQUAD_MOVING_RECHECK_SECONDS
+                    )
+                    if need_ocr:
+                        _, detail = self._classify_sidebar_state(screen, sid, pos)
+                        self.squad_status_details[sid] = detail
+                        self._squad_ocr_checked_at[sid] = now_mono
+                    new_state = TeamState.DEAD
+                else:
+                    pos = alive_hits[sid]
+                    if pos is None:
+                        if prev is TeamState.IDLE:
                             new_state = TeamState.IDLE
                             self._squad_miss_counts[sid] = 0
                             self.squad_status_details[sid] = ''
                             self._squad_ocr_checked_at[sid] = 0.0
                         else:
-                            new_state = prev
-                else:
-                    self._squad_miss_counts[sid] = 0
-                    age = now_mono - self._squad_ocr_checked_at.get(sid, 0.0)
-                    need_ocr = (
-                        force_ocr
-                        or prev is TeamState.IDLE
-                        or (
-                            prev in (TeamState.MOVING, TeamState.RALLYING, TeamState.BUSY)
-                            and age >= self.SQUAD_MOVING_RECHECK_SECONDS
-                        )
-                        or (
-                            prev is TeamState.GATHERING
-                            and age >= self.SQUAD_GATHERING_RECHECK_SECONDS
-                        )
-                    )
-                    if need_ocr:
-                        new_state, detail = self._classify_sidebar_state(screen, sid, pos)
-                        self.squad_status_details[sid] = detail
-                        self._squad_ocr_checked_at[sid] = now_mono
+                            misses = self._squad_miss_counts.get(sid, 0) + 1
+                            self._squad_miss_counts[sid] = misses
+                            if misses >= self.SQUAD_IDLE_MISS_THRESHOLD:
+                                new_state = TeamState.IDLE
+                                self._squad_miss_counts[sid] = 0
+                                self.squad_status_details[sid] = ''
+                                self._squad_ocr_checked_at[sid] = 0.0
+                            else:
+                                new_state = prev
                     else:
-                        new_state = prev
+                        self._squad_miss_counts[sid] = 0
+                        age = now_mono - self._squad_ocr_checked_at.get(sid, 0.0)
+                        need_ocr = (
+                            force_ocr
+                            or prev in (TeamState.IDLE, TeamState.DEAD)
+                            or (
+                                prev in (TeamState.MOVING, TeamState.RALLYING, TeamState.BUSY)
+                                and age >= self.SQUAD_MOVING_RECHECK_SECONDS
+                            )
+                            or (
+                                prev is TeamState.GATHERING
+                                and age >= self.SQUAD_GATHERING_RECHECK_SECONDS
+                            )
+                        )
+                        if need_ocr:
+                            new_state, detail = self._classify_sidebar_state(screen, sid, pos)
+                            self.squad_status_details[sid] = detail
+                            self._squad_ocr_checked_at[sid] = now_mono
+                        else:
+                            new_state = prev
 
                 self.squad_positions[sid] = pos
                 self.squad_states[sid] = new_state
