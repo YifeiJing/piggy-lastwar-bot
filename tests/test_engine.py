@@ -5174,6 +5174,141 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
         self.assertEqual(pos, (200, 740))
         self.assertEqual(drv.taps, [(200, 740)])
 
+    def test_set_zb_lead_level_upsert_remove_persist_and_format(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = os.path.join(tmp, 'settings_zblead.json')
+            rally_cfg = [
+                {
+                    'name': 'ZB',
+                    'enabled': True,
+                    'level': 80,
+                    'squads': [1],
+                    'any_squad_max_level': 65,
+                    'any_squad_lead_levels': {'Volare': 80},
+                    'whitelist': [],
+                },
+            ]
+            e = BotEngine(
+                FakeDriver(),
+                cycle_interval=3.0,
+                logger=self.logger,
+                settings_path=settings_path,
+            )
+            e.set_rally_preference(rally_cfg)
+            notices = []
+            e.set_notifier(notices.append)
+
+            # Add new multi-word lead (copy-on-write: swaps a new dict, old ref untouched)
+            zb_pref = [p for p in e._rally_preference if p['name'] == 'ZB'][0]
+            old_map_before_add = zb_pref['any_squad_lead_levels']
+            self.assertTrue(e.set_ZB_lead_level('Mini Hades', 85))
+            map_after_add = zb_pref['any_squad_lead_levels']
+            self.assertIsNot(map_after_add, old_map_before_add)
+            self.assertEqual(old_map_before_add, {'Volare': 80})
+
+            # Update existing lead case-insensitively (keeps original key 'Volare', copy-on-write)
+            self.assertTrue(e.set_ZB_lead_level('volare', 90))
+            map_after_update = zb_pref['any_squad_lead_levels']
+            self.assertIsNot(map_after_update, map_after_add)
+            self.assertEqual(map_after_add, {'Volare': 80, 'Mini Hades': 85})
+            self.assertEqual(map_after_update, {'Volare': 90, 'Mini Hades': 85})
+            # Synced to live rally task instance
+            task_zb = [p for p in e._task_instances['rally']._rally_preference if p['name'] == 'ZB'][0]
+            self.assertEqual(task_zb['any_squad_lead_levels'], {'Volare': 90, 'Mini Hades': 85})
+
+            # Format output includes both base threshold and leads
+            fmt = e.format_zb_lead_levels()
+            self.assertIn('ZB any-squad default: <= 65', fmt)
+            self.assertIn('• Volare: <= 90', fmt)
+            self.assertIn('• Mini Hades: <= 85', fmt)
+
+            # Invalid inputs rejected
+            self.assertFalse(e.set_ZB_lead_level('', 80))
+            self.assertFalse(e.set_ZB_lead_level('Mini Hades', -5))
+            self.assertFalse(e.set_ZB_lead_level('Mini Hades', True))
+
+            # Reloading engine preserves persisted lead map
+            e2 = BotEngine(
+                FakeDriver(),
+                cycle_interval=3.0,
+                logger=self.logger,
+                settings_path=settings_path,
+            )
+            zb_pref2 = [p for p in e2._rally_preference if p['name'] == 'ZB'][0]
+            self.assertEqual(zb_pref2['any_squad_lead_levels'], {'Volare': 90, 'Mini Hades': 85})
+
+            # Remove with level=0 (case-insensitive, copy-on-write) and reject missing removal
+            old_map_before_rm = zb_pref2['any_squad_lead_levels']
+            self.assertTrue(e2.set_ZB_lead_level('mini hades', 0))
+            map_after_rm = zb_pref2['any_squad_lead_levels']
+            self.assertIsNot(map_after_rm, old_map_before_rm)
+            self.assertEqual(old_map_before_rm, {'Volare': 90, 'Mini Hades': 85})
+            self.assertEqual(map_after_rm, {'Volare': 90})
+            self.assertFalse(e2.set_ZB_lead_level('NoSuchLead', 0))
+
+    def test_wave2_rally_case_insensitive_zb_validation_cycle_interval_and_stats_lock(self):
+        # 1. Case-insensitive rally preference lookup (lowercase 'de' & 'zb' updated in place, no duplicates)
+        e = BotEngine(FakeDriver(), cycle_interval=3.0, logger=self.logger)
+        e.set_rally_preference([
+            {'name': 'de', 'enabled': False, 'level': [20, 30], 'squads': [2, 3], 'whitelist': []},
+            {'name': 'zb', 'enabled': False, 'level': 70, 'squads': [1], 'whitelist': []},
+        ])
+        self.assertTrue(e.set_DE_preference(True, 25, 30))
+        self.assertEqual(len([p for p in e._rally_preference if p['name'].upper() == 'DE']), 1)
+        e.disable_task('de')
+        self.assertFalse([p for p in e._rally_preference if p['name'].upper() == 'DE'][0]['enabled'])
+
+        # 2. set_ZB_whitelist calls _notify OUTSIDE _config_lock & creates ZB pref if absent
+        e_empty = BotEngine(FakeDriver(), cycle_interval=3.0, logger=self.logger)
+        e_empty.set_rally_preference([])
+        lock_free_in_notify = []
+
+        def check_lock_notify(_msg):
+            acq = e_empty._config_lock.acquire(blocking=False)
+            if acq:
+                e_empty._config_lock.release()
+            lock_free_in_notify.append(acq)
+
+        e_empty.set_notifier(check_lock_notify)
+        e_empty.set_ZB_whitelist(True, 'LeadX')
+        self.assertEqual(lock_free_in_notify, [True])
+        zb_created = [p for p in e_empty._rally_preference if p['name'] == 'ZB'][0]
+        self.assertEqual(zb_created['whitelist'], ['LeadX'])
+
+        # 3. set_ZB_preference rejects invalid levels
+        for bad_lv in (0, -10, True, 'abc', None):
+            self.assertFalse(e_empty.set_ZB_preference(True, bad_lv), bad_lv)
+        self.assertTrue(e_empty.set_ZB_preference(True, 85))
+
+        # 4. set_cycle_interval validates finite positive non-bool float
+        for bad_iv in (0, -1.5, float('nan'), float('inf'), True, 'bad'):
+            self.assertFalse(e_empty.set_cycle_interval(bad_iv), bad_iv)
+        self.assertEqual(e_empty.get_cycle_interval(), 3.0)
+        self.assertTrue(e_empty.set_cycle_interval(1.5))
+        self.assertEqual(e_empty.get_cycle_interval(), 1.5)
+
+        # 5. Stats thread-safety under concurrent increments & formatting
+        st = engine_mod.Stats()
+        errors = []
+
+        def inc_worker():
+            try:
+                for _ in range(100):
+                    st.record_dig()
+                    st.record_rally('ZB')
+                    st.format_stats()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=inc_worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+        self.assertEqual(errors, [])
+        self.assertEqual(st.dig_count, 400)
+        self.assertEqual(st.rally_zb_count, 400)
+
     def test_dead_squad_detection_state_exclusion_formatting_and_recovery_to_idle(self):
         import cv2
         from unittest import mock

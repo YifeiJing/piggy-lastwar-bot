@@ -772,6 +772,13 @@ class DigTask(BaseTask):
             return True
         return False
 
+    DIG_RESULT_OCR_SCAN_AREA = (140, 250, 760, 580)
+    DIG_RESULT_COLLECTED_OCR_KEYWORDS = (
+        '已領取', '已领取', '只能領取', '只能领取', '恭喜獲得', '恭喜获得',
+    )
+    DIG_SHARE_MODAL_KEYWORDS = ('分享', 'share')
+    DIG_SHARE_CLOSE_SCAN_AREA = (776, 252, 874, 354)
+
     def _has_dig_result(self, img, scan_area=None) -> bool:
         if img is None:
             return False
@@ -786,6 +793,51 @@ class DigTask(BaseTask):
             self.matcher.find_template(img, double_path, scan_area=scan_area) is not None
             or self.matcher.find_template(img, normal_path, scan_area=scan_area) is not None
         )
+
+    def _has_dig_result_ocr_fallback(self, img) -> bool:
+        """Fallback recognition when fast tapping after collecting opens the Share modal
+        ('分享') or triggers the '已領取，每人只能領取1次獎勵' toast over '恭喜獲得'."""
+        if img is None:
+            return False
+        ocr = getattr(self, 'ocr_engine', None)
+        extract = getattr(ocr, 'extract_texts', None)
+        if not callable(extract):
+            return False
+        try:
+            texts = extract(img, scan_area=self.DIG_RESULT_OCR_SCAN_AREA) or []
+        except TypeError:
+            try:
+                texts = extract(img, self.DIG_RESULT_OCR_SCAN_AREA) or []
+            except Exception:
+                return False
+        except Exception:
+            return False
+
+        has_share_header = False
+        share_text = ''
+        for raw_txt in texts:
+            txt = str(raw_txt or '').strip()
+            if not txt:
+                continue
+            if any(kw in txt for kw in self.DIG_RESULT_COLLECTED_OCR_KEYWORDS):
+                print(f"[Dig Task] Reward confirmed via OCR fallback ({txt!r})")
+                return True
+            lower = txt.lower()
+            if any(kw in lower for kw in self.DIG_SHARE_MODAL_KEYWORDS):
+                has_share_header = True
+                share_text = txt
+
+        if has_share_header:
+            close_path = os.path.join(ASSETS_DIR, 'general_close_btn.png')
+            if (
+                self.matcher.find_template(
+                    img, close_path, threshold=0.78, scan_area=self.DIG_SHARE_CLOSE_SCAN_AREA
+                )
+                is not None
+            ):
+                print(f"[Dig Task] Reward confirmed via Share modal OCR ({share_text!r})")
+                return True
+        return False
 
     def _handle_target_select_popup(
         self,
@@ -1049,23 +1101,32 @@ class DigTask(BaseTask):
         self._raise_if_killed()
         self._sleep(0.3)
         img = self.driver.screenshot()
-        collected = self._has_dig_result(img)
+        collected = self._has_dig_result(img) or self._has_dig_result_ocr_fallback(img)
         if not collected:
             if self._handle_target_select_popup(img, allow_ocr_fallback=True):
                 self._sleep(0.4)
                 img = self.driver.screenshot()
-                collected = self._has_dig_result(img)
+                collected = self._has_dig_result(img) or self._has_dig_result_ocr_fallback(img)
         if not collected:
             if self._try_rescue_gift(img=img, timeout=1.5):
                 self._notify('[Dig Task] gift_available still present — tapped to collect')
                 img = self.driver.screenshot()
-                collected = self._has_dig_result(img)
+                collected = self._has_dig_result(img) or self._has_dig_result_ocr_fallback(img)
 
         if collected:
             self._notify('[Dig Task] Gift collected successfully')
             self.last_capture_id = save_capture(img)
-            self.driver.press_back()
-            self._sleep(0.3)
+            if self.last_capture_id is None:
+                print("[-] [Dig Task] Gift collected, but failed to save reward screenshot.")
+                self._notify('[Dig Task] ⚠️ Gift collected, but failed to save reward screenshot.')
+            if (
+                img is None
+                or self.matcher.find_template(
+                    img, os.path.join(ASSETS_DIR, 'share_btn.png'), threshold=0.8
+                ) is None
+            ):
+                self.driver.press_back()
+                self._sleep(0.3)
         else:
             self._notify('[Dig Task] Gift collect failed')
             if img is not None:
@@ -1099,7 +1160,7 @@ class DigTask(BaseTask):
                 continue
             break
         self._sleep(0.3)
-        return self.last_capture_id is not None
+        return collected
 
     def gather_captures(self):
         """Take a screenshot for training identification models."""

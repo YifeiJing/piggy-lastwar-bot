@@ -351,6 +351,7 @@ def save_capture(img, prefix: str = 'dig', capture_dir: str = DIG_CAPTURE_DIR) -
         # by Telegram's image processor when sent later via /history.
         ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 85])
         if not ok:
+            print(f"[-] Failed to save capture (prefix={prefix!r}): cv2.imencode('.jpg') returned False")
             return None
         # datetime.strftime supports %f on every platform; time.strftime does not
         # (glibc leaves it literal, producing names like dig_..._%f.jpg).

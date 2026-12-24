@@ -529,7 +529,7 @@ class TelegramController:
             '/resume — resume the auto loop\n'
             '/kill — abort the running task (dead-loop rescue)\n'
             f"/run <task> — run once: {', '.join(TASK_MAP)}\n"
-            '/reboot [start|alt] — restart main.py (paused, or auto-start with start/-s; supervised mode also restarts alt_main.py 10m later), or restart alt_main.py independently (alt)\n'
+            '/reboot [start|alt] — restart main.py (paused, or start/-s to auto-start; supervised also restarts alt 10m later) or alt_main.py only (alt)\n'
             '\n'
             '📊 Status & Logs (Main Bot):\n'
             '/status — engine state + screenshot\n'
@@ -544,18 +544,18 @@ class TelegramController:
             '/logs [n] — last N lines from bot log (1-100, default 30)\n'
             '\n'
             '⚔️ Tasks, Rally & Gather Config (Main Bot):\n'
-            '/enable <task> — enable a cycle task (dig, help, lucky_gift, congratulations, gather), daily_donate (donate, 05:00), or rally sub-task (de, ds, dw, zb — uses saved settings, disables gather & recalls gathering squads; direct /enable rally is disabled; enabling gather disables rally & all rally sub-tasks)\n'
+            '/enable <task> — enable cycle task (dig, help, lucky_gift, congratulations, gather), daily_donate (05:00), or rally sub-task (de, ds, dw, zb; disables gather & recalls squads; direct /enable rally is disabled; gather disables rally)\n'
             '/disable <task> — disable a cycle task (rally disables all DE/DS/DW/ZB sub-tasks), daily_donate (donate, 05:00), or rally sub-task (de, ds, dw, zb)\n'
             '/setde <enabled> <min,max> | squads <2,3> | daily <on|off|count> — view or configure Doom Elite preference & daily auto-DE (default Squads 2/3, e.g. /setde yes 15,30, /setde daily 40)\n'
             f'/setds <enabled> <min,max> | squads <2,3> | daily <count|off> — view or configure DS ({get_rally_ds_name()}) preference & daily limit (default Squads 2/3, e.g. /setds yes 15,30, /setds daily 20)\n'
             '/setdw <enabled> <min,max> | squads <1> | daily <on|off> — view or configure Doom Walker preference & daily 11:00 auto-DW (e.g. /setdw yes 210,220)\n'
-            '/setzb <enabled> <level> | squads <1> | any <60> — set Zombie Boss preference\n'
-            '/setzbwhitelist <on|off|add|remove> <name> - set Zombie Boss whitelist so the team of the target member will be joined regardless of level\n'
+            '/setzb <enabled> <level> | squads <1> | any <60> | lead [<name> <level>] — set Zombie Boss preference & per-lead any-squad levels\n'
+            '/setzbwhitelist <on|off|add|remove> <name> — join target member\'s ZB rally regardless of level\n'
             '/setgather [monday|satpause|dailyrecall|squads|levels] ... — view or configure all gold gathering options\n'
             '/monday_gather [on|off] — shortcut for /setgather monday (Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall)\n'
             '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
             '/setinterval <value> — set the cycle interval seconds\n'
-            '/recover [off|safe|full] — recovery mode (safe = press_back/reconnect only, never kicks phone; full = also restarts app up to 3/hr, still hard-stops on logout)\n'
+            '/recover [off|safe|full] — recovery (safe = back/reconnect only; full = +app restart <=3/hr; hard-stops on logout)\n'
             '\n'
             '📱 Manual & Screen (Main Bot):\n'
             '/screenshot — current screen + coordinate grid\n'
@@ -567,11 +567,11 @@ class TelegramController:
             '\n'
             '🤖 Alt Bot (alt_main.py):\n'
             '/stats alt — AltBot cycles & next schedule (no /setuser needed)\n'
-            '/reboot alt — restart alt_main.py independently without stopping main.py (admin, supervised only)\n'
-            '/skip_alt_cycle — skip the next non-VS alt cycle without skipping VS slots (admin, supervised only)\n'
-            '/join_DGET — launch alt_main.py to apply to alliance DGET, then continue normal cycle (admin, supervised only)\n'
-            '/record_vs_daily [today] [test] — run VS daily capture & upload on alt_main.py without stopping main.py (admin, supervised only; today = current game day, test = isolated test key)\n'
-            '/record_vs_weekly [test] — run VS weekly ranking + contribution capture & upload on alt_main.py without stopping main.py (admin, supervised only)\n'
+            '/reboot alt — restart alt_main.py without stopping main.py (admin, supervised)\n'
+            '/skip_alt_cycle — skip next non-VS alt cycle, keeping VS slots (admin, supervised)\n'
+            '/join_DGET — run alt_main.py to apply to DGET, then resume cycle (admin, supervised)\n'
+            '/record_vs_daily [today] [test] — VS daily capture/upload on alt_main.py (admin, supervised; today=current day, test=test key)\n'
+            '/record_vs_weekly [test] — VS weekly ranking + contribution capture/upload on alt_main.py (admin, supervised)\n'
             '\n'
             '🔧 Other:\n'
             + user_cmds +
@@ -984,7 +984,43 @@ class TelegramController:
                     else:
                         await msg.reply_text(f'✅ Zombie Boss <= {lv} set to allow any idle/returning squad.')
                 return
-            zb_usage = 'Usage: /setzb <enabled> <level>\nExample: /setzb yes 80'
+            if args and args[0].lower() == 'lead':
+                lead_usage = 'Usage: /setzb lead [<name> <level>] (0 = remove, e.g. /setzb lead Mini Hades 85)'
+                if len(args) == 1:
+                    if hasattr(engine, 'format_zb_lead_levels'):
+                        await msg.reply_text(f'{engine.format_zb_lead_levels()}\n{lead_usage}')
+                    else:
+                        await msg.reply_text(lead_usage)
+                    return
+                if len(args) < 3:
+                    await msg.reply_text(lead_usage)
+                    return
+                lead_name = ' '.join(args[1:-1]).strip()
+                if not lead_name:
+                    await msg.reply_text(lead_usage)
+                    return
+                try:
+                    lv = int(args[-1])
+                except ValueError:
+                    await msg.reply_text(lead_usage)
+                    return
+                if lv < 0:
+                    await msg.reply_text(lead_usage)
+                    return
+                ok = engine.set_ZB_lead_level(lead_name, lv)
+                if ok is False:
+                    if not getattr(engine, '_notifier', None):
+                        await msg.reply_text(f'❌ Could not update ZB lead {lead_name!r}.')
+                elif not getattr(engine, '_notifier', None):
+                    if lv == 0:
+                        await msg.reply_text(f"✅ Removed ZB lead override for '{lead_name}'.")
+                    else:
+                        await msg.reply_text(f"✅ Zombie Boss lead '{lead_name}' set to <= {lv} any-squad.")
+                return
+            zb_usage = (
+                'Usage: /setzb <enabled> <level> | squads <1> | any <60> | lead [<name> <level>]\n'
+                'Example: /setzb yes 80'
+            )
             if len(args) < 2:
                 await msg.reply_text(zb_usage)
                 return
@@ -1034,7 +1070,9 @@ class TelegramController:
             if not math.isfinite(value) or value <= 0:
                 await msg.reply_text('Value must be a positive number.')
                 return
-            engine.set_cycle_interval(value)
+            if engine.set_cycle_interval(value) is False:
+                await msg.reply_text('Value must be a positive number.')
+                return
             await msg.reply_text(f'✅ Cycle interval set to {value}s')
         elif cmd == '/recover':
             if not args:

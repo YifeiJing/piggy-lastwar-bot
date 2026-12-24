@@ -1936,6 +1936,20 @@ class TestStatsAltCommand(unittest.TestCase):
             self.assertIn(alt_cmd, alt_section)
         self.assertLessEqual(len(help_txt), 4096)
 
+        # Multi-account /help and unknown-command replies must also fit within 4096 chars with >=100 headroom
+        eng2 = RecordingEngine(self.logger)
+        multi_ctrl = TelegramController({'a': self.eng, 'b': eng2}, {'a': FakeDriver(), 'b': FakeDriver()})
+        multi_help = multi_ctrl.help_text(100)
+        self.assertIn('/users', multi_help)
+        self.assertIn('/setuser', multi_help)
+        self.assertLessEqual(len(multi_help), 4096)
+
+        msg_unknown = FakeMessage()
+        self._run(multi_ctrl._dispatch('/no_such_command', [], msg_unknown, 100))
+        self.assertEqual(len(msg_unknown.replies), 1)
+        self.assertTrue(msg_unknown.replies[0].startswith('❓ Unknown command.\n'))
+        self.assertLessEqual(len(msg_unknown.replies[0]), 4096 - 100)
+
     def test_setinterval_requires_selected_engine_on_multi_account_chat(self):
         eng2 = RecordingEngine(self.logger)
         ctrl = TelegramController({'a': self.eng, 'b': eng2}, {'a': FakeDriver(), 'b': FakeDriver()})
@@ -1952,6 +1966,44 @@ class TestStatsAltCommand(unittest.TestCase):
             mock_replace.assert_called_once()
             with open(target, 'r', encoding='utf-8') as f:
                 self.assertEqual(f.read(), 'join_dget\n')
+
+    def test_setzb_lead_command_view_upsert_multiword_and_remove(self):
+        lead_calls = []
+        self.eng.set_ZB_lead_level = lambda name, lv: (lead_calls.append((name, lv)), True)[1]
+        self.eng.format_zb_lead_levels = lambda: 'ZB any-squad default: <= 65\nZB per-lead overrides (1):\n• Volare: <= 80'
+        ctrl = TelegramController({'a': self.eng}, {'a': FakeDriver()})
+
+        # 1. No args -> show current lead map
+        msg_view = FakeMessage()
+        self._run(ctrl._dispatch('/setzb', ['lead'], msg_view, 100))
+        self.assertEqual(len(msg_view.replies), 1)
+        self.assertIn('• Volare: <= 80', msg_view.replies[0])
+
+        # 2. Multi-word lead name upsert
+        msg_add = FakeMessage()
+        self._run(ctrl._dispatch('/setzb', ['lead', 'Mini', 'Hades', '85'], msg_add, 100))
+        self.assertEqual(lead_calls[-1], ('Mini Hades', 85))
+        self.assertTrue(any('Mini Hades' in r and '85' in r for r in msg_add.replies), msg_add.replies)
+
+        # 3. Level 0 removes lead override
+        msg_rm = FakeMessage()
+        self._run(ctrl._dispatch('/setzb', ['lead', 'Mini', 'Hades', '0'], msg_rm, 100))
+        self.assertEqual(lead_calls[-1], ('Mini Hades', 0))
+        self.assertTrue(any('Removed' in r and 'Mini Hades' in r for r in msg_rm.replies), msg_rm.replies)
+
+        # 4. Invalid args -> usage text, no call
+        prev_n = len(lead_calls)
+        msg_bad = FakeMessage()
+        self._run(ctrl._dispatch('/setzb', ['lead', 'OnlyName'], msg_bad, 100))
+        self._run(ctrl._dispatch('/setzb', ['lead', 'Volare', 'notint'], msg_bad, 100))
+        self._run(ctrl._dispatch('/setzb', ['lead', 'Volare', '-5'], msg_bad, 100))
+        self.assertEqual(len(lead_calls), prev_n)
+        self.assertEqual(len(msg_bad.replies), 3)
+
+        # 5. /help documents /setzb lead
+        msg_help = FakeMessage()
+        self._run(ctrl._dispatch('/help', [], msg_help, 100))
+        self.assertIn('lead [<name> <level>]', msg_help.replies[0])
 
     def test_skip_alt_cycle_command_iam_supervised_skipped_and_blocked_vs(self):
         orig_access = tg_mod.TELEGRAM_CHAT_ACCESS

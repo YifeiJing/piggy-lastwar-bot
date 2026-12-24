@@ -107,6 +107,7 @@ class Stats:
     DAILY_RESET_HOUR = 11
 
     def __init__(self, now_fn=None):
+        self._lock = threading.RLock()
         self._now_fn = now_fn or datetime.now
         self.alliance_help_count = 0
         self.dig_count = 0
@@ -147,75 +148,84 @@ class Stats:
         self.today_rally_zb_count = 0
 
     def _rollover_if_new_day(self):
-        cur_key = self.game_day_key(self._now_fn())
-        if cur_key != self._day_key:
-            self._reset_today_counters()
-            self._day_key = cur_key
+        with self._lock:
+            cur_key = self.game_day_key(self._now_fn())
+            if cur_key != self._day_key:
+                self._reset_today_counters()
+                self._day_key = cur_key
 
     def record_help(self):
-        self._rollover_if_new_day()
-        self.alliance_help_count += 1
-        self.today_alliance_help_count += 1
+        with self._lock:
+            self._rollover_if_new_day()
+            self.alliance_help_count += 1
+            self.today_alliance_help_count += 1
 
     def record_dig(self):
-        self._rollover_if_new_day()
-        self.dig_count += 1
-        self.today_dig_count += 1
+        with self._lock:
+            self._rollover_if_new_day()
+            self.dig_count += 1
+            self.today_dig_count += 1
 
     def record_lucky_gift(self):
-        self._rollover_if_new_day()
-        self.lucky_gift_count += 1
-        self.today_lucky_gift_count += 1
+        with self._lock:
+            self._rollover_if_new_day()
+            self.lucky_gift_count += 1
+            self.today_lucky_gift_count += 1
 
     def record_congratulations(self):
-        self._rollover_if_new_day()
-        self.congratulations_count += 1
-        self.today_congratulations_count += 1
+        with self._lock:
+            self._rollover_if_new_day()
+            self.congratulations_count += 1
+            self.today_congratulations_count += 1
 
     def record_gather(self):
-        self._rollover_if_new_day()
-        self.gather_count += 1
-        self.today_gather_count += 1
+        with self._lock:
+            self._rollover_if_new_day()
+            self.gather_count += 1
+            self.today_gather_count += 1
 
     def record_donate(self, count: int = 1):
-        self._rollover_if_new_day()
-        n = max(0, int(count or 0))
-        self.alliance_donate_count += n
-        self.today_alliance_donate_count += n
+        with self._lock:
+            self._rollover_if_new_day()
+            n = max(0, int(count or 0))
+            self.alliance_donate_count += n
+            self.today_alliance_donate_count += n
 
     def record_rally(self, monster_type):
-        self._rollover_if_new_day()
-        if monster_type is None:
-            return
-        key = (getattr(monster_type, 'name', None) or str(monster_type)).strip().upper()
-        if key == 'DE':
-            self.rally_de_count += 1
-            self.today_rally_de_count += 1
-        elif key == 'DS':
-            self.rally_ds_count += 1
-            self.today_rally_ds_count += 1
-        elif key == 'DW':
-            self.rally_dw_count += 1
-            self.today_rally_dw_count += 1
-        elif key == 'ZB':
-            self.rally_zb_count += 1
-            self.today_rally_zb_count += 1
+        with self._lock:
+            self._rollover_if_new_day()
+            if monster_type is None:
+                return
+            key = (getattr(monster_type, 'name', None) or str(monster_type)).strip().upper()
+            if key == 'DE':
+                self.rally_de_count += 1
+                self.today_rally_de_count += 1
+            elif key == 'DS':
+                self.rally_ds_count += 1
+                self.today_rally_ds_count += 1
+            elif key == 'DW':
+                self.rally_dw_count += 1
+                self.today_rally_dw_count += 1
+            elif key == 'ZB':
+                self.rally_zb_count += 1
+                self.today_rally_zb_count += 1
 
     def format_stats(self) -> str:
-        self._rollover_if_new_day()
-        today_rallies = self.today_rally_de_count + self.today_rally_ds_count + self.today_rally_dw_count + self.today_rally_zb_count
-        total_rallies = self.rally_de_count + self.rally_ds_count + self.rally_dw_count + self.rally_zb_count
-        return (
-            "📊 Stats (Today 11:00–10:59 | Total)\n"
-            f"Alliance Help Executed: {self.today_alliance_help_count} | Total: {self.alliance_help_count}\n"
-            f"Digging Executed: {self.today_dig_count} | Total: {self.dig_count}\n"
-            f"Lucky Gift Collected: {self.today_lucky_gift_count} | Total: {self.lucky_gift_count}\n"
-            f"Congratulations Gifts Collected: {self.today_congratulations_count} | Total: {self.congratulations_count}\n"
-            f"Gold Mines Gathered: {self.today_gather_count} | Total: {self.gather_count}\n"
-            f"Alliance Tech Donated (Normal): {self.today_alliance_donate_count} | Total: {self.alliance_donate_count}\n"
-            f"Rallies Joined (Today): {today_rallies} (DE: {self.today_rally_de_count}, DS: {self.today_rally_ds_count}, DW: {self.today_rally_dw_count}, ZB: {self.today_rally_zb_count})\n"
-            f"Rallies Joined (Total): {total_rallies} (DE: {self.rally_de_count}, DS: {self.rally_ds_count}, DW: {self.rally_dw_count}, ZB: {self.rally_zb_count})"
-        )
+        with self._lock:
+            self._rollover_if_new_day()
+            today_rallies = self.today_rally_de_count + self.today_rally_ds_count + self.today_rally_dw_count + self.today_rally_zb_count
+            total_rallies = self.rally_de_count + self.rally_ds_count + self.rally_dw_count + self.rally_zb_count
+            return (
+                "📊 Stats (Today 11:00–10:59 | Total)\n"
+                f"Alliance Help Executed: {self.today_alliance_help_count} | Total: {self.alliance_help_count}\n"
+                f"Digging Executed: {self.today_dig_count} | Total: {self.dig_count}\n"
+                f"Lucky Gift Collected: {self.today_lucky_gift_count} | Total: {self.lucky_gift_count}\n"
+                f"Congratulations Gifts Collected: {self.today_congratulations_count} | Total: {self.congratulations_count}\n"
+                f"Gold Mines Gathered: {self.today_gather_count} | Total: {self.gather_count}\n"
+                f"Alliance Tech Donated (Normal): {self.today_alliance_donate_count} | Total: {self.alliance_donate_count}\n"
+                f"Rallies Joined (Today): {today_rallies} (DE: {self.today_rally_de_count}, DS: {self.today_rally_ds_count}, DW: {self.today_rally_dw_count}, ZB: {self.today_rally_zb_count})\n"
+                f"Rallies Joined (Total): {total_rallies} (DE: {self.rally_de_count}, DS: {self.rally_ds_count}, DW: {self.rally_dw_count}, ZB: {self.rally_zb_count})"
+            )
 
     def print_stats(self):
         print("==========================================")
@@ -224,19 +234,20 @@ class Stats:
         print(self.format_stats())
 
     def reset(self, today_only: bool = False):
-        self._reset_today_counters()
-        self._day_key = self.game_day_key(self._now_fn())
-        if not today_only:
-            self.alliance_help_count = 0
-            self.dig_count = 0
-            self.lucky_gift_count = 0
-            self.congratulations_count = 0
-            self.gather_count = 0
-            self.alliance_donate_count = 0
-            self.rally_de_count = 0
-            self.rally_ds_count = 0
-            self.rally_dw_count = 0
-            self.rally_zb_count = 0
+        with self._lock:
+            self._reset_today_counters()
+            self._day_key = self.game_day_key(self._now_fn())
+            if not today_only:
+                self.alliance_help_count = 0
+                self.dig_count = 0
+                self.lucky_gift_count = 0
+                self.congratulations_count = 0
+                self.gather_count = 0
+                self.alliance_donate_count = 0
+                self.rally_de_count = 0
+                self.rally_ds_count = 0
+                self.rally_dw_count = 0
+                self.rally_zb_count = 0
 
 class BotEngine:
     """Controllable game loop: pause/stop events + a queue for remotely
@@ -953,12 +964,22 @@ class BotEngine:
                 task.set_image_notifier(fn)
 
     @_persist_settings_after
-    def set_cycle_interval(self, v):
+    def set_cycle_interval(self, v) -> bool:
+        if isinstance(v, bool):
+            return False
+        try:
+            val = float(v)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(val) or val <= 0:
+            return False
         with self._config_lock:
-            self.cycle_interval = float(v)
+            self.cycle_interval = val
+        return True
 
     def get_cycle_interval(self):
-        return self.cycle_interval
+        with self._config_lock:
+            return self.cycle_interval
     
     @property
     def status(self) -> str:
@@ -1064,6 +1085,17 @@ class BotEngine:
         self.command_queue.put(('recall_gathering', None))
         return gather_was_enabled, True
 
+    def _find_rally_pref_locked(self, name: str):
+        """Return the first rally preference dict matching name (case-insensitive), or None.
+
+        Caller must hold self._config_lock.
+        """
+        target = str(name or '').strip().upper()
+        for pref in self._rally_preference:
+            if str(pref.get('name', '')).strip().upper() == target:
+                return pref
+        return None
+
     def _disable_all_rally_subtasks_locked(self):
         """Discard 'rally' and set all rally sub-tasks to disabled (preserving level & whitelist).
 
@@ -1103,11 +1135,7 @@ class BotEngine:
                 'rally' in self.enabled_tasks
                 and any(p.get('enabled', False) for p in self._rally_preference)
             )
-            target_pref = None
-            for pref in self._rally_preference:
-                if pref.get('name') == 'DE':
-                    target_pref = pref
-                    break
+            target_pref = self._find_rally_pref_locked('DE')
             if target_pref is None:
                 target_pref = {
                     'name': 'DE',
@@ -1174,11 +1202,7 @@ class BotEngine:
                 'rally' in self.enabled_tasks
                 and any(p.get('enabled', False) for p in self._rally_preference)
             )
-            target_pref = None
-            for pref in self._rally_preference:
-                if pref.get('name') == 'DS':
-                    target_pref = pref
-                    break
+            target_pref = self._find_rally_pref_locked('DS')
             if target_pref is None:
                 target_pref = {
                     'name': 'DS',
@@ -1234,11 +1258,7 @@ class BotEngine:
                 'rally' in self.enabled_tasks
                 and any(p.get('enabled', False) for p in self._rally_preference)
             )
-            target_pref = None
-            for pref in self._rally_preference:
-                if pref.get('name') == 'DW':
-                    target_pref = pref
-                    break
+            target_pref = self._find_rally_pref_locked('DW')
             if target_pref is None:
                 target_pref = {
                     'name': 'DW',
@@ -1273,41 +1293,59 @@ class BotEngine:
     @_persist_settings_after
     def set_ZB_whitelist(self, enabled: bool, name: str):
         """Set the whitelist preference for ZB rally"""
+        updated_wl = None
         with self._config_lock:
-            for pref in self._rally_preference:
-                if pref.get('name') == 'ZB':
-                    whitelist = pref.get('whitelist')
-                    if whitelist is None:
-                        whitelist = []
-                        pref['whitelist'] = whitelist
-                    if enabled:
-                        if name in whitelist:
-                            break
-                        whitelist.append(name)
-                    else:
-                        if name in whitelist:
-                            whitelist.remove(name)
-                    self._notify(f"Rally preference updated: ZB - whitelist: {','.join(whitelist)}")
-                    break
+            pref = self._find_rally_pref_locked('ZB')
+            if pref is None:
+                pref = {
+                    'name': 'ZB',
+                    'enabled': False,
+                    'level': copy.deepcopy(_DEFAULT_RALLY_LEVELS['ZB']),
+                    'squads': list(DEFAULT_RALLY_SQUADS['ZB']),
+                    'any_squad_max_level': ZB_ANY_SQUAD_MAX_LEVEL,
+                    'whitelist': [],
+                }
+                self._rally_preference.append(pref)
+            whitelist = pref.get('whitelist')
+            if whitelist is None:
+                whitelist = []
+                pref['whitelist'] = whitelist
+            if enabled:
+                if name not in whitelist:
+                    whitelist.append(name)
+                    updated_wl = list(whitelist)
+            else:
+                if name in whitelist:
+                    whitelist.remove(name)
+                updated_wl = list(whitelist)
+            if 'rally' in self._task_instances:
+                self._task_instances['rally']._rally_preference = self._rally_preference
+        if updated_wl is not None:
+            self._notify(f"Rally preference updated: ZB - whitelist: {','.join(updated_wl)}")
 
     @_persist_settings_after
-    def set_ZB_preference(self, enabled: bool, level: int):
+    def set_ZB_preference(self, enabled: bool, level: int) -> bool:
         """Set the rally preference for Zombie Boss (ZB)."""
+        try:
+            if isinstance(level, bool):
+                raise ValueError('bool not allowed')
+            lv = int(level)
+            if lv < 1:
+                raise ValueError('level must be >= 1')
+        except (TypeError, ValueError):
+            self._notify('❌ Invalid ZB level. Must be an integer >= 1.')
+            return False
         with self._config_lock:
             was_rally_active = (
                 'rally' in self.enabled_tasks
                 and any(p.get('enabled', False) for p in self._rally_preference)
             )
-            target_pref = None
-            for pref in self._rally_preference:
-                if pref.get('name') == 'ZB':
-                    target_pref = pref
-                    break
+            target_pref = self._find_rally_pref_locked('ZB')
             if target_pref is None:
                 target_pref = {
                     'name': 'ZB',
                     'enabled': bool(enabled),
-                    'level': level,
+                    'level': lv,
                     'squads': list(DEFAULT_RALLY_SQUADS['ZB']),
                     'any_squad_max_level': ZB_ANY_SQUAD_MAX_LEVEL,
                     'whitelist': [],
@@ -1315,12 +1353,12 @@ class BotEngine:
                 self._rally_preference.append(target_pref)
             else:
                 target_pref['enabled'] = bool(enabled)
-                target_pref['level'] = level
+                target_pref['level'] = lv
             if not bool(enabled) and not any(p.get('enabled', False) for p in self._rally_preference):
                 self.enabled_tasks.discard('rally')
             if 'rally' in self._task_instances:
                 self._task_instances['rally']._rally_preference = self._rally_preference
-        self._notify(f"Rally preference updated: ZB - Enabled: {bool(enabled)}, Level: {level}")
+        self._notify(f"Rally preference updated: ZB - Enabled: {bool(enabled)}, Level: {lv}")
         if bool(enabled) and not was_rally_active:
             gather_was_on, _ = self._activate_rally_master()
             msg = "✅ Cycle task 'rally' enabled."
@@ -1328,6 +1366,7 @@ class BotEngine:
                 msg += " Auto-disabled 'gather'."
             msg += ' Queued recall for any gathering squads.'
             self._notify(msg)
+        return True
 
     @_persist_settings_after
     def set_rally_squads(self, rally_name: str, squads: list) -> bool:
@@ -1358,11 +1397,7 @@ class BotEngine:
             self._notify(f'❌ Invalid {key} squads. Must be non-empty subset of 1,2,3,4 (e.g. 2,3).')
             return False
         with self._config_lock:
-            target_pref = None
-            for pref in self._rally_preference:
-                if pref.get('name') == key:
-                    target_pref = pref
-                    break
+            target_pref = self._find_rally_pref_locked(key)
             if target_pref is None:
                 target_pref = {
                     'name': key,
@@ -1396,11 +1431,7 @@ class BotEngine:
             return False
 
         with self._config_lock:
-            target_pref = None
-            for pref in self._rally_preference:
-                if pref.get('name') == 'ZB':
-                    target_pref = pref
-                    break
+            target_pref = self._find_rally_pref_locked('ZB')
             if target_pref is None:
                 target_pref = {
                     'name': 'ZB',
@@ -1421,6 +1452,96 @@ class BotEngine:
         else:
             self._notify("✅ Rally ZB any-squad threshold disabled (0 = configured squads only).")
         return True
+
+    @_persist_settings_after
+    def set_ZB_lead_level(self, name: str, level: int) -> bool:
+        """Upsert or remove a per-lead ZB any-squad max level override (level=0 removes)."""
+        clean_name = str(name).strip() if name is not None else ''
+        if not clean_name:
+            self._notify('❌ Invalid ZB lead name. Name must be non-empty.')
+            return False
+        try:
+            if isinstance(level, bool):
+                raise ValueError('bool not allowed')
+            lv = int(level)
+        except (TypeError, ValueError):
+            self._notify('❌ Invalid ZB lead level. Expected a non-negative integer (e.g. 85, or 0 to remove).')
+            return False
+        if lv < 0:
+            self._notify('❌ Invalid ZB lead level. Must be >= 0 (0 = remove).')
+            return False
+
+        action = None
+        display_name = clean_name
+        with self._config_lock:
+            target_pref = self._find_rally_pref_locked('ZB')
+            if target_pref is None:
+                if lv == 0:
+                    action = 'missing'
+                else:
+                    target_pref = {
+                        'name': 'ZB',
+                        'enabled': False,
+                        'level': copy.deepcopy(_DEFAULT_RALLY_LEVELS['ZB']),
+                        'squads': list(DEFAULT_RALLY_SQUADS['ZB']),
+                        'any_squad_max_level': ZB_ANY_SQUAD_MAX_LEVEL,
+                        'any_squad_lead_levels': {},
+                        'whitelist': [],
+                    }
+                    self._rally_preference.append(target_pref)
+            if action != 'missing':
+                raw_map = target_pref.get('any_squad_lead_levels')
+                lead_map = dict(raw_map) if isinstance(raw_map, dict) else {}
+                lower_target = clean_name.lower()
+                existing_key = next(
+                    (k for k in lead_map.keys() if str(k).strip().lower() == lower_target),
+                    None,
+                )
+                if lv == 0:
+                    if existing_key is not None:
+                        display_name = str(existing_key)
+                        lead_map.pop(existing_key, None)
+                        target_pref['any_squad_lead_levels'] = lead_map
+                        action = 'removed'
+                    else:
+                        action = 'missing'
+                else:
+                    if existing_key is not None:
+                        display_name = str(existing_key)
+                        lead_map[existing_key] = lv
+                        action = 'updated'
+                    else:
+                        lead_map[clean_name] = lv
+                        action = 'added'
+                    target_pref['any_squad_lead_levels'] = lead_map
+                if 'rally' in self._task_instances:
+                    self._task_instances['rally']._rally_preference = self._rally_preference
+
+        if action == 'missing':
+            self._notify(f"ℹ️ ZB lead '{clean_name}' is not in any_squad_lead_levels.")
+            return False
+        if action == 'removed':
+            self._notify(f"✅ Removed ZB lead override for '{display_name}'.")
+            return True
+        self._notify(f"✅ Rally ZB lead '{display_name}' {action}: <= {lv} allows any idle/returning squad.")
+        return True
+
+    def format_zb_lead_levels(self) -> str:
+        """Format the current ZB base any-squad threshold and per-lead level map."""
+        with self._config_lock:
+            pref = self._find_rally_pref_locked('ZB')
+            pref_copy = copy.deepcopy(pref) if pref is not None else None
+        base_any = parse_zb_any_squad_max_level(pref_copy) if pref_copy is not None else ZB_ANY_SQUAD_MAX_LEVEL
+        lead_items = self._parse_zb_any_squad_lead_levels(pref_copy) if pref_copy is not None else []
+        base_desc = f'<= {base_any}' if base_any > 0 else 'off (0)'
+        lines = [f'ZB any-squad default: {base_desc}']
+        if not lead_items:
+            lines.append('ZB per-lead overrides: (none)')
+        else:
+            lines.append(f'ZB per-lead overrides ({len(lead_items)}):')
+            for lead, lv in lead_items:
+                lines.append(f'• {lead}: <= {lv}')
+        return '\n'.join(lines)
 
     @property
     def recover_mode(self) -> str:
@@ -2330,11 +2451,7 @@ class BotEngine:
                     'rally' in self.enabled_tasks
                     and any(p.get('enabled', False) for p in self._rally_preference)
                 )
-                target_pref = None
-                for pref in self._rally_preference:
-                    if pref.get('name') == monster:
-                        target_pref = pref
-                        break
+                target_pref = self._find_rally_pref_locked(monster)
                 if target_pref is None:
                     target_pref = {
                         'name': monster,
@@ -2436,7 +2553,7 @@ class BotEngine:
             monster = key.upper()
             with self._config_lock:
                 for pref in self._rally_preference:
-                    if pref.get('name') == monster:
+                    if str(pref.get('name', '')).strip().upper() == monster:
                         pref['enabled'] = False
                 if monster == 'DW':
                     self._daily_dw_active_date = None

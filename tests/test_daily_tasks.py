@@ -1446,6 +1446,88 @@ class TestDigTaskRegressions(unittest.TestCase):
             task.determine_result()
         self.assertEqual(driver.taps, [(830, 306)])
 
+    def test_determine_result_returns_true_and_warns_when_save_capture_fails(self):
+        from unittest import mock
+
+        driver = FakeDriver()
+        task = self._make_dig(driver=driver, strategy='pre_tap')
+        task.matcher = FakeMatcherByTemplate({'dig_result_normal.png': (450, 500)})
+        notices = []
+        task.set_notifier(notices.append)
+
+        with mock.patch.object(dt_mod, 'save_capture', return_value=None):
+            ok = task.determine_result()
+
+        self.assertTrue(ok)
+        self.assertIsNone(task.last_capture_id)
+        self.assertIn('[Dig Task] Gift collected successfully', notices)
+        self.assertTrue(any('failed to save reward screenshot' in n for n in notices), notices)
+
+    def test_determine_result_confirms_share_modal_and_already_claimed_toast_via_ocr_fallback(self):
+        from unittest import mock
+
+        class ScriptOCR:
+            def __init__(self, texts):
+                self.texts = texts
+
+            def extract_texts(self, img, scan_area=None):
+                return list(self.texts)
+
+        # 1. Share modal ('分享') WITH general_close_btn -> confirmed collected
+        drv1 = FakeDriver()
+        t1 = self._make_dig(driver=drv1, strategy='pre_tap')
+        t1.matcher = FakeMatcherByTemplate({'general_close_btn.png': (830, 306)})
+        t1.ocr_engine = ScriptOCR(['分享', '[DGET] 莫忘Dont forget'])
+        t1._try_rescue_gift = lambda img=None, timeout=1.5: False
+        notices1 = []
+        t1.set_notifier(notices1.append)
+        with mock.patch.object(dt_mod, 'save_capture', return_value='share_cap.jpg'):
+            self.assertTrue(t1.determine_result())
+        self.assertEqual(t1.last_capture_id, 'share_cap.jpg')
+        self.assertIn('[Dig Task] Gift collected successfully', notices1)
+
+        # 2. Stray '分享' WITHOUT general_close_btn -> NOT a false positive
+        drv2 = FakeDriver()
+        t2 = self._make_dig(driver=drv2, strategy='pre_tap')
+        t2.matcher = FakeMatcherByTemplate({})
+        t2.ocr_engine = ScriptOCR(['分享'])
+        t2._try_rescue_gift = lambda img=None, timeout=1.5: False
+        with mock.patch.object(dt_mod, 'save_capture', return_value='fail_cap.jpg'):
+            self.assertFalse(t2.determine_result())
+
+        # 3. '已領取，每人只能領取1次獎勵' / '只能領取' toast covering banner -> confirmed collected
+        drv3 = FakeDriver()
+        t3 = self._make_dig(driver=drv3, strategy='pre_tap')
+        t3.matcher = FakeMatcherByTemplate({})
+        t3.ocr_engine = ScriptOCR(['莓人只能領取1次獎勵'])
+        t3._try_rescue_gift = lambda img=None, timeout=1.5: False
+        with mock.patch.object(dt_mod, 'save_capture', return_value='toast_cap.jpg'):
+            self.assertTrue(t3.determine_result())
+        self.assertEqual(t3.last_capture_id, 'toast_cap.jpg')
+        self.assertEqual(drv3.backs, 1)
+
+    def test_determine_result_skips_press_back_when_share_btn_visible_on_world_map(self):
+        from unittest import mock
+
+        class ScriptOCR:
+            def __init__(self, texts):
+                self.texts = texts
+
+            def extract_texts(self, img, scan_area=None):
+                return list(self.texts)
+
+        # Bare world map + floating '已領取' toast with share_btn.png visible ->
+        # must NOT press_back() (would open Android "Exit game?" modal).
+        drv = FakeDriver()
+        task = self._make_dig(driver=drv, strategy='pre_tap')
+        task.matcher = FakeMatcherByTemplate({'share_btn.png': (450, 740)})
+        task.ocr_engine = ScriptOCR(['已領取，每人只能領取1次獎勵'])
+        task._try_rescue_gift = lambda img=None, timeout=1.5: False
+        with mock.patch.object(dt_mod, 'save_capture', return_value='world_toast_cap.jpg'):
+            self.assertTrue(task.determine_result())
+        self.assertEqual(task.last_capture_id, 'world_toast_cap.jpg')
+        self.assertEqual(drv.backs, 0)
+
     def test_pre_tap_re_verifies_suspicious_ocr_drop_before_bursting(self):
         from unittest import mock
 
