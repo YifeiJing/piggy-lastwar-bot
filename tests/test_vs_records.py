@@ -1550,7 +1550,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                 drv.texts,
             )
             self.assertIn(
-                '[TEST] VS Weekly Merged (< 7.2M, Sat, 2 members):\n- PlayerB: 星期六(4.12M)\n- 玩家甲: 星期六(6.5M)',
+                '[TEST] VS Weekly Merged (< 7.2M, Sat, 2 members):\n- PlayerB: Sat(4.12M)\n- 玩家甲: Sat(6.5M)',
                 drv.texts,
             )
             self.assertIn(
@@ -1591,7 +1591,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             self.assertEqual(len(drv.texts), texts_before)
             self.assertTrue(slot_s['text_messages']['daily_summary_sent'])
 
-            # Verify in-game chat summary chunking <= 160 chars with (2/N) headers for long Top 100 list
+            # Verify in-game chat summary chunking <= 900 chars & <= 900 UTF-8 bytes (chunk 2+ omit header)
             chunk_events = []
             drv_chunk = _DummyVSDriver(screens, on_tap=on_tap)
             drv_chunk.state = 'chat_room'
@@ -1613,8 +1613,8 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                 'target_weekday': 5,
                 'parsed_rows': {
                     'weekly': [
-                        {'rank': r, 'name': f'Player_{r:03d}_名称'}
-                        for r in range(1, 31)
+                        {'rank': r, 'name': f'Player_{r:03d}_名称测试中文'}
+                        for r in range(1, 51)
                     ]
                 },
                 'text_messages': {},
@@ -1622,11 +1622,11 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             task_chunk._send_stage_summary({'version': 1, 'active_slot': long_slot, 'completed_slots': {}}, long_slot, 'weekly')
             self.assertEqual(chunk_events, [])
             self.assertGreaterEqual(len(drv_chunk.texts), 2)
-            self.assertTrue(all(len(msg) <= 160 for msg in drv_chunk.texts))
+            self.assertTrue(all(len(msg) <= 900 and len(msg.encode('utf-8')) <= 900 for msg in drv_chunk.texts))
             self.assertTrue(drv_chunk.texts[0].startswith('VS weekly Top 100 (end of Friday) Summary:\n1: '))
-            n_chunks = len(drv_chunk.texts)
-            self.assertTrue(drv_chunk.texts[1].startswith(f'VS weekly Top 100 (end of Friday) Summary (2/{n_chunks}):\n'))
-            self.assertIn('30: Player_030_名称', drv_chunk.texts[-1])
+            self.assertFalse(drv_chunk.texts[1].startswith('VS weekly'))
+            self.assertRegex(drv_chunk.texts[1], r'^\d+: Player_\d{3}_名称测试中文')
+            self.assertIn('50: Player_050_名称测试中文', drv_chunk.texts[-1])
 
     def test_error_notice_sent_to_group_chat_and_never_masks_original_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2076,10 +2076,10 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     '- 玩家B: 6.50M\n'
                     '- 玩家C: 0.85M',
                     'VS Weekly Merged (< 7.2M, Mon-Wed, 4 members):\n'
-                    '- 玩家B: 星期一(4.12M), 星期二(5M), 星期三(6.5M)\n'
-                    '- 玩家A: 星期一(6.5M), 星期三(7.199M)\n'
-                    '- 玩家D: 星期二(3M)\n'
-                    '- 玩家C: 星期三(0.85M)',
+                    '- 玩家B: Mon(4.12M), Tue(5M), Wed(6.5M)\n'
+                    '- 玩家A: Mon(6.5M), Wed(7.199M)\n'
+                    '- 玩家D: Tue(3M)\n'
+                    '- 玩家C: Wed(0.85M)',
                 ],
             )
             self.assertEqual(

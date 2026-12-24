@@ -1931,35 +1931,47 @@ class VSRecordsTask:
         count_label = '1 member' if n_unique == 1 else f'{n_unique} members'
         header = f'{test_prefix}VS Weekly Merged (< {thresh_label}, {range_label}, {count_label}):'
         lines = [
-            f"- {name}: {', '.join(f'{WEEKDAY_TAB_TEXTS.get(w, str(w))}({sc})' if sc is not None else WEEKDAY_TAB_TEXTS.get(w, str(w)) for w, sc in day_pairs)}"
+            f"- {name}: {', '.join(f'{WEEKDAY_SHORT_EN.get(w, str(w))}({sc})' if sc is not None else WEEKDAY_SHORT_EN.get(w, str(w)) for w, sc in day_pairs)}"
             for name, day_pairs in sorted_members
         ]
         return header, lines, n_unique
 
-    def _send_chunked_chat_summary(self, header: str, lines: List[str], max_chars: int = 160) -> None:
-        """Send a header + list of lines to VS Records chat, chunked to <= max_chars."""
-        reserve_len = len(header) + len(' (99/99)')
+    def _send_chunked_chat_summary(
+        self,
+        header: str,
+        lines: List[str],
+        max_chars: int = 900,
+        max_utf8_bytes: Optional[int] = None,
+    ) -> None:
+        """Send header + lines to VS Records chat, chunked to <= max_chars and <= max_utf8_bytes (chunk 2+ omit header)."""
+        byte_limit = max_chars if max_utf8_bytes is None else max_utf8_bytes
         raw_chunks: List[List[str]] = []
         cur_lines: List[str] = []
-        cur_len = len(header)
+        cur_chars = len(header)
+        cur_bytes = len(header.encode('utf-8'))
         for line in lines:
-            add_len = 1 + len(line)
-            if cur_lines and cur_len + add_len > max_chars:
+            need_nl = bool(cur_lines or not raw_chunks)
+            line_chars = len(line)
+            line_bytes = len(line.encode('utf-8'))
+            add_chars = (1 if need_nl else 0) + line_chars
+            add_bytes = (1 if need_nl else 0) + line_bytes
+            if cur_lines and (cur_chars + add_chars > max_chars or cur_bytes + add_bytes > byte_limit):
                 raw_chunks.append(cur_lines)
                 cur_lines = [line]
-                cur_len = reserve_len + 1 + len(line)
+                cur_chars = line_chars
+                cur_bytes = line_bytes
             else:
                 cur_lines.append(line)
-                cur_len += add_len
+                cur_chars += add_chars
+                cur_bytes += add_bytes
         if cur_lines or not raw_chunks:
             raw_chunks.append(cur_lines)
 
-        total_chunks = len(raw_chunks)
-        base_hdr = header.rstrip(':')
-        colon = ':' if header.endswith(':') else ''
         for idx, chunk_lines in enumerate(raw_chunks, start=1):
-            hdr = header if idx == 1 else f'{base_hdr} ({idx}/{total_chunks}){colon}'
-            self._send_chat_text('\n'.join([hdr] + chunk_lines))
+            if idx == 1:
+                self._send_chat_text('\n'.join([header] + chunk_lines))
+            else:
+                self._send_chat_text('\n'.join(chunk_lines))
 
     def _filter_and_parse_stage_images(
         self,
@@ -2057,7 +2069,7 @@ class VSRecordsTask:
         return to_upload
 
     def _send_stage_summary(self, root_state: dict, slot_state: dict, stage_name: str) -> None:
-        """Send per-stage CJK-friendly summary to in-game VS Records group chat, chunked to <= 160 chars."""
+        """Send per-stage CJK-friendly summary to in-game VS Records group chat, chunked to <= 900 chars/UTF-8 bytes."""
         txt_flags = slot_state.setdefault('text_messages', {})
         need_summary = not txt_flags.get(f'{stage_name}_summary_sent', False)
         need_merged = (
