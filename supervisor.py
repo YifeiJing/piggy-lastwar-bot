@@ -70,6 +70,9 @@ SUPERVISOR_LOG_CLEANUP_INTERVAL_SECONDS = 86400.0
 
 
 _LOG_FILE_PATH = None
+_LOG_ENSURED_DIRS = set()
+_CONFIG_CACHE = {}
+_UNSET = object()
 
 
 def _rotate_supervisor_log_if_needed(
@@ -146,13 +149,22 @@ def _log(msg: str) -> None:
         pass
     log_path = _LOG_FILE_PATH
     if log_path:
+        parent = os.path.dirname(log_path)
         try:
-            parent = os.path.dirname(log_path)
-            if parent:
+            if parent and parent not in _LOG_ENSURED_DIRS:
                 os.makedirs(parent, exist_ok=True)
+                _LOG_ENSURED_DIRS.add(parent)
             _rotate_supervisor_log_if_needed(log_path)
-            with open(log_path, 'a', encoding='utf-8') as f:
-                f.write(line + '\n')
+            try:
+                with open(log_path, 'a', encoding='utf-8') as f:
+                    f.write(line + '\n')
+            except FileNotFoundError:
+                if parent:
+                    _LOG_ENSURED_DIRS.discard(parent)
+                    os.makedirs(parent, exist_ok=True)
+                    _LOG_ENSURED_DIRS.add(parent)
+                with open(log_path, 'a', encoding='utf-8') as f:
+                    f.write(line + '\n')
         except OSError:
             pass
 
@@ -273,21 +285,52 @@ def _default_spawn(cmd, cwd, env):
     return subprocess.Popen(cmd, cwd=cwd, env=env)
 
 
-def _has_alt_accounts(config_path: str) -> bool:
-    """Safely inspect config.py for any ACCOUNTS entry with mode == 'alt'."""
+def _load_config_accounts(config_path: str, log_error: bool = False):
+    """Load ACCOUNTS from config.py with (abspath, st_mtime_ns, st_size) caching.
+
+    Never caches parse/load errors or missing files so hot config edits take effect immediately.
+    """
+    if not config_path:
+        return None
+    abs_path = os.path.abspath(config_path)
     try:
-        spec = importlib.util.spec_from_file_location('_supervisor_config', config_path)
+        st = os.stat(abs_path)
+    except OSError as exc:
+        _CONFIG_CACHE.pop(abs_path, None)
+        if log_error:
+            _log(f"[alt] Could not inspect config.py ({exc}) — skipping alt supervision.")
+        return None
+    if not os.path.isfile(abs_path):
+        _CONFIG_CACHE.pop(abs_path, None)
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    cached = _CONFIG_CACHE.get(abs_path)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    try:
+        spec = importlib.util.spec_from_file_location('_supervisor_config', abs_path)
         if spec is None or spec.loader is None:
-            return False
+            return None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         accounts = getattr(mod, 'ACCOUNTS', None)
         if not isinstance(accounts, (list, tuple)):
-            return False
-        return any(isinstance(acc, dict) and acc.get('mode') == 'alt' for acc in accounts)
+            accounts = None
+        _CONFIG_CACHE[abs_path] = (sig, accounts)
+        return accounts
     except Exception as exc:
-        _log(f"[alt] Could not inspect config.py ({exc}) — skipping alt supervision.")
+        _CONFIG_CACHE.pop(abs_path, None)
+        if log_error:
+            _log(f"[alt] Could not inspect config.py ({exc}) — skipping alt supervision.")
+        return None
+
+
+def _has_alt_accounts(config_path: str) -> bool:
+    """Safely inspect config.py for any ACCOUNTS entry with mode == 'alt'."""
+    accounts = _load_config_accounts(config_path, log_error=True)
+    if not accounts:
         return False
+    return any(isinstance(acc, dict) and acc.get('mode') == 'alt' for acc in accounts)
 
 
 def _terminate_and_kill(children, clock_fn=time.monotonic) -> None:
@@ -493,53 +536,33 @@ def _is_finite_number(val) -> bool:
 
 def _load_alt_merge_gap_seconds(config_path: str) -> float:
     """Read schedule_merge_minutes from alt account(s) in config.py (default 15m = 900s)."""
-    try:
-        if not os.path.isfile(config_path):
-            return ALT_SCHEDULE_MERGE_GAP_SECONDS
-        spec = importlib.util.spec_from_file_location('_supervisor_config_merge', config_path)
-        if spec is None or spec.loader is None:
-            return ALT_SCHEDULE_MERGE_GAP_SECONDS
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        accounts = getattr(mod, 'ACCOUNTS', None)
-        if not isinstance(accounts, (list, tuple)):
-            return ALT_SCHEDULE_MERGE_GAP_SECONDS
-        vals = []
-        for acc in accounts:
-            if isinstance(acc, dict) and acc.get('mode') == 'alt':
-                raw = acc.get('schedule_merge_minutes')
-                if _is_finite_number(raw):
-                    vals.append(max(0.0, float(raw) * 60.0))
-        if vals:
-            return min(vals)
-    except Exception:
-        pass
+    accounts = _load_config_accounts(config_path, log_error=False)
+    if not accounts:
+        return ALT_SCHEDULE_MERGE_GAP_SECONDS
+    vals = []
+    for acc in accounts:
+        if isinstance(acc, dict) and acc.get('mode') == 'alt':
+            raw = acc.get('schedule_merge_minutes')
+            if _is_finite_number(raw):
+                vals.append(max(0.0, float(raw) * 60.0))
+    if vals:
+        return min(vals)
     return ALT_SCHEDULE_MERGE_GAP_SECONDS
 
 
 def _load_alt_interval_seconds(config_path: str) -> float:
     """Read interval_hours from alt account(s) in config.py (default 5h = 18000s)."""
-    try:
-        if not os.path.isfile(config_path):
-            return DEFAULT_ALT_FALLBACK_INTERVAL_SECONDS
-        spec = importlib.util.spec_from_file_location('_supervisor_config_interval', config_path)
-        if spec is None or spec.loader is None:
-            return DEFAULT_ALT_FALLBACK_INTERVAL_SECONDS
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        accounts = getattr(mod, 'ACCOUNTS', None)
-        if not isinstance(accounts, (list, tuple)):
-            return DEFAULT_ALT_FALLBACK_INTERVAL_SECONDS
-        vals = []
-        for acc in accounts:
-            if isinstance(acc, dict) and acc.get('mode') == 'alt':
-                raw = acc.get('interval_hours')
-                if _is_finite_number(raw) and float(raw) > 0:
-                    vals.append(float(raw) * 3600.0)
-        if vals:
-            return min(vals)
-    except Exception:
-        pass
+    accounts = _load_config_accounts(config_path, log_error=False)
+    if not accounts:
+        return DEFAULT_ALT_FALLBACK_INTERVAL_SECONDS
+    vals = []
+    for acc in accounts:
+        if isinstance(acc, dict) and acc.get('mode') == 'alt':
+            raw = acc.get('interval_hours')
+            if _is_finite_number(raw) and float(raw) > 0:
+                vals.append(float(raw) * 3600.0)
+    if vals:
+        return min(vals)
     return DEFAULT_ALT_FALLBACK_INTERVAL_SECONDS
 
 
@@ -844,7 +867,28 @@ def _pop_scheduled_run(next_run_path: str, target_run_at=None, now_epoch_fn=time
     return len(remaining)
 
 
-def _prune_expired_scheduled_runs(next_run_path: str, now_epoch_fn=time.time, strip_reboot: bool = False):
+def _read_next_run_json_once(next_run_path: str):
+    """Read logs_alt/.next_run once and return (status, data) where status in {'missing', 'corrupt', 'ok'}."""
+    if not next_run_path:
+        return 'missing', None
+    try:
+        if not os.path.isfile(next_run_path):
+            return 'missing', None
+    except OSError:
+        return 'missing', None
+    try:
+        with open(next_run_path, 'r', encoding='utf-8') as f:
+            return 'ok', json.load(f)
+    except Exception:
+        return 'corrupt', None
+
+
+def _prune_expired_scheduled_runs(
+    next_run_path: str,
+    now_epoch_fn=time.time,
+    strip_reboot: bool = False,
+    _preloaded=_UNSET,
+):
     """Inspect logs_alt/.next_run, drop expired timestamps (<= now), and preserve future ones.
 
     Preserves `scheduled_entries` metadata (`reason`, `pin`) on remaining entries.
@@ -854,16 +898,13 @@ def _prune_expired_scheduled_runs(next_run_path: str, now_epoch_fn=time.time, st
     """
     if not next_run_path:
         return 0, 0
-    try:
-        if not os.path.isfile(next_run_path):
-            return 0, 0
-    except OSError:
+    if _preloaded is _UNSET:
+        status, data = _read_next_run_json_once(next_run_path)
+    else:
+        status, data = _preloaded
+    if status == 'missing':
         return 0, 0
-
-    try:
-        with open(next_run_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-    except Exception:
+    if status == 'corrupt':
         _consume_reboot_flag(next_run_path)
         return 1, 0
 
@@ -907,6 +948,7 @@ def _resolve_alt_reboot_wait(
     next_run_path: str,
     now_epoch_fn=time.time,
     merge_gap_seconds: float = ALT_SCHEDULE_MERGE_GAP_SECONDS,
+    _preloaded=_UNSET,
 ):
     """Return `(effective_delay, merged_run_at)` for a delayed alt launch.
 
@@ -922,12 +964,11 @@ def _resolve_alt_reboot_wait(
     delay = max(0.0, float(base_delay))
     if delay <= 0.0:
         return 0.0, None
-    try:
-        if not os.path.isfile(next_run_path):
-            return delay, None
-        with open(next_run_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-    except Exception:
+    if _preloaded is _UNSET:
+        status, data = _read_next_run_json_once(next_run_path)
+    else:
+        status, data = _preloaded
+    if status != 'ok':
         return delay, None
 
     entries = _extract_schedule_entries_from_data(data)
@@ -974,16 +1015,16 @@ def _find_recently_missed_pin_entry(
     next_run_path: str,
     now_epoch_fn=time.time,
     grace_seconds: float = MISSED_PIN_GRACE_SECONDS,
+    _preloaded=_UNSET,
 ):
     """Return the earliest pin=True entry missed within [0, grace_seconds] before now, or None."""
     if not next_run_path:
         return None
-    try:
-        if not os.path.isfile(next_run_path):
-            return None
-        with open(next_run_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-    except Exception:
+    if _preloaded is _UNSET:
+        status, data = _read_next_run_json_once(next_run_path)
+    else:
+        status, data = _preloaded
+    if status != 'ok':
         return None
     entries = _extract_schedule_entries_from_data(data)
     if not entries:
@@ -1008,6 +1049,7 @@ def _record_reboot_schedule_entry(
     base_delay: float = 0.0,
     missed_pin_reason=None,
     force_pin: bool = False,
+    _preloaded=_UNSET,
 ):
     """Write a single post-merge 'reboot' entry at target_ts into logs_alt/.next_run.
 
@@ -1027,19 +1069,17 @@ def _record_reboot_schedule_entry(
     target = float(target_ts)
     gap = max(0.0, float(merge_gap_seconds))
     existing_entries = []
-    try:
-        if os.path.isfile(next_run_path):
-            with open(next_run_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                file_gap = data.get('merge_gap_seconds')
-                if _is_finite_number(file_gap):
-                    gap = max(0.0, float(file_gap))
-                extracted = _extract_schedule_entries_from_data(data)
-                if extracted:
-                    existing_entries = extracted
-    except Exception:
-        existing_entries = []
+    if _preloaded is _UNSET:
+        status, data = _read_next_run_json_once(next_run_path)
+    else:
+        status, data = _preloaded
+    if status == 'ok' and isinstance(data, dict):
+        file_gap = data.get('merge_gap_seconds')
+        if _is_finite_number(file_gap):
+            gap = max(0.0, float(file_gap))
+        extracted = _extract_schedule_entries_from_data(data)
+        if extracted:
+            existing_entries = extracted
 
     future_clean = _strip_reboot_from_entries([e for e in existing_entries if e['ts'] > now_ep])
     before_entries = []
@@ -1263,11 +1303,12 @@ def _run_supervisor_inner(
         _log('[alt] Removed stale .run_vs_records trigger file at startup.')
     if _consume_reboot_flag(reload_schedule_flag_path):
         _log('[alt] Removed stale .reload_alt_schedule trigger file at startup.')
+    startup_snap = _read_next_run_json_once(next_run_path)
     missed_pin_startup = _find_recently_missed_pin_entry(
-        next_run_path, now_epoch_fn=now_epoch_fn
+        next_run_path, now_epoch_fn=now_epoch_fn, _preloaded=startup_snap
     )
     removed_n, remaining_n = _prune_expired_scheduled_runs(
-        next_run_path, now_epoch_fn=now_epoch_fn
+        next_run_path, now_epoch_fn=now_epoch_fn, _preloaded=startup_snap
     )
     if removed_n > 0 or remaining_n > 0:
         _log(
@@ -1276,6 +1317,10 @@ def _run_supervisor_inner(
         )
     if (not alt_only) and alt_child is not None and alt_delay > 0.0:
         eff_gap = _load_alt_merge_gap_seconds(config_path)
+        post_prune_snap = (
+            startup_snap if (removed_n == 0 and remaining_n > 0)
+            else (('missing', None) if remaining_n == 0 else _read_next_run_json_once(next_run_path))
+        )
         if missed_pin_startup is not None:
             eff_delay = REBOOT_SETTLE_SECONDS
             now_ep = float(now_epoch_fn())
@@ -1288,6 +1333,7 @@ def _run_supervisor_inner(
                 base_delay=eff_delay,
                 missed_pin_reason=missed_pin_startup['reason'],
                 force_pin=True,
+                _preloaded=post_prune_snap,
             )
             alt_child.wait_remaining = eff_delay
             alt_child.scheduled_run_at = target_ts
@@ -1303,6 +1349,7 @@ def _run_supervisor_inner(
                 next_run_path,
                 now_epoch_fn=now_epoch_fn,
                 merge_gap_seconds=eff_gap,
+                _preloaded=post_prune_snap,
             )
             now_ep = float(now_epoch_fn())
             target_ts = merged_run_at if merged_run_at is not None else (now_ep + eff_delay)
@@ -1312,6 +1359,7 @@ def _run_supervisor_inner(
                 now_epoch=now_ep,
                 merge_gap_seconds=eff_gap,
                 base_delay=alt_delay,
+                _preloaded=post_prune_snap,
             )
             alt_child.wait_remaining = eff_delay
             alt_child.scheduled_run_at = target_ts
@@ -1501,11 +1549,12 @@ def _run_supervisor_inner(
                     child.backoff = min_backoff
                     child.wait_remaining = REBOOT_SETTLE_SECONDS
                     if alt_child is not None:
+                        linked_snap = _read_next_run_json_once(next_run_path)
                         missed_pin_linked = _find_recently_missed_pin_entry(
-                            next_run_path, now_epoch_fn=now_epoch_fn
+                            next_run_path, now_epoch_fn=now_epoch_fn, _preloaded=linked_snap
                         )
                         removed_n, remaining_n = _prune_expired_scheduled_runs(
-                            next_run_path, now_epoch_fn=now_epoch_fn
+                            next_run_path, now_epoch_fn=now_epoch_fn, _preloaded=linked_snap
                         )
                         if removed_n > 0:
                             _log(
@@ -1543,11 +1592,13 @@ def _run_supervisor_inner(
                         else:
                             if alt_delay > 0.0:
                                 eff_gap = _load_alt_merge_gap_seconds(config_path)
+                                post_stop_snap = _read_next_run_json_once(next_run_path)
                                 eff_wait, merged_run_at = _resolve_alt_reboot_wait(
                                     base_wait,
                                     next_run_path,
                                     now_epoch_fn=now_epoch_fn,
                                     merge_gap_seconds=eff_gap,
+                                    _preloaded=post_stop_snap,
                                 )
                                 now_ep = float(now_epoch_fn())
                                 target_ts = merged_run_at if merged_run_at is not None else (now_ep + eff_wait)
@@ -1557,6 +1608,7 @@ def _run_supervisor_inner(
                                     now_epoch=now_ep,
                                     merge_gap_seconds=eff_gap,
                                     base_delay=base_wait,
+                                    _preloaded=post_stop_snap,
                                 )
                             else:
                                 eff_wait, merged_run_at, target_ts = base_wait, None, None

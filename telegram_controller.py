@@ -10,6 +10,7 @@ from io import BytesIO
 from typing import Optional
 
 import cv2
+import numpy as np
 from telegram import BotCommand, BotCommandScopeChat, Update
 from telegram.ext import Application, MessageHandler, filters
 
@@ -171,7 +172,16 @@ def _encode_jpeg(img, quality: int = 80):
 def _load_capture_jpeg(path: str, quality: int = 80):
     if not os.path.exists(path):
         return 'missing', None
-    img = cv2.imread(path)
+    try:
+        raw = np.fromfile(path, dtype=np.uint8)
+    except (OSError, ValueError):
+        return 'unreadable', None
+    if raw.size == 0:
+        return 'unreadable', None
+    try:
+        img = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+    except cv2.error:
+        return 'unreadable', None
     if img is None:
         return 'unreadable', None
     data = _encode_jpeg(img, quality=quality)
@@ -506,6 +516,9 @@ class TelegramController:
         if self._get_active_loop() is None:
             print('[TG] (not sent, bot not ready)')
             return False
+        targets = self._route_to_chats(user_id)
+        if not targets:
+            return False
         prefix = f'[{user_id}] ' if len(self.engines) > 1 and user_id else ''
         if name:
             caption = f'{prefix}📸 {name}'
@@ -515,7 +528,7 @@ class TelegramController:
         if img_bytes is None:
             return False
 
-        for chat_id in self._route_to_chats(user_id):
+        for chat_id in targets:
             self._submit_coro(
                 lambda bot, cid=chat_id, payload=img_bytes, cap=caption: bot.send_photo(
                     chat_id=cid, photo=BytesIO(payload), caption=cap
@@ -788,7 +801,8 @@ class TelegramController:
         elif cmd == '/stats':
             if args and args[0].strip().lower() == 'alt':
                 try:
-                    await msg.reply_text(self._format_alt_stats())
+                    report = await asyncio.to_thread(self._format_alt_stats)
+                    await msg.reply_text(report)
                 except Exception as e:
                     await msg.reply_text(f'❌ Failed to load alt stats: {e}')
             else:

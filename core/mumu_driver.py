@@ -38,6 +38,7 @@ import threading
 import time
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
+import cv2
 import numpy as np
 
 # Fallbacks used when config.py has no MuMu settings (standalone tools, __main__).
@@ -431,9 +432,10 @@ class MuMu12IPC:
                 # RGBA -> BGR (matches adb screencap), then flip upright. Copy so
                 # the caller keeps a stable frame: the buffer is reused by the
                 # next capture, and tasks hold a screen across later driver calls.
-                frame = np.frombuffer(buffer, dtype=np.uint8)[:needed].reshape((h, w, 4))[:, :, :3]
-                return np.ascontiguousarray(np.flipud(frame[:, :, ::-1]))
-                # return np.flipud(frame[:, :, ::-1])
+                rgba = np.frombuffer(buffer, dtype=np.uint8)[:needed].reshape((h, w, 4))
+                bgr = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+                cv2.flip(bgr, 0, dst=bgr)
+                return bgr
             except Exception as e:
                 logger.error(f"capture_display error: {e}")
                 self._reset_connection()
@@ -965,8 +967,6 @@ class MuMu12IPC:
 
 
 if __name__ == "__main__":
-    import cv2
-
     ipc = MuMu12IPC()
     ipc.connect()
     start = time.perf_counter()

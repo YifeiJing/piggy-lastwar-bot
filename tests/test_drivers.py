@@ -133,6 +133,31 @@ class TestMuMuDriver(unittest.TestCase):
         # Row 0 of bottom-up buffer becomes last row after flipud
         self.assertTrue(np.array_equal(frame[small_h - 1, 0], np.array([30, 20, 10], dtype=np.uint8)))
 
+    def test_capture_display_bit_exact_contiguous_writable_and_independent(self):
+        rng = np.random.RandomState(2026)
+        for w, h in ((23, 17), (20, 16), (5, 1)):
+            m = self._make_mumu()
+            raw_rgba = rng.randint(0, 256, (h, w, 4), dtype=np.uint8)
+            raw_bytes = raw_rgba.tobytes()
+            buf = (ctypes.c_ubyte * len(raw_bytes)).from_buffer_copy(raw_bytes)
+            m._buffer = buf
+            m._buf_w, m._buf_h = w, h
+
+            with patch.object(m, '_grab', return_value=(0, w, h, buf)):
+                frame = m.capture_display()
+
+            expected = np.ascontiguousarray(np.flipud(raw_rgba[:, :, :3][:, :, ::-1]))
+            self.assertIsNotNone(frame)
+            self.assertEqual(frame.shape, (h, w, 3))
+            self.assertEqual(frame.dtype, np.uint8)
+            self.assertTrue(frame.flags['C_CONTIGUOUS'])
+            self.assertTrue(frame.flags['WRITEABLE'])
+            self.assertTrue(np.array_equal(frame, expected))
+
+            # Mutating the underlying reusable buffer must not mutate the returned frame
+            buf[0] = (buf[0] + 1) % 256
+            self.assertTrue(np.array_equal(frame, expected))
+
     def test_capture_display_rejects_invalid_dimensions(self):
         m = self._make_mumu()
         with patch.object(m, '_grab', return_value=(0, 0, -5, m._buffer)):

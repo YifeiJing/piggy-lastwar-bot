@@ -67,7 +67,7 @@ from tasks.vs_records_task import (
     resolve_due_vs_slot,
     to_jst,
 )
-from vision.matcher import TemplateMatcher
+from vision.matcher import TemplateMatcher, _to_gray
 from vision.ocr import OCREngine, _box_to_xyxy, _crop_image
 
 
@@ -411,14 +411,14 @@ def _try_recover_from_maintenance(
 
     Returns True if the game is ready after waiting (cycle should continue), or False if still
     updating/not ready (caller should defer the cycle by 30 minutes)."""
-    confirm_pos = None
-    for kw in ALT_MAINTENANCE_CONFIRM_KEYWORDS:
-        confirm_pos = _find_ocr_target_center(
-            ocr_engine, screen, kw, scan_area=ALT_MAINTENANCE_CONFIRM_SCAN_AREA
-        )
-        if confirm_pos is not None:
-            print(f"[*] [alt] Maintenance popup: tapping '{kw}' at {confirm_pos}...")
-            break
+    confirm_pos = _find_any_ocr_target_center(
+        ocr_engine,
+        screen,
+        ALT_MAINTENANCE_CONFIRM_KEYWORDS,
+        scan_area=ALT_MAINTENANCE_CONFIRM_SCAN_AREA,
+    )
+    if confirm_pos is not None:
+        print(f"[*] [alt] Maintenance popup: tapping confirm at {confirm_pos}...")
     if confirm_pos is None:
         fallback = acc.get('maintenance_confirm_pos', DEFAULT_ALT_MAINTENANCE_CONFIRM_POS)
         if isinstance(fallback, (list, tuple)) and len(fallback) == 2:
@@ -501,7 +501,7 @@ def _launch_and_wait_ready(
     orig_ready = getattr(launch_task, '_is_game_ready', None)
     if callable(orig_ready):
         def _ready_or_relocated(img):
-            if _is_maintenance_screen(ocr_engine, img):
+            if img is not screen and _is_maintenance_screen(ocr_engine, img):
                 if maintenance_out is not None:
                     maintenance_out['detected'] = True
                     maintenance_out['screen'] = img
@@ -547,7 +547,7 @@ def _launch_and_wait_ready(
                     maintenance_out['screen'] = frame
                 return False
             is_ready = (
-                (hasattr(launch_task, '_is_game_ready') and launch_task._is_game_ready(frame))
+                (callable(orig_ready) and bool(orig_ready(frame)))
                 or _is_base_relocated_popup(matcher, frame, assets_dir)
             )
             if maintenance_out is not None and maintenance_out.get('detected'):
@@ -631,6 +631,82 @@ def _find_ocr_target_center(
         xyxy = get_pos(screen, target_text, scan_area=scan_area)
         if xyxy is not None and len(xyxy) == 4:
             return ((int(xyxy[0]) + int(xyxy[2])) // 2, (int(xyxy[1]) + int(xyxy[3])) // 2)
+    return None
+
+
+def _find_any_ocr_target_center(
+    ocr_engine,
+    screen,
+    target_texts: Sequence[str],
+    scan_area=None,
+) -> Optional[Tuple[int, int]]:
+    """Case-insensitive substring OCR search for any keyword in priority order (4-tier fallback)."""
+    if screen is None or ocr_engine is None:
+        return None
+    raw_targets = [str(t) for t in (target_texts or ()) if t is not None and str(t).strip()]
+    if not raw_targets:
+        return None
+    needles = [t.strip().lower() for t in raw_targets]
+
+    # Tier 1: OCREngine.find_any_keyword_center
+    find_any = getattr(ocr_engine, 'find_any_keyword_center', None)
+    if callable(find_any):
+        try:
+            return find_any(
+                screen,
+                needles,
+                scan_area=scan_area,
+                case_sensitive=False,
+            )
+        except TypeError:
+            pass
+
+    # Tier 2: OCREngine.extract_items
+    extract_items = getattr(ocr_engine, 'extract_items', None)
+    if callable(extract_items):
+        try:
+            items = extract_items(screen, scan_area=scan_area)
+        except TypeError:
+            items = None
+        if items is not None:
+            lowered = [
+                (str(txt).lower(), xyxy)
+                for txt, xyxy, _sc in items
+                if xyxy is not None and len(xyxy) == 4
+            ]
+            for needle in needles:
+                for haystack, xyxy in lowered:
+                    if needle in haystack:
+                        return ((int(xyxy[0]) + int(xyxy[2])) // 2, (int(xyxy[1]) + int(xyxy[3])) // 2)
+            return None
+
+    # Tier 3: _run_ocr
+    run_ocr = getattr(ocr_engine, '_run_ocr', None)
+    if callable(run_ocr):
+        cropped, off_x, off_y = _crop_image(screen, scan_area)
+        if cropped is not None:
+            try:
+                res = run_ocr(cropped)
+            except Exception as exc:
+                print(f"[-] [alt] Relocation OCR failed: {exc}")
+                res = None
+            txts = getattr(res, 'txts', None) if res is not None else None
+            boxes = getattr(res, 'boxes', None) if res is not None else None
+            if txts is not None and boxes is not None:
+                lowered_pairs = [(str(text).lower(), box) for text, box in zip(txts, boxes)]
+                for needle in needles:
+                    for haystack, box in lowered_pairs:
+                        if needle in haystack:
+                            xyxy = _box_to_xyxy(box, off_x, off_y)
+                            if xyxy is not None:
+                                return ((xyxy[0] + xyxy[2]) // 2, (xyxy[1] + xyxy[3]) // 2)
+                return None
+
+    # Tier 4: per-target _find_ocr_target_center (preserves FakeOCR / StateOCR get_text_position stubs)
+    for target in raw_targets:
+        pos = _find_ocr_target_center(ocr_engine, screen, target, scan_area=scan_area)
+        if pos is not None:
+            return pos
     return None
 
 
@@ -1096,10 +1172,9 @@ def _is_join_alliance_screen(ocr_engine, screen, list_entries=None) -> bool:
             if any(kw in text for kw in ALLIANCE_JOIN_HEADER_KEYWORDS):
                 return True
         return False
-    return any(
-        _find_ocr_target_center(ocr_engine, screen, kw, scan_area=ALLIANCE_HEADER_AREA) is not None
-        for kw in ('加入', '搜索同盟', '搜索')
-    )
+    return _find_any_ocr_target_center(
+        ocr_engine, screen, ('加入', '搜索同盟', '搜索'), scan_area=ALLIANCE_HEADER_AREA
+    ) is not None
 
 
 def _join_alliance(
@@ -1500,10 +1575,8 @@ def _attack_crystal_boss(
             stop_event=stop_event,
         )
         if g_pos is None and ev_screen is not None:
-            boss_tab_pos = _find_ocr_target_center(
-                ocr_engine, ev_screen, '首领', scan_area=CRYSTAL_BOSS_TAB_OCR_AREA
-            ) or _find_ocr_target_center(
-                ocr_engine, ev_screen, '首領', scan_area=CRYSTAL_BOSS_TAB_OCR_AREA
+            boss_tab_pos = _find_any_ocr_target_center(
+                ocr_engine, ev_screen, ('首领', '首領'), scan_area=CRYSTAL_BOSS_TAB_OCR_AREA
             )
             if boss_tab_pos is not None:
                 print(f"[*] [alt] Crystal Boss: switching to 首领 tab at {boss_tab_pos}...")
@@ -1941,10 +2014,9 @@ def _poll_ocr_any_target_center(
             raise TaskKilled('alt cycle stopped during OCR poll')
         screen = driver.screenshot()
         if screen is not None:
-            for target in targets:
-                pos = _find_ocr_target_center(ocr_engine, screen, target, scan_area=scan_area)
-                if pos is not None:
-                    return pos
+            pos = _find_any_ocr_target_center(ocr_engine, screen, targets, scan_area=scan_area)
+            if pos is not None:
+                return pos
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
@@ -2709,8 +2781,10 @@ def _compute_template_score(
             return None
         screen_crop = screen[y1:y2, x1:x2]
 
-    s_gray = cv2.cvtColor(screen_crop, cv2.COLOR_BGR2GRAY) if screen_crop.ndim == 3 else screen_crop
-    t_gray = cv2.cvtColor(tmpl_img, cv2.COLOR_BGR2GRAY) if tmpl_img.ndim == 3 else tmpl_img
+    s_gray = _to_gray(screen_crop)
+    t_gray = _to_gray(tmpl_img)
+    if s_gray is None or t_gray is None:
+        return None
     if s_gray.shape[0] < t_gray.shape[0] or s_gray.shape[1] < t_gray.shape[1]:
         return None
 
@@ -2742,6 +2816,20 @@ def _scan_sidebar_gather_remaining(
     expected = max(0, int(expected_count))
 
     if matcher is not None:
+        use_fast_matcher = (type(matcher) is TemplateMatcher)
+        sidebar_gray = None
+        sidebar_off_x = 0
+        sidebar_off_y = 0
+        if use_fast_matcher and getattr(screen, 'size', 0) > 0:
+            sh, sw = screen.shape[:2]
+            sx1 = max(0, min(sw, int(SIDEBAR_SQUAD_SCAN_AREA[0])))
+            sy1 = max(0, min(sh, int(SIDEBAR_SQUAD_SCAN_AREA[1])))
+            sx2 = max(0, min(sw, int(SIDEBAR_SQUAD_SCAN_AREA[2])))
+            sy2 = max(0, min(sh, int(SIDEBAR_SQUAD_SCAN_AREA[3])))
+            if sx2 > sx1 and sy2 > sy1:
+                sidebar_gray = _to_gray(screen[sy1:sy2, sx1:sx2])
+                sidebar_off_x, sidebar_off_y = sx1, sy1
+
         for sid in (1, 2, 3, 4):
             tmpl_path = None
             learned_path = os.path.join(alt_log_dir, f'squad_{uid_slug}_{sid}.png')
@@ -2761,21 +2849,46 @@ def _scan_sidebar_gather_remaining(
                 print(f"[*] [alt] Xi scan sq{sid}: template=no (unreadable) -> skipped")
                 continue
 
-            score = _compute_template_score(screen, tmpl_img, SIDEBAR_SQUAD_SCAN_AREA)
-            score_str = f"{score:.2f}" if score is not None else 'n/a'
-
-            if tmpl_path == learned_path and hasattr(matcher, 'find_template_img'):
-                pos = matcher.find_template_img(
-                    screen, tmpl_img, threshold=0.80, scan_area=SIDEBAR_SQUAD_SCAN_AREA
-                )
-            elif tmpl_path == learned_path:
-                pos = matcher.find_template(
-                    screen, tmpl_path, threshold=0.80, scan_area=SIDEBAR_SQUAD_SCAN_AREA
-                )
+            if use_fast_matcher:
+                t_gray = _to_gray(tmpl_img)
+                threshold = 0.80 if tmpl_path == learned_path else 0.82
+                score = None
+                pos = None
+                if (
+                    sidebar_gray is not None
+                    and t_gray is not None
+                    and t_gray.size > 0
+                    and sidebar_gray.shape[0] >= t_gray.shape[0]
+                    and sidebar_gray.shape[1] >= t_gray.shape[1]
+                ):
+                    res = cv2.matchTemplate(sidebar_gray, t_gray, cv2.TM_CCOEFF_NORMED)
+                    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                    val = float(max_val)
+                    if math.isfinite(val):
+                        score = val
+                        if val >= threshold:
+                            t_h, t_w = t_gray.shape[:2]
+                            pos = (
+                                int(max_loc[0] + t_w // 2 + sidebar_off_x),
+                                int(max_loc[1] + t_h // 2 + sidebar_off_y),
+                            )
+                score_str = f"{score:.2f}" if score is not None else 'n/a'
             else:
-                pos = matcher.find_template(
-                    screen, tmpl_path, scan_area=SIDEBAR_SQUAD_SCAN_AREA
-                )
+                score = _compute_template_score(screen, tmpl_img, SIDEBAR_SQUAD_SCAN_AREA)
+                score_str = f"{score:.2f}" if score is not None else 'n/a'
+
+                if tmpl_path == learned_path and hasattr(matcher, 'find_template_img'):
+                    pos = matcher.find_template_img(
+                        screen, tmpl_img, threshold=0.80, scan_area=SIDEBAR_SQUAD_SCAN_AREA
+                    )
+                elif tmpl_path == learned_path:
+                    pos = matcher.find_template(
+                        screen, tmpl_path, threshold=0.80, scan_area=SIDEBAR_SQUAD_SCAN_AREA
+                    )
+                else:
+                    pos = matcher.find_template(
+                        screen, tmpl_path, scan_area=SIDEBAR_SQUAD_SCAN_AREA
+                    )
 
             if pos is None:
                 print(
@@ -3148,27 +3261,39 @@ def merge_scheduled_runs(
     ]
 
 
-def load_scheduled_entries(path: str) -> List[dict]:
-    """Read persisted schedule entries from logs_alt/.next_run (synthesizing from runs if absent)."""
+def _load_scheduled_entries_and_gap(
+    path: str,
+    default_gap: float = SCHEDULE_MERGE_GAP_SECONDS,
+) -> Tuple[List[dict], float]:
+    """Read logs_alt/.next_run once and return (normalized_entries, merge_gap_seconds)."""
+    gap = max(0.0, float(default_gap))
     try:
-        if not os.path.isfile(path):
-            return []
+        if not path or not os.path.isfile(path):
+            return [], gap
         with open(path, 'r', encoding='utf-8') as f:
             data = json.load(f)
     except Exception:
-        return []
+        return [], gap
     if not isinstance(data, dict):
-        return []
+        return [], gap
+    raw_gap = data.get('merge_gap_seconds')
+    if _is_finite_number(raw_gap):
+        gap = max(0.0, float(raw_gap))
     raw_entries = data.get('scheduled_entries')
     if isinstance(raw_entries, list):
-        return _normalize_schedule_entries(raw_entries)
+        return _normalize_schedule_entries(raw_entries), gap
     raw_list = data.get('scheduled_runs')
     if isinstance(raw_list, list):
-        return _normalize_schedule_entries(raw_list)
+        return _normalize_schedule_entries(raw_list), gap
     run_at = data.get('run_at')
     if _is_finite_number(run_at):
-        return _normalize_schedule_entries([float(run_at)])
-    return []
+        return _normalize_schedule_entries([float(run_at)]), gap
+    return [], gap
+
+
+def load_scheduled_entries(path: str) -> List[dict]:
+    """Read persisted schedule entries from logs_alt/.next_run (synthesizing from runs if absent)."""
+    return _load_scheduled_entries_and_gap(path)[0]
 
 
 def load_scheduled_runs(path: str) -> List[float]:
@@ -3209,7 +3334,7 @@ def prune_expired_schedule_file(
         return 0, []
 
     now = float(now_epoch_fn())
-    existing_entries = load_scheduled_entries(abs_path)
+    existing_entries, merge_gap_s = _load_scheduled_entries_and_gap(abs_path)
     if not existing_entries:
         try:
             os.remove(abs_path)
@@ -3229,14 +3354,6 @@ def prune_expired_schedule_file(
         return max(1, removed), []
 
     if removed > 0:
-        merge_gap_s = SCHEDULE_MERGE_GAP_SECONDS
-        try:
-            with open(abs_path, 'r', encoding='utf-8') as f:
-                prev_data = json.load(f)
-            if isinstance(prev_data, dict) and _is_finite_number(prev_data.get('merge_gap_seconds')):
-                merge_gap_s = max(0.0, float(prev_data['merge_gap_seconds']))
-        except Exception:
-            pass
         next_run_at = select_next_run_timestamp(kept_entries, merge_gap_seconds=merge_gap_s)
         if next_run_at is None:
             next_run_at = float(remaining[0])
@@ -3255,15 +3372,15 @@ def prune_expired_schedule_file(
     return removed, remaining
 
 
-def update_schedule_file(
+def _update_schedule_file_with_entries(
     path: str,
     new_run_timestamps: Sequence,
     now_epoch_fn: Callable[[], float] = time.time,
     merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
     replace_existing: bool = False,
     new_entries: Optional[Sequence] = None,
-) -> List[float]:
-    """Record all future squad/VS run entries into logs_alt/.next_run atomically."""
+) -> Tuple[List[float], List[dict]]:
+    """Record all future squad/VS run entries into logs_alt/.next_run atomically, returning (runs, entries)."""
     now = float(now_epoch_fn())
     abs_path = os.path.abspath(path)
     existing = (
@@ -3339,6 +3456,26 @@ def update_schedule_file(
         ],
     }
     _write_next_run_payload(abs_path, payload)
+    return merged_runs, merged_entries
+
+
+def update_schedule_file(
+    path: str,
+    new_run_timestamps: Sequence,
+    now_epoch_fn: Callable[[], float] = time.time,
+    merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
+    replace_existing: bool = False,
+    new_entries: Optional[Sequence] = None,
+) -> List[float]:
+    """Record all future squad/VS run entries into logs_alt/.next_run atomically."""
+    merged_runs, _ = _update_schedule_file_with_entries(
+        path,
+        new_run_timestamps,
+        now_epoch_fn=now_epoch_fn,
+        merge_gap_seconds=merge_gap_seconds,
+        replace_existing=replace_existing,
+        new_entries=new_entries,
+    )
     return merged_runs
 
 
@@ -3395,17 +3532,8 @@ def skip_next_alt_cycle(
     resolved_next_run_path = next_run_path or paths['next_run_path']
     now = time.time() if now_epoch is None else float(now_epoch)
 
-    raw_entries = load_scheduled_entries(resolved_next_run_path)
+    raw_entries, merge_gap_s = _load_scheduled_entries_and_gap(resolved_next_run_path)
     future_entries = [e for e in raw_entries if float(e['ts']) > now]
-    merge_gap_s = SCHEDULE_MERGE_GAP_SECONDS
-    try:
-        if resolved_next_run_path and os.path.isfile(resolved_next_run_path):
-            with open(resolved_next_run_path, 'r', encoding='utf-8') as f:
-                nr_data = json.load(f)
-            if isinstance(nr_data, dict) and _is_finite_number(nr_data.get('merge_gap_seconds')):
-                merge_gap_s = max(0.0, float(nr_data['merge_gap_seconds']))
-    except Exception:
-        pass
 
     merged_entries = (
         compute_merged_schedule_entries(future_entries, merge_gap_seconds=merge_gap_s)
@@ -4051,17 +4179,8 @@ def format_alt_stats_report(
         '📅 Next Schedule:',
     ]
 
-    raw_entries = load_scheduled_entries(resolved_next_run_path)
+    raw_entries, merge_gap_s = _load_scheduled_entries_and_gap(resolved_next_run_path)
     future_entries = [e for e in raw_entries if float(e['ts']) > now]
-    merge_gap_s = SCHEDULE_MERGE_GAP_SECONDS
-    try:
-        if resolved_next_run_path and os.path.isfile(resolved_next_run_path):
-            with open(resolved_next_run_path, 'r', encoding='utf-8') as f:
-                nr_data = json.load(f)
-            if isinstance(nr_data, dict) and _is_finite_number(nr_data.get('merge_gap_seconds')):
-                merge_gap_s = max(0.0, float(nr_data['merge_gap_seconds']))
-    except Exception:
-        pass
 
     merged_entries = (
         compute_merged_schedule_entries(future_entries, merge_gap_seconds=merge_gap_s)
@@ -5261,7 +5380,7 @@ def run_loop(
                     else SCHEDULE_MERGE_GAP_SECONDS
                 )
                 replace_stale = bool(cycle_scanned_flags) and all(cycle_scanned_flags)
-                merged_runs = update_schedule_file(
+                merged_runs, persisted_entries = _update_schedule_file_with_entries(
                     paths['next_run_path'],
                     cycle_new_run_timestamps,
                     now_epoch_fn=lambda: now_ep,
@@ -5269,7 +5388,6 @@ def run_loop(
                     replace_existing=replace_stale,
                     new_entries=cycle_new_entries,
                 )
-                persisted_entries = load_scheduled_entries(paths['next_run_path'])
                 chosen_run_at = (
                     select_next_run_timestamp(
                         persisted_entries if persisted_entries else merged_runs,

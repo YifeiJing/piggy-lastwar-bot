@@ -182,6 +182,118 @@ class TestOCREngine(unittest.TestCase):
         self.assertEqual(engine.get_text_position(img, 'Good', min_score=0.7), [50, 20, 90, 40])
         self.assertEqual(engine.get_text_position(img, 'Good', min_score='bad'), [50, 20, 90, 40])
 
+    def test_extract_items_offset_score_and_invalid_guards(self):
+        from unittest import mock
+
+        class ScoredResult:
+            def __init__(self, txts, boxes, scores=None):
+                self.txts = txts
+                self.boxes = boxes
+                self.scores = scores
+
+        boxes = [
+            [[10, 20], [50, 20], [50, 40], [10, 40]],  # None text
+            [[10, 20], [50, 20], [50, 40], [10, 40]],  # empty text
+            [[10, 20], [50, 20], [50, 40], [10, 40]],  # low score
+            [[10, 20], [50, 20], [50, 40], [10, 40]],  # invalid score string
+            [[10, 20], [50, 20], [50, 40], [10, 40]],  # NaN score
+            [1, 2],                                    # invalid box -> _box_to_xyxy returns None
+            [[60, 70], [110, 72], [108, 95], [58, 93]],  # valid scored item
+            [5, 10, 25, 30],                           # out-of-bounds score -> defaults to 1.0
+        ]
+        txts = (None, '', 'Low', 'BadScore', 'NanScore', 'BadBox', 'Good', 'DefaultScore')
+        scores = (0.99, 0.99, 0.3, 'bad', float('nan'), 0.95, 0.88)  # len 7 < len 8
+
+        FakeRapidOCR.next_result = ScoredResult(txts, boxes, scores)
+        engine = OCREngine()
+        img = np.zeros((400, 300, 3), np.uint8)
+
+        # min_score=0.7 keeps Good (0.88) and DefaultScore (out-of-bounds -> 1.0), with scan_area offset
+        items = engine.extract_items(img, scan_area=(100, 50, 260, 200), min_score=0.7)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0][0], 'Good')
+        self.assertEqual(items[0][1], [158, 120, 210, 145])
+        self.assertAlmostEqual(items[0][2], 0.88, places=6)
+        self.assertEqual(items[1], ('DefaultScore', [105, 60, 125, 80], 1.0))
+
+        # min_score=0.0 keeps Low/BadScore/NanScore/Good/DefaultScore (bad/NaN parsed to 0.0, BadBox skipped)
+        all_items = engine.extract_items(img, min_score=0.0)
+        self.assertEqual([t for t, _, _ in all_items], ['Low', 'BadScore', 'NanScore', 'Good', 'DefaultScore'])
+        self.assertEqual(all_items[1][2], 0.0)
+        self.assertEqual(all_items[2][2], 0.0)
+
+        # scores=None defaults every valid item's score to 1.0
+        FakeRapidOCR.next_result = ScoredResult(('Alpha',), [np.array([10, 20, 30, 40])], scores=None)
+        self.assertEqual(engine.extract_items(img, min_score=0.5), [('Alpha', [10, 20, 30, 40], 1.0)])
+
+        # boxes=None returns [] for extract_items, while extract_texts STILL returns texts
+        FakeRapidOCR.next_result = FakeResult(('NoBoxText',), boxes=None)
+        self.assertEqual(engine.extract_items(img), [])
+        self.assertEqual(engine.extract_texts(img), ['NoBoxText'])
+
+        # Exception inside _run_ocr is caught and returns []
+        with mock.patch.object(engine, '_run_ocr', side_effect=RuntimeError('boom')):
+            self.assertEqual(engine.extract_items(img), [])
+
+    def test_find_any_keyword_center_single_call_priority_case_min_score_and_offset(self):
+        from unittest import mock
+
+        class ScoredResult:
+            def __init__(self, txts, boxes, scores):
+                self.txts = txts
+                self.boxes = boxes
+                self.scores = scores
+
+        boxes = np.array([
+            [[10, 20], [50, 20], [50, 40], [10, 40]],    # 'Confirm' -> center (30, 30) + offset
+            [[100, 80], [160, 80], [160, 120], [100, 120]],  # 'Cancel' -> center (130, 100) + offset
+            [[10, 140], [30, 140], [30, 160], [10, 160]],    # 'LowConf' -> low score 0.2
+        ], dtype=np.float32)
+        result = ScoredResult(('Confirm', 'Cancel', 'LowConf'), boxes, (0.95, 0.90, 0.20))
+
+        engine = OCREngine()
+        img = np.zeros((400, 400, 3), np.uint8)
+
+        # Single _run_ocr call + keyword priority order (outer loop keywords, inner loop items)
+        with mock.patch.object(engine, '_run_ocr', return_value=result) as mock_ocr:
+            center = engine.find_any_keyword_center(
+                img,
+                [None, '', 'cancel', 'confirm'],
+                scan_area=(20, 10, 300, 300),
+                case_sensitive=False,
+                min_score=0.5,
+            )
+        mock_ocr.assert_called_once()
+        # 'Cancel' box [100, 80, 160, 120] + offset (20, 10) -> [120, 90, 180, 130] -> center (150, 110)
+        self.assertEqual(center, (150, 110))
+
+        # case_sensitive=True skips lowercase 'cancel', matches exact 'Confirm'
+        with mock.patch.object(engine, '_run_ocr', return_value=result) as mock_ocr:
+            center_cs = engine.find_any_keyword_center(
+                img,
+                ['cancel', 'Confirm'],
+                scan_area=(20, 10, 300, 300),
+                case_sensitive=True,
+                min_score=0.5,
+            )
+        mock_ocr.assert_called_once()
+        # 'Confirm' box [10, 20, 50, 40] + offset (20, 10) -> [30, 30, 70, 50] -> center (50, 40)
+        self.assertEqual(center_cs, (50, 40))
+
+        # min_score filters out 'LowConf' (0.20)
+        with mock.patch.object(engine, '_run_ocr', return_value=result) as mock_ocr:
+            self.assertIsNone(
+                engine.find_any_keyword_center(img, ['lowconf'], case_sensitive=False, min_score=0.5)
+            )
+        mock_ocr.assert_called_once()
+
+        # Invalid/empty keyword list returns None without calling _run_ocr
+        with mock.patch.object(engine, '_run_ocr', return_value=result) as mock_ocr:
+            self.assertIsNone(engine.find_any_keyword_center(img, [None, '', 123]))
+            self.assertIsNone(engine.find_any_keyword_center(img, []))
+            self.assertIsNone(engine.find_any_keyword_center(img, None))
+        mock_ocr.assert_not_called()
+
 
 class FakeSharedOCR:
     def __init__(self):

@@ -2165,6 +2165,170 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             ],
         )
 
+    def test_w4_ocr_items_uses_extract_items_and_chat_title_single_ocr(self):
+        from tasks.vs_records_task import CHAT_TITLE_AREA
+        calls = []
+
+        class _ExtractItemsOCR:
+            def extract_items(self, image, scan_area=None):
+                calls.append(scan_area)
+                return [
+                    ('Records', [220, 90, 320, 120], 0.95),
+                    ('VS', [140, 88, 200, 120], 0.98),
+                ]
+
+        img = np.zeros((1600, 900, 3), dtype=np.uint8)
+        items = VSRecordsTask._ocr_items_for_engine(img, CHAT_TITLE_AREA, _ExtractItemsOCR())
+        # Sorted by (y1, x1): VS (y1=88) before Records (y1=90)
+        self.assertEqual(
+            items,
+            [
+                ([140, 88, 200, 120], 'VS', 0.98),
+                ([220, 90, 320, 120], 'Records', 0.95),
+            ],
+        )
+        self.assertEqual(calls, [CHAT_TITLE_AREA])
+
+        # _chat_title_matches runs OCR only ONCE even when split across tokens (exact substring fails, joined matches)
+        calls.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            task = VSRecordsTask(
+                driver=_DummyVSDriver({'s': img}),
+                vs_cfg=normalize_vs_config({'enabled': True, 'chat_name': 'VS Records'}),
+                assets_dir=tmp,
+                vs_output_dir=tmp,
+                state_path=os.path.join(tmp, 'state.json'),
+                matcher=_StubMatcher(lambda *a: None),
+                ocr_engine=_ExtractItemsOCR(),
+                sleep_fn=lambda _s: False,
+            )
+            matched, raw_txts = task._chat_title_matches(img, 'VS Records')
+            self.assertTrue(matched)
+            self.assertEqual(raw_txts, ['VS', 'Records'])
+            self.assertEqual(len(calls), 1)
+
+    def test_w4_png_ocr_cache_pop_invalidation_and_daily_zero_score_lazy_load(self):
+        from tasks.vs_records_task import DAILY_LIST_AREA, WEEKLY_LIST_AREA
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, 'out')
+            os.makedirs(out_dir, exist_ok=True)
+            img = np.zeros((1600, 900, 3), dtype=np.uint8)
+            png_path = os.path.join(out_dir, 'daily_mon_01.png')
+            cv2.imwrite(png_path, img)
+
+            ocr_calls = []
+
+            class _CountingOCR:
+                def extract_items(self, image, scan_area=None):
+                    ocr_calls.append(scan_area)
+                    # Tight single-row score cell crop returns '0'
+                    if scan_area is not None and scan_area[0] >= 680:
+                        return [('0', [740, scan_area[1] + 20, 770, scan_area[1] + 55], 0.99)]
+                    return [
+                        ('Alpha', [300, 500, 420, 535], 0.99),
+                        ('5,000,000', [700, 520, 830, 555], 0.99),
+                    ]
+
+            task = VSRecordsTask(
+                driver=_DummyVSDriver({'s': img}),
+                vs_cfg=normalize_vs_config({'enabled': True, 'alliance_score_max': 7_200_000}),
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=os.path.join(tmp, 'state.json'),
+                matcher=_StubMatcher(lambda *a: None),
+                ocr_engine=_CountingOCR(),
+                sleep_fn=lambda _s: False,
+            )
+            cached_items = [
+                ([300, 500, 420, 535], 'Alpha', 0.99),
+                ([700, 520, 830, 555], '5,000,000', 0.99),
+                ([300, 720, 420, 755], 'ZeroUser', 0.99),
+            ]
+            task._cache_put_ocr_items(png_path, DAILY_LIST_AREA, cached_items)
+
+            slot_state = {
+                'stages': {'daily': {'status': 'done', 'count': 1}},
+                'images': [{'index': 1, 'stage': 'daily', 'path': png_path, 'sent': False}],
+                'parsed_rows': {},
+                'text_messages': {},
+            }
+            root_state = {'version': 1, 'active_slot': slot_state, 'completed_slots': {}}
+
+            read_calls = []
+            orig_read = task._read_image_file
+
+            def spy_read(p):
+                read_calls.append(p)
+                return orig_read(p)
+
+            task._read_image_file = spy_read
+            to_upload = task._filter_and_parse_stage_images(
+                root_state, slot_state, 'daily', list(slot_state['images'])
+            )
+            self.assertEqual(len(to_upload), 1)
+            # ZeroUser triggered lazy _read_image_file + single-row rescan, NOT full-list OCR
+            self.assertEqual(read_calls, [png_path])
+            self.assertEqual(len(ocr_calls), 1)
+            self.assertGreaterEqual(ocr_calls[0][0], 680)
+            self.assertEqual(
+                slot_state['parsed_rows']['daily'],
+                [
+                    {'name': 'Alpha', 'score': 5000000.0, 'score_str': '5,000,000'},
+                    {'name': 'ZeroUser', 'score': 0.0, 'score_str': '0'},
+                ],
+            )
+            # Entry was popped on consume
+            self.assertIsNone(task._cache_pop_ocr_items(png_path, DAILY_LIST_AREA))
+
+            # Cache invalidates when ocr_engine changes or file is modified
+            task._cache_put_ocr_items(png_path, DAILY_LIST_AREA, cached_items)
+            task.ocr_engine = _CountingOCR()
+            self.assertIsNone(task._cache_pop_ocr_items(png_path, DAILY_LIST_AREA))
+
+            task._cache_put_ocr_items(png_path, DAILY_LIST_AREA, cached_items)
+            # Stage-scoped reset preserves other stage cache entries
+            weekly_path = os.path.join(out_dir, 'weekly_mon_01.png')
+            cv2.imwrite(weekly_path, img)
+            task._cache_put_ocr_items(weekly_path, WEEKLY_LIST_AREA, [])
+            task._reset_stage_partial_captures(slot_state, 'daily')
+            self.assertIsNone(task._cache_pop_ocr_items(png_path, DAILY_LIST_AREA))
+            self.assertEqual(task._cache_pop_ocr_items(weekly_path, WEEKLY_LIST_AREA), [])
+
+    def test_w4_data_has_pending_uploads_eliminates_duplicate_state_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'vs_state.json')
+            store = VSRecordsStateStore(state_path)
+            store.save({
+                'version': 1,
+                'active_slot': {
+                    'slot_key': '2026-01-01_daily',
+                    'started_at': '2026-01-01T12:00:00+09:00',
+                    'stages': {'daily': {'status': 'done', 'count': 1}},
+                    'images': [{'index': 1, 'stage': 'daily', 'path': 'a.png', 'sent': True}],
+                    'text_messages': {
+                        'daily_start_sent': True,
+                        'daily_finish_sent': True,
+                        'daily_summary_sent': True,
+                        'daily_merged_summary_sent': True,
+                    },
+                },
+                'completed_slots': {},
+            })
+            load_count = [0]
+            orig_load = store.load
+
+            def spy_load():
+                load_count[0] += 1
+                return orig_load()
+
+            store.load = spy_load
+            pruned = store.prune_old_slots(
+                max_age_days=30,
+                now_jst=datetime(2026, 4, 1, 12, 0, tzinfo=JST),
+            )
+            self.assertEqual(pruned, 1)
+            self.assertEqual(load_count[0], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

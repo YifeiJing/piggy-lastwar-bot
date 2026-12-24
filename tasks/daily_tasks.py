@@ -746,10 +746,23 @@ class DigTask(BaseTask):
                 continue
             self._last_counter_snap_ts = time.monotonic()
 
-            # Filter white timer text from overlapping player names
-            mask = cv2.inRange(current_frame, lower_white, upper_white)
-            binary_img = cv2.bitwise_not(mask)
-            txts = self.ocr_engine.extract_texts(binary_img, gift_scan_area)
+            # Filter white timer text from overlapping player names (crop ROI first)
+            frame_shape = getattr(current_frame, 'shape', None)
+            if frame_shape is not None and len(frame_shape) >= 2:
+                h, w = int(frame_shape[0]), int(frame_shape[1])
+                x1 = max(0, min(w, gift_scan_area[0]))
+                y1 = max(0, min(h, gift_scan_area[1]))
+                x2 = max(0, min(w, gift_scan_area[2]))
+                y2 = max(0, min(h, gift_scan_area[3]))
+            else:
+                x1 = y1 = x2 = y2 = 0
+            if x2 > x1 and y2 > y1:
+                roi = current_frame[y1:y2, x1:x2]
+                mask = cv2.inRange(roi, lower_white, upper_white)
+                binary_img = cv2.bitwise_not(mask)
+                txts = self.ocr_engine.extract_texts(binary_img, None)
+            else:
+                txts = self.ocr_engine.extract_texts(current_frame, gift_scan_area)
             seconds = self.extract_digits_from_txts(txts)
 
             if len(txts) > 0 and seconds != -1:
@@ -902,17 +915,33 @@ class DigTask(BaseTask):
             x2 = max(x1 + 1, min(img_w, 730))
             crop = img[y1:y2, x1:x2]
             if getattr(crop, 'size', 0) > 0:
-                for kw in DIG_SELECT_OCR_KEYWORDS:
-                    box = self.ocr_engine.get_text_position(crop, kw)
-                    if box is not None and len(box) == 4:
-                        tap_x = x1 + int((box[0] + box[2]) // 2)
-                        tap_y = y1 + int((box[1] + box[3]) // 2)
+                find_any = getattr(self.ocr_engine, 'find_any_keyword_center', None)
+                if callable(find_any):
+                    try:
+                        center = find_any(crop, DIG_SELECT_OCR_KEYWORDS, case_sensitive=True)
+                    except TypeError:
+                        center = find_any(crop, DIG_SELECT_OCR_KEYWORDS)
+                    if center is not None and len(center) == 2:
+                        tap_x = x1 + int(center[0])
+                        tap_y = y1 + int(center[1])
                         print(
-                            f"[Dig Task] Target selection popup detected — OCR matched '{kw}' "
+                            f"[Dig Task] Target selection popup detected — OCR matched "
                             f"at ({tap_x}, {tap_y})"
                         )
                         _do_tap(tap_x, tap_y)
                         return True
+                else:
+                    for kw in DIG_SELECT_OCR_KEYWORDS:
+                        box = self.ocr_engine.get_text_position(crop, kw)
+                        if box is not None and len(box) == 4:
+                            tap_x = x1 + int((box[0] + box[2]) // 2)
+                            tap_y = y1 + int((box[1] + box[3]) // 2)
+                            print(
+                                f"[Dig Task] Target selection popup detected — OCR matched '{kw}' "
+                                f"at ({tap_x}, {tap_y})"
+                            )
+                            _do_tap(tap_x, tap_y)
+                            return True
 
         # Last-resort fast fallback (e.g. Drone inside 0.3s pre_tap window):
         # save capture for future template tuning and tap Row 1 directly below title.
@@ -2241,15 +2270,34 @@ class GatherGoldTask(BaseTask):
             self._raise_if_killed()
             screen = self.driver.screenshot()
             if screen is not None:
-                for kw in SEARCH_GATHER_TAB_KEYWORDS:
-                    box = self.ocr_engine.get_text_position(
-                        screen, kw, scan_area=SEARCH_GATHER_TAB_OCR_AREA
-                    )
-                    if box is not None and len(box) == 4:
-                        cx = int((box[0] + box[2]) // 2)
-                        cy = int((box[1] + box[3]) // 2)
-                        self.driver.tap(cx, cy, jitter=2, sleep_time=0.2)
+                find_any = getattr(self.ocr_engine, 'find_any_keyword_center', None)
+                if callable(find_any):
+                    try:
+                        center = find_any(
+                            screen,
+                            SEARCH_GATHER_TAB_KEYWORDS,
+                            scan_area=SEARCH_GATHER_TAB_OCR_AREA,
+                            case_sensitive=True,
+                        )
+                    except TypeError:
+                        center = find_any(
+                            screen,
+                            SEARCH_GATHER_TAB_KEYWORDS,
+                            scan_area=SEARCH_GATHER_TAB_OCR_AREA,
+                        )
+                    if center is not None and len(center) == 2:
+                        self.driver.tap(int(center[0]), int(center[1]), jitter=2, sleep_time=0.2)
                         return True
+                else:
+                    for kw in SEARCH_GATHER_TAB_KEYWORDS:
+                        box = self.ocr_engine.get_text_position(
+                            screen, kw, scan_area=SEARCH_GATHER_TAB_OCR_AREA
+                        )
+                        if box is not None and len(box) == 4:
+                            cx = int((box[0] + box[2]) // 2)
+                            cy = int((box[1] + box[3]) // 2)
+                            self.driver.tap(cx, cy, jitter=2, sleep_time=0.2)
+                            return True
             if attempt + 1 < attempts:
                 self._sleep(0.3)
         print("[-] [Gather] Could not locate Gather tab via OCR — skipping tap")
@@ -3163,6 +3211,28 @@ class AllianceDonateTask(BaseTask):
         needle = str(target_text).strip().lower()
         if not needle:
             return None
+        find_any = getattr(self.ocr_engine, 'find_any_keyword_center', None)
+        if callable(find_any):
+            try:
+                return find_any(
+                    screen,
+                    (needle,),
+                    scan_area=scan_area,
+                    case_sensitive=False,
+                )
+            except TypeError:
+                pass
+        extract_items = getattr(self.ocr_engine, 'extract_items', None)
+        if callable(extract_items):
+            try:
+                items = extract_items(screen, scan_area=scan_area)
+            except TypeError:
+                items = None
+            if items is not None:
+                for text, xyxy, _sc in items:
+                    if needle in str(text).lower() and xyxy is not None and len(xyxy) == 4:
+                        return ((int(xyxy[0]) + int(xyxy[2])) // 2, (int(xyxy[1]) + int(xyxy[3])) // 2)
+                return None
         run_ocr = getattr(self.ocr_engine, '_run_ocr', None)
         if callable(run_ocr):
             from vision.ocr import _box_to_xyxy, _crop_image
@@ -3193,15 +3263,34 @@ class AllianceDonateTask(BaseTask):
         targets = [str(t) for t in (target_texts or ()) if str(t).strip()]
         if not targets or self.ocr_engine is None:
             return None
+        stripped_targets = [t.strip() for t in targets]
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
             self._raise_if_killed()
             screen = self.driver.screenshot()
             if screen is not None:
-                for target in targets:
-                    pos = self._find_ocr_center(screen, target, scan_area=scan_area)
-                    if pos is not None:
-                        return pos
+                find_any = getattr(self.ocr_engine, 'find_any_keyword_center', None)
+                if callable(find_any):
+                    try:
+                        pos = find_any(
+                            screen,
+                            stripped_targets,
+                            scan_area=scan_area,
+                            case_sensitive=False,
+                        )
+                    except TypeError:
+                        pos = None
+                    else:
+                        if pos is not None:
+                            return pos
+                        pos = False
+                else:
+                    pos = None
+                if pos is None:
+                    for target in targets:
+                        found = self._find_ocr_center(screen, target, scan_area=scan_area)
+                        if found is not None:
+                            return found
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None

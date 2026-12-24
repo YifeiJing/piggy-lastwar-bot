@@ -4749,6 +4749,111 @@ class TestAllianceDonateTask(unittest.TestCase):
             ],
         )
 
+    def test_w4_dig_get_counter_seconds_roi_crop_first_and_small_frame_fallback(self):
+        # 1. Full 900x1600 frame: crops ROI (370, 600, 510, 770) BEFORE inRange/bitwise_not and passes scan_area=None
+        full_frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+        full_frame[620:650, 400:460] = [250, 250, 250]  # white timer pixels inside ROI
+        full_frame[10:40, 10:40] = [255, 255, 255]  # white pixels outside ROI
+        recorded_full = []
+
+        class RecordingOCR:
+            def extract_texts(self, img, scan_area=None):
+                recorded_full.append((img.copy(), scan_area))
+                return ['00:01:23']
+
+        t1 = DigTask(FakeDriver(screen=full_frame), dig_strategy='pre_tap')
+        t1.ocr_engine = RecordingOCR()
+        t1.matcher = FakeMatcherByTemplate({})
+        t1._sleep = lambda _s: None
+        self.assertEqual(t1.get_counter_seconds(max_wait=5.0), 83)
+        self.assertEqual(len(recorded_full), 1)
+        passed_img, passed_area = recorded_full[0]
+        self.assertIsNone(passed_area)
+        self.assertEqual(passed_img.shape, (170, 140))
+        expected_full_bin = dt_mod.cv2.bitwise_not(
+            dt_mod.cv2.inRange(full_frame, np.array([240, 240, 245]), np.array([255, 255, 255]))
+        )[600:770, 370:510]
+        self.assertTrue(np.array_equal(passed_img, expected_full_bin))
+
+        # 2. Small (90, 160, 3) frame (like FakeDriver._NOISE): no cv2.error, falls back to extract_texts(frame, gift_scan_area)
+        small_frame = np.zeros((90, 160, 3), dtype=np.uint8)
+        recorded_small = []
+
+        class SmallFrameOCR:
+            def extract_texts(self, img, scan_area=None):
+                recorded_small.append((img.shape, scan_area))
+                return ['00:00:45']
+
+        t2 = DigTask(FakeDriver(screen=small_frame), dig_strategy='pre_tap')
+        t2.ocr_engine = SmallFrameOCR()
+        t2.matcher = FakeMatcherByTemplate({})
+        t2._sleep = lambda _s: None
+        self.assertEqual(t2.get_counter_seconds(max_wait=5.0), 45)
+        self.assertEqual(recorded_small, [((90, 160, 3), (370, 600, 510, 770))])
+
+    def test_w4_single_pass_find_any_keyword_center_for_dig_gather_and_donate(self):
+        frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+
+        # 1. DigTask._handle_target_select_popup: single find_any_keyword_center on crop + adds (x1, y1) once
+        dig_calls = []
+
+        class DigFindAnyOCR:
+            def find_any_keyword_center(self, img, keywords, scan_area=None, case_sensitive=False):
+                dig_calls.append((img.shape, tuple(keywords), scan_area, case_sensitive))
+                return (150, 60)
+
+        drv1 = FakeDriver(screen=frame)
+        t_dig = DigTask(drv1, dig_strategy='pre_tap')
+        t_dig.matcher = FakeMatcherByTemplate({'dig_select_popup_title.png': (440, 718)})
+        t_dig.ocr_engine = DigFindAnyOCR()
+        self.assertTrue(t_dig._handle_target_select_popup(frame, allow_ocr_fallback=True))
+        self.assertEqual(len(dig_calls), 1)
+        self.assertEqual(dig_calls[0][0], (360, 560, 3))
+        self.assertEqual(dig_calls[0][1], dt_mod.DIG_SELECT_OCR_KEYWORDS)
+        self.assertIsNone(dig_calls[0][2])
+        self.assertTrue(dig_calls[0][3])
+        # x = 170 + 150 = 320, y = (718 + 20) + 60 = 798
+        self.assertEqual(drv1.taps, [(320, 798)])
+
+        # 2. GatherGoldTask._tap_gather_tab: single find_any_keyword_center preserving '採集' over '采集'
+        gather_calls = []
+
+        class GatherFindAnyOCR:
+            def find_any_keyword_center(self, img, keywords, scan_area=None, case_sensitive=False):
+                gather_calls.append((tuple(keywords), scan_area, case_sensitive))
+                return (310, 782)
+
+        drv2 = FakeDriver(screen=frame)
+        t_gather = dt_mod.GatherGoldTask(drv2)
+        t_gather._sleep = lambda _s: None
+        t_gather.ocr_engine = GatherFindAnyOCR()
+        self.assertTrue(t_gather._tap_gather_tab())
+        self.assertEqual(
+            gather_calls,
+            [(dt_mod.SEARCH_GATHER_TAB_KEYWORDS, dt_mod.SEARCH_GATHER_TAB_OCR_AREA, True)],
+        )
+        self.assertEqual(drv2.taps, [(310, 782)])
+
+        # 3. AllianceDonateTask._find_ocr_center: prefers find_any_keyword_center -> extract_items
+        donate_calls = []
+
+        class DonateFindAnyOCR:
+            def find_any_keyword_center(self, img, keywords, scan_area=None, case_sensitive=False):
+                donate_calls.append((tuple(keywords), scan_area, case_sensitive))
+                return (450, 900)
+
+        t_donate = dt_mod.AllianceDonateTask(FakeDriver(screen=frame))
+        t_donate.ocr_engine = DonateFindAnyOCR()
+        self.assertEqual(t_donate._find_ocr_center(frame, '  同盟科技  ', scan_area=(10, 20, 300, 400)), (450, 900))
+        self.assertEqual(donate_calls, [(('同盟科技',), (10, 20, 300, 400), False)])
+
+        class DonateExtractItemsOCR:
+            def extract_items(self, img, scan_area=None):
+                return [('同盟科技', [400, 880, 500, 920], 0.99)]
+
+        t_donate.ocr_engine = DonateExtractItemsOCR()
+        self.assertEqual(t_donate._find_ocr_center(frame, '同盟科技', scan_area=(10, 20, 300, 400)), (450, 900))
+
 
 if __name__ == '__main__':
     unittest.main()

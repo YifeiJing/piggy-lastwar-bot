@@ -63,7 +63,7 @@ class TemplateMatcher:
         except OSError:
             mtime = None
 
-        cache_key = (template_path, grayscale)
+        cache_key = (os.path.normcase(os.path.abspath(template_path)), grayscale)
         if mtime is not None:
             with cls._cache_lock:
                 cached = cls._template_cache.get(cache_key)
@@ -97,7 +97,7 @@ class TemplateMatcher:
         except OSError:
             mtime = None
 
-        cache_key = (template_path, 'masked')
+        cache_key = (os.path.normcase(os.path.abspath(template_path)), 'masked')
         if mtime is not None:
             with cls._cache_lock:
                 cached = cls._template_cache.get(cache_key)

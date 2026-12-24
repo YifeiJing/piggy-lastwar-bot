@@ -89,7 +89,7 @@ if (-not (Test-Path $SupervisorScript)) {
     throw "supervisor.py not found: $SupervisorScript"
 }
 
-$RepoRootEscaped = [regex]::Escape($RepoRoot)
+$RepoRootEscaped = "$([regex]::Escape($RepoRoot.TrimEnd('\', '/')))([\\/]|$)"
 $SupervisorPattern = '(^|[\s"\\/])supervisor\.py($|[\s"])'
 $ChildPattern = '(^|[\s"\\/])(main|alt_main)\.py($|[\s"])'
 $AllPattern = '(^|[\s"\\/])(supervisor|main|alt_main)\.py($|[\s"])'
@@ -117,8 +117,8 @@ function Stop-BotProcesses {
         return
     }
 
-    $supProcs = Get-BotProcesses -Pattern $SupervisorPattern
-    $childProcs = Get-BotProcesses -Pattern $ChildPattern
+    $supProcs = @($existing | Where-Object { $_.CommandLine -match $SupervisorPattern })
+    $childProcs = @($existing | Where-Object { $_.CommandLine -match $ChildPattern })
     $supPids = ($supProcs | ForEach-Object { $_.ProcessId }) -join ','
     $childPids = ($childProcs | ForEach-Object { $_.ProcessId }) -join ','
     Write-RebootLog "Intentional stop of $($existing.Count) existing bot process(es) (mode=$ModeLabel, reason=$Reason, supervisor_pids=[$supPids], child_pids=[$childPids])."

@@ -9,7 +9,6 @@ import sqlite3
 import sys
 import threading
 import time
-from collections import deque
 from datetime import datetime
 from typing import Optional
 
@@ -172,10 +171,36 @@ def read_recent_logs(
         return 'No logs recorded yet.'
 
     try:
-        with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
-            recent = list(deque(f, maxlen=n))
+        with open(log_path, 'rb') as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            if pos <= 0:
+                return 'No logs recorded yet.'
+            chunks = []
+            nl_count = 0
+            chunk_size = 8192
+            while pos > 0 and nl_count <= n:
+                read_size = min(chunk_size, pos)
+                pos -= read_size
+                f.seek(pos)
+                chunk = f.read(read_size)
+                chunks.append(chunk)
+                nl_count += chunk.count(b'\n')
     except Exception as e:
         return f'Failed to read logs: {e}'
+
+    raw = b''.join(reversed(chunks))
+    text = raw.decode('utf-8', errors='replace').replace('\r\n', '\n').replace('\r', '\n')
+    if not text:
+        return 'No logs recorded yet.'
+    parts = text.split('\n')
+    if text.endswith('\n'):
+        all_lines = [p + '\n' for p in parts[:-1]]
+    else:
+        all_lines = [p + '\n' for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+    if pos > 0 and all_lines:
+        all_lines = all_lines[1:]
+    recent = all_lines[-n:]
 
     content = ''.join(recent).strip()
     if not content:
@@ -243,6 +268,13 @@ class ActivityLogger:
                 self._conn.commit()
             except sqlite3.OperationalError:
                 pass  # column already exists
+            self._conn.execute(
+                'CREATE INDEX IF NOT EXISTS idx_activity_user_id_id ON activity(user_id, id)'
+            )
+            self._conn.execute(
+                'CREATE INDEX IF NOT EXISTS idx_activity_time ON activity(time)'
+            )
+            self._conn.commit()
 
     def log_help(self):
         self._insert('help', None)

@@ -2831,6 +2831,83 @@ class TestSupervisor(unittest.TestCase):
         self.assertTrue(collapsed_unpinned[0]['pin'])
         self.assertEqual(collapsed_unpinned[1]['ts'], 2400.0)
 
+    def test_w4_config_cache_dedupes_exec_invalidates_on_edit_and_never_caches_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, 'config.py')
+            with open(cfg_path, 'w', encoding='utf-8') as f:
+                f.write("ACCOUNTS = [{'mode': 'alt', 'schedule_merge_minutes': 12, 'interval_hours': 4}]\n")
+
+            supervisor._CONFIG_CACHE.clear()
+            exec_calls = [0]
+            orig_spec_from_file = supervisor.importlib.util.spec_from_file_location
+
+            def counting_spec(*a, **kw):
+                exec_calls[0] += 1
+                return orig_spec_from_file(*a, **kw)
+
+            with unittest.mock.patch.object(
+                supervisor.importlib.util, 'spec_from_file_location', side_effect=counting_spec
+            ):
+                self.assertTrue(supervisor._has_alt_accounts(cfg_path))
+                self.assertEqual(supervisor._load_alt_merge_gap_seconds(cfg_path), 720.0)
+                self.assertEqual(supervisor._load_alt_interval_seconds(cfg_path), 14400.0)
+                # All 3 calls hit the cache after 1 single exec_module
+                self.assertEqual(exec_calls[0], 1)
+
+                # Hot edit changes content/size -> immediately invalidates cache
+                with open(cfg_path, 'w', encoding='utf-8') as f:
+                    f.write("ACCOUNTS = [{'mode': 'alt', 'schedule_merge_minutes': 20, 'interval_hours': 6.5}]\n")
+                self.assertEqual(supervisor._load_alt_merge_gap_seconds(cfg_path), 1200.0)
+                self.assertEqual(supervisor._load_alt_interval_seconds(cfg_path), 23400.0)
+                self.assertEqual(exec_calls[0], 2)
+
+                # Syntax error is NEVER cached; fixing config.py works immediately
+                with open(cfg_path, 'w', encoding='utf-8') as f:
+                    f.write("ACCOUNTS = [\n")
+                self.assertFalse(supervisor._has_alt_accounts(cfg_path))
+                self.assertEqual(exec_calls[0], 3)
+                # Re-reading same broken file still re-attempts (not cached)
+                self.assertFalse(supervisor._has_alt_accounts(cfg_path))
+                self.assertEqual(exec_calls[0], 4)
+
+                with open(cfg_path, 'w', encoding='utf-8') as f:
+                    f.write("ACCOUNTS = [{'mode': 'alt', 'interval_hours': 3}]\n")
+                self.assertTrue(supervisor._has_alt_accounts(cfg_path))
+                self.assertEqual(supervisor._load_alt_interval_seconds(cfg_path), 10800.0)
+                self.assertEqual(exec_calls[0], 5)
+
+    def test_w4_log_makedirs_cached_and_recovers_if_dir_deleted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = os.path.join(tmp, 'sup_logs')
+            log_path = os.path.join(log_dir, 'supervisor.log')
+            orig_path = supervisor._LOG_FILE_PATH
+            supervisor._LOG_FILE_PATH = log_path
+            supervisor._LOG_ENSURED_DIRS.discard(log_dir)
+            makedirs_calls = [0]
+            orig_makedirs = supervisor.os.makedirs
+
+            def spy_makedirs(*a, **kw):
+                makedirs_calls[0] += 1
+                return orig_makedirs(*a, **kw)
+
+            try:
+                with unittest.mock.patch.object(supervisor.os, 'makedirs', side_effect=spy_makedirs):
+                    supervisor._log('first line')
+                    supervisor._log('second line')
+                    self.assertEqual(makedirs_calls[0], 1)
+
+                    # Delete directory externally -> _log must recreate via FileNotFoundError recovery
+                    os.remove(log_path)
+                    os.rmdir(log_dir)
+                    supervisor._log('third line after delete')
+                    self.assertEqual(makedirs_calls[0], 2)
+                    self.assertTrue(os.path.isfile(log_path))
+                    with open(log_path, 'r', encoding='utf-8') as f:
+                        self.assertIn('third line after delete', f.read())
+            finally:
+                supervisor._LOG_FILE_PATH = orig_path
+                supervisor._LOG_ENSURED_DIRS.discard(log_dir)
+
 
 if __name__ == '__main__':
     unittest.main()

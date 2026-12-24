@@ -5,7 +5,7 @@ rapidocr 3.x API: RapidOCR() (bundled PP-OCRv6 models, CPU onnxruntime),
 callable with an image, returns RapidOCROutput with .txts/.boxes/.scores."""
 import threading
 import time
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -147,6 +147,103 @@ class OCREngine:
         if debug or self.verbose:
             print(f'[OCR] area={scan_area} ({end_time - start_time:.2f}s) -> {_format_texts_preview(texts)}')
         return texts
+
+    def extract_items(
+        self,
+        image,
+        scan_area: Optional[Tuple[int, int, int, int]] = None,
+        min_score: float = 0.0,
+        debug: bool = False,
+    ) -> List[Tuple[str, List[int], float]]:
+        """Run OCR once and return [(text, [x1, y1, x2, y2], score), ...] in full-image coordinates."""
+        start_time = time.perf_counter()
+        cropped, off_x, off_y = _crop_image(image, scan_area)
+        if cropped is None:
+            return []
+        try:
+            result = self._run_ocr(cropped)
+        except Exception as exc:
+            print(f'[-] OCR failed (area={scan_area}): {exc}')
+            return []
+        end_time = time.perf_counter()
+        txts = getattr(result, 'txts', None) if result is not None else None
+        boxes = getattr(result, 'boxes', None) if result is not None else None
+        scores = getattr(result, 'scores', None) if result is not None else None
+        if txts is None or boxes is None:
+            if debug or self.verbose:
+                print(f'[OCR] area={scan_area} ({end_time - start_time:.2f}s) -> []')
+            return []
+        threshold = _parse_score(min_score)
+        if threshold is None or threshold < 0.0:
+            threshold = 0.0
+        scores_list = None
+        if scores is not None:
+            try:
+                scores_list = list(scores)
+            except TypeError:
+                scores_list = None
+        items: List[Tuple[str, List[int], float]] = []
+        for idx, (text, box) in enumerate(zip(txts, boxes)):
+            if not isinstance(text, str) or not text:
+                continue
+            if scores_list is not None and idx < len(scores_list):
+                parsed = _parse_score(scores_list[idx])
+                if parsed is None:
+                    if threshold > 0.0:
+                        continue
+                    score = 0.0
+                else:
+                    if threshold > 0.0 and parsed < threshold:
+                        continue
+                    score = parsed
+            else:
+                score = 1.0
+                if threshold > 0.0 and score < threshold:
+                    continue
+            xyxy = _box_to_xyxy(box, off_x, off_y)
+            if xyxy is None:
+                continue
+            items.append((text, xyxy, score))
+        if debug or self.verbose:
+            preview_texts = [t for t, _, _ in items]
+            print(f'[OCR] area={scan_area} ({end_time - start_time:.2f}s) -> {_format_texts_preview(preview_texts)}')
+        return items
+
+    def find_any_keyword_center(
+        self,
+        image,
+        keywords: Iterable[str],
+        scan_area: Optional[Tuple[int, int, int, int]] = None,
+        case_sensitive: bool = False,
+        min_score: float = 0.0,
+        debug: bool = False,
+    ) -> Optional[Tuple[int, int]]:
+        """Run OCR once and return the (cx, cy) center of the first matching keyword.
+
+        Strictly preserves keyword priority order: outer loop over ``keywords``,
+        inner loop over extracted OCR items.
+        """
+        if keywords is None:
+            return None
+        valid_keywords = [kw for kw in keywords if isinstance(kw, str) and kw]
+        if not valid_keywords:
+            return None
+        items = self.extract_items(image, scan_area=scan_area, min_score=min_score, debug=debug)
+        if not items:
+            return None
+        if case_sensitive:
+            for kw in valid_keywords:
+                for text, box, _ in items:
+                    if kw in text:
+                        return (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
+        else:
+            lowered_items = [(text.lower(), box) for text, box, _ in items]
+            for kw in valid_keywords:
+                needle = kw.lower()
+                for haystack, box in lowered_items:
+                    if needle in haystack:
+                        return (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
+        return None
 
     def check_text_exists(
         self,

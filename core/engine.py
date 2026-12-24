@@ -91,6 +91,70 @@ def _persist_settings_after(method):
     return wrapper
 
 
+class _CycleFrameCache:
+    """Per-_cycle_tasks() frame-local cache. Never stored on BotEngine or keyed by id(screen)."""
+
+    def __init__(self, screen):
+        self.screen = screen
+        self._gray = None
+        self._gray_computed = False
+        self._templates = {}
+        self.sidebar_ocr = {}
+
+    def reset(self, screen):
+        self.screen = screen
+        self._gray = None
+        self._gray_computed = False
+        self._templates.clear()
+        self.sidebar_ocr.clear()
+
+    def clear(self):
+        self._gray = None
+        self._gray_computed = False
+        self._templates.clear()
+        self.sidebar_ocr.clear()
+
+    def get_gray(self):
+        if not self._gray_computed:
+            self._gray_computed = True
+            scr = self.screen
+            if scr is not None and getattr(scr, 'size', 0) > 0:
+                if scr.ndim == 2:
+                    self._gray = scr
+                elif scr.ndim == 3:
+                    if scr.shape[2] == 3:
+                        self._gray = cv2.cvtColor(scr, cv2.COLOR_BGR2GRAY)
+                    elif scr.shape[2] == 4:
+                        self._gray = cv2.cvtColor(scr, cv2.COLOR_BGRA2GRAY)
+        return self._gray
+
+    def match_image(self, matcher):
+        """Return cached grayscale frame for real TemplateMatcher; BGR screen for custom stubs."""
+        if (
+            type(matcher) is TemplateMatcher
+            and 'find_template' not in matcher.__dict__
+            and 'find_template_img' not in matcher.__dict__
+            and 'find_all_masked' not in matcher.__dict__
+        ):
+            gray = self.get_gray()
+            if gray is not None:
+                return gray
+        return self.screen
+
+    def find_template(self, matcher, asset_name: str, threshold: float = 0.82, scan_area=None):
+        key = (asset_name, threshold, scan_area)
+        if key in self._templates:
+            return self._templates[key]
+        img = self.match_image(matcher)
+        path = os.path.join(ASSETS_DIR, asset_name)
+        if scan_area is None:
+            pos = matcher.find_template(img, path, threshold=threshold)
+        else:
+            pos = matcher.find_template(img, path, threshold=threshold, scan_area=scan_area)
+        self._templates[key] = pos
+        return pos
+
+
 class TeamState(Enum):
     UNKNOWN = 0
     DIGGING = 1
@@ -209,6 +273,22 @@ class Stats:
             elif key == 'ZB':
                 self.rally_zb_count += 1
                 self.today_rally_zb_count += 1
+
+    def get_today_rally_count(self, monster_type) -> int:
+        with self._lock:
+            self._rollover_if_new_day()
+            if monster_type is None:
+                return 0
+            key = (getattr(monster_type, 'name', None) or str(monster_type)).strip().upper()
+            if key == 'DE':
+                return int(self.today_rally_de_count)
+            if key == 'DS':
+                return int(self.today_rally_ds_count)
+            if key == 'DW':
+                return int(self.today_rally_dw_count)
+            if key == 'ZB':
+                return int(self.today_rally_zb_count)
+            return 0
 
     def format_stats(self) -> str:
         with self._lock:
@@ -352,7 +432,9 @@ class BotEngine:
         self.driver = driver
         self._now_fn = datetime.now
         self.stats = Stats(now_fn=lambda: self._now_fn())
-        # Lock order: never acquire _config_lock while holding _squad_lock.
+        # Lock order: _squad_scan_lock -> _config_lock -> _squad_lock.
+        # Never acquire _config_lock while holding _squad_lock.
+        self._squad_scan_lock = threading.Lock()
         self._config_lock = threading.RLock()
         self._squad_lock = threading.RLock()
         self.enabled_tasks: set = set(enabled_tasks) if enabled_tasks is not None else set(CYCLE_TASKS)
@@ -377,6 +459,7 @@ class BotEngine:
         self.squad_status_details = {sid: '' for sid in self.SQUAD_IDS}
         self._squad_ocr_checked_at = {sid: 0.0 for sid in self.SQUAD_IDS}
         self._squad_miss_counts = {sid: 0 for sid in self.SQUAD_IDS}
+        self._squad_state_epoch = {sid: 0 for sid in self.SQUAD_IDS}
         self.team_state = self.squad_states[1]
         self._squad_templates = {}
         self._pending_world_nav = False
@@ -2071,8 +2154,7 @@ class BotEngine:
 
     def _get_today_de_count(self) -> int:
         """Return today's (11:00–10:59) DE rally join count after checking rollover."""
-        self.stats._rollover_if_new_day()
-        return int(self.stats.today_rally_de_count)
+        return self.stats.get_today_rally_count('DE')
 
     def format_de_status(self) -> str:
         now = self._now_fn()
@@ -2133,8 +2215,7 @@ class BotEngine:
 
     def _get_today_ds_count(self) -> int:
         """Return today's (11:00–10:59) DS rally join count after checking rollover."""
-        self.stats._rollover_if_new_day()
-        return int(self.stats.today_rally_ds_count)
+        return self.stats.get_today_rally_count('DS')
 
     def format_ds_status(self) -> str:
         joined = self._get_today_ds_count()
@@ -2948,6 +3029,7 @@ class BotEngine:
                         self.squad_status_details[sid] = ''
                         self._squad_ocr_checked_at[sid] = time.monotonic()
                         self._squad_miss_counts[sid] = 0
+                        self._squad_state_epoch[sid] = self._squad_state_epoch.get(sid, 0) + 1
                         if sid == 1:
                             self.team_state = TeamState.RETURNING
                     fresh = self.driver.screenshot()
@@ -3065,6 +3147,7 @@ class BotEngine:
                             self.squad_status_details[dispatched] = ''
                             self._squad_ocr_checked_at[dispatched] = time.monotonic()
                             self._squad_miss_counts[dispatched] = 0
+                            self._squad_state_epoch[dispatched] = self._squad_state_epoch.get(dispatched, 0) + 1
                         self.team_state = self.squad_states[1]
                 elif name == 'rally':
                     dispatched = getattr(task, 'dispatched_squad', None) or 1
@@ -3074,6 +3157,7 @@ class BotEngine:
                             self.squad_status_details[dispatched] = ''
                             self._squad_ocr_checked_at[dispatched] = time.monotonic()
                             self._squad_miss_counts[dispatched] = 0
+                            self._squad_state_epoch[dispatched] = self._squad_state_epoch.get(dispatched, 0) + 1
                         self.team_state = self.squad_states[1]
                     joined_type = getattr(task, 'last_joined_type', None)
                     if joined_type is None and isinstance(result, (tuple, list)) and result:
@@ -3152,11 +3236,22 @@ class BotEngine:
         finally:
             self.current_task = None
 
-    def _classify_sidebar_state(self, screen, sid: int, pos) -> Tuple[TeamState, str]:
+    def _read_sidebar_cached(self, screen, pos, frame_cache=None):
+        """Read sidebar status/remaining, reusing per-frame OCR result when cached."""
+        if frame_cache is not None and pos is not None:
+            key = (int(pos[0]), int(pos[1]))
+            if key in frame_cache.sidebar_ocr:
+                return frame_cache.sidebar_ocr[key]
+            res = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
+            frame_cache.sidebar_ocr[key] = res
+            return res
+        return read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
+
+    def _classify_sidebar_state(self, screen, sid: int, pos, _frame_cache=None) -> Tuple[TeamState, str]:
         """Classify a busy squad's live sidebar status via OCR, with safe fallback."""
         fallback = TeamState.RALLYING if sid == 1 else TeamState.MOVING
         try:
-            status_text, rem_sec = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
+            status_text, rem_sec = self._read_sidebar_cached(screen, pos, _frame_cache)
         except Exception as e:
             print(f"[-] Squad {sid} sidebar OCR classify error: {e}")
             return fallback, ''
@@ -3255,23 +3350,35 @@ class BotEngine:
             used_hits.add(hit_idx)
         return assigned
 
-    def _update_squad_state(self, screen, force_ocr: bool = False):
+    def _update_squad_state(self, screen, force_ocr: bool = False, _frame_cache=None):
         sidebar_roi = self.SQUAD_SCAN_AREA
-        now_mono = time.monotonic()
-        with self._config_lock:
-            templates = dict(self._squad_templates)
-        with self._squad_lock:
+        match_screen = _frame_cache.match_image(self.matcher) if _frame_cache is not None else screen
+        use_cached_classify = (
+            _frame_cache is not None
+            and getattr(self._classify_sidebar_state, '__func__', None) is BotEngine._classify_sidebar_state
+        )
+        with self._squad_scan_lock:
+            now_mono = time.monotonic()
+            with self._config_lock:
+                templates = dict(self._squad_templates)
+            with self._squad_lock:
+                snap_states = dict(self.squad_states)
+                snap_details = dict(self.squad_status_details)
+                snap_ocr_checked = dict(self._squad_ocr_checked_at)
+                snap_miss_counts = dict(self._squad_miss_counts)
+                snap_epoch = dict(self._squad_state_epoch)
+
             alive_hits = {}
             unmatched_sids = []
             for sid in self.SQUAD_IDS:
                 tmpl = templates.get(sid)
                 if tmpl is not None and hasattr(self.matcher, 'find_template_img'):
                     pos = self.matcher.find_template_img(
-                        screen, tmpl, threshold=0.80, scan_area=sidebar_roi
+                        match_screen, tmpl, threshold=0.80, scan_area=sidebar_roi
                     )
                 elif sid == 1:
                     pos = self.matcher.find_template(
-                        screen, os.path.join(ASSETS_DIR, 'quad_leader.png'), scan_area=sidebar_roi
+                        match_screen, os.path.join(ASSETS_DIR, 'quad_leader.png'), scan_area=sidebar_roi
                     )
                 else:
                     pos = None
@@ -3280,47 +3387,56 @@ class BotEngine:
                     unmatched_sids.append(sid)
 
             dead_hits = (
-                self._detect_dead_squads(screen, unmatched_sids, templates, sidebar_roi)
+                self._detect_dead_squads(match_screen, unmatched_sids, templates, sidebar_roi)
                 if unmatched_sids else {}
             )
 
+            updates = {}
             for sid in self.SQUAD_IDS:
-                prev = self.squad_states.get(sid, TeamState.IDLE)
+                prev = snap_states.get(sid, TeamState.IDLE)
+                detail = snap_details.get(sid, '')
+                ocr_checked_at = snap_ocr_checked.get(sid, 0.0)
+                miss_count = snap_miss_counts.get(sid, 0)
+
                 if sid in dead_hits:
                     pos = dead_hits[sid]
-                    self._squad_miss_counts[sid] = 0
-                    age = now_mono - self._squad_ocr_checked_at.get(sid, 0.0)
+                    miss_count = 0
+                    age = now_mono - ocr_checked_at
                     need_ocr = (
                         force_ocr
                         or prev is not TeamState.DEAD
                         or age >= self.SQUAD_MOVING_RECHECK_SECONDS
                     )
                     if need_ocr:
-                        _, detail = self._classify_sidebar_state(screen, sid, pos)
-                        self.squad_status_details[sid] = detail
-                        self._squad_ocr_checked_at[sid] = now_mono
+                        if use_cached_classify:
+                            _, detail = self._classify_sidebar_state(
+                                screen, sid, pos, _frame_cache=_frame_cache
+                            )
+                        else:
+                            _, detail = self._classify_sidebar_state(screen, sid, pos)
+                        ocr_checked_at = now_mono
                     new_state = TeamState.DEAD
                 else:
                     pos = alive_hits[sid]
                     if pos is None:
                         if prev is TeamState.IDLE:
                             new_state = TeamState.IDLE
-                            self._squad_miss_counts[sid] = 0
-                            self.squad_status_details[sid] = ''
-                            self._squad_ocr_checked_at[sid] = 0.0
+                            miss_count = 0
+                            detail = ''
+                            ocr_checked_at = 0.0
                         else:
-                            misses = self._squad_miss_counts.get(sid, 0) + 1
-                            self._squad_miss_counts[sid] = misses
+                            misses = miss_count + 1
+                            miss_count = misses
                             if misses >= self.SQUAD_IDLE_MISS_THRESHOLD:
                                 new_state = TeamState.IDLE
-                                self._squad_miss_counts[sid] = 0
-                                self.squad_status_details[sid] = ''
-                                self._squad_ocr_checked_at[sid] = 0.0
+                                miss_count = 0
+                                detail = ''
+                                ocr_checked_at = 0.0
                             else:
                                 new_state = prev
                     else:
-                        self._squad_miss_counts[sid] = 0
-                        age = now_mono - self._squad_ocr_checked_at.get(sid, 0.0)
+                        miss_count = 0
+                        age = now_mono - ocr_checked_at
                         need_ocr = (
                             force_ocr
                             or prev in (TeamState.IDLE, TeamState.DEAD)
@@ -3334,18 +3450,37 @@ class BotEngine:
                             )
                         )
                         if need_ocr:
-                            new_state, detail = self._classify_sidebar_state(screen, sid, pos)
-                            self.squad_status_details[sid] = detail
-                            self._squad_ocr_checked_at[sid] = now_mono
+                            if use_cached_classify:
+                                new_state, detail = self._classify_sidebar_state(
+                                    screen, sid, pos, _frame_cache=_frame_cache
+                                )
+                            else:
+                                new_state, detail = self._classify_sidebar_state(screen, sid, pos)
+                            ocr_checked_at = now_mono
                         else:
                             new_state = prev
 
-                self.squad_positions[sid] = pos
-                self.squad_states[sid] = new_state
-                if new_state is not prev:
-                    detail_str = f" ({self.squad_status_details[sid]})" if self.squad_status_details[sid] else ''
-                    print(f"[*] Squad {sid} state: {prev.name} -> {new_state.name}{detail_str} (pos={pos})")
-            self.team_state = self.squad_states[1]
+                updates[sid] = (prev, new_state, pos, detail, ocr_checked_at, miss_count)
+
+            transitions = []
+            with self._squad_lock:
+                for sid in self.SQUAD_IDS:
+                    if self._squad_state_epoch.get(sid, 0) != snap_epoch.get(sid, 0):
+                        continue
+                    prev, new_state, pos, detail, ocr_checked_at, miss_count = updates[sid]
+                    self.squad_positions[sid] = pos
+                    self.squad_states[sid] = new_state
+                    self.squad_status_details[sid] = detail
+                    self._squad_ocr_checked_at[sid] = ocr_checked_at
+                    self._squad_miss_counts[sid] = miss_count
+                    self._squad_state_epoch[sid] = self._squad_state_epoch.get(sid, 0) + 1
+                    if new_state is not prev:
+                        transitions.append((sid, prev, new_state, detail, pos))
+                self.team_state = self.squad_states[1]
+
+            for sid, prev, new_state, detail, pos in transitions:
+                detail_str = f" ({detail})" if detail else ''
+                print(f"[*] Squad {sid} state: {prev.name} -> {new_state.name}{detail_str} (pos={pos})")
 
     def _check_logout(self, screen, check_ocr: bool = False) -> bool:
         """Invoke _detect_logout safely, tolerating 1-arg subclass overrides."""
@@ -3355,6 +3490,48 @@ class BotEngine:
             return self._detect_logout(screen, check_ocr=True)
         except TypeError:
             return self._detect_logout(screen)
+
+    def _check_logout_and_center_ocr(self, screen):
+        """Run logout check (template + center OCR) and return (is_logout, center_texts).
+
+        When BotEngine._detect_logout is not overridden and logout_notification.png
+        did not match, the center OCR texts from LOGOUT_OCR_SCAN_AREA are returned
+        so an immediate same-frame maintenance check can reuse them without a second
+        OCR pass. Never reuse across different frames."""
+        if screen is None:
+            return False, None
+        if (
+            type(self)._detect_logout is not BotEngine._detect_logout
+            or getattr(self._detect_logout, '__func__', None) is not BotEngine._detect_logout
+        ):
+            return self._check_logout(screen, check_ocr=True), None
+        pos = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'logout_notification.png'))
+        if pos:
+            print('[Engine] Detected logout state via logout_notification.png')
+            return True, None
+        try:
+            texts = self.ocr_engine.extract_texts(screen, scan_area=self.LOGOUT_OCR_SCAN_AREA)
+        except Exception as e:
+            print(f"[-] Logout OCR guard error: {e}")
+            return False, None
+        text_list = list(texts or ())
+        for text in text_list:
+            lower = str(text).lower()
+            for kw in self.LOGOUT_OCR_KEYWORDS:
+                if kw.lower() in lower:
+                    print(f"[Engine] Detected logout state via OCR keyword {kw!r} in {text!r}")
+                    return True, None
+        return False, text_list
+
+    def _check_maintenance(self, screen, ocr_texts=None) -> bool:
+        """Invoke _detect_maintenance, forwarding same-frame OCR texts when unoverridden."""
+        if (
+            ocr_texts is not None
+            and type(self)._detect_maintenance is BotEngine._detect_maintenance
+            and getattr(self._detect_maintenance, '__func__', None) is BotEngine._detect_maintenance
+        ):
+            return self._detect_maintenance(screen, ocr_texts=ocr_texts)
+        return self._detect_maintenance(screen)
 
     def _handle_logout_detected(self, screen=None, force_hard_stop: bool = False):
         """Hard-stop on steady-state logout (or forced during recovery); never tap/back/restart automatically."""
@@ -3487,11 +3664,12 @@ class BotEngine:
         # mode == 'full': one final logout double-guard before app restart
         fresh = self.driver.screenshot()
         check_frame = fresh if fresh is not None else screen
-        if self._check_logout(check_frame, check_ocr=True):
+        is_logout, center_texts = self._check_logout_and_center_ocr(check_frame)
+        if is_logout:
             self._handle_logout_detected(check_frame, force_hard_stop=True)
             return
 
-        if self._detect_maintenance(check_frame):
+        if self._check_maintenance(check_frame, ocr_texts=center_texts):
             self._handle_maintenance_retry(check_frame)
             return
 
@@ -3554,7 +3732,7 @@ class BotEngine:
         self._consecutive_stuck = 0
         print('[Engine] Restart boot wait timed out after 90s; next cycle will re-evaluate.')
 
-    def _run_monday_gather_check(self, screen) -> Tuple[bool, bool]:
+    def _run_monday_gather_check(self, screen, _frame_cache=None) -> Tuple[bool, bool]:
         """Weekly repeating Monday Gather scheduler.
 
         Returns (acted, suppress_normal_gather):
@@ -3587,15 +3765,26 @@ class BotEngine:
             if time.monotonic() < self._monday_gather_cooldown_until:
                 return (False, False)
 
-            on_world_map = (
-                self.matcher.find_template(
-                    screen,
-                    os.path.join(ASSETS_DIR, 'search_btn.png'),
-                    threshold=0.80,
-                    scan_area=(0, 1180, 130, 1310),
+            if _frame_cache is not None:
+                on_world_map = (
+                    _frame_cache.find_template(
+                        self.matcher,
+                        'search_btn.png',
+                        threshold=0.80,
+                        scan_area=(0, 1180, 130, 1310),
+                    )
+                    is not None
                 )
-                is not None
-            )
+            else:
+                on_world_map = (
+                    self.matcher.find_template(
+                        screen,
+                        os.path.join(ASSETS_DIR, 'search_btn.png'),
+                        threshold=0.80,
+                        scan_area=(0, 1180, 130, 1310),
+                    )
+                    is not None
+                )
             if not on_world_map:
                 return (False, False)
 
@@ -3609,7 +3798,7 @@ class BotEngine:
                 if pos is None:
                     needs_reassign.append(sid)
                     continue
-                status_txt, rem_sec = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
+                status_txt, rem_sec = self._read_sidebar_cached(screen, pos, _frame_cache)
                 is_gathering = any(kw in status_txt for kw in GATHERING_STATUS_KEYWORDS)
                 if not is_gathering:
                     print(
@@ -3657,6 +3846,8 @@ class BotEngine:
                 now_fn=self._now_fn,
             )
             self._wire_task_notifiers(task)
+            if _frame_cache is not None:
+                _frame_cache.clear()
             if task.run():
                 self._consecutive_stuck = 0
                 self.stats.record_gather()
@@ -3666,6 +3857,7 @@ class BotEngine:
                         self.squad_status_details[target_sid] = ''
                         self._squad_ocr_checked_at[target_sid] = time.monotonic()
                         self._squad_miss_counts[target_sid] = 0
+                        self._squad_state_epoch[target_sid] = self._squad_state_epoch.get(target_sid, 0) + 1
                 self._record_task('gather', task)
                 self._monday_gather_cooldown_until = time.monotonic() + self.GATHER_SUCCESS_COOLDOWN
                 self._reset_frozen_watchdog()
@@ -3682,15 +3874,26 @@ class BotEngine:
             if time.monotonic() < self._tuesday_recall_cooldown_until:
                 return (False, True)
 
-            on_world_map = (
-                self.matcher.find_template(
-                    screen,
-                    os.path.join(ASSETS_DIR, 'search_btn.png'),
-                    threshold=0.80,
-                    scan_area=(0, 1180, 130, 1310),
+            if _frame_cache is not None:
+                on_world_map = (
+                    _frame_cache.find_template(
+                        self.matcher,
+                        'search_btn.png',
+                        threshold=0.80,
+                        scan_area=(0, 1180, 130, 1310),
+                    )
+                    is not None
                 )
-                is not None
-            )
+            else:
+                on_world_map = (
+                    self.matcher.find_template(
+                        screen,
+                        os.path.join(ASSETS_DIR, 'search_btn.png'),
+                        threshold=0.80,
+                        scan_area=(0, 1180, 130, 1310),
+                    )
+                    is not None
+                )
             if not on_world_map:
                 return (False, True)
 
@@ -3700,7 +3903,7 @@ class BotEngine:
                 pos = positions_snap.get(sid)
                 if pos is None:
                     continue
-                status_txt, rem_sec = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
+                status_txt, rem_sec = self._read_sidebar_cached(screen, pos, _frame_cache)
                 if any(kw in status_txt for kw in GATHERING_STATUS_KEYWORDS):
                     if rem_sec is not None and rem_sec < RECALL_MIN_REMAINING_SECONDS:
                         print(
@@ -3725,6 +3928,8 @@ class BotEngine:
                         except TypeError:
                             task = RecallGatheringSquadTask(self.driver, sid, pos, screen=screen)
                     self._wire_task_notifiers(task)
+                    if _frame_cache is not None:
+                        _frame_cache.clear()
                     if task.run():
                         self._consecutive_stuck = 0
                         with self._squad_lock:
@@ -3733,6 +3938,7 @@ class BotEngine:
                                 self.squad_status_details[sid] = ''
                                 self._squad_ocr_checked_at[sid] = time.monotonic()
                                 self._squad_miss_counts[sid] = 0
+                                self._squad_state_epoch[sid] = self._squad_state_epoch.get(sid, 0) + 1
                             if sid == 1:
                                 self.team_state = TeamState.RETURNING
                     self._reset_frozen_watchdog()
@@ -3754,7 +3960,7 @@ class BotEngine:
             self._notify('⏰ Monday Gather Phase 1 ended (Mon 11:00) — normal gathering resumed until Tue 10:50 recall.')
         return (False, False)
 
-    def _run_daily_recall_check(self, screen) -> Tuple[bool, bool]:
+    def _run_daily_recall_check(self, screen, _frame_cache=None) -> Tuple[bool, bool]:
         """Daily gather recall schedule.
 
         Returns (acted, suppress_gather):
@@ -3809,15 +4015,26 @@ class BotEngine:
             if time.monotonic() < self._daily_recall_cooldown_until:
                 return (False, True)
 
-            on_world_map = (
-                self.matcher.find_template(
-                    screen,
-                    os.path.join(ASSETS_DIR, 'search_btn.png'),
-                    threshold=0.80,
-                    scan_area=(0, 1180, 130, 1310),
+            if _frame_cache is not None:
+                on_world_map = (
+                    _frame_cache.find_template(
+                        self.matcher,
+                        'search_btn.png',
+                        threshold=0.80,
+                        scan_area=(0, 1180, 130, 1310),
+                    )
+                    is not None
                 )
-                is not None
-            )
+            else:
+                on_world_map = (
+                    self.matcher.find_template(
+                        screen,
+                        os.path.join(ASSETS_DIR, 'search_btn.png'),
+                        threshold=0.80,
+                        scan_area=(0, 1180, 130, 1310),
+                    )
+                    is not None
+                )
             if not on_world_map:
                 return (False, True)
 
@@ -3827,7 +4044,7 @@ class BotEngine:
                 pos = positions_snap.get(sid)
                 if pos is None:
                     continue
-                status_txt, rem_sec = read_sidebar_status_and_remaining(screen, pos, self.ocr_engine)
+                status_txt, rem_sec = self._read_sidebar_cached(screen, pos, _frame_cache)
                 if any(kw in status_txt for kw in GATHERING_STATUS_KEYWORDS):
                     if rem_sec is not None and rem_sec < RECALL_MIN_REMAINING_SECONDS:
                         print(
@@ -3852,6 +4069,8 @@ class BotEngine:
                         except TypeError:
                             task = RecallGatheringSquadTask(self.driver, sid, pos, screen=screen)
                     self._wire_task_notifiers(task)
+                    if _frame_cache is not None:
+                        _frame_cache.clear()
                     if task.run():
                         self._consecutive_stuck = 0
                         with self._squad_lock:
@@ -3860,6 +4079,7 @@ class BotEngine:
                                 self.squad_status_details[sid] = ''
                                 self._squad_ocr_checked_at[sid] = time.monotonic()
                                 self._squad_miss_counts[sid] = 0
+                                self._squad_state_epoch[sid] = self._squad_state_epoch.get(sid, 0) + 1
                             if sid == 1:
                                 self.team_state = TeamState.RETURNING
                     self._reset_frozen_watchdog()
@@ -4281,7 +4501,7 @@ class BotEngine:
             )
             self._notify(f"⚔️ Daily auto-DE enabled ({de_lv_str}, {today_de}/{target_de}). {suffix}")
 
-    def _run_daily_donate_check(self, screen) -> bool:
+    def _run_daily_donate_check(self, screen, _frame_cache=None) -> bool:
         """Daily 05:00 Alliance Tech normal donation check.
 
         Runs once per calendar day during 05:00-05:59 local time when alliance_entry.png
@@ -4310,7 +4530,8 @@ class BotEngine:
         entry_path = os.path.join(ASSETS_DIR, 'alliance_entry.png')
         if not os.path.isfile(entry_path):
             return False
-        entry_pos = self.matcher.find_template(screen, entry_path, threshold=0.80)
+        match_img = _frame_cache.match_image(self.matcher) if _frame_cache is not None else screen
+        entry_pos = self.matcher.find_template(match_img, entry_path, threshold=0.80)
         if entry_pos is None:
             return False
 
@@ -4321,6 +4542,8 @@ class BotEngine:
         limit_str = f" (max {max_count})" if max_count is not None else ""
         print(f"[Engine] Triggering daily 05:00 Alliance Tech normal donate at {entry_pos}{limit_str}")
         self._reset_frozen_watchdog()
+        if _frame_cache is not None:
+            _frame_cache.clear()
         if max_count is not None:
             ok = task.run(trigger_pos=entry_pos, max_count=max_count)
         else:
@@ -4426,12 +4649,22 @@ class BotEngine:
             self._notify('✅ Driver reconnected — resuming auto loop.')
         self._consecutive_screenshot_failures = 0
 
+        frame_cache = _CycleFrameCache(screen)
+
         is_black = self._is_black_frame(screen)
         if not is_black:
             self._consecutive_black_frames = 0
 
         # Check logout before GameLaunchTask so a logout overlay is never skipped.
-        if self._check_logout(screen, check_ocr=False):
+        logout_check_frame = (
+            frame_cache.match_image(self.matcher)
+            if (
+                type(self)._detect_logout is BotEngine._detect_logout
+                and getattr(self._detect_logout, '__func__', None) is BotEngine._detect_logout
+            )
+            else screen
+        )
+        if self._check_logout(logout_check_frame, check_ocr=False):
             self._handle_logout_detected(screen)
             return
 
@@ -4454,6 +4687,7 @@ class BotEngine:
             self.is_fresh_start = False
             if self._pending_world_nav:
                 screen = self._ensure_world_map(screen)
+                frame_cache.reset(screen)
                 if (
                     self.exit_event.is_set()
                     or self.stop_event.is_set()
@@ -4464,6 +4698,7 @@ class BotEngine:
             if self._pending_recall_gathering:
                 self._pending_recall_gathering = False
                 self._recall_all_gathering_squads()
+                frame_cache.clear()
                 if (
                     self.exit_event.is_set()
                     or self.stop_event.is_set()
@@ -4474,37 +4709,32 @@ class BotEngine:
                 fresh_after_recall = self.driver.screenshot()
                 if fresh_after_recall is not None:
                     screen = fresh_after_recall
+                frame_cache.reset(screen)
                 self._reset_frozen_watchdog()
 
             on_home_view = (
-                self.matcher.find_template(
-                    screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82
-                )
-                is not None
-                or self.matcher.find_template(
-                    screen, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82
-                )
-                is not None
+                frame_cache.find_template(self.matcher, 'base_btn.png', threshold=0.82) is not None
+                or frame_cache.find_template(self.matcher, 'world_btn.png', threshold=0.82) is not None
             )
             if on_home_view:
-                self._update_squad_state(screen)
+                if getattr(self._update_squad_state, '__func__', None) is BotEngine._update_squad_state:
+                    self._update_squad_state(screen, _frame_cache=frame_cache)
+                else:
+                    self._update_squad_state(screen)
             if self._pending_squad_confirm:
                 on_world = (
-                    self.matcher.find_template(
-                        screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82
-                    )
+                    frame_cache.find_template(self.matcher, 'base_btn.png', threshold=0.82)
                     is not None
                 )
                 on_base = (
                     not on_world
-                    and self.matcher.find_template(
-                        screen, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82
-                    )
+                    and frame_cache.find_template(self.matcher, 'world_btn.png', threshold=0.82)
                     is not None
                 )
                 if on_world or on_base:
                     if not on_world and on_base:
                         screen = self._ensure_world_map(screen)
+                        frame_cache.reset(screen)
                         if (
                             screen is None
                             or self.exit_event.is_set()
@@ -4513,9 +4743,7 @@ class BotEngine:
                         ):
                             return
                         on_world = (
-                            self.matcher.find_template(
-                                screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82
-                            )
+                            frame_cache.find_template(self.matcher, 'base_btn.png', threshold=0.82)
                             is not None
                         )
                     if not on_world:
@@ -4538,9 +4766,9 @@ class BotEngine:
                     else:
                         self._pending_squad_confirm = False
                         has_search_btn = (
-                            self.matcher.find_template(
-                                screen,
-                                os.path.join(ASSETS_DIR, 'search_btn.png'),
+                            frame_cache.find_template(
+                                self.matcher,
+                                'search_btn.png',
                                 threshold=0.80,
                                 scan_area=(0, 1180, 130, 1310),
                             )
@@ -4561,6 +4789,8 @@ class BotEngine:
                                 raise
                             except Exception as e:
                                 print(f"[-] Auto-learn squads on /start failed: {e}")
+                            finally:
+                                frame_cache.clear()
                             if not learned:
                                 check_scr = self.driver.screenshot()
                                 maint_scr = check_scr if check_scr is not None else screen
@@ -4579,7 +4809,13 @@ class BotEngine:
                             fresh_screen = self.driver.screenshot()
                             if fresh_screen is not None:
                                 screen = fresh_screen
-                                self._update_squad_state(screen, force_ocr=True)
+                                frame_cache.reset(screen)
+                                if getattr(self._update_squad_state, '__func__', None) is BotEngine._update_squad_state:
+                                    self._update_squad_state(screen, force_ocr=True, _frame_cache=frame_cache)
+                                else:
+                                    self._update_squad_state(screen, force_ocr=True)
+                            else:
+                                frame_cache.reset(screen)
                             self._reset_frozen_watchdog()
                     self._notify(self.format_squads())
                     preview = self.build_squad_preview()
@@ -4588,6 +4824,7 @@ class BotEngine:
             self._run_daily_dw_check()
             with self._config_lock:
                 enabled_snapshot = set(self.enabled_tasks)
+            detector_img = frame_cache.match_image(self.matcher)
             for name, asset, threshold, scan_area in CYCLE_DETECTORS:
                 if name not in enabled_snapshot:
                     continue
@@ -4596,7 +4833,9 @@ class BotEngine:
                     can_rally, idle_squads = self._eligible_rally_check()
                     if not can_rally:
                         continue
-                pos = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, asset), threshold, scan_area=scan_area)
+                pos = self.matcher.find_template(
+                    detector_img, os.path.join(ASSETS_DIR, asset), threshold=threshold, scan_area=scan_area
+                )
                 if not pos:
                     continue
 
@@ -4635,6 +4874,7 @@ class BotEngine:
                                 self.squad_status_details[dispatched] = ''
                                 self._squad_ocr_checked_at[dispatched] = time.monotonic()
                                 self._squad_miss_counts[dispatched] = 0
+                                self._squad_state_epoch[dispatched] = self._squad_state_epoch.get(dispatched, 0) + 1
                             self.team_state = self.squad_states[1]
                             new_st = self.squad_states.get(dispatched)
                         if new_st is not prev:
@@ -4653,7 +4893,12 @@ class BotEngine:
 
             # Daily 05:00 Alliance Tech normal donation (lower priority than live
             # notification triggers, independent of gather/rally toggles).
-            if self._run_daily_donate_check(screen):
+            if getattr(self._run_daily_donate_check, '__func__', None) is BotEngine._run_daily_donate_check:
+                donate_ran = self._run_daily_donate_check(screen, _frame_cache=frame_cache)
+            else:
+                donate_ran = self._run_daily_donate_check(screen)
+                frame_cache.clear()
+            if donate_ran:
                 return
 
             # All automatic gathering (Monday Gather weekly schedule, Saturday pause,
@@ -4661,12 +4906,20 @@ class BotEngine:
             if 'gather' in enabled_snapshot:
                 # Weekly repeating Monday Gather schedule (still strictly lower priority
                 # than all CYCLE_DETECTORS; suppresses normal gather only during active windows).
-                mg_acted, suppress_gather = self._run_monday_gather_check(screen)
+                if getattr(self._run_monday_gather_check, '__func__', None) is BotEngine._run_monday_gather_check:
+                    mg_acted, suppress_gather = self._run_monday_gather_check(screen, _frame_cache=frame_cache)
+                else:
+                    mg_acted, suppress_gather = self._run_monday_gather_check(screen)
+                    frame_cache.clear()
                 if mg_acted:
                     return
 
                 # Daily 10:55–11:30 recall all gathering squads (skipped Mon if monday_gather is ON).
-                dr_acted, dr_suppress = self._run_daily_recall_check(screen)
+                if getattr(self._run_daily_recall_check, '__func__', None) is BotEngine._run_daily_recall_check:
+                    dr_acted, dr_suppress = self._run_daily_recall_check(screen, _frame_cache=frame_cache)
+                else:
+                    dr_acted, dr_suppress = self._run_daily_recall_check(screen)
+                    frame_cache.clear()
                 if dr_acted:
                     return
                 if dr_suppress:
@@ -4691,9 +4944,9 @@ class BotEngine:
                 # configured gather squad (default Squads 2 & 3) is IDLE.
                 if not suppress_gather and time.monotonic() >= self._gather_cooldown_until:
                     on_world_map = (
-                        self.matcher.find_template(
-                            screen,
-                            os.path.join(ASSETS_DIR, 'search_btn.png'),
+                        frame_cache.find_template(
+                            self.matcher,
+                            'search_btn.png',
                             threshold=0.80,
                             scan_area=(0, 1180, 130, 1310),
                         )
@@ -4721,6 +4974,7 @@ class BotEngine:
                                         self.squad_status_details[dispatched] = ''
                                         self._squad_ocr_checked_at[dispatched] = time.monotonic()
                                         self._squad_miss_counts[dispatched] = 0
+                                        self._squad_state_epoch[dispatched] = self._squad_state_epoch.get(dispatched, 0) + 1
                                 self._record_task('gather', task)
                                 self._gather_cooldown_until = time.monotonic() + self.GATHER_SUCCESS_COOLDOWN
                             else:
@@ -4764,7 +5018,8 @@ class BotEngine:
             exit_stuck_task.set_kill_event(self.kill_event)
         if exit_stuck_task.run(screen=screen):
             self._consecutive_stuck = 0
-            if launch_ok and self._update_frozen_watchdog(screen):
+            thumb_frame = frame_cache.get_gray() if frame_cache.screen is screen else None
+            if launch_ok and self._update_frozen_watchdog(thumb_frame if thumb_frame is not None else screen):
                 self._last_frame_change_ts = time.monotonic()
                 if self._check_logout(screen, check_ocr=True):
                     self._handle_logout_detected(screen, force_hard_stop=True)
@@ -4773,10 +5028,11 @@ class BotEngine:
                     return
                 probe_frame = self.driver.screenshot()
                 check_frame = probe_frame if probe_frame is not None else screen
-                if self._check_logout(check_frame, check_ocr=True):
+                is_logout, center_texts = self._check_logout_and_center_ocr(check_frame)
+                if is_logout:
                     self._handle_logout_detected(check_frame, force_hard_stop=True)
                     return
-                if self._detect_maintenance(check_frame):
+                if self._check_maintenance(check_frame, ocr_texts=center_texts):
                     self._handle_maintenance_retry(check_frame)
                     return
                 if mode == 'full':
@@ -4822,15 +5078,18 @@ class BotEngine:
         print('[Engine] Frozen screen probe via chat failed — chat did not open.')
         return False
 
-    def _detect_maintenance(self, screen) -> bool:
+    def _detect_maintenance(self, screen, ocr_texts=None) -> bool:
         """Check center-screen OCR for server maintenance/update keywords."""
         if screen is None:
             return False
-        try:
-            texts = self.ocr_engine.extract_texts(screen, scan_area=self.MAINTENANCE_OCR_SCAN_AREA)
-        except Exception as e:
-            print(f"[-] Maintenance OCR check error: {e}")
-            texts = []
+        if ocr_texts is not None and self.MAINTENANCE_OCR_SCAN_AREA == self.LOGOUT_OCR_SCAN_AREA:
+            texts = ocr_texts
+        else:
+            try:
+                texts = self.ocr_engine.extract_texts(screen, scan_area=self.MAINTENANCE_OCR_SCAN_AREA)
+            except Exception as e:
+                print(f"[-] Maintenance OCR check error: {e}")
+                texts = []
         for text in texts or ():
             lower = str(text).lower()
             for kw in self.MAINTENANCE_OCR_KEYWORDS:
@@ -4842,25 +5101,48 @@ class BotEngine:
     def _tap_maintenance_confirm(self, screen):
         """Find and tap the Confirm button on a server maintenance/update dialog."""
         confirm_pos = None
-        get_pos = getattr(self.ocr_engine, 'get_text_position', None)
-        if callable(get_pos) and screen is not None:
-            for kw in self.MAINTENANCE_CONFIRM_KEYWORDS:
+        if screen is not None:
+            find_any = getattr(self.ocr_engine, 'find_any_keyword_center', None)
+            used_single_pass = False
+            if callable(find_any):
                 try:
-                    try:
-                        xyxy = get_pos(
-                            screen,
-                            kw,
-                            scan_area=self.MAINTENANCE_CONFIRM_SCAN_AREA,
-                            case_sensitive=False,
-                        )
-                    except TypeError:
-                        xyxy = get_pos(screen, kw, scan_area=self.MAINTENANCE_CONFIRM_SCAN_AREA)
+                    pos = find_any(
+                        screen,
+                        self.MAINTENANCE_CONFIRM_KEYWORDS,
+                        scan_area=self.MAINTENANCE_CONFIRM_SCAN_AREA,
+                        case_sensitive=False,
+                    )
+                    used_single_pass = True
+                    if pos is not None and len(pos) == 2:
+                        confirm_pos = (int(pos[0]), int(pos[1]))
+                        print(f"[Engine] Maintenance popup: tapping confirm at {confirm_pos}...")
+                except TypeError:
+                    used_single_pass = False
                 except Exception:
-                    xyxy = None
-                if xyxy is not None and len(xyxy) == 4:
-                    confirm_pos = ((int(xyxy[0]) + int(xyxy[2])) // 2, (int(xyxy[1]) + int(xyxy[3])) // 2)
-                    print(f"[Engine] Maintenance popup: tapping '{kw}' at {confirm_pos}...")
-                    break
+                    used_single_pass = True
+            if not used_single_pass:
+                get_pos = getattr(self.ocr_engine, 'get_text_position', None)
+                if callable(get_pos):
+                    for kw in self.MAINTENANCE_CONFIRM_KEYWORDS:
+                        try:
+                            try:
+                                xyxy = get_pos(
+                                    screen,
+                                    kw,
+                                    scan_area=self.MAINTENANCE_CONFIRM_SCAN_AREA,
+                                    case_sensitive=False,
+                                )
+                            except TypeError:
+                                xyxy = get_pos(screen, kw, scan_area=self.MAINTENANCE_CONFIRM_SCAN_AREA)
+                        except Exception:
+                            xyxy = None
+                        if xyxy is not None and len(xyxy) == 4:
+                            confirm_pos = (
+                                (int(xyxy[0]) + int(xyxy[2])) // 2,
+                                (int(xyxy[1]) + int(xyxy[3])) // 2,
+                            )
+                            print(f"[Engine] Maintenance popup: tapping '{kw}' at {confirm_pos}...")
+                            break
         if confirm_pos is None:
             confirm_pos = self.MAINTENANCE_CONFIRM_FALLBACK_POS
             print(f"[Engine] Maintenance popup: tapping fallback Confirm at {confirm_pos}...")
@@ -4919,13 +5201,14 @@ class BotEngine:
                 frame = self.driver.screenshot()
                 if frame is None:
                     continue
-                if self._check_logout(frame, check_ocr=True):
+                is_logout, center_texts = self._check_logout_and_center_ocr(frame)
+                if is_logout:
                     self._handle_logout_detected(frame, force_hard_stop=True)
                     return False
                 if (
                     hasattr(launch_task, '_is_game_ready')
                     and launch_task._is_game_ready(frame)
-                    and not self._detect_maintenance(frame)
+                    and not self._check_maintenance(frame, ocr_texts=center_texts)
                 ):
                     self._consecutive_stuck = 0
                     self._consecutive_black_frames = 0
@@ -4979,13 +5262,14 @@ class BotEngine:
             frame = self.driver.screenshot()
             if frame is None:
                 continue
-            if self._check_logout(frame, check_ocr=True):
+            is_logout, center_texts = self._check_logout_and_center_ocr(frame)
+            if is_logout:
                 self._handle_logout_detected(frame, force_hard_stop=True)
                 return False
             if (
                 hasattr(launch_task, '_is_game_ready')
                 and launch_task._is_game_ready(frame)
-                and not self._detect_maintenance(frame)
+                and not self._check_maintenance(frame, ocr_texts=center_texts)
             ):
                 self._consecutive_stuck = 0
                 self._consecutive_black_frames = 0

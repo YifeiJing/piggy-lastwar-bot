@@ -141,6 +141,47 @@ class TestTemplateMatcher(unittest.TestCase):
         self.assertIn((70, 60), hits)
         self.assertFalse(any(abs(x - 190) <= 5 and abs(y - 180) <= 5 for x, y in hits))
 
+    def test_template_cache_keys_normalize_equivalent_paths_for_regular_and_masked(self):
+        from unittest import mock
+        import vision.matcher as matcher_mod
+
+        sub_dir = os.path.join(self._tmp.name, 'sub')
+        os.makedirs(sub_dir, exist_ok=True)
+        alt_path = os.path.join(sub_dir, '..', 'tpl.png')
+        slash_path = self.tpl_path.replace('\\', '/')
+
+        bgra_tpl = np.dstack([self.tpl, np.full((40, 60), 255, dtype=np.uint8)])
+        masked_path = os.path.join(self._tmp.name, 'masked_tpl.png')
+        cv2.imwrite(masked_path, bgra_tpl)
+        masked_alt = os.path.join(sub_dir, '..', 'masked_tpl.png')
+        masked_slash = masked_path.replace('\\', '/')
+
+        TemplateMatcher.clear_cache()
+        with mock.patch.object(matcher_mod, '_read_image', wraps=matcher_mod._read_image) as mock_read:
+            t1 = TemplateMatcher._load_template(self.tpl_path, grayscale=True)
+            t2 = TemplateMatcher._load_template(alt_path, grayscale=True)
+            t3 = TemplateMatcher._load_template(slash_path, grayscale=True)
+            if os.name == 'nt':
+                t4 = TemplateMatcher._load_template(self.tpl_path.upper(), grayscale=True)
+                self.assertIs(t1, t4)
+            self.assertIsNotNone(t1)
+            self.assertIs(t1, t2)
+            self.assertIs(t1, t3)
+            self.assertEqual(mock_read.call_count, 1)
+
+            m1 = TemplateMatcher._load_masked_template(masked_path)
+            m2 = TemplateMatcher._load_masked_template(masked_alt)
+            m3 = TemplateMatcher._load_masked_template(masked_slash)
+            if os.name == 'nt':
+                m4 = TemplateMatcher._load_masked_template(masked_path.upper())
+                self.assertIs(m1, m4)
+            self.assertIsNotNone(m1)
+            self.assertIs(m1, m2)
+            self.assertIs(m1, m3)
+            self.assertEqual(mock_read.call_count, 2)
+
+        self.assertEqual(len(TemplateMatcher._template_cache), 2)
+
 
 class _FakeSession:
     def __init__(self, output):
@@ -243,6 +284,64 @@ class TestGameObjectDetector(unittest.TestCase):
         finally:
             det_mod.GameObjectDetector._session_cache.clear()
             det_mod.GameObjectDetector._session_cache.update(orig_cache)
+
+    def test_preprocess_bit_exact_and_detect_nan_row_semantics(self):
+        # 1. Verify preprocess() is bit-exact with float32 division by 255.0 (no 1-ULP drift)
+        det = self._make_detector([[320, 320, 40, 40, 0.9, 0.1]])
+        rng = np.random.RandomState(123)
+        img = rng.randint(0, 256, (160, 90, 3), dtype=np.uint8)
+        # Ensure all 256 byte values appear in the image
+        img.reshape(-1)[:256] = np.arange(256, dtype=np.uint8)
+
+        blob, scale, pad_x, pad_y = det.preprocess(img)
+        self.assertEqual(blob.dtype, np.float32)
+        self.assertTrue(blob.flags['C_CONTIGUOUS'])
+
+        # Reference calculation matching previous implementation
+        h, w = img.shape[:2]
+        in_h, in_w = det.input_shape
+        ref_scale = min(in_h / h, in_w / w)
+        nh, nw = max(1, int(h * ref_scale)), max(1, int(w * ref_scale))
+        resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        ref_pad_x = (in_w - nw) // 2
+        ref_pad_y = (in_h - nh) // 2
+        canvas = np.full((in_h, in_w, 3), 114, dtype=np.uint8)
+        canvas[ref_pad_y:ref_pad_y + nh, ref_pad_x:ref_pad_x + nw] = resized
+        ref_blob = np.expand_dims(
+            np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1), dtype=np.float32) / 255.0,
+            axis=0,
+        )
+        self.assertEqual((scale, pad_x, pad_y), (ref_scale, ref_pad_x, ref_pad_y))
+        self.assertTrue(np.array_equal(blob, ref_blob))
+
+        # 2. Verify detect() drops rows containing NaN even if another class score >= conf_thres
+        preds = [
+            [120.0, 120.0, 40.0, 40.0, float('nan'), 0.95],  # np.max is NaN -> MUST be filtered out
+            [220.0, 220.0, 40.0, 40.0, 0.92, float('nan')],  # np.max is NaN -> MUST be filtered out
+            [320.0, 320.0, 40.0, 40.0, 0.20, 0.10],          # below conf_thres
+            [420.0, 420.0, 50.0, 50.0, 0.15, 0.88],          # valid cls 1
+            [520.0, 520.0, 30.0, 30.0, 0.77, 0.30],          # valid cls 0
+        ]
+        det_nan = self._make_detector(preds, conf_thres=0.5, iou_thres=0.45)
+        frame = np.zeros((640, 640, 3), dtype=np.uint8)
+        results = det_nan.detect(frame)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]['class_id'], 1)
+        self.assertAlmostEqual(results[0]['confidence'], 0.88, places=5)
+        self.assertEqual(results[0]['box'], [395, 395, 445, 445])
+        self.assertEqual(results[1]['class_id'], 0)
+        self.assertAlmostEqual(results[1]['confidence'], 0.77, places=5)
+        self.assertEqual(results[1]['box'], [505, 505, 535, 535])
+
+        # 3. All rows below threshold or NaN returns [] cleanly
+        det_empty = self._make_detector(
+            [
+                [120.0, 120.0, 40.0, 40.0, float('nan'), 0.99],
+                [320.0, 320.0, 40.0, 40.0, 0.10, 0.20],
+            ],
+            conf_thres=0.5,
+        )
+        self.assertEqual(det_empty.detect(frame), [])
 
 
 class TestDeadSquadMaskedMatching(unittest.TestCase):

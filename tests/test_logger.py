@@ -182,6 +182,90 @@ class TestFileLogging(unittest.TestCase):
         self.assertLessEqual(len(out_trunc), 80)
         self.assertIn('line_149_payload', out_trunc)
 
+    def test_read_recent_logs_multibyte_utf8_crlf_trailing_newlines_and_large_file(self):
+        from collections import deque
+
+        def _ref_read(path, n, max_chars=3800):
+            with open(path, 'r', encoding='utf-8', errors='replace') as f:
+                recent = list(deque(f, maxlen=n))
+            content = ''.join(recent).strip()
+            return content if content else 'No logs recorded yet.'
+
+        # 1. Multibyte UTF-8 (Chinese + 4-byte emoji) straddling 8192-byte chunk boundaries
+        utf8_path = os.path.join(self._tmp.name, 'utf8_chunks.log')
+        with open(utf8_path, 'wb') as f:
+            # Pad so a 3-byte CJK char and 4-byte emoji sit right across 8192-byte boundaries
+            filler = ('A' * 80 + '中文測試🚀\n').encode('utf-8')
+            for i in range(400):
+                f.write(f'{i:04d} '.encode('ascii') + filler)
+            # Final lines with multi-byte chars and emoji
+            tail_lines = [
+                '最後一行中文測試🎯🎉\n',
+                '第二行🔥伺服器維護更新中\n',
+                '第三行✅完成\n',
+            ]
+            for line in tail_lines:
+                f.write(line.encode('utf-8'))
+
+        for n in (1, 3, 25, 100):
+            self.assertEqual(
+                read_recent_logs(lines=n, log_path=utf8_path, max_chars=100000),
+                _ref_read(utf8_path, n),
+                f'utf8 mismatch for n={n}',
+            )
+            self.assertNotIn('\ufffd', read_recent_logs(lines=n, log_path=utf8_path, max_chars=100000))
+
+        # 2. CRLF (\r\n) straddling 8192-byte chunk boundary and standalone CR (\r)
+        crlf_path = os.path.join(self._tmp.name, 'crlf.log')
+        with open(crlf_path, 'wb') as f:
+            # Construct lines so \r and \n straddle the 8192-byte offset from EOF
+            for i in range(250):
+                f.write(f'crlf_line_{i:04d}_'.encode('ascii') + b'x' * 50 + b'\r\n')
+        for n in (1, 5, 50, 100):
+            self.assertEqual(
+                read_recent_logs(lines=n, log_path=crlf_path, max_chars=100000),
+                _ref_read(crlf_path, n),
+                f'crlf mismatch for n={n}',
+            )
+
+        cr_only_path = os.path.join(self._tmp.name, 'cr_only.log')
+        with open(cr_only_path, 'wb') as f:
+            f.write(b'first\rsecond\rthird\r')
+        for n in (1, 2, 5):
+            self.assertEqual(
+                read_recent_logs(lines=n, log_path=cr_only_path, max_chars=100000),
+                _ref_read(cr_only_path, n),
+            )
+
+        # 3. Trailing \n, \n\n (n=1 -> 'No logs recorded yet.'), no trailing newline, empty file
+        for name, payload in (
+            ('empty.log', b''),
+            ('single_nl.log', b'\n'),
+            ('trailing_double_nl.log', b'alpha\nbeta\n\n'),
+            ('trailing_double_crlf.log', b'alpha\r\nbeta\r\n\r\n'),
+            ('no_trailing_nl.log', b'one\ntwo\nthree'),
+        ):
+            p = os.path.join(self._tmp.name, name)
+            with open(p, 'wb') as f:
+                f.write(payload)
+            for n in (1, 2, 5):
+                self.assertEqual(
+                    read_recent_logs(lines=n, log_path=p, max_chars=100000),
+                    _ref_read(p, n),
+                    f'edge case {name} n={n}',
+                )
+
+        # 4. Large file (> 200KB) returns exact tail without leading partial line
+        large_path = os.path.join(self._tmp.name, 'large.log')
+        with open(large_path, 'wb') as f:
+            for i in range(5000):
+                f.write(f'2026-12-24 12:00:00 [INFO] entry_{i:05d}_payload_data\n'.encode('utf-8'))
+        got_large = read_recent_logs(lines=15, log_path=large_path, max_chars=100000)
+        self.assertEqual(got_large, _ref_read(large_path, 15))
+        self.assertEqual(len(got_large.splitlines()), 15)
+        self.assertTrue(got_large.splitlines()[0].endswith('entry_04985_payload_data'))
+        self.assertTrue(got_large.splitlines()[-1].endswith('entry_04999_payload_data'))
+
     def test_log_gather_stores_event_info_and_returns_row_id(self):
         db_path = os.path.join(self._tmp.name, 'gather.db')
         logger = ActivityLogger(db_path, user_id='player1')
@@ -394,6 +478,59 @@ class TestCaptureCleanup(unittest.TestCase):
             self.assertEqual(logger._insert('help', None), 0)
             self.assertEqual(logger.fetch_all(), [])
             self.assertIsNone(logger.fetch_by_id(rec_id))
+
+    def test_activity_logger_creates_indexes_on_fresh_and_legacy_db_and_prune_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Fresh DB has both expected indexes
+            fresh_path = os.path.join(tmp, 'fresh.db')
+            lg = ActivityLogger(fresh_path)
+            try:
+                rows = lg._conn.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='activity'"
+                ).fetchall()
+                idx_names = {r['name'] for r in rows}
+                self.assertIn('idx_activity_user_id_id', idx_names)
+                self.assertIn('idx_activity_time', idx_names)
+            finally:
+                lg.close()
+
+            # 2. Legacy DB without user_id/info columns migrates first, then creates both indexes
+            legacy_path = os.path.join(tmp, 'legacy.db')
+            conn = sqlite3.connect(legacy_path)
+            conn.execute(
+                'CREATE TABLE activity (id INTEGER PRIMARY KEY AUTOINCREMENT, '
+                'time TEXT NOT NULL, event TEXT NOT NULL, capture TEXT)'
+            )
+            conn.execute(
+                "INSERT INTO activity (time, event, capture) VALUES ('2026-01-01 00:00:00', 'help', NULL)"
+            )
+            conn.commit()
+            conn.close()
+
+            # prune_activity_db must NOT create indexes on legacy DB
+            prune_activity_db(legacy_path, max_age_days=1000, now=1_800_000_000.0)
+            conn = sqlite3.connect(legacy_path)
+            pre_idx = {
+                r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='activity'"
+                ).fetchall()
+            }
+            conn.close()
+            self.assertNotIn('idx_activity_user_id_id', pre_idx)
+            self.assertNotIn('idx_activity_time', pre_idx)
+
+            # Opening with ActivityLogger adds user_id/info and creates both indexes
+            lg_legacy = ActivityLogger(legacy_path)
+            try:
+                rows = lg_legacy._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='activity'"
+                ).fetchall()
+                idx_names = {r['name'] for r in rows}
+                self.assertIn('idx_activity_user_id_id', idx_names)
+                self.assertIn('idx_activity_time', idx_names)
+                self.assertEqual(len(lg_legacy.fetch_all()), 1)
+            finally:
+                lg_legacy.close()
 
 
 if __name__ == '__main__':

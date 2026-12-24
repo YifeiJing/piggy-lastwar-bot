@@ -6661,6 +6661,181 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
                         driver=drv, acc=acc, assets_dir=tmp, matcher=matcher, ocr_engine=ocr, stop_event=None
                     )
 
+    def test_w4_find_any_ocr_target_center_4_tier_fallback(self):
+        frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+
+        # Tier 1: find_any_keyword_center
+        t1_calls = []
+
+        class Tier1OCR:
+            def find_any_keyword_center(self, img, keywords, scan_area=None, case_sensitive=False):
+                t1_calls.append((tuple(keywords), scan_area, case_sensitive))
+                return (300, 400)
+
+        self.assertEqual(
+            alt_main._find_any_ocr_target_center(Tier1OCR(), frame, (' 確定 ', 'OK'), scan_area=(10, 20, 500, 600)),
+            (300, 400),
+        )
+        self.assertEqual(t1_calls, [(('確定', 'ok'), (10, 20, 500, 600), False)])
+
+        # Tier 2: extract_items (preserves keyword priority order over item order)
+        class Tier2OCR:
+            def extract_items(self, img, scan_area=None):
+                return [
+                    ('OK', [100, 100, 140, 140], 0.99),
+                    ('確定', [200, 200, 240, 240], 0.99),
+                ]
+
+        self.assertEqual(
+            alt_main._find_any_ocr_target_center(Tier2OCR(), frame, ('確定', 'OK')),
+            (220, 220),
+        )
+
+        # Tier 3: _run_ocr
+        class _Res:
+            txts = ['Confirm']
+            boxes = [[[50, 60], [150, 60], [150, 100], [50, 100]]]
+
+        class Tier3OCR:
+            def _run_ocr(self, cropped):
+                return _Res()
+
+        self.assertEqual(
+            alt_main._find_any_ocr_target_center(Tier3OCR(), frame, ('確定', 'confirm'), scan_area=(100, 200, 500, 600)),
+            (200, 280),
+        )
+
+        # Tier 4: get_text_position fallback
+        class Tier4OCR:
+            def get_text_position(self, img, target_text, scan_area=None):
+                if target_text == '首領':
+                    return (300, 400, 380, 440)
+                return None
+
+        self.assertEqual(
+            alt_main._find_any_ocr_target_center(Tier4OCR(), frame, ('首领', '首領')),
+            (340, 420),
+        )
+
+    def test_w4_launch_and_wait_ready_dedupes_same_frame_maintenance_ocr(self):
+        frame0 = np.zeros((1600, 900, 3), dtype=np.uint8)
+        frame1 = np.ones((1600, 900, 3), dtype=np.uint8)
+        maint_frames = []
+
+        class TrackOCR:
+            def extract_texts(self, img, scan_area=None):
+                maint_frames.append(img)
+                return []
+
+        class ReadyOnSecondLaunch:
+            def __init__(self, driver, **kw):
+                self.driver = driver
+                self.just_launched = False
+
+            def _is_game_ready(self, img):
+                return img is frame1
+
+            def run(self, screen=None, allow_launch=True):
+                # Calls _is_game_ready on initial `screen` (already checked!), then on new `frame1`
+                self._is_game_ready(screen)
+                return self._is_game_ready(frame1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = alt_main._launch_and_wait_ready(
+                driver=_FakeDriver([frame1]),
+                screen=frame0,
+                game_package='com.fun.lastwar.gp',
+                launch_timeout=5.0,
+                assets_dir=tmp,
+                matcher=_FakeMatcher({}),
+                stop_event=None,
+                launch_task_cls=ReadyOnSecondLaunch,
+                ocr_engine=TrackOCR(),
+                maintenance_out={},
+            )
+        self.assertTrue(ok)
+        # frame0 checked ONCE (not twice!), frame1 checked ONCE
+        self.assertEqual(len(maint_frames), 2)
+        self.assertIs(maint_frames[0], frame0)
+        self.assertIs(maint_frames[1], frame1)
+
+    def test_w4_sidebar_single_matchtemplate_dual_thresholds_and_4ch_gray(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            alt_dir = os.path.join(tmp, 'logs_alt')
+            assets_dir = os.path.join(tmp, 'assets')
+            os.makedirs(alt_dir, exist_ok=True)
+            os.makedirs(assets_dir, exist_ok=True)
+
+            # Build deterministic textured BGRA screen (4-channel) and plant sq1 (leader) + sq2 (learned)
+            rng = np.random.default_rng(42)
+            screen_bgra = rng.integers(0, 255, size=(1600, 900, 4), dtype=np.uint8)
+            screen_bgra[:, :, 3] = 255
+            leader_patch = screen_bgra[360:400, 30:70, :3].copy()
+            sq2_patch = screen_bgra[460:500, 30:70, :3].copy()
+            alt_main.cv2.imwrite(os.path.join(assets_dir, 'quad_leader.png'), leader_patch)
+            alt_main.cv2.imwrite(os.path.join(alt_dir, 'squad_alt1_2.png'), sq2_patch)
+
+            match_calls = [0]
+            orig_match = alt_main.cv2.matchTemplate
+
+            def counting_match(*a, **kw):
+                match_calls[0] += 1
+                return orig_match(*a, **kw)
+
+            class DummyOCR:
+                def extract_texts(self, img, scan_area=None):
+                    return ['01:00:00']
+
+            with mock.patch.object(alt_main.cv2, 'matchTemplate', side_effect=counting_match), \
+                 mock.patch.object(alt_main, 'read_sidebar_status_and_remaining', return_value=('01:00:00', 3600.0)):
+                durs, sids = alt_main._scan_sidebar_gather_remaining(
+                    screen=screen_bgra,
+                    ocr_engine=DummyOCR(),
+                    alt_log_dir=alt_dir,
+                    user_id='alt1',
+                    matcher=alt_main.TemplateMatcher(),
+                    assets_dir=assets_dir,
+                    return_matched_sids=True,
+                )
+            self.assertEqual(sids, {1, 2})
+            self.assertEqual(len(durs), 2)
+            # Exactly 1 cv2.matchTemplate call per present template (2 total, not 4!)
+            self.assertEqual(match_calls[0], 2)
+
+    def test_w4_single_next_run_read_in_prune_skip_and_stats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            next_run = os.path.join(tmp, '.next_run')
+            now_ep = 1_770_000_000.0
+            with open(next_run, 'w', encoding='utf-8') as f:
+                json.dump({
+                    'merge_gap_seconds': 600.0,
+                    'scheduled_entries': [
+                        {'ts': now_ep - 100.0, 'reason': 'Gather', 'pin': False},
+                        {'ts': now_ep + 1800.0, 'reason': 'Gather', 'pin': False},
+                        {'ts': now_ep + 5400.0, 'reason': 'Gather', 'pin': False},
+                    ],
+                }, f)
+
+            real_open = open
+            reads = []
+
+            def spy_open(file, mode='r', *a, **kw):
+                if 'r' in mode and os.path.abspath(str(file)) == os.path.abspath(next_run):
+                    reads.append(str(file))
+                return real_open(file, mode, *a, **kw)
+
+            with mock.patch('builtins.open', side_effect=spy_open):
+                removed, remaining = alt_main.prune_expired_schedule_file(next_run, now_epoch_fn=lambda: now_ep)
+            self.assertEqual(removed, 1)
+            self.assertEqual(len(remaining), 2)
+            self.assertEqual(len(reads), 1)
+
+            reads.clear()
+            with mock.patch('builtins.open', side_effect=spy_open):
+                res = alt_main.skip_next_alt_cycle(now_epoch=now_ep, next_run_path=next_run)
+            self.assertEqual(res['status'], 'skipped')
+            self.assertEqual(len(reads), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

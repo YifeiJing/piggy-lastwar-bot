@@ -1228,15 +1228,13 @@ class TestPhase2EngineFeatures(EngineTestCase):
         m_msgs, m_imgs = [], []
         e_m.set_notifier(m_msgs.append)
         e_m.set_image_notifier(lambda name, img: m_imgs.append(name))
-        # Call sequence:
-        # 1) pre-probe logout check -> []
-        # 2) post-probe logout check -> []
-        # 3) post-probe maintenance check -> ['伺服器維護更新中'] (hits!)
-        # 4) pre-restart logout check -> []
-        # 5) post-restart logout check -> []
-        # 6) post-restart maintenance check -> [] (cleared!)
+        # Call sequence (same-frame logout + maintenance share 1 center OCR pass):
+        # 1) pre-probe logout check (screen) -> []
+        # 2) post-probe logout + maintenance check (check_frame) -> ['伺服器維護更新中'] (hits maintenance!)
+        # 3) pre-restart logout check (pre_frame) -> []
+        # 4) post-restart logout + maintenance check (frame) -> [] (cleared!)
         e_m.ocr_engine = FakeOCRTexts([
-            [], [], ['伺服器維護更新中'], [], [], [],
+            [], ['伺服器維護更新中'], [], [],
         ])
         e_m.enabled_tasks = set()
         e_m.stop_event.clear()
@@ -1247,6 +1245,7 @@ class TestPhase2EngineFeatures(EngineTestCase):
         e_m._cycle_tasks()  # baseline thumb
         time.sleep(0.06)
         e_m._cycle_tasks()  # frozen -> chat probe fails -> maintenance detected -> tap Confirm -> restart & recover
+        self.assertEqual(e_m.ocr_engine.calls, 4)
         self.assertIn(BotEngine.MAINTENANCE_CONFIRM_FALLBACK_POS, drv_m.taps)
         self.assertEqual(drv_m.restarts, ['com.fun.lastwar.gp'])
         self.assertEqual(len(e_m._restart_timestamps), 3)  # unchanged!
@@ -1286,14 +1285,14 @@ class TestPhase2EngineFeatures(EngineTestCase):
         e_su.matcher = WorldAndSearchMatcher()
         e_su._task_instances['learn_squads'] = FailLearnTask()
         # 1) maintenance check after LearnSquads fails -> ['伺服器更新中']
-        # 2) logout check during confirm wait -> []
-        # 3) maintenance check during confirm wait -> [] (cleared!)
-        e_su.ocr_engine = ConfirmOCR([['伺服器更新中'], [], []])
+        # 2) logout + maintenance check during confirm wait (same frame, 1 OCR pass) -> [] (cleared!)
+        e_su.ocr_engine = ConfirmOCR([['伺服器更新中'], []])
         e_su.enabled_tasks = set()
         e_su.stop_event.clear()
         e_su._pending_squad_confirm = True
         e_su._cycle_tasks()
 
+        self.assertEqual(e_su.ocr_engine.calls, 2)
         self.assertIn((440, 960), drv_su.taps)
         self.assertEqual(drv_su.restarts, [])  # recovered directly after tapping Confirm
         self.assertTrue(e_su._pending_squad_confirm)  # preserved so next cycle learns real squads
@@ -5629,6 +5628,300 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
         self.assertTrue(by_name['ZB']['enabled'])
         self.assertIn('DE', by_name)
         self.assertFalse(by_name['DE']['enabled'])
+
+    def test_stats_get_today_rally_count_thread_safe_and_rollover(self):
+        from datetime import datetime
+        from tasks.daily_tasks import MonsterType
+
+        clock = {'now': datetime(2026, 12, 23, 12, 0, 0)}
+        e = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger)
+        e._now_fn = lambda: clock['now']
+        e.stats._day_key = e.stats.game_day_key(clock['now'])
+
+        e.stats.record_rally(MonsterType.DE)
+        e.stats.record_rally('de')
+        e.stats.record_rally(MonsterType.DS)
+        e.stats.record_rally('DW')
+        e.stats.record_rally('ZB')
+
+        self.assertEqual(e.stats.get_today_rally_count('DE'), 2)
+        self.assertEqual(e.stats.get_today_rally_count(MonsterType.DS), 1)
+        self.assertEqual(e.stats.get_today_rally_count('dw'), 1)
+        self.assertEqual(e.stats.get_today_rally_count('zb'), 1)
+        self.assertEqual(e.stats.get_today_rally_count('UNKNOWN'), 0)
+        self.assertEqual(e.stats.get_today_rally_count(None), 0)
+        self.assertEqual(e._get_today_de_count(), 2)
+        self.assertEqual(e._get_today_ds_count(), 1)
+
+        # Rollover at next day 11:00 resets today counts atomically inside get_today_rally_count
+        clock['now'] = datetime(2026, 12, 24, 11, 0, 0)
+        self.assertEqual(e._get_today_de_count(), 0)
+        self.assertEqual(e._get_today_ds_count(), 0)
+
+    def test_tap_maintenance_confirm_uses_find_any_keyword_center_single_pass_and_fallback(self):
+        drv = RecoverDriver()
+        e = BotEngine(drv, cycle_interval=0.1, logger=self.logger)
+        screen = np.zeros((1600, 900, 3), dtype=np.uint8)
+
+        # 1. Single-pass find_any_keyword_center hit -> 1 OCR call, get_text_position never called
+        class SinglePassOCR:
+            def __init__(self, result):
+                self.result = result
+                self.find_any_calls = []
+                self.get_pos_calls = 0
+
+            def find_any_keyword_center(self, image, keywords, scan_area=None, case_sensitive=False, min_score=0.0):
+                self.find_any_calls.append((tuple(keywords), scan_area, case_sensitive))
+                return self.result
+
+            def get_text_position(self, *args, **kwargs):
+                self.get_pos_calls += 1
+                return [100, 100, 200, 200]
+
+        ocr_hit = SinglePassOCR((430, 955))
+        e.ocr_engine = ocr_hit
+        pos = e._tap_maintenance_confirm(screen)
+        self.assertEqual(pos, (430, 955))
+        self.assertEqual(len(ocr_hit.find_any_calls), 1)
+        self.assertEqual(
+            ocr_hit.find_any_calls[0],
+            (BotEngine.MAINTENANCE_CONFIRM_KEYWORDS, BotEngine.MAINTENANCE_CONFIRM_SCAN_AREA, False),
+        )
+        self.assertEqual(ocr_hit.get_pos_calls, 0)
+
+        # 2. Single-pass find_any_keyword_center miss -> falls straight to fallback pos (no 6-pass get_text_position)
+        ocr_miss = SinglePassOCR(None)
+        e.ocr_engine = ocr_miss
+        pos_miss = e._tap_maintenance_confirm(screen)
+        self.assertEqual(pos_miss, BotEngine.MAINTENANCE_CONFIRM_FALLBACK_POS)
+        self.assertEqual(len(ocr_miss.find_any_calls), 1)
+        self.assertEqual(ocr_miss.get_pos_calls, 0)
+
+        # 3. Legacy 3-arg get_text_position stub (no find_any_keyword_center) -> integer // 2 midpoint
+        class Legacy3ArgOCR:
+            def get_text_position(self, image, target_text, scan_area=None):
+                if target_text == '确定':
+                    return (401, 941, 480, 980)
+                return None
+
+        e.ocr_engine = Legacy3ArgOCR()
+        pos_legacy = e._tap_maintenance_confirm(screen)
+        self.assertEqual(pos_legacy, ((401 + 480) // 2, (941 + 980) // 2))
+
+    def test_same_frame_logout_maintenance_ocr_sharing_respects_overrides_and_template(self):
+        # 1. Subclass overriding _detect_logout (StuckEngine) does NOT share OCR with _detect_maintenance
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        se = StuckEngine(RecoverDriver(frames=[frame]), logout=False, logger=self.logger, recover_mode='full')
+        se.ocr_engine = FakeOCRTexts([['伺服器維護更新中']])
+        is_lo, shared = se._check_logout_and_center_ocr(frame)
+        self.assertFalse(is_lo)
+        self.assertIsNone(shared)
+        self.assertEqual(se.ocr_engine.calls, 0)
+        self.assertTrue(se._check_maintenance(frame, ocr_texts=shared))
+        self.assertEqual(se.ocr_engine.calls, 1)
+
+        # 2. Standard BotEngine shares single OCR pass when logout template misses
+        e = BotEngine(RecoverDriver(frames=[frame]), cycle_interval=0.1, logger=self.logger, recover_mode='full')
+        e.ocr_engine = FakeOCRTexts([['系統維護中']])
+        is_lo2, shared2 = e._check_logout_and_center_ocr(frame)
+        self.assertFalse(is_lo2)
+        self.assertEqual(shared2, ['系統維護中'])
+        self.assertEqual(e.ocr_engine.calls, 1)
+        self.assertTrue(e._check_maintenance(frame, ocr_texts=shared2))
+        self.assertEqual(e.ocr_engine.calls, 1)  # zero extra OCR calls!
+
+        # 3. When logout_notification.png template matches, returns logout immediately with 0 OCR calls
+        e.matcher = type('LogoutTmplMatcher', (), {
+            'find_template': lambda self, scr, path, **kw: (450, 800) if os.path.basename(path) == 'logout_notification.png' else None,
+        })()
+        e.ocr_engine = FakeOCRTexts([['系統維護中']])
+        is_lo3, shared3 = e._check_logout_and_center_ocr(frame)
+        self.assertTrue(is_lo3)
+        self.assertIsNone(shared3)
+        self.assertEqual(e.ocr_engine.calls, 0)
+
+    def test_cycle_tasks_frame_cache_reuses_invalidates_and_never_leaks_across_cycles(self):
+        from datetime import datetime
+        from unittest import mock
+
+        reused_frame = np.full((1600, 900, 3), 75, dtype=np.uint8)
+        drv = RecoverDriver(frames=[reused_frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='frame_cache_u', enabled_tasks={'gather'},
+            gather_squads=[2, 3, 4], gather_levels=[10, 9, 8, 7],
+            pause_gather_sat=False, daily_gather_recall=True,
+            daily_dw_enabled=False, daily_de_enabled=False,
+        )
+        e.set_monday_gather(True)
+        e._sleep = lambda _s: None
+        e.set_notifier(lambda _m: None)
+        e.stop_event.clear()
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+
+        t2 = np.random.RandomState(202).randint(0, 256, (40, 58, 3), dtype=np.uint8)
+        e.set_squad_template(2, t2)
+
+        match_log = []
+        state_flags = {'base': True, 'search': True, 'sidebar_text': '採集中 00:30:00', 'sidebar_rem': 1800}
+
+        class SpyCustomMatcher:
+            def find_template(self, scr, path, threshold=0.82, scan_area=None):
+                # Custom non-TemplateMatcher stub MUST always receive 3-channel BGR screen!
+                assert scr.ndim == 3 and scr.shape[2] == 3, f'expected BGR, got shape={scr.shape}'
+                name = os.path.basename(path)
+                match_log.append(name)
+                if name == 'base_btn.png' and state_flags['base']:
+                    return (800, 1450)
+                if name == 'search_btn.png' and state_flags['search']:
+                    return (65, 1245)
+                return None
+
+            def find_template_img(self, scr, tmpl, threshold=0.80, scan_area=None):
+                assert scr.ndim == 3 and scr.shape[2] == 3, f'expected BGR, got shape={scr.shape}'
+                if np.array_equal(tmpl, t2):
+                    return (58, 440)
+                return None
+
+        e.matcher = SpyCustomMatcher()
+        sidebar_calls = []
+
+        def fake_sidebar(scr, pos, ocr):
+            sidebar_calls.append(pos)
+            return (state_flags['sidebar_text'], state_flags['sidebar_rem'])
+
+        # 1. Single frame: _update_squad_state + _run_monday_gather_check (phase1_prep) + normal gather
+        #    When MondayGatherTask.run() returns False, frame cache MUST invalidate before normal gather's search_btn check!
+        mg_runs = []
+
+        class FailingMondayGather:
+            def __init__(self, *a, **kw):
+                pass
+            def set_notifier(self, _cb): pass
+            def set_photo_notifier(self, _cb): pass
+            def set_image_notifier(self, _cb): pass
+            def set_kill_event(self, _ev): pass
+            def run(self):
+                mg_runs.append(True)
+                # Simulate UI navigated off World Map during failed MondayGatherTask
+                state_flags['search'] = False
+                return False
+
+        gather_runs = []
+
+        class SpyGather:
+            def run(self):
+                gather_runs.append(True)
+                return True
+
+        e._task_instances['gather'] = SpyGather()
+        # Sunday 23:30 -> phase1_prep (target Mon 11:00); Squad 2 gathering rem=1800s finishes before Mon 11:00
+        e._now_fn = lambda: datetime(2026, 12, 20, 23, 30, 0)
+        with (
+            mock.patch.object(engine_mod, 'read_sidebar_status_and_remaining', side_effect=fake_sidebar),
+            mock.patch.object(engine_mod, 'MondayGatherTask', FailingMondayGather),
+        ):
+            e._cycle_tasks()
+
+        # Sidebar OCR for Squad 2 (58, 440) was computed in _update_squad_state and REUSED in _run_monday_gather_check!
+        self.assertEqual(sidebar_calls, [(58, 440)])
+        self.assertEqual(len(mg_runs), 1)
+        # Because MondayGatherTask.run() returned False and invalidated frame_cache, normal gather re-checked search_btn
+        # (now False!) and did NOT run gather on stale cached search_btn!
+        self.assertEqual(match_log.count('search_btn.png'), 2)
+        self.assertEqual(gather_runs, [])
+
+        # 2. Next cycle reusing the EXACT SAME np.ndarray object: cache must NOT leak across cycles
+        match_log.clear()
+        sidebar_calls.clear()
+        e._monday_gather_cooldown_until = 0.0
+        state_flags['search'] = True
+        state_flags['sidebar_text'] = '返回 00:01:00'
+        state_flags['sidebar_rem'] = 60
+        e._pending_squad_confirm = True  # triggers base_btn check twice in same frame -> cached to 1!
+        e._squad_ocr_checked_at[2] = 0.0  # force re-OCR in _update_squad_state
+        e._task_instances['learn_squads'] = make_task_class(True)(drv)
+
+        # On same frame before learn_squads: base_btn checked for on_home_view AND _pending_squad_confirm -> only 1 call!
+        with mock.patch.object(engine_mod, 'read_sidebar_status_and_remaining', side_effect=fake_sidebar):
+            e._cycle_tasks()
+        self.assertEqual(match_log.count('base_btn.png'), 1)
+        self.assertEqual(e.squad_states[2], engine_mod.TeamState.RETURNING)
+
+    def test_update_squad_state_lock_split_epoch_guard_and_dead_recovery(self):
+        from unittest import mock
+        from core.engine import TeamState
+
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        e = BotEngine(RecoverDriver(frames=[frame]), cycle_interval=0.1, logger=self.logger)
+        t1 = np.random.RandomState(101).randint(0, 256, (40, 58, 3), dtype=np.uint8)
+        t2 = np.random.RandomState(202).randint(0, 256, (40, 58, 3), dtype=np.uint8)
+        e.set_squad_template(1, t1)
+        e.set_squad_template(2, t2)
+        e.matcher = type('TwoSquadMatcher', (), {
+            'find_template_img': lambda self, scr, tmpl, **kw: (
+                (58, 420) if np.array_equal(tmpl, t1) else ((58, 520) if np.array_equal(tmpl, t2) else None)
+            ),
+            'find_template': lambda self, *a, **kw: None,
+        })()
+
+        entered_ocr = threading.Event()
+        release_ocr = threading.Event()
+        lock_free_during_ocr = []
+
+        def slow_sidebar_ocr(scr, pos, ocr_engine):
+            if pos == (58, 520):
+                # Prove _squad_lock is NOT held during OCR!
+                entered_ocr.set()
+                release_ocr.wait(timeout=5.0)
+                return ('採集中 02:00:00', 7200)
+            return ('行軍 00:01:00', 60)
+
+        with mock.patch.object(engine_mod, 'read_sidebar_status_and_remaining', side_effect=slow_sidebar_ocr):
+            scan_thread = threading.Thread(target=e._update_squad_state, args=(frame, True))
+            scan_thread.start()
+            self.assertTrue(entered_ocr.wait(timeout=5.0))
+
+            # Concurrent reader & dispatch writer must NOT block while OCR is running
+            acquired = e._squad_lock.acquire(blocking=False)
+            lock_free_during_ocr.append(acquired)
+            if acquired:
+                # Simulate concurrent gather dispatch updating Squad 2 and bumping its epoch
+                e.squad_states[2] = TeamState.MOVING
+                e.squad_status_details[2] = 'dispatched'
+                e._squad_state_epoch[2] += 1
+                e._squad_lock.release()
+
+            # format_squads(refresh=False) and _eligible_rally_check() also run freely
+            self.assertIn('Squad 2', e.format_squads(refresh=False))
+            e._eligible_rally_check()
+
+            release_ocr.set()
+            scan_thread.join(timeout=5.0)
+
+        self.assertEqual(lock_free_during_ocr, [True])
+        self.assertFalse(scan_thread.is_alive())
+        # Squad 2 epoch changed mid-scan -> stale scan commit MUST NOT clobber MOVING!
+        self.assertEqual(e.squad_states[2], TeamState.MOVING)
+        self.assertEqual(e.squad_status_details[2], 'dispatched')
+        # Squad 1 epoch did NOT change -> committed cleanly!
+        self.assertEqual(e.squad_states[1], TeamState.MOVING)
+        self.assertIn('行軍', e.squad_status_details[1])
+
+        # Verify DEAD -> IDLE 2-miss recovery semantics preserved under split lock
+        e.squad_states[1] = TeamState.DEAD
+        e._squad_miss_counts[1] = 0
+        e.matcher = type('MissAllMatcher', (), {
+            'find_template_img': lambda self, *a, **kw: None,
+            'find_template': lambda self, *a, **kw: None,
+        })()
+        e._update_squad_state(frame)
+        self.assertEqual(e.squad_states[1], TeamState.DEAD)
+        self.assertEqual(e._squad_miss_counts[1], 1)
+        e._update_squad_state(frame)
+        self.assertEqual(e.squad_states[1], TeamState.IDLE)
+        self.assertEqual(e._squad_miss_counts[1], 0)
 
 
 if __name__ == '__main__':

@@ -392,8 +392,10 @@ class VSRecordsStateStore:
         data = self.load()
         return str(slot_key) in data.get('completed_slots', {})
 
-    def has_pending_uploads(self) -> bool:
-        data = self.load()
+    @staticmethod
+    def _data_has_pending_uploads(data: dict) -> bool:
+        if not isinstance(data, dict):
+            return False
         active = data.get('active_slot')
         if not isinstance(active, dict):
             return False
@@ -419,6 +421,9 @@ class VSRecordsStateStore:
             if st_name == 'daily' and not txt.get('daily_merged_summary_sent', True):
                 return True
         return False
+
+    def has_pending_uploads(self) -> bool:
+        return self._data_has_pending_uploads(self.load())
 
     @staticmethod
     def _parse_slot_dt(slot_key: str, entry: dict) -> Optional[datetime]:
@@ -463,7 +468,7 @@ class VSRecordsStateStore:
             data['completed_slots'] = kept_completed
 
         active = data.get('active_slot')
-        if isinstance(active, dict) and not self.has_pending_uploads():
+        if isinstance(active, dict) and not self._data_has_pending_uploads(data):
             act_dt = self._parse_slot_dt(active.get('slot_key', ''), active)
             if act_dt is not None and act_dt < cutoff_dt:
                 data['active_slot'] = None
@@ -772,6 +777,10 @@ class VSRecordsTask:
         self.user_id = str(user_id or 'alt1')
         self.notify_fn = notify_fn
         self.will_retry_on_error = bool(will_retry_on_error)
+        self._ocr_cache: Dict[
+            Tuple[str, Tuple[int, int, int, int], int],
+            Tuple[int, int, List[Tuple[List[int], str, float]]],
+        ] = {}
 
     def _notify(self, text: str) -> None:
         print(text)
@@ -883,6 +892,16 @@ class VSRecordsTask:
         """Run OCR once with `ocr_engine` and return coordinate-sorted [(xyxy_full, text, score), ...]."""
         if image is None or ocr_engine is None:
             return []
+        extract_items = getattr(ocr_engine, 'extract_items', None)
+        if callable(extract_items):
+            raw_items = extract_items(image, scan_area=scan_area)
+            items = [
+                (list(xyxy), str(txt), float(sc))
+                for txt, xyxy, sc in (raw_items or ())
+                if xyxy is not None and len(xyxy) == 4
+            ]
+            items.sort(key=lambda item: (item[0][1], item[0][0]))
+            return items
         cropped, offset_x, offset_y = _crop_image(image, scan_area)
         if cropped is None or getattr(cropped, 'size', 0) == 0:
             return []
@@ -898,7 +917,10 @@ class VSRecordsTask:
         items = []
         scores = result.scores if result.scores is not None else [1.0] * len(result.txts)
         for box, txt, sc in zip(result.boxes, result.txts, scores):
-            x1, y1, x2, y2 = _box_to_xyxy(box)
+            xyxy = _box_to_xyxy(box)
+            if xyxy is None:
+                continue
+            x1, y1, x2, y2 = xyxy
             items.append((
                 [x1 + offset_x, y1 + offset_y, x2 + offset_x, y2 + offset_y],
                 str(txt),
@@ -984,10 +1006,19 @@ class VSRecordsTask:
         return None
 
     @classmethod
-    def _extract_daily_rows(cls, img: np.ndarray, ocr_engine) -> List[Tuple[str, float, str]]:
+    def _extract_daily_rows(
+        cls,
+        img: Optional[np.ndarray],
+        ocr_engine,
+        precomputed_items: Optional[List[Tuple[List[int], str, float]]] = None,
+        img_loader: Optional[Callable[[], Optional[np.ndarray]]] = None,
+    ) -> List[Tuple[str, float, str]]:
         """Extract [(name, score_num, raw_score_str), ...] from DAILY_LIST_AREA (excludes alliance sub-lines & My Rank)."""
         header_words = {'排名', '指挥官', '积分', '贡献', '未上榜', '我的同盟', '当日排名', '本周排名'}
-        items = cls._ocr_items_for_engine(img, DAILY_LIST_AREA, ocr_engine)
+        if precomputed_items is not None:
+            items = list(precomputed_items)
+        else:
+            items = cls._ocr_items_for_engine(img, DAILY_LIST_AREA, ocr_engine)
         scores: List[Tuple[float, float, str]] = []
         raw_name_items: List[Tuple[List[int], str]] = []
         for xyxy, txt, _sc in items:
@@ -1026,6 +1057,8 @@ class VSRecordsTask:
 
         # Fallback for unmatched player rows whose short score (e.g. single-digit '0') was missed on full-list OCR.
         matched_ys = [r[0] for r in rows_with_y]
+        loaded_img = img
+        tried_lazy_load = False
         for nym, ntxt, used in names:
             if used:
                 continue
@@ -1034,7 +1067,10 @@ class VSRecordsTask:
                 continue
             if any(30.0 <= (nym - my) <= 75.0 for my in matched_ys):
                 continue
-            rescanned = cls._ocr_single_row_score(img, nym, DAILY_LIST_AREA, ocr_engine)
+            if loaded_img is None and img_loader is not None and not tried_lazy_load:
+                tried_lazy_load = True
+                loaded_img = img_loader()
+            rescanned = cls._ocr_single_row_score(loaded_img, nym, DAILY_LIST_AREA, ocr_engine)
             if rescanned is not None:
                 sval, sraw = rescanned
                 rows_with_y.append((nym, ntxt, sval, sraw))
@@ -1046,13 +1082,17 @@ class VSRecordsTask:
     @classmethod
     def _extract_ranked_rows(
         cls,
-        img: np.ndarray,
+        img: Optional[np.ndarray],
         list_area: Tuple[int, int, int, int],
         ocr_engine,
+        precomputed_items: Optional[List[Tuple[List[int], str, float]]] = None,
     ) -> List[Tuple[int, str, Optional[float], Optional[str]]]:
         """Extract [(rank, name, score_val, raw_score_str), ...] from WEEKLY/CONTRIBUTE_LIST_AREA."""
         header_words = {'排名', '指挥官', '积分', '贡献', '未上榜', '我的同盟', '当日排名', '本周排名'}
-        items = cls._ocr_items_for_engine(img, list_area, ocr_engine)
+        if precomputed_items is not None:
+            items = list(precomputed_items)
+        else:
+            items = cls._ocr_items_for_engine(img, list_area, ocr_engine)
         rank_items: List[Tuple[float, int]] = []
         score_items: List[list] = []
         raw_name_items: List[Tuple[List[int], str]] = []
@@ -1165,21 +1205,28 @@ class VSRecordsTask:
         fresh = self._check_safety(None, cutoff_dt, check_cutoff=True)
         return fresh, self._ocr_boxes(fresh, scan_area)
 
-    def _find_ocr_center(
-        self,
-        image: np.ndarray,
+    @staticmethod
+    def _find_target_in_boxes(
+        boxes: Sequence[Tuple[List[int], str, float]],
         target_text,
-        scan_area: Optional[Tuple[int, int, int, int]] = None,
     ) -> Optional[Tuple[int, int]]:
         targets = (
             tuple(t for t in target_text if t)
             if isinstance(target_text, (tuple, list))
             else (str(target_text),)
         )
-        for xyxy, txt, _sc in self._ocr_boxes(image, scan_area):
+        for xyxy, txt, _sc in boxes:
             if any(t in txt for t in targets):
                 return ((xyxy[0] + xyxy[2]) // 2, (xyxy[1] + xyxy[3]) // 2)
         return None
+
+    def _find_ocr_center(
+        self,
+        image: np.ndarray,
+        target_text,
+        scan_area: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Optional[Tuple[int, int]]:
+        return self._find_target_in_boxes(self._ocr_boxes(image, scan_area), target_text)
 
     def _tap_ocr(
         self,
@@ -1325,13 +1372,52 @@ class VSRecordsTask:
         root_state['active_slot'] = slot_state
         self.state_store.save(root_state)
 
-    def _extract_scores_in_list(
+    def _ocr_cache_key(
         self,
-        screen: np.ndarray,
+        path: str,
         list_area: Tuple[int, int, int, int],
-        cutoff_dt: Optional[datetime],
-    ) -> Tuple[np.ndarray, List[float]]:
-        fresh, boxes = self._ocr_boxes_with_retry(screen, list_area, cutoff_dt)
+    ) -> Tuple[str, Tuple[int, int, int, int], int]:
+        return (os.path.normcase(os.path.abspath(path)), list_area, id(self.ocr_engine))
+
+    def _cache_put_ocr_items(
+        self,
+        path: str,
+        list_area: Tuple[int, int, int, int],
+        items: Sequence[Tuple[List[int], str, float]],
+    ) -> None:
+        if not path or self.ocr_engine is None:
+            return
+        try:
+            st = os.stat(path)
+        except OSError:
+            return
+        self._ocr_cache[self._ocr_cache_key(path, list_area)] = (
+            st.st_mtime_ns,
+            st.st_size,
+            list(items),
+        )
+
+    def _cache_pop_ocr_items(
+        self,
+        path: str,
+        list_area: Tuple[int, int, int, int],
+    ) -> Optional[List[Tuple[List[int], str, float]]]:
+        if not path or self.ocr_engine is None:
+            return None
+        entry = self._ocr_cache.pop(self._ocr_cache_key(path, list_area), None)
+        if entry is None:
+            return None
+        cached_mtime_ns, cached_size, items = entry
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        if st.st_mtime_ns != cached_mtime_ns or st.st_size != cached_size:
+            return None
+        return items
+
+    @staticmethod
+    def _scores_from_list_boxes(boxes: Sequence[Tuple[List[int], str, float]]) -> List[float]:
         scores: List[float] = []
         for xyxy, txt, _sc in boxes:
             x_center = (xyxy[0] + xyxy[2]) / 2.0
@@ -1340,15 +1426,10 @@ class VSRecordsTask:
             val = parse_vs_score(txt)
             if val is not None:
                 scores.append(val)
-        return fresh, scores
+        return scores
 
-    def _extract_ranks_in_list(
-        self,
-        screen: np.ndarray,
-        list_area: Tuple[int, int, int, int],
-        cutoff_dt: Optional[datetime],
-    ) -> Tuple[np.ndarray, List[int]]:
-        fresh, boxes = self._ocr_boxes_with_retry(screen, list_area, cutoff_dt)
+    @staticmethod
+    def _ranks_from_list_boxes(boxes: Sequence[Tuple[List[int], str, float]]) -> List[int]:
         ranks: List[int] = []
         for xyxy, txt, _sc in boxes:
             x_center = (xyxy[0] + xyxy[2]) / 2.0
@@ -1357,15 +1438,46 @@ class VSRecordsTask:
             rank_val = parse_rank_number(txt)
             if rank_val is not None:
                 ranks.append(rank_val)
-        return fresh, ranks
+        return ranks
 
-    @staticmethod
-    def _reset_stage_partial_captures(slot_state: dict, stage: str) -> None:
-        """Drop leftover images/counts for an incomplete stage before re-capturing it."""
+    def _extract_scores_in_list(
+        self,
+        screen: np.ndarray,
+        list_area: Tuple[int, int, int, int],
+        cutoff_dt: Optional[datetime],
+    ) -> Tuple[np.ndarray, List[float]]:
+        fresh, boxes = self._ocr_boxes_with_retry(screen, list_area, cutoff_dt)
+        return fresh, self._scores_from_list_boxes(boxes)
+
+    def _extract_ranks_in_list(
+        self,
+        screen: np.ndarray,
+        list_area: Tuple[int, int, int, int],
+        cutoff_dt: Optional[datetime],
+    ) -> Tuple[np.ndarray, List[int]]:
+        fresh, boxes = self._ocr_boxes_with_retry(screen, list_area, cutoff_dt)
+        return fresh, self._ranks_from_list_boxes(boxes)
+
+    def _reset_stage_partial_captures(self, slot_state: dict, stage: str) -> None:
+        """Drop leftover images/counts (and cached OCR entries) for an incomplete stage before re-capturing it."""
+        removed_paths = [
+            os.path.normcase(os.path.abspath(img.get('path', '')))
+            for img in slot_state.get('images', [])
+            if img.get('stage') == stage and img.get('path')
+        ]
         slot_state['images'] = [
             img for img in slot_state.get('images', []) if img.get('stage') != stage
         ]
         slot_state['stages'][stage]['count'] = 0
+        if self._ocr_cache:
+            stage_area = (
+                DAILY_LIST_AREA
+                if stage == 'daily'
+                else (WEEKLY_LIST_AREA if stage == 'weekly' else CONTRIBUTE_LIST_AREA)
+            )
+            removed_set = set(removed_paths)
+            for key in [k for k in self._ocr_cache if k[0] in removed_set or k[1] == stage_area]:
+                self._ocr_cache.pop(key, None)
 
     def _open_vs_ranking(self, cutoff_dt: Optional[datetime]) -> None:
         """Open VS main panel and tap vs_rank_entry, retrying entry once if needed."""
@@ -1407,12 +1519,13 @@ class VSRecordsTask:
             day_pos = self._find_ocr_center(screen, day_targets, VS_WEEKDAY_TABS_AREA)
             if day_pos is not None:
                 break
-            daily_tab_pos = self._find_ocr_center(screen, DAILY_RANK_TAB_OCR_ALIASES, VS_TOP_TABS_AREA)
+            top_tab_boxes = self._ocr_boxes(screen, VS_TOP_TABS_AREA)
+            daily_tab_pos = self._find_target_in_boxes(top_tab_boxes, DAILY_RANK_TAB_OCR_ALIASES)
             if daily_tab_pos is not None:
                 self.driver.tap(daily_tab_pos[0], daily_tab_pos[1])
                 self._sleep(0.9)
                 break
-            if rank_attempt < 2 and self._find_ocr_center(screen, '本周排名', VS_TOP_TABS_AREA) is None:
+            if rank_attempt < 2 and self._find_target_in_boxes(top_tab_boxes, '本周排名') is None:
                 rank_btn_pos = self.matcher.find_template(
                     screen, self._tpl(TEMPLATE_VS_RANK_ENTRY), threshold=0.8
                 )
@@ -1466,18 +1579,20 @@ class VSRecordsTask:
 
         for _ in range(15):
             cur_screen = self._check_safety(cur_screen, cutoff_dt, check_cutoff=True)
-            cur_screen, scores = self._extract_scores_in_list(cur_screen, DAILY_LIST_AREA, cutoff_dt)
+            cur_screen, boxes = self._ocr_boxes_with_retry(cur_screen, DAILY_LIST_AREA, cutoff_dt)
+            scores = self._scores_from_list_boxes(boxes)
             if scores:
                 saw_valid_scores = True
             should_save = (not scores) or any(s < score_max for s in scores)
             if should_save:
                 page_idx += 1
-                self._save_stage_image(
+                out_path = self._save_stage_image(
                     slot_state,
                     stage,
                     f'daily_{day_slug}_{page_idx:02d}.png',
                     cur_screen,
                 )
+                self._cache_put_ocr_items(out_path, DAILY_LIST_AREA, boxes)
                 self._persist_slot(root_state, slot_state)
 
             if scores and scores[0] >= score_max:
@@ -1516,14 +1631,16 @@ class VSRecordsTask:
         max_pages = max(12, int(target_rank) // 3 + 5)
         for _ in range(max_pages):
             cur_screen = self._check_safety(cur_screen, cutoff_dt, check_cutoff=True)
-            cur_screen, ranks = self._extract_ranks_in_list(cur_screen, list_area, cutoff_dt)
+            cur_screen, boxes = self._ocr_boxes_with_retry(cur_screen, list_area, cutoff_dt)
+            ranks = self._ranks_from_list_boxes(boxes)
             page_idx += 1
-            self._save_stage_image(
+            out_path = self._save_stage_image(
                 slot_state,
                 stage,
                 f'{filename_prefix}_{page_idx:02d}.png',
                 cur_screen,
             )
+            self._cache_put_ocr_items(out_path, list_area, boxes)
             self._persist_slot(root_state, slot_state)
 
             if ranks and max(ranks) >= target_rank:
@@ -1630,9 +1747,9 @@ class VSRecordsTask:
         return STAGE_CHAT_LABELS[stage_name]
 
     def _chat_title_matches(self, screen: np.ndarray, chat_name: str) -> Tuple[bool, List[str]]:
-        if self._find_ocr_center(screen, chat_name, CHAT_TITLE_AREA) is not None:
-            return True, []
         title_boxes = self._ocr_boxes(screen, CHAT_TITLE_AREA)
+        if self._find_target_in_boxes(title_boxes, chat_name) is not None:
+            return True, []
         raw_txts = [t for _, t, _ in title_boxes]
         joined_norm = re.sub(r'\s+', ' ', ' '.join(raw_txts)).strip().lower()
         collapsed_norm = re.sub(r'\s+', '', ' '.join(raw_txts)).lower()
@@ -1989,26 +2106,47 @@ class VSRecordsTask:
         saw_any_daily_ocr_row = False
         to_upload: List[dict] = []
         for img in stage_unsent:
-            shot = self._read_image_file(img.get('path', ''))
-            if shot is None or self.ocr_engine is None:
+            if self.ocr_engine is None:
                 to_upload.append(img)
                 continue
+            img_path = img.get('path', '')
+            area = (
+                DAILY_LIST_AREA
+                if stage_name == 'daily'
+                else (WEEKLY_LIST_AREA if stage_name == 'weekly' else CONTRIBUTE_LIST_AREA)
+            )
+            cached_items = self._cache_pop_ocr_items(img_path, area)
+            shot = None
+            if cached_items is None:
+                shot = self._read_image_file(img_path)
+                if shot is None:
+                    to_upload.append(img)
+                    continue
 
             if stage_name == 'daily':
                 score_max = float(self.cfg['alliance_score_max'])
-                extracted = self._extract_daily_rows(shot, self.ocr_engine)
+                extracted = self._extract_daily_rows(
+                    shot,
+                    self.ocr_engine,
+                    precomputed_items=cached_items,
+                    img_loader=(lambda p=img_path: self._read_image_file(p)) if cached_items is not None else None,
+                )
                 if extracted:
                     saw_any_daily_ocr_row = True
                 relevant = [(n, s_val, s_raw) for n, s_val, s_raw in extracted if s_val < score_max]
                 extracted_names = [n for n, _s_val, _s_raw in relevant]
             else:
-                area = WEEKLY_LIST_AREA if stage_name == 'weekly' else CONTRIBUTE_LIST_AREA
                 top_rank = (
                     int(self.cfg['weekly_top_rank'])
                     if stage_name == 'weekly'
                     else int(self.cfg['contribute_top_rank'])
                 )
-                extracted = self._extract_ranked_rows(shot, area, self.ocr_engine)
+                extracted = self._extract_ranked_rows(
+                    shot,
+                    area,
+                    self.ocr_engine,
+                    precomputed_items=cached_items,
+                )
                 relevant = [(r, n, s_val, s_raw) for r, n, s_val, s_raw in extracted if 1 <= r <= top_rank]
                 extracted_names = [n for _r, n, _sv, _sr in relevant]
 
@@ -2444,7 +2582,7 @@ class VSRecordsTask:
         """Finish any leftover unsent images/texts from an interrupted earlier slot."""
         root_state = self.state_store.load()
         active = root_state.get('active_slot')
-        if not isinstance(active, dict) or not self.state_store.has_pending_uploads():
+        if not isinstance(active, dict) or not self.state_store._data_has_pending_uploads(root_state):
             return None
         sent = self._upload_pending_to_chat(root_state, active)
         active['completed_at'] = self._now_jst().isoformat()
@@ -2508,123 +2646,127 @@ class VSRecordsTask:
 
     def run(self, slot_instance: dict) -> dict:
         """Execute (or resume) a due VS Records slot through Steps 1-5."""
-        root_state = self.state_store.load()
-        active = root_state.get('active_slot')
-        slot_key = slot_instance['slot_key']
-        if isinstance(active, dict) and active.get('slot_key') == slot_key:
-            slot_state = active
-        else:
-            if isinstance(active, dict) and self.state_store.has_pending_uploads():
-                self.flush_pending_uploads()
-                root_state = self.state_store.load()
-            slot_state = self._new_slot_state(slot_instance, self._now_jst())
-            self._persist_slot(root_state, slot_state)
-
-        cutoff_dt = slot_instance.get('cutoff_dt')
-        if slot_instance.get('forced'):
-            cutoff_dt = None
-
-        stages_dict = slot_state['stages']
-        capture_plan = [
-            ('daily', self._capture_daily_stage),
-            ('weekly', self._capture_weekly_stage),
-            ('contribute', self._capture_contribute_stage),
-        ]
-
-        txt_flags = slot_state.setdefault('text_messages', {})
-        has_pending_capture = any(
-            st_info.get('status') not in ('done', 'cutoff_partial')
-            for st_info in stages_dict.values()
-        )
-        cutoff_hit = False
-        active_stage = None
-        captured_any_stage = False
+        self._ocr_cache.clear()
         try:
-            if (
-                has_pending_capture
-                and not txt_flags.get('capture_start_sent', False)
-                and (cutoff_dt is None or self._now_jst() < cutoff_dt)
-            ):
-                test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
-                self._open_vs_chat()
-                self._send_chat_text(f"{test_prefix}Starting {self._pre_capture_scope_label(slot_state)} records capture")
-                txt_flags['capture_start_sent'] = True
+            root_state = self.state_store.load()
+            active = root_state.get('active_slot')
+            slot_key = slot_instance['slot_key']
+            if isinstance(active, dict) and active.get('slot_key') == slot_key:
+                slot_state = active
+            else:
+                if isinstance(active, dict) and self.state_store._data_has_pending_uploads(root_state):
+                    self.flush_pending_uploads()
+                    root_state = self.state_store.load()
+                slot_state = self._new_slot_state(slot_instance, self._now_jst())
                 self._persist_slot(root_state, slot_state)
-                self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
 
+            cutoff_dt = slot_instance.get('cutoff_dt')
+            if slot_instance.get('forced'):
+                cutoff_dt = None
+
+            stages_dict = slot_state['stages']
+            capture_plan = [
+                ('daily', self._capture_daily_stage),
+                ('weekly', self._capture_weekly_stage),
+                ('contribute', self._capture_contribute_stage),
+            ]
+
+            txt_flags = slot_state.setdefault('text_messages', {})
+            has_pending_capture = any(
+                st_info.get('status') not in ('done', 'cutoff_partial')
+                for st_info in stages_dict.values()
+            )
+            cutoff_hit = False
+            active_stage = None
+            captured_any_stage = False
             try:
-                for st_name, st_fn in capture_plan:
-                    if st_name not in stages_dict:
-                        continue
-                    if stages_dict[st_name].get('status') in ('done', 'cutoff_partial'):
-                        continue
-                    active_stage = st_name
-                    captured_any_stage = True
-                    stage_label = self._stage_progress_label(slot_state, st_name)
-                    self._notify_stage(slot_state, f"Starting {stage_label} capture...")
-                    st_fn(root_state, slot_state, cutoff_dt)
-                    n_cnt = int(stages_dict[st_name].get('count', 0))
-                    if not (st_name == 'daily' and stages_dict[st_name].get('all_reached')):
+                if (
+                    has_pending_capture
+                    and not txt_flags.get('capture_start_sent', False)
+                    and (cutoff_dt is None or self._now_jst() < cutoff_dt)
+                ):
+                    test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
+                    self._open_vs_chat()
+                    self._send_chat_text(f"{test_prefix}Starting {self._pre_capture_scope_label(slot_state)} records capture")
+                    txt_flags['capture_start_sent'] = True
+                    self._persist_slot(root_state, slot_state)
+                    self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+
+                try:
+                    for st_name, st_fn in capture_plan:
+                        if st_name not in stages_dict:
+                            continue
+                        if stages_dict[st_name].get('status') in ('done', 'cutoff_partial'):
+                            continue
+                        active_stage = st_name
+                        captured_any_stage = True
+                        stage_label = self._stage_progress_label(slot_state, st_name)
+                        self._notify_stage(slot_state, f"Starting {stage_label} capture...")
+                        st_fn(root_state, slot_state, cutoff_dt)
+                        n_cnt = int(stages_dict[st_name].get('count', 0))
+                        if not (st_name == 'daily' and stages_dict[st_name].get('all_reached')):
+                            self._notify_stage(
+                                slot_state,
+                                f"{stage_label} capture complete ({n_cnt} image(s))",
+                            )
+                    if captured_any_stage and active_stage != 'contribute':
+                        self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+                except VSCutoffReached:
+                    cutoff_hit = True
+                    slot_state['incomplete_due_to_cutoff'] = True
+                    for st_info in stages_dict.values():
+                        if st_info['status'] == 'pending':
+                            st_info['status'] = 'cutoff_partial'
+                    self._persist_slot(root_state, slot_state)
+                    self._log('warning', f'[VS] Cutoff reached for {slot_key}; uploading partial captures')
+                    if active_stage is not None:
+                        n_cnt = int(stages_dict[active_stage].get('count', 0))
+                        stage_label = self._stage_progress_label(slot_state, active_stage)
                         self._notify_stage(
                             slot_state,
-                            f"{stage_label} capture complete ({n_cnt} image(s))",
+                            f"{stage_label} capture complete ({n_cnt} image(s)) (cutoff reached)",
                         )
-                if captured_any_stage and active_stage != 'contribute':
                     self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
-            except VSCutoffReached:
-                cutoff_hit = True
-                slot_state['incomplete_due_to_cutoff'] = True
-                for st_info in stages_dict.values():
-                    if st_info['status'] == 'pending':
-                        st_info['status'] = 'cutoff_partial'
-                self._persist_slot(root_state, slot_state)
-                self._log('warning', f'[VS] Cutoff reached for {slot_key}; uploading partial captures')
-                if active_stage is not None:
-                    n_cnt = int(stages_dict[active_stage].get('count', 0))
-                    stage_label = self._stage_progress_label(slot_state, active_stage)
-                    self._notify_stage(
-                        slot_state,
-                        f"{stage_label} capture complete ({n_cnt} image(s)) (cutoff reached)",
-                    )
-                self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
-                if not slot_state.get('images'):
-                    self._send_error_notice_to_chat(
-                        slot_state, cutoff_dt, zero_captured_on_cutoff=True
-                    )
-                    try:
-                        self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
-                    except Exception:
-                        pass
+                    if not slot_state.get('images'):
+                        self._send_error_notice_to_chat(
+                            slot_state, cutoff_dt, zero_captured_on_cutoff=True
+                        )
+                        try:
+                            self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+                        except Exception:
+                            pass
 
-            sent_now = self._upload_pending_to_chat(root_state, slot_state)
-        except TaskKilled:
-            raise
-        except Exception:
-            self._send_error_notice_to_chat(slot_state, cutoff_dt)
-            raise
-        slot_state['completed_at'] = self._now_jst().isoformat()
-        root_state['completed_slots'][slot_key] = {
-            'completed_at': slot_state['completed_at'],
-            'incomplete_due_to_cutoff': bool(slot_state.get('incomplete_due_to_cutoff', False)),
-            'counts': {k: v.get('count', 0) for k, v in slot_state.get('stages', {}).items()},
-        }
-        root_state['active_slot'] = None
-        self.state_store.save(root_state)
+                sent_now = self._upload_pending_to_chat(root_state, slot_state)
+            except TaskKilled:
+                raise
+            except Exception:
+                self._send_error_notice_to_chat(slot_state, cutoff_dt)
+                raise
+            slot_state['completed_at'] = self._now_jst().isoformat()
+            root_state['completed_slots'][slot_key] = {
+                'completed_at': slot_state['completed_at'],
+                'incomplete_due_to_cutoff': bool(slot_state.get('incomplete_due_to_cutoff', False)),
+                'counts': {k: v.get('count', 0) for k, v in slot_state.get('stages', {}).items()},
+            }
+            root_state['active_slot'] = None
+            self.state_store.save(root_state)
 
-        counts = {k: int(v.get('count', 0)) for k, v in slot_state.get('stages', {}).items()}
-        result = {
-            'slot_name': slot_instance['slot_name'],
-            'slot_key': slot_key,
-            'is_test': bool(slot_state.get('is_test', False)),
-            'target_weekday': slot_state.get('target_weekday'),
-            'chat_name': self.cfg['chat_name'],
-            'status': 'cutoff_partial' if (cutoff_hit or slot_state.get('incomplete_due_to_cutoff')) else 'completed',
-            'counts': counts,
-            'images_captured': sum(
-                1 for img in slot_state.get('images', []) if not img.get('skipped_all_reached')
-            ),
-            'images_sent': sent_now,
-            'incomplete_due_to_cutoff': bool(slot_state.get('incomplete_due_to_cutoff', False)),
-        }
-        result.update(self._daily_result_fields(slot_state))
-        return result
+            counts = {k: int(v.get('count', 0)) for k, v in slot_state.get('stages', {}).items()}
+            result = {
+                'slot_name': slot_instance['slot_name'],
+                'slot_key': slot_key,
+                'is_test': bool(slot_state.get('is_test', False)),
+                'target_weekday': slot_state.get('target_weekday'),
+                'chat_name': self.cfg['chat_name'],
+                'status': 'cutoff_partial' if (cutoff_hit or slot_state.get('incomplete_due_to_cutoff')) else 'completed',
+                'counts': counts,
+                'images_captured': sum(
+                    1 for img in slot_state.get('images', []) if not img.get('skipped_all_reached')
+                ),
+                'images_sent': sent_now,
+                'incomplete_due_to_cutoff': bool(slot_state.get('incomplete_due_to_cutoff', False)),
+            }
+            result.update(self._daily_result_fields(slot_state))
+            return result
+        finally:
+            self._ocr_cache.clear()

@@ -2267,6 +2267,113 @@ class TestStatsAltCommand(unittest.TestCase):
             tg_mod.TELEGRAM_CHAT_ACCESS = orig_access
             tg_mod.TELEGRAM_ALLOWED_CHATS = orig_allowed
 
+    def test_load_capture_jpeg_non_ascii_path_and_record_send_capture(self):
+        import cv2
+
+        unicode_dir = os.path.join(self._tmp.name, '截圖_中文目錄')
+        os.makedirs(unicode_dir, exist_ok=True)
+        img = np.random.RandomState(42).randint(0, 256, (90, 160, 3), dtype=np.uint8)
+        file_name = 'dig_中文_test.jpg'
+        full_path = os.path.join(unicode_dir, file_name)
+        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        self.assertTrue(ok)
+        buf.tofile(full_path)
+
+        status, data = tg_mod._load_capture_jpeg(full_path, quality=80)
+        self.assertEqual(status, 'ok')
+        self.assertIsInstance(data, bytes)
+        self.assertGreater(len(data), 0)
+
+        # Empty / corrupt file at non-ASCII path -> unreadable
+        bad_path = os.path.join(unicode_dir, 'corrupt_中文.jpg')
+        with open(bad_path, 'wb') as f:
+            f.write(b'not-a-jpeg')
+        self.assertEqual(tg_mod._load_capture_jpeg(bad_path), ('unreadable', None))
+
+        # End-to-end /record and _send_capture_photo with non-ASCII DIG_CAPTURE_DIR
+        orig_dir = tg_mod.DIG_CAPTURE_DIR
+        tg_mod.DIG_CAPTURE_DIR = unicode_dir
+        try:
+            ctrl = TelegramController({'a': self.eng}, {'a': FakeDriver()})
+            fake_bot = FakeBot()
+            ctrl.application.bot = fake_bot
+            self.logger.log_dig(file_name)
+            record_id = self.logger.fetch_all()[-1]['id']
+
+            self._run(ctrl._send_record(100, self.eng, record_id))
+            self.assertEqual(len(fake_bot.photos), 1)
+            self.assertIn(file_name, fake_bot.photos[0][1])
+
+            self._run(ctrl._send_capture_photo(100, file_name, 'unicode cap'))
+            self.assertEqual(len(fake_bot.photos), 2)
+            self.assertEqual(fake_bot.photos[1][1], 'unicode cap')
+        finally:
+            tg_mod.DIG_CAPTURE_DIR = orig_dir
+
+    def test_send_image_checks_route_targets_before_jpeg_encoding(self):
+        from unittest import mock
+
+        orig_access = tg_mod.TELEGRAM_CHAT_ACCESS
+        orig_allowed = tg_mod.TELEGRAM_ALLOWED_CHATS
+        tg_mod.TELEGRAM_ALLOWED_CHATS = []
+        tg_mod.TELEGRAM_CHAT_ACCESS = {200: ['other_user']}
+        try:
+            ctrl = TelegramController({'a': self.eng}, {'a': FakeDriver()})
+
+            class FakeLoop:
+                def is_closed(self):
+                    return False
+
+            ctrl._loop = FakeLoop()
+            img = np.random.RandomState(7).randint(0, 256, (60, 80, 3), dtype=np.uint8)
+
+            # No target chats for user 'a' -> returns False WITHOUT encoding JPEG
+            with mock.patch.object(tg_mod, '_encode_jpeg', side_effect=AssertionError('should not encode')) as spy_enc:
+                self.assertFalse(ctrl.send_image('a', img, 'no_target'))
+            spy_enc.assert_not_called()
+
+            # When a target chat matches -> encodes JPEG and submits send_photo
+            tg_mod.TELEGRAM_CHAT_ACCESS = {200: ['a']}
+            submitted = []
+            with (
+                mock.patch.object(tg_mod, '_encode_jpeg', wraps=tg_mod._encode_jpeg) as spy_enc2,
+                mock.patch.object(ctrl, '_submit_coro', side_effect=lambda fn, **kw: submitted.append(fn) or True),
+            ):
+                self.assertTrue(ctrl.send_image('a', img, 'has_target'))
+            self.assertEqual(spy_enc2.call_count, 1)
+            self.assertEqual(len(submitted), 1)
+        finally:
+            tg_mod.TELEGRAM_CHAT_ACCESS = orig_access
+            tg_mod.TELEGRAM_ALLOWED_CHATS = orig_allowed
+
+    def test_stats_alt_offloads_to_worker_thread_and_preserves_errors(self):
+        import threading
+        from unittest import mock
+
+        ctrl = TelegramController({'a': self.eng}, {'a': FakeDriver()})
+        call_threads = []
+
+        async def _run_case():
+            loop_tid = threading.get_ident()
+
+            def _fake_alt_stats():
+                call_threads.append(threading.get_ident())
+                return '🤖 AltBot Stats\nCycles: 3'
+
+            msg_ok = FakeMessage()
+            with mock.patch.object(ctrl, '_format_alt_stats', side_effect=_fake_alt_stats):
+                await ctrl._dispatch('/stats', ['alt'], msg_ok, 100)
+            self.assertEqual(msg_ok.replies, ['🤖 AltBot Stats\nCycles: 3'])
+            self.assertEqual(len(call_threads), 1)
+            self.assertNotEqual(call_threads[0], loop_tid)
+
+            msg_err = FakeMessage()
+            with mock.patch.object(ctrl, '_format_alt_stats', side_effect=RuntimeError('boom')):
+                await ctrl._dispatch('/stats', ['alt'], msg_err, 100)
+            self.assertEqual(msg_err.replies, ['❌ Failed to load alt stats: boom'])
+
+        self._run(_run_case())
+
 
 if __name__ == '__main__':
     unittest.main()

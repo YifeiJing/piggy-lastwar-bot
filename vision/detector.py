@@ -78,7 +78,8 @@ class GameObjectDetector:
         canvas[pad_y:pad_y + nh, pad_x:pad_x + nw] = resized
 
         # 归一化并转置为 NCHW
-        blob = np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1), dtype=np.float32) / 255.0
+        blob = np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1), dtype=np.float32)
+        blob /= 255.0
         return np.expand_dims(blob, axis=0), scale, pad_x, pad_y
 
     def detect(self, screenshot_bgr):
@@ -112,13 +113,14 @@ class GameObjectDetector:
         boxes = predictions[:, :4]
         scores = predictions[:, 4:]
 
-        class_ids = np.argmax(scores, axis=1)
-        confidences = np.max(scores, axis=1)
-
-        mask = confidences >= self.conf_thres
-        boxes, confidences, class_ids = boxes[mask], confidences[mask], class_ids[mask]
-        if len(boxes) == 0:
+        max_scores = np.max(scores, axis=1)
+        mask = max_scores >= self.conf_thres
+        if not np.any(mask):
             return []
+
+        boxes = boxes[mask]
+        confidences = max_scores[mask]
+        class_ids = np.argmax(scores[mask], axis=1)
 
         xyxy_boxes = []
         nms_boxes = []
