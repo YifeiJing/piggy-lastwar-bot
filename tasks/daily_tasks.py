@@ -1989,6 +1989,9 @@ def build_squad_preview_image(templates: dict, states: dict, squad_ids=(1, 2, 3,
         if state_name == 'IDLE':
             status_txt = 'IDLE'
             accent = (80, 200, 90)  # green (BGR)
+        elif state_name == 'DEAD':
+            status_txt = 'DEAD'
+            accent = (70, 70, 235)  # red (BGR)
         elif state_name == 'UNKNOWN':
             status_txt = 'N/A'
             accent = (150, 150, 150)

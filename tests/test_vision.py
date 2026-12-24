@@ -194,5 +194,62 @@ class TestGameObjectDetector(unittest.TestCase):
             det_mod.GameObjectDetector._session_cache.update(orig_cache)
 
 
+class TestDeadSquadMaskedMatching(unittest.TestCase):
+    def test_find_all_masked_detects_skull_on_multiple_dead_heroes_and_skips_alive(self):
+        from config import ASSETS_DIR
+
+        skull_path = os.path.join(ASSETS_DIR, 'squad_dead_skull.png')
+        carlie_die = cv2.imread(os.path.join(ASSETS_DIR, 'sq_status_carlie_die.png'))
+        carlie_alive = cv2.imread(os.path.join(ASSETS_DIR, 'sq_status_carlie_alive.png'))
+        kane_die = cv2.imread(os.path.join(ASSETS_DIR, 'sq_status_kane_die.png'))
+        kane_alive = cv2.imread(os.path.join(ASSETS_DIR, 'sq_status_kane_alive.png'))
+        self.assertIsNotNone(carlie_die)
+        self.assertIsNotNone(kane_die)
+
+        # Place 2 dead portraits and 2 alive portraits inside the left sidebar ROI (10, 340, 115, 760)
+        canvas = np.full((900, 300, 3), 40, dtype=np.uint8)
+        cd = cv2.resize(carlie_die, (70, 70))
+        kd = cv2.resize(kane_die, (70, 70))
+        ca = cv2.resize(carlie_alive, (70, 70))
+        ka = cv2.resize(kane_alive, (70, 70))
+        canvas[360:430, 25:95] = cd
+        canvas[460:530, 25:95] = ca
+        canvas[560:630, 25:95] = kd
+        canvas[660:730, 25:95] = ka
+
+        hits = TemplateMatcher.find_all_masked(
+            canvas, skull_path, threshold=0.82, scan_area=(10, 340, 115, 760)
+        )
+        self.assertEqual(len(hits), 2)
+        hit_ys = sorted(h[1] for h in hits)
+        self.assertAlmostEqual(hit_ys[0], 395, delta=2)
+        self.assertAlmostEqual(hit_ys[1], 595, delta=2)
+        for h in hits:
+            self.assertGreaterEqual(h[4], 0.95)
+
+    def test_match_masked_portrait_identifies_true_hero_under_skull(self):
+        from config import ASSETS_DIR
+
+        skull_path = os.path.join(ASSETS_DIR, 'squad_dead_skull.png')
+        loaded = TemplateMatcher._load_masked_template(skull_path)
+        self.assertIsNotNone(loaded)
+        _, skull_mask = loaded
+        visible_mask = cv2.erode(
+            np.where(skull_mask == 0, np.uint8(255), np.uint8(0)),
+            np.ones((3, 3), np.uint8),
+            iterations=1,
+        )
+
+        cd = cv2.resize(cv2.imread(os.path.join(ASSETS_DIR, 'sq_status_carlie_die.png')), (70, 70))
+        kd = cv2.resize(cv2.imread(os.path.join(ASSETS_DIR, 'sq_status_kane_die.png')), (70, 70))
+        ca = cv2.resize(cv2.imread(os.path.join(ASSETS_DIR, 'sq_status_carlie_alive.png')), (70, 70))[1:41, 7:65]
+        ka = cv2.resize(cv2.imread(os.path.join(ASSETS_DIR, 'sq_status_kane_alive.png')), (70, 70))[0:40, 6:64]
+
+        self.assertGreater(TemplateMatcher.match_masked_portrait(cd, ca, visible_mask), 0.80)
+        self.assertLess(TemplateMatcher.match_masked_portrait(cd, ka, visible_mask), 0.60)
+        self.assertGreater(TemplateMatcher.match_masked_portrait(kd, ka, visible_mask), 0.80)
+        self.assertLess(TemplateMatcher.match_masked_portrait(kd, ca, visible_mask), 0.60)
+
+
 if __name__ == '__main__':
     unittest.main()
