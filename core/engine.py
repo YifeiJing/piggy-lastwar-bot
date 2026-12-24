@@ -674,12 +674,155 @@ class BotEngine:
                 cleaned.append(v)
         return cleaned
 
+    @staticmethod
+    def _merge_dict_three_way(current_dict: dict, base_dict: dict, runtime_dict: dict) -> tuple:
+        """Three-way merge a dict field (e.g. ZB any_squad_lead_levels).
+
+        Keys unchanged between base_dict and current_dict keep runtime_dict's state
+        (including runtime additions, edits, and removals). Keys added, modified, or
+        removed in current_dict relative to base_dict take effect from current_dict.
+        Returns (merged_dict, changed_by_config).
+        """
+        merged = copy.deepcopy(runtime_dict)
+        changed = False
+        all_keys = list(dict.fromkeys(list(base_dict.keys()) + list(current_dict.keys())))
+        for k in all_keys:
+            in_cfg = k in current_dict
+            in_base = k in base_dict
+            if in_cfg and in_base:
+                if current_dict[k] != base_dict[k]:
+                    merged[k] = copy.deepcopy(current_dict[k])
+                    changed = True
+            elif in_cfg and not in_base:
+                merged[k] = copy.deepcopy(current_dict[k])
+                changed = True
+            elif not in_cfg and in_base:
+                merged.pop(k, None)
+                changed = True
+        return merged, changed
+
+    @classmethod
+    def _merge_rally_preference(
+        cls,
+        current_cfg: list,
+        saved_base,
+        saved_runtime: list,
+    ) -> tuple:
+        """Three-way merge persisted rally_preference with config.py by sub-task & field.
+
+        Editing one field in config.py (e.g. adding ZB any_squad_lead_levels) only
+        applies that changed field while preserving unrelated runtime overrides (such as
+        /enable zb, level, squads, whitelist, or runtime /setzb lead edits).
+        Returns (merged_list, overridden_labels).
+        """
+        def _index_by_name(items):
+            out = {}
+            for p in items:
+                if isinstance(p, dict) and p.get('name'):
+                    cname = str(p.get('name', '')).strip().upper()
+                    if cname:
+                        out[cname] = p
+            return out
+
+        cfg_by_name = _index_by_name(current_cfg)
+        rt_by_name = _index_by_name(saved_runtime)
+
+        if not (isinstance(saved_base, list) and all(isinstance(p, dict) and p.get('name') for p in saved_base)):
+            merged = copy.deepcopy(saved_runtime)
+            for p in merged:
+                cname = str(p.get('name', '')).strip().upper()
+                cfg_p = cfg_by_name.get(cname)
+                if (
+                    cname == 'ZB'
+                    and 'any_squad_lead_levels' not in p
+                    and isinstance(cfg_p, dict)
+                    and 'any_squad_lead_levels' in cfg_p
+                ):
+                    p['any_squad_lead_levels'] = copy.deepcopy(cfg_p['any_squad_lead_levels'])
+            return merged, []
+
+        base_by_name = _index_by_name(saved_base)
+        overridden = []
+        merged = []
+        ordered_names = list(dict.fromkeys(list(rt_by_name.keys()) + list(cfg_by_name.keys())))
+
+        for cname in ordered_names:
+            in_cfg = cname in cfg_by_name
+            in_base = cname in base_by_name
+            in_rt = cname in rt_by_name
+
+            if in_cfg and not in_base:
+                merged.append(copy.deepcopy(cfg_by_name[cname]))
+                overridden.append(f'rally_preference.{cname}')
+                continue
+
+            if not in_cfg and in_base:
+                overridden.append(f'rally_preference.{cname}')
+                continue
+
+            if not in_cfg and not in_base and in_rt:
+                merged.append(copy.deepcopy(rt_by_name[cname]))
+                continue
+
+            cfg_p = cfg_by_name[cname]
+            base_p = base_by_name[cname]
+            if not in_rt:
+                if cfg_p != base_p:
+                    merged.append(copy.deepcopy(cfg_p))
+                    overridden.append(f'rally_preference.{cname}')
+                continue
+
+            entry = copy.deepcopy(rt_by_name[cname])
+            all_keys = list(dict.fromkeys(list(base_p.keys()) + list(cfg_p.keys())))
+            for k in all_keys:
+                if k == 'name':
+                    continue
+                k_in_cfg = k in cfg_p
+                k_in_base = k in base_p
+                if k_in_cfg and k_in_base:
+                    if cfg_p[k] != base_p[k]:
+                        if (
+                            isinstance(cfg_p[k], dict)
+                            and isinstance(base_p[k], dict)
+                            and isinstance(entry.get(k), dict)
+                        ):
+                            merged_dict, dict_changed = cls._merge_dict_three_way(
+                                cfg_p[k], base_p[k], entry[k]
+                            )
+                            entry[k] = merged_dict
+                            if dict_changed:
+                                overridden.append(f'rally_preference.{cname}.{k}')
+                        else:
+                            entry[k] = copy.deepcopy(cfg_p[k])
+                            overridden.append(f'rally_preference.{cname}.{k}')
+                elif k_in_cfg and not k_in_base:
+                    if isinstance(cfg_p[k], dict) and isinstance(entry.get(k), dict):
+                        merged_dict, dict_changed = cls._merge_dict_three_way(
+                            cfg_p[k], {}, entry[k]
+                        )
+                        entry[k] = merged_dict
+                        if dict_changed:
+                            overridden.append(f'rally_preference.{cname}.{k}')
+                    else:
+                        entry[k] = copy.deepcopy(cfg_p[k])
+                        overridden.append(f'rally_preference.{cname}.{k}')
+                elif not k_in_cfg and k_in_base:
+                    entry.pop(k, None)
+                    overridden.append(f'rally_preference.{cname}.{k}')
+
+            merged.append(entry)
+
+        return merged, overridden
+
     def _load_saved_settings(self):
         """Override config.py defaults with settings saved by a previous run.
 
         If a field in config.py changed compared to the saved `config_baseline`,
         the new config.py value wins over the cached runtime override and the
-        saved baseline is refreshed on disk.
+        saved baseline is refreshed on disk. For `rally_preference`, the diff is
+        applied per rally sub-task and per field (with 3-way dict merge for nested
+        maps like ZB `any_squad_lead_levels`) so editing one sub-field in config.py
+        never resets unrelated runtime overrides such as `/enable zb`.
         """
         path = self._settings_path
         if not path or not os.path.exists(path):
@@ -707,6 +850,7 @@ class BotEngine:
 
         applied = []
         config_overridden = []
+        baseline_changed = False
 
         if _config_changed('enabled_tasks'):
             config_overridden.append('enabled_tasks')
@@ -716,29 +860,22 @@ class BotEngine:
                 self.enabled_tasks = {t for t in tasks if isinstance(t, str) and t in CYCLE_TASKS}
                 applied.append('enabled_tasks')
 
-        if _config_changed('rally_preference'):
+        rally = data.get('rally_preference')
+        if isinstance(rally, list) and all(isinstance(p, dict) and p.get('name') for p in rally):
+            saved_rally_base = saved_baseline.get('rally_preference') if has_baseline else None
+            merged_rally, rally_overridden = self._merge_rally_preference(
+                self._config_baseline['rally_preference'],
+                saved_rally_base,
+                rally,
+            )
+            self._rally_preference = merged_rally
+            if rally_overridden:
+                config_overridden.extend(rally_overridden)
+            if _config_changed('rally_preference'):
+                baseline_changed = True
+            applied.append('rally_preference')
+        elif _config_changed('rally_preference'):
             config_overridden.append('rally_preference')
-        else:
-            rally = data.get('rally_preference')
-            if isinstance(rally, list) and all(isinstance(p, dict) and p.get('name') for p in rally):
-                config_by_name = {
-                    str(p.get('name', '')).strip().upper(): p
-                    for p in self._rally_preference
-                    if isinstance(p, dict) and p.get('name')
-                }
-                merged = copy.deepcopy(rally)
-                for p in merged:
-                    cname = str(p.get('name', '')).strip().upper()
-                    cfg_p = config_by_name.get(cname)
-                    if (
-                        cname == 'ZB'
-                        and 'any_squad_lead_levels' not in p
-                        and isinstance(cfg_p, dict)
-                        and 'any_squad_lead_levels' in cfg_p
-                    ):
-                        p['any_squad_lead_levels'] = copy.deepcopy(cfg_p['any_squad_lead_levels'])
-                self._rally_preference = merged
-                applied.append('rally_preference')
 
         if _config_changed('dig_strategy'):
             config_overridden.append('dig_strategy')
@@ -857,7 +994,7 @@ class BotEngine:
             not has_baseline
             or any(k not in saved_baseline for k in self._config_baseline)
         )
-        if config_overridden or baseline_incomplete:
+        if config_overridden or baseline_incomplete or baseline_changed:
             self._save_settings()
 
     def _squad_template_path(self, squad_id: int) -> str:

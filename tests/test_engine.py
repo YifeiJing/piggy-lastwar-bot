@@ -5463,6 +5463,173 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
                 self.assertIn(2, e_reload._squad_templates)
                 self.assertTrue(np.array_equal(e_reload._squad_templates[2], tmpl))
 
+    def test_rally_preference_fine_grained_config_merge_preserves_enable_zb(self):
+        import copy
+        import json
+        from unittest import mock
+
+        path = os.path.join(self._tmp.name, 'settings_rally_merge.json')
+
+        cfg_v1 = [{
+            'user_id': 'merge_u',
+            'rally_preference': [
+                {
+                    'name': 'DE',
+                    'enabled': False,
+                    'level': [30, 30],
+                    'squads': [2, 3],
+                    'whitelist': [],
+                },
+                {
+                    'name': 'DW',
+                    'enabled': False,
+                    'level': [220, 220],
+                    'squads': [1],
+                    'whitelist': ['LeadA'],
+                },
+                {
+                    'name': 'ZB',
+                    'enabled': False,
+                    'level': 80,
+                    'squads': [1],
+                    'whitelist': ['LeadA'],
+                    'any_squad_max_level': 65,
+                    'any_squad_lead_levels': {
+                        'Alice': 80,
+                        'Bob': 75,
+                        'RemovedAtRuntime': 70,
+                    },
+                },
+            ],
+        }]
+
+        # 1. Start with cfg_v1 and make runtime changes (including /enable zb)
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v1):
+            e1 = BotEngine(
+                RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+                user_id='merge_u', settings_path=path,
+            )
+            e1.set_notifier(lambda _m: None)
+            e1.enable_task('zb')
+            e1.set_ZB_lead_level('Charlie', 85)          # runtime-only lead added
+            e1.set_ZB_lead_level('Bob', 82)              # runtime edit on existing lead
+            e1.set_ZB_lead_level('RemovedAtRuntime', 0)  # runtime removal of config lead
+            e1.set_DE_preference(False, 25, 30)          # runtime DE level edit
+
+        # 2. Edit config.py: add Dave, remove Alice in ZB any_squad_lead_levels,
+        #    while leaving ZB.enabled=False and DE.level=[30, 30].
+        cfg_v2 = copy.deepcopy(cfg_v1)
+        zb_cfg_v2 = [p for p in cfg_v2[0]['rally_preference'] if p['name'] == 'ZB'][0]
+        del zb_cfg_v2['any_squad_lead_levels']['Alice']
+        zb_cfg_v2['any_squad_lead_levels']['Dave'] = 75
+
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v2):
+            e2 = BotEngine(
+                RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+                user_id='merge_u', settings_path=path,
+            )
+            e2.set_notifier(lambda _m: None)
+
+        by_name = {p['name']: p for p in e2._rally_preference}
+        self.assertTrue(by_name['ZB']['enabled'])
+        self.assertIn('rally', e2.enabled_tasks)
+        self.assertNotIn('gather', e2.enabled_tasks)
+        self.assertEqual(
+            by_name['ZB']['any_squad_lead_levels'],
+            {'Bob': 82, 'Charlie': 85, 'Dave': 75},
+        )
+        self.assertEqual(by_name['DE']['level'], [25, 30])
+        self.assertFalse(by_name['DE']['enabled'])
+
+        # Baseline on disk must be refreshed to cfg_v2
+        with open(path, encoding='utf-8') as f:
+            saved = json.load(f)
+        saved_zb_base = [p for p in saved['config_baseline']['rally_preference'] if p['name'] == 'ZB'][0]
+        self.assertNotIn('Alice', saved_zb_base['any_squad_lead_levels'])
+        self.assertEqual(saved_zb_base['any_squad_lead_levels']['Dave'], 75)
+
+        # 3. Edit config.py again: change DE.level, ZB.whitelist, add DS, remove DW,
+        #    and update Bob's lead level in config.py (75 -> 90).
+        cfg_v3 = copy.deepcopy(cfg_v2)
+        prefs_v3 = [p for p in cfg_v3[0]['rally_preference'] if p['name'] != 'DW']
+        for p in prefs_v3:
+            if p['name'] == 'DE':
+                p['level'] = [28, 30]
+            elif p['name'] == 'ZB':
+                p['whitelist'] = ['LeadA', 'LeadB']
+                p['any_squad_lead_levels']['Bob'] = 90
+        prefs_v3.append({
+            'name': 'DS',
+            'enabled': False,
+            'level': [30, 30],
+            'squads': [2, 3],
+            'whitelist': [],
+        })
+        cfg_v3[0]['rally_preference'] = prefs_v3
+
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v3):
+            e3 = BotEngine(
+                RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+                user_id='merge_u', settings_path=path,
+            )
+
+        by_name3 = {p['name']: p for p in e3._rally_preference}
+        self.assertTrue(by_name3['ZB']['enabled'])
+        self.assertEqual(by_name3['ZB']['whitelist'], ['LeadA', 'LeadB'])
+        self.assertEqual(
+            by_name3['ZB']['any_squad_lead_levels'],
+            {'Bob': 90, 'Charlie': 85, 'Dave': 75},
+        )
+        self.assertEqual(by_name3['DE']['level'], [28, 30])
+        self.assertIn('DS', by_name3)
+        self.assertNotIn('DW', by_name3)
+
+        # 4. Reordering rally_preference entries in config.py keeps runtime settings & refreshes baseline
+        cfg_v4 = copy.deepcopy(cfg_v3)
+        cfg_v4[0]['rally_preference'] = list(reversed(cfg_v4[0]['rally_preference']))
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v4):
+            e4 = BotEngine(
+                RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+                user_id='merge_u', settings_path=path,
+            )
+        by_name4 = {p['name']: p for p in e4._rally_preference}
+        self.assertTrue(by_name4['ZB']['enabled'])
+        with open(path, encoding='utf-8') as f:
+            saved4 = json.load(f)
+        self.assertEqual(
+            [p['name'] for p in saved4['config_baseline']['rally_preference']],
+            [p['name'] for p in cfg_v4[0]['rally_preference']],
+        )
+
+    def test_rally_preference_merge_preserves_runtime_only_subtask(self):
+        from unittest import mock
+
+        path = os.path.join(self._tmp.name, 'settings_rally_rt_only.json')
+        cfg_v1 = [{'user_id': 'rt_only_u', 'rally_preference': []}]
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v1):
+            e1 = BotEngine(
+                RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+                user_id='rt_only_u', settings_path=path,
+            )
+            e1.set_notifier(lambda _m: None)
+            e1.enable_task('zb')
+
+        # Adding DE in config.py must not drop runtime-created ZB
+        cfg_v2 = [{
+            'user_id': 'rt_only_u',
+            'rally_preference': [{'name': 'DE', 'enabled': False, 'level': [30, 30], 'squads': [2, 3], 'whitelist': []}],
+        }]
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v2):
+            e2 = BotEngine(
+                RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+                user_id='rt_only_u', settings_path=path,
+            )
+        by_name = {p['name']: p for p in e2._rally_preference}
+        self.assertIn('ZB', by_name)
+        self.assertTrue(by_name['ZB']['enabled'])
+        self.assertIn('DE', by_name)
+        self.assertFalse(by_name['DE']['enabled'])
+
 
 if __name__ == '__main__':
     unittest.main()
