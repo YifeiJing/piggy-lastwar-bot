@@ -10,7 +10,7 @@ from io import BytesIO
 from typing import Optional
 
 import cv2
-from telegram import Update
+from telegram import BotCommand, BotCommandScopeChat, Update
 from telegram.ext import Application, MessageHandler, filters
 
 from config import DIG_CAPTURE_DIR, TELEGRAM_ALLOWED_CHATS, TELEGRAM_BOT_TOKEN
@@ -37,6 +37,60 @@ DEFAULT_LOGS_LINES = 30
 MAX_LOGS_LINES = 100
 EXIT_REBOOT = 42
 EXIT_REBOOT_START = 43
+
+_BASE_BOT_COMMANDS = (
+    # Control
+    ('start', 'Start or resume the auto loop'),
+    ('stop', 'Stop the auto loop'),
+    ('pause', 'Pause the auto loop'),
+    ('resume', 'Resume the auto loop'),
+    ('kill', 'Abort the running task (dead-loop rescue)'),
+    ('run', 'Run a single task once (/run <task>)'),
+    # Status & Logs
+    ('status', 'Engine state and screenshot'),
+    ('report', 'Stats and settings (text)'),
+    ('stats', 'Today & total stats (/stats [alt])'),
+    ('resetstats', 'Reset stats (/resetstats [today])'),
+    ('tasks', 'Show enabled cycle tasks'),
+    ('squads', 'Show Squad 1-4 status and leader avatars'),
+    ('learnsquads', 'Re-capture Squad 1-4 leader avatars'),
+    ('history', 'Last N activity records (/history [n])'),
+    ('record', 'Show one record and capture (/record <id>)'),
+    # Tasks, Rally & Gather Config
+    ('enable', 'Enable a cycle task or rally sub-task'),
+    ('disable', 'Disable a cycle task or rally sub-task'),
+    ('setde', 'Configure Doom Elite rally & daily auto-DE'),
+    ('setds', 'Configure DS rally & daily limit'),
+    ('setdw', 'Configure Doom Walker rally & daily auto-DW'),
+    ('setzb', 'Configure Zombie Boss rally & lead levels'),
+    ('setzbwhitelist', 'Manage Zombie Boss rally whitelist'),
+    ('setgather', 'View or configure gold gathering options'),
+    ('monday_gather', 'Toggle Monday Gather schedule'),
+    ('setdig', 'Set dig strategy (check_and_tap / pre_tap)'),
+    ('setinterval', 'Set cycle interval in seconds'),
+    ('recover', 'View or set recovery mode (off/safe/full)'),
+    # Manual & Screen
+    ('screenshot', 'Current screen with coordinate grid'),
+    ('capture', 'Save current screen to dig_captures/'),
+    ('ocr', 'Recognize or check text on screen'),
+    ('tap', 'Tap screen coordinates (/tap <x> <y>)'),
+    ('swipe', 'Swipe screen (/swipe <x1> <y1> <x2> <y2> [ms])'),
+    ('back', 'Press Android back button'),
+)
+
+_ADMIN_BOT_COMMANDS = (
+    ('reboot', 'Restart main or alt bot (/reboot [start|alt])'),
+    ('logs', 'Last N lines from bot log (/logs [n])'),
+    ('skip_alt_cycle', 'Skip next non-VS alt cycle'),
+    ('join_dget', 'Run alt bot to apply to DGET'),
+    ('record_vs_daily', 'Run VS daily capture/upload on alt bot'),
+    ('record_vs_weekly', 'Run VS weekly capture/upload on alt bot'),
+)
+
+_MULTI_USER_BOT_COMMANDS = (
+    ('users', 'List accounts and active selection'),
+    ('setuser', 'Switch active account (/setuser <user_id>)'),
+)
 
 
 def _reboot_alt_trigger_path() -> str:
@@ -331,6 +385,7 @@ class TelegramController:
                 initialized = True
                 await self.application.start()
                 started = True
+                await self._register_bot_commands()
                 await self.application.updater.start_polling(drop_pending_updates=True)
                 polling = True
                 with self._loop_lock:
@@ -510,6 +565,38 @@ class TelegramController:
             )
         except Exception as e:
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Couldn't send capture {capture_name}: {e}")
+
+    def build_bot_commands(self, chat_id: int = 0) -> list:
+        """Build Telegram BotCommand list for autocomplete menu (default or per-chat IAM scope)."""
+        entries = list(_BASE_BOT_COMMANDS)
+        if chat_id:
+            if self._get_accessible_users(chat_id) is None:
+                entries.extend(_ADMIN_BOT_COMMANDS)
+            if len(self._accessible_engine_uids(chat_id)) > 1:
+                entries.extend(_MULTI_USER_BOT_COMMANDS)
+        elif len(self.engines) > 1:
+            entries.extend(_MULTI_USER_BOT_COMMANDS)
+        entries.append(('help', 'Show all commands and usage'))
+        return [BotCommand(cmd, desc) for cmd, desc in entries]
+
+    async def _register_bot_commands(self) -> None:
+        """Register Telegram slash-command autocomplete menus (default + per-chat IAM scopes)."""
+        bot = getattr(self.application, 'bot', None)
+        set_my_commands = getattr(bot, 'set_my_commands', None)
+        if not callable(set_my_commands):
+            return
+        try:
+            await set_my_commands(self.build_bot_commands(0))
+        except Exception as exc:
+            print(f'[-] Failed to register default Telegram commands: {exc}')
+        for chat_id in sorted(self._all_authorized_chat_ids()):
+            try:
+                await set_my_commands(
+                    self.build_bot_commands(chat_id),
+                    scope=BotCommandScopeChat(chat_id=chat_id),
+                )
+            except Exception as exc:
+                print(f'[-] Failed to register Telegram commands for chat {chat_id}: {exc}')
 
     def help_text(self, chat_id: int = 0) -> str:
         user_cmds = ''

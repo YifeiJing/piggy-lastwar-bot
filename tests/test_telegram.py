@@ -2178,6 +2178,95 @@ class TestStatsAltCommand(unittest.TestCase):
         self.assertEqual(captured['drivers']['dup_u'].device_id, 'dev1')
         self.assertIn("Duplicate user_id 'dup_u'", buf.getvalue())
 
+    def test_build_bot_commands_valid_and_iam_scoped(self):
+        import re
+        from telegram import BotCommand
+
+        orig_access = tg_mod.TELEGRAM_CHAT_ACCESS
+        orig_allowed = tg_mod.TELEGRAM_ALLOWED_CHATS
+        tg_mod.TELEGRAM_ALLOWED_CHATS = []
+        tg_mod.TELEGRAM_CHAT_ACCESS = {
+            100: 'admin',
+            200: ['a'],
+            300: ['a', 'b'],
+        }
+        try:
+            eng_b = RecordingEngine(self.logger)
+            ctrl = TelegramController({'a': self.eng, 'b': eng_b}, {'a': FakeDriver(), 'b': FakeDriver()})
+
+            default_cmds = ctrl.build_bot_commands(0)
+            admin_cmds = ctrl.build_bot_commands(100)
+            single_cmds = ctrl.build_bot_commands(200)
+            multi_cmds = ctrl.build_bot_commands(300)
+
+            for cmds in (default_cmds, admin_cmds, single_cmds, multi_cmds):
+                self.assertLessEqual(len(cmds), 100)
+                names = [c.command for c in cmds]
+                self.assertEqual(len(names), len(set(names)), 'Duplicate bot commands')
+                for c in cmds:
+                    self.assertIsInstance(c, BotCommand)
+                    self.assertRegex(c.command, r'^[a-z0-9_]{1,32}$')
+                    self.assertGreaterEqual(len(c.description), 3)
+                    self.assertLessEqual(len(c.description), 256)
+
+            default_names = {c.command for c in default_cmds}
+            admin_names = {c.command for c in admin_cmds}
+            single_names = {c.command for c in single_cmds}
+            multi_names = {c.command for c in multi_cmds}
+
+            admin_only = {'reboot', 'logs', 'skip_alt_cycle', 'join_dget', 'record_vs_daily', 'record_vs_weekly'}
+            self.assertTrue(admin_only.issubset(admin_names))
+            self.assertTrue(admin_only.isdisjoint(default_names))
+            self.assertTrue(admin_only.isdisjoint(single_names))
+            self.assertTrue(admin_only.isdisjoint(multi_names))
+
+            self.assertIn('users', admin_names)
+            self.assertIn('setuser', admin_names)
+            self.assertIn('users', multi_names)
+            self.assertIn('setuser', multi_names)
+            self.assertNotIn('users', single_names)
+            self.assertNotIn('setuser', single_names)
+            self.assertIn('help', single_names)
+            self.assertIn('start', single_names)
+        finally:
+            tg_mod.TELEGRAM_CHAT_ACCESS = orig_access
+            tg_mod.TELEGRAM_ALLOWED_CHATS = orig_allowed
+
+    def test_register_bot_commands_registers_default_and_scoped_and_survives_errors(self):
+        from telegram import BotCommandScopeChat
+
+        orig_access = tg_mod.TELEGRAM_CHAT_ACCESS
+        orig_allowed = tg_mod.TELEGRAM_ALLOWED_CHATS
+        tg_mod.TELEGRAM_ALLOWED_CHATS = []
+        tg_mod.TELEGRAM_CHAT_ACCESS = {100: 'admin', 200: ['a'], 300: ['a']}
+        try:
+            ctrl = TelegramController({'a': self.eng}, {'a': FakeDriver()})
+            calls = []
+
+            class RecordingCmdBot:
+                async def set_my_commands(self, commands, scope=None):
+                    if isinstance(scope, BotCommandScopeChat) and scope.chat_id == 200:
+                        raise BadRequest('Chat not found')
+                    calls.append((scope, [c.command for c in commands]))
+
+            ctrl.application.bot = RecordingCmdBot()
+            self._run(ctrl._register_bot_commands())
+
+            # Default + chat 100 + chat 300 succeeded even though chat 200 raised BadRequest
+            self.assertEqual(len(calls), 3)
+            self.assertIsNone(calls[0][0])
+            self.assertNotIn('reboot', calls[0][1])
+
+            self.assertEqual(calls[1][0], BotCommandScopeChat(chat_id=100))
+            self.assertIn('reboot', calls[1][1])
+            self.assertIn('join_dget', calls[1][1])
+
+            self.assertEqual(calls[2][0], BotCommandScopeChat(chat_id=300))
+            self.assertNotIn('reboot', calls[2][1])
+        finally:
+            tg_mod.TELEGRAM_CHAT_ACCESS = orig_access
+            tg_mod.TELEGRAM_ALLOWED_CHATS = orig_allowed
+
 
 if __name__ == '__main__':
     unittest.main()
