@@ -900,16 +900,21 @@ class MuMu12IPC:
             return True
 
         dll = getattr(self, '_dll', None)
-        conn = getattr(self, '_conn', 0) or 0
-        if dll is not None and conn > 0 and hasattr(dll, 'nemu_input_text'):
+        if dll is not None and hasattr(dll, 'nemu_input_text'):
             raw = s.encode('utf-8')
             try:
                 lock = getattr(self, '_lock', None)
                 if lock is not None:
                     with lock:
-                        rc = dll.nemu_input_text(conn, len(raw), raw)
+                        if not (getattr(self, '_conn', 0) or 0):
+                            self._ensure_ready()
+                        conn = getattr(self, '_conn', 0) or 0
+                        rc = dll.nemu_input_text(conn, len(raw), raw) if conn > 0 else -1
                 else:
-                    rc = dll.nemu_input_text(conn, len(raw), raw)
+                    if not (getattr(self, '_conn', 0) or 0):
+                        self._ensure_ready()
+                    conn = getattr(self, '_conn', 0) or 0
+                    rc = dll.nemu_input_text(conn, len(raw), raw) if conn > 0 else -1
                 if rc == 0:
                     time.sleep(0.4)
                     return True

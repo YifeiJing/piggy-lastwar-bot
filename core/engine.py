@@ -623,9 +623,9 @@ class BotEngine:
         path = self._settings_path
         if not path:
             return
-        data = self._settings_snapshot()
         tmp_path = path + '.tmp'
         with self._settings_save_lock:
+            data = self._settings_snapshot()
             try:
                 parent = os.path.dirname(path)
                 if parent:
@@ -4450,7 +4450,15 @@ class BotEngine:
         if callable(get_pos) and screen is not None:
             for kw in self.MAINTENANCE_CONFIRM_KEYWORDS:
                 try:
-                    xyxy = get_pos(screen, kw, scan_area=self.MAINTENANCE_CONFIRM_SCAN_AREA)
+                    try:
+                        xyxy = get_pos(
+                            screen,
+                            kw,
+                            scan_area=self.MAINTENANCE_CONFIRM_SCAN_AREA,
+                            case_sensitive=False,
+                        )
+                    except TypeError:
+                        xyxy = get_pos(screen, kw, scan_area=self.MAINTENANCE_CONFIRM_SCAN_AREA)
                 except Exception:
                     xyxy = None
                 if xyxy is not None and len(xyxy) == 4:

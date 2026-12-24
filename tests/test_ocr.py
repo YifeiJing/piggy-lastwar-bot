@@ -132,6 +132,12 @@ class TestOCREngine(unittest.TestCase):
             self.assertEqual(engine.extract_texts(img), [])
             self.assertIsNone(engine.get_text_position(img, '高信心'))
 
+        # case_sensitive=False matches 'OK'/'Confirm' against lowercase keywords
+        FakeRapidOCR.next_result = ScoredResult(('OK', 'Confirm'), poly_boxes, (0.99, 0.99))
+        self.assertIsNone(engine.get_text_position(img, 'ok', case_sensitive=True))
+        self.assertIsNotNone(engine.get_text_position(img, 'ok', case_sensitive=False))
+        self.assertIsNotNone(engine.get_text_position(img, 'confirm', case_sensitive=False))
+
 
 class FakeSharedOCR:
     def __init__(self):

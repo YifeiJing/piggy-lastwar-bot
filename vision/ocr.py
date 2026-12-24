@@ -157,6 +157,7 @@ class OCREngine:
         scan_area: Optional[Tuple[int, int, int, int]] = None,
         min_score: float = 0.0,
         debug: bool = False,
+        case_sensitive: bool = True,
     ) -> Optional[List[int]]:
         """Returns [min_x, min_y, max_x, max_y] of target_text in full-image coordinates, else None."""
         start_time = time.perf_counter()
@@ -178,12 +179,16 @@ class OCREngine:
         if txts is None or boxes is None:
             return None
         use_scores = (min_score > 0.0 and scores is not None)
+        needle = target_text if case_sensitive else target_text.lower()
         for idx, (text, box) in enumerate(zip(txts, boxes)):
+            if not text:
+                continue
             if use_scores and idx < len(scores):
                 sc = scores[idx]
                 if sc is None or float(sc) < min_score:
                     continue
-            if target_text in text:
+            haystack = text if case_sensitive else text.lower()
+            if needle in haystack:
                 xyxy = _box_to_xyxy(box, off_x, off_y)
                 if xyxy is not None:
                     return xyxy

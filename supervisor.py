@@ -140,7 +140,10 @@ def _cleanup_old_supervisor_logs(
 def _log(msg: str) -> None:
     ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     line = f"[{ts}] [supervisor] {msg}"
-    print(line, flush=True)
+    try:
+        print(line, flush=True)
+    except OSError:
+        pass
     log_path = _LOG_FILE_PATH
     if log_path:
         try:
@@ -1334,6 +1337,11 @@ def _run_supervisor_inner(
                 for child in children:
                     if child.active and child.proc is None and child.wait_remaining > 0.0:
                         child.wait_remaining = max(0.0, child.wait_remaining - work_dt)
+            pre_wait = {
+                child: child.wait_remaining
+                for child in children
+                if child.active and child.proc is None and child.wait_remaining > 0.0
+            }
 
             if _LOG_FILE_PATH:
                 cur_ep = float(now_epoch_fn())
@@ -1667,9 +1675,17 @@ def _run_supervisor_inner(
                 _log(f"All supervised children stopped — supervisor exiting (code={final_rc}).")
                 return final_rc
 
+            # Deduct in-loop work time from children that were already waiting and not rescheduled
+            before = clock_fn()
+            in_loop_dt = max(0.0, before - now)
+            if in_loop_dt > 0.0:
+                for child, prev_rem in pre_wait.items():
+                    if child.active and child.proc is None and child.wait_remaining == prev_rem:
+                        child.wait_remaining = max(0.0, child.wait_remaining - in_loop_dt)
+
             # 4. If any child is ready for immediate relaunch (e.g. 0s backoff), skip sleep
             if any(c.active and c.proc is None and c.wait_remaining <= 0.0 for c in children):
-                prev_after_sleep = clock_fn()
+                prev_after_sleep = before
                 continue
 
             waiting = [c for c in children if c.active and c.proc is None]
@@ -1680,7 +1696,6 @@ def _run_supervisor_inner(
             else:
                 wait_sec = min(c.wait_remaining for c in waiting)
 
-            before = clock_fn()
             sleep_fn(wait_sec)
             after = clock_fn()
             sleep_dt = max(wait_sec, max(0.0, after - before))

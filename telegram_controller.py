@@ -44,11 +44,23 @@ def _reboot_alt_trigger_path() -> str:
 
 
 def _write_reboot_alt_trigger(path: str, payload: str = 'reboot') -> None:
-    parent = os.path.dirname(path)
+    parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(path, 'w', encoding='utf-8') as f:
-        f.write(f'{payload}\n')
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix='.reboot_alt_', suffix='.tmp', dir=parent)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(f'{payload}\n')
+            f.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _run_vs_records_trigger_path() -> str:
@@ -593,7 +605,7 @@ class TelegramController:
             '/status', '/stats', '/report', '/history', '/record',
             '/tasks', '/enable', '/disable', '/ocr',
             '/resetstats', '/clearstats', '/setde', '/setds', '/setdw', '/setzb', '/setzbwhitelist',
-            '/setdig', '/recover', '/squads', '/learnsquads', '/setgather', '/monday_gather',
+            '/setdig', '/setinterval', '/recover', '/squads', '/learnsquads', '/setgather', '/monday_gather',
         }
         _driver_cmds = {'/status', '/screenshot', '/capture', '/ocr', '/tap', '/swipe', '/back'}
 

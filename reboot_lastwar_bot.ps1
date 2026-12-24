@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Cleanly stop and restart piggy-lastwar-bot (supervisor.py -s) on Windows.
 
@@ -89,6 +89,7 @@ if (-not (Test-Path $SupervisorScript)) {
     throw "supervisor.py not found: $SupervisorScript"
 }
 
+$RepoRootEscaped = [regex]::Escape($RepoRoot)
 $SupervisorPattern = '(^|[\s"\\/])supervisor\.py($|[\s"])'
 $ChildPattern = '(^|[\s"\\/])(main|alt_main)\.py($|[\s"])'
 $AllPattern = '(^|[\s"\\/])(supervisor|main|alt_main)\.py($|[\s"])'
@@ -97,7 +98,13 @@ function Get-BotProcesses {
     param([string]$Pattern = $AllPattern)
     return @(
         Get-CimInstance Win32_Process | Where-Object {
-            $_.Name -like 'python*' -and $_.CommandLine -and ($_.CommandLine -match $Pattern)
+            $_.Name -like 'python*' -and
+            $_.CommandLine -and
+            ($_.CommandLine -match $Pattern) -and
+            (
+                ($_.CommandLine -match $RepoRootEscaped) -or
+                ($_.ExecutablePath -and ($_.ExecutablePath -match $RepoRootEscaped))
+            )
         }
     )
 }
@@ -172,7 +179,12 @@ try {
         Start-Sleep -Seconds 5
 
         $running = Get-BotProcesses -Pattern $AllPattern
-        $newSupPids = ($running | Where-Object { $_.CommandLine -match $SupervisorPattern } | ForEach-Object { $_.ProcessId }) -join ','
+        $newSupProcs = @($running | Where-Object { $_.CommandLine -match $SupervisorPattern })
+        if ($newSupProcs.Count -eq 0) {
+            Write-RebootLog "ERROR: Background launch failed — no supervisor.py process is alive after 5s (total_procs=$($running.Count))."
+            throw 'Background launch failed: no supervisor.py process is alive after 5s.'
+        }
+        $newSupPids = ($newSupProcs | ForEach-Object { $_.ProcessId }) -join ','
         Write-RebootLog "Background launch verified (supervisor_pids=[$newSupPids], total_procs=$($running.Count))."
 
         Write-Host "`n--- Running bot processes ---"

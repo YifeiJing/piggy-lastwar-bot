@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 import supervisor
 
@@ -2670,6 +2671,62 @@ class TestSupervisor(unittest.TestCase):
             )
             self.assertEqual(rc2, 0)
             self.assertEqual(alt_launch_times2, [600.0])
+
+    def test_log_ignores_broken_stdout_oserror(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, 'supervisor.log')
+            orig_path = supervisor._LOG_FILE_PATH
+            supervisor._LOG_FILE_PATH = log_path
+            try:
+                with unittest.mock.patch('builtins.print', side_effect=OSError('broken pipe')):
+                    supervisor._log('still alive')
+                with open(log_path, 'r', encoding='utf-8') as f:
+                    self.assertIn('still alive', f.read())
+            finally:
+                supervisor._LOG_FILE_PATH = orig_path
+
+    def test_in_loop_work_time_deducted_from_waiting_alt_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            alt_script = os.path.join(tmp, 'alt_main.py')
+            config_path = os.path.join(tmp, 'config.py')
+            mono = [0.0]
+            alt_launch_times = []
+            main_restarted = [False]
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                if script == 'main.py':
+                    if not main_restarted[0]:
+                        main_restarted[0] = True
+                        # Simulate slow crash/poll work advancing monotonic clock by 12s mid-iteration
+                        return _FakeProc(script, mono[0] + 10.0, 1, lambda: mono[0])
+                    return _FakeProc(script, mono[0] + 80.0, 0, lambda: mono[0])
+                alt_launch_times.append(mono[0])
+                return _FakeProc(script, mono[0] + 5.0, 0, lambda: mono[0])
+
+            orig_log = supervisor._log
+
+            def slow_log(msg):
+                if 'crashed' in msg:
+                    mono[0] += 12.0  # Simulate 12s of in-loop work while alt is already waiting
+                orig_log(msg)
+
+            with unittest.mock.patch.object(supervisor, '_log', side_effect=slow_log):
+                rc = supervisor.run_supervisor(
+                    supervisor.parse_args(['-s', '--alt-reboot-delay', '30']),
+                    spawn_fn=fake_spawn,
+                    sleep_fn=lambda dt: mono.__setitem__(0, mono[0] + dt),
+                    clock_fn=lambda: mono[0],
+                    now_epoch_fn=lambda: 1_800_000_000.0 + mono[0],
+                    exists_fn=lambda _: True,
+                    has_alt_fn=lambda _: True,
+                    poll_interval=1.0,
+                    alt_reboot_flag_path=os.path.join(tmp, '.reboot_alt_w'),
+                    alt_next_run_path=os.path.join(tmp, '.next_run_w'),
+                )
+            self.assertEqual(rc, 0)
+            # Without deducting in-loop work_dt, alt would launch at 42.0s instead of 30.0s
+            self.assertEqual(alt_launch_times, [30.0])
 
 
 if __name__ == '__main__':

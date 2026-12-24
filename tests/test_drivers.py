@@ -357,6 +357,22 @@ class TestMuMuDriver(unittest.TestCase):
             self.assertTrue(m.input_unicode_text('玩家甲\nOK'))
         mock_sh.assert_called_once_with('input_text ???%sOK')
 
+        # Disconnected handle (_conn == 0) calls _ensure_ready() under _lock before nemu_input_text
+        m2 = self._make_mumu()
+        m2._conn = 0
+        m2._dll.nemu_input_text.return_value = 0
+
+        def fake_ensure_ready():
+            m2._conn = 7
+            m2._display_id = 0
+
+        with patch.object(m2, '_ensure_ready', side_effect=fake_ensure_ready) as mock_ready, \
+             patch('core.mumu_driver.time.sleep'):
+            self.assertTrue(m2.input_unicode_text('測試'))
+        mock_ready.assert_called_once_with()
+        raw2 = '測試'.encode('utf-8')
+        m2._dll.nemu_input_text.assert_called_once_with(7, len(raw2), raw2)
+
 
 if __name__ == '__main__':
     unittest.main()

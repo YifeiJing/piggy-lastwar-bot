@@ -18,6 +18,36 @@ from config import ASSETS_DIR
 from core.cancel import TaskKilled, kill_event
 from core.engine import BotEngine
 from core.logger import ActivityLogger
+from vision.ocr import OCREngine
+
+
+class _NoOpOCREngine:
+    verbose = False
+
+    def extract_texts(self, image, scan_area=None, min_score=0.0, debug=False):
+        return []
+
+    def get_text_position(self, image, target_text, scan_area=None, min_score=0.0, debug=False, case_sensitive=True):
+        return None
+
+    def check_text_exists(self, image, target_text, scan_area=None):
+        return False
+
+    def _run_ocr(self, cropped):
+        return None
+
+
+_ORIG_OCR_INSTANCE = None
+
+
+def setUpModule():
+    global _ORIG_OCR_INSTANCE
+    _ORIG_OCR_INSTANCE = OCREngine._instance
+    OCREngine._instance = _NoOpOCREngine()
+
+
+def tearDownModule():
+    OCREngine._instance = _ORIG_OCR_INSTANCE
 
 
 class FakeDriver:
@@ -5017,6 +5047,47 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
         self.assertIn('• ZB (✅): Lv 80, sq1/2/3/4', txt_all4)
         self.assertNotIn(':any', txt_all4)
         self.assertNotIn('leads', txt_all4)
+
+    def test_save_settings_snapshots_inside_save_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = os.path.join(tmp, 'settings.json')
+            e = BotEngine(FakeDriver(), cycle_interval=3.0, logger=self.logger, settings_path=settings_path)
+            lock_states = []
+            orig_snapshot = e._settings_snapshot
+
+            def checked_snapshot():
+                # _settings_save_lock must already be held while snapshotting
+                acquired = e._settings_save_lock.acquire(blocking=False)
+                if acquired:
+                    e._settings_save_lock.release()
+                lock_states.append(not acquired)
+                return orig_snapshot()
+
+            e._settings_snapshot = checked_snapshot
+            e._save_settings()
+            self.assertEqual(lock_states, [True])
+
+    def test_tap_maintenance_confirm_matches_english_ok_case_insensitively(self):
+        from vision.ocr import OCREngine as RealOCREngine
+
+        drv = FakeDriver()
+        e = BotEngine(drv, cycle_interval=0.1, logger=self.logger)
+
+        class StubResult:
+            txts = ('OK',)
+            boxes = ([[10, 20], [90, 20], [90, 60], [10, 60]],)
+            scores = (0.99,)
+
+        real_ocr = RealOCREngine.__new__(RealOCREngine)
+        real_ocr.verbose = False
+        real_ocr._run_ocr = lambda _crop: StubResult()
+        e.ocr_engine = real_ocr
+
+        screen = np.zeros((1600, 900, 3), dtype=np.uint8)
+        pos = e._tap_maintenance_confirm(screen)
+        # scan_area=(150, 700, 750, 1250) + box center (50, 40) -> (200, 740), NOT fallback (450, 960)
+        self.assertEqual(pos, (200, 740))
+        self.assertEqual(drv.taps, [(200, 740)])
 
 
 if __name__ == '__main__':

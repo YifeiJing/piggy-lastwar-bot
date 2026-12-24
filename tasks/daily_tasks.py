@@ -825,7 +825,7 @@ class DigTask(BaseTask):
         img_shape = getattr(img, 'shape', None)
         img_h = int(img_shape[0]) if img_shape and len(img_shape) >= 2 else 1600
         img_w = int(img_shape[1]) if img_shape and len(img_shape) >= 2 else 900
-        if allow_ocr_fallback and getattr(self, 'ocr', None) is not None and img_shape is not None:
+        if allow_ocr_fallback and getattr(self, 'ocr_engine', None) is not None and img_shape is not None:
             y1 = max(0, min(img_h - 1, int(title_pos[1]) + 20))
             y2 = max(y1 + 1, min(img_h, int(title_pos[1]) + 380))
             x1 = max(0, min(img_w - 1, 170))
@@ -833,7 +833,7 @@ class DigTask(BaseTask):
             crop = img[y1:y2, x1:x2]
             if getattr(crop, 'size', 0) > 0:
                 for kw in DIG_SELECT_OCR_KEYWORDS:
-                    box = self.ocr.get_text_position(crop, kw)
+                    box = self.ocr_engine.get_text_position(crop, kw)
                     if box is not None and len(box) == 4:
                         tap_x = x1 + int((box[0] + box[2]) // 2)
                         tap_y = y1 + int((box[1] + box[3]) // 2)

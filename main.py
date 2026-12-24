@@ -49,15 +49,19 @@ def _shutdown(engines, drivers):
         eng.exit_event.set()
         eng.kill_event.set()
     alive_uids = set()
+    deadline = time.monotonic() + 5.0
     for uid, eng in engines.items():
         if eng._thread and eng._thread.is_alive():
-            eng._thread.join(timeout=5)
+            remaining = max(0.0, deadline - time.monotonic())
+            eng._thread.join(timeout=remaining)
             if eng._thread.is_alive():
                 alive_uids.add(uid)
                 print(
                     f"[-] {uid}: engine thread still alive after 5s shutdown join "
-                    "— skipping driver close."
+                    "— skipping logger and driver close."
                 )
+        if uid in alive_uids:
+            continue
         try:
             eng.logger.close()
         except Exception as e:

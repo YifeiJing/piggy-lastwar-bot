@@ -7,6 +7,36 @@ import numpy as np
 
 import tasks.daily_tasks as dt_mod
 from core.cancel import TaskKilled, kill_event
+from vision.ocr import OCREngine
+
+
+class _NoOpOCREngine:
+    verbose = False
+
+    def extract_texts(self, image, scan_area=None, min_score=0.0, debug=False):
+        return []
+
+    def get_text_position(self, image, target_text, scan_area=None, min_score=0.0, debug=False, case_sensitive=True):
+        return None
+
+    def check_text_exists(self, image, target_text, scan_area=None):
+        return False
+
+    def _run_ocr(self, cropped):
+        return None
+
+
+_ORIG_OCR_INSTANCE = None
+
+
+def setUpModule():
+    global _ORIG_OCR_INSTANCE
+    _ORIG_OCR_INSTANCE = OCREngine._instance
+    OCREngine._instance = _NoOpOCREngine()
+
+
+def tearDownModule():
+    OCREngine._instance = _ORIG_OCR_INSTANCE
 from tasks.daily_tasks import (
     AllianceHelpTask,
     DigTask,
@@ -717,7 +747,7 @@ class TestDigTaskRegressions(unittest.TestCase):
                     return [80, 40, 220, 80]
                 return None
 
-        task2.ocr = DroneOCR()
+        task2.ocr_engine = DroneOCR()
         dummy_screen = np.zeros((1600, 900, 3), dtype=np.uint8)
         self.assertTrue(task2._handle_target_select_popup(dummy_screen, allow_ocr_fallback=True))
         self.assertIn('試飛', ocr_queries)
@@ -735,7 +765,7 @@ class TestDigTaskRegressions(unittest.TestCase):
                 ocr_called[0] = True
                 return None
 
-        task3.ocr = ForbiddenOCR()
+        task3.ocr_engine = ForbiddenOCR()
         with mock.patch.object(dt_mod, 'save_capture') as mock_save:
             self.assertTrue(
                 task3._handle_target_select_popup(dummy_screen, allow_ocr_fallback=False, fast_tap=True)

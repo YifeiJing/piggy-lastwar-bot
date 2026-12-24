@@ -44,8 +44,7 @@ class _TeeStream:
         self._orig = orig_stream
         self._logger = file_logger
         self._level = level
-        self._lock = threading.Lock()
-        self._buf = ''
+        self._local = threading.local()
 
     def write(self, data: str) -> int:
         if not data:
@@ -56,14 +55,14 @@ class _TeeStream:
                 self._orig.write(text)
             except Exception:
                 pass
+        buf = getattr(self._local, 'buf', '') + text
         lines_to_log = []
-        with self._lock:
-            self._buf += text
-            while '\n' in self._buf:
-                line, self._buf = self._buf.split('\n', 1)
-                line = line.rstrip('\r')
-                if line:
-                    lines_to_log.append(line)
+        while '\n' in buf:
+            line, buf = buf.split('\n', 1)
+            line = line.rstrip('\r')
+            if line:
+                lines_to_log.append(line)
+        self._local.buf = buf
         for line in lines_to_log:
             try:
                 self._logger.log(self._level, line)

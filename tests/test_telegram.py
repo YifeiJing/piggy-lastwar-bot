@@ -1850,9 +1850,12 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
         # Both exit_event and kill_event set on every engine
         self.assertTrue(e_ok.exit_event.is_set() and e_ok.kill_event.is_set())
         self.assertTrue(e_hung.exit_event.is_set() and e_hung.kill_event.is_set())
-        # Driver closed ONLY for joined thread; hung thread's driver skipped to avoid native DLL crash
+        # Driver and SQLite logger closed ONLY for joined thread; hung thread skipped to avoid
+        # native DLL crash or closing SQLite mid-write.
         self.assertEqual(closed_drivers, ['ok_acc'])
-        self.assertEqual(closed_loggers, ['ok_acc', 'hung_acc'])
+        self.assertEqual(closed_loggers, ['ok_acc'])
+        # Shared monotonic 5s deadline means sequential joins never exceed 5s total
+        self.assertLessEqual(e_hung._thread.join_calls[0], 5.0)
 
 
 class TestStatsAltCommand(unittest.TestCase):
@@ -1931,6 +1934,23 @@ class TestStatsAltCommand(unittest.TestCase):
         ):
             self.assertIn(alt_cmd, alt_section)
         self.assertLessEqual(len(help_txt), 4096)
+
+    def test_setinterval_requires_selected_engine_on_multi_account_chat(self):
+        eng2 = RecordingEngine(self.logger)
+        ctrl = TelegramController({'a': self.eng, 'b': eng2}, {'a': FakeDriver(), 'b': FakeDriver()})
+        msg = FakeMessage()
+        self._run(ctrl._dispatch('/setinterval', ['5'], msg, 100))
+        self.assertEqual(len(msg.replies), 1)
+        self.assertIn('Select an account first', msg.replies[0])
+
+    def test_write_reboot_alt_trigger_uses_atomic_replace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, 'logs_alt', '.reboot_alt')
+            with unittest.mock.patch.object(tg_mod.os, 'replace', wraps=os.replace) as mock_replace:
+                tg_mod._write_reboot_alt_trigger(target, 'join_dget')
+            mock_replace.assert_called_once()
+            with open(target, 'r', encoding='utf-8') as f:
+                self.assertEqual(f.read(), 'join_dget\n')
 
 
 if __name__ == '__main__':

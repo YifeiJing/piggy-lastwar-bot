@@ -20,6 +20,36 @@ import config as main_config
 from core.cancel import TaskKilled
 import main as main_mod
 from core.logger import ActivityLogger, read_recent_logs, setup_file_logging
+from vision.ocr import OCREngine
+
+
+class _NoOpOCREngine:
+    verbose = False
+
+    def extract_texts(self, image, scan_area=None, min_score=0.0, debug=False):
+        return []
+
+    def get_text_position(self, image, target_text, scan_area=None, min_score=0.0, debug=False, case_sensitive=True):
+        return None
+
+    def check_text_exists(self, image, target_text, scan_area=None):
+        return False
+
+    def _run_ocr(self, cropped):
+        return None
+
+
+_ORIG_OCR_INSTANCE = None
+
+
+def setUpModule():
+    global _ORIG_OCR_INSTANCE
+    _ORIG_OCR_INSTANCE = OCREngine._instance
+    OCREngine._instance = _NoOpOCREngine()
+
+
+def tearDownModule():
+    OCREngine._instance = _ORIG_OCR_INSTANCE
 
 
 class _FakeDriver:
@@ -6026,8 +6056,8 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
                 }, f)
             rep = alt_main.format_alt_stats_report(cfg=cfg, now_epoch=now_ep)
             rep_lines = rep.splitlines()
-            self.assertIn('  1. 12-22 15:19:50 — reboot + Gather', rep_lines)
-            self.assertIn('  2. 12-23 12:00:00 — Gather + VS daily', rep_lines)
+            self.assertIn('• Next run: 2026-12-22 15:19:50 (in 9m) — reboot + Gather', rep_lines)
+            self.assertIn('  1. 12-23 12:00:00 — Gather + VS daily', rep_lines)
 
             # 3. Stale 'reboot' entries are stripped when update_schedule_file writes fresh schedules
             t_pure_reboot = datetime(2026, 12, 22, 16, 0, 0, tzinfo=jst).timestamp()

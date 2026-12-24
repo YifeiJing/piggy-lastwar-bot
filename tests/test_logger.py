@@ -197,6 +197,43 @@ class TestFileLogging(unittest.TestCase):
         finally:
             logger.close()
 
+    def test_tee_stream_isolates_partial_writes_across_threads(self):
+        import logging
+        import threading
+        from core.logger import _TeeStream
+
+        logged = []
+
+        class ListHandler(logging.Handler):
+            def emit(self, record):
+                logged.append(record.getMessage())
+
+        lg = logging.getLogger('test_tee_thread_local')
+        lg.handlers.clear()
+        lg.setLevel(logging.INFO)
+        lg.propagate = False
+        lg.addHandler(ListHandler())
+
+        tee = _TeeStream(None, lg)
+        barrier = threading.Barrier(2)
+
+        def worker(tag):
+            for i in range(25):
+                tee.write(f'{tag}_{i}')
+                barrier.wait()
+                tee.write('\n')
+
+        t1 = threading.Thread(target=worker, args=('T1',))
+        t2 = threading.Thread(target=worker, args=('T2',))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+
+        expected = {f'T1_{i}' for i in range(25)} | {f'T2_{i}' for i in range(25)}
+        self.assertEqual(set(logged), expected)
+        self.assertEqual(len(logged), 50)
+
 
 class TestCaptureCleanup(unittest.TestCase):
     def test_cleanup_old_files_retention_dotfiles_subdirs_and_missing_dirs(self):
