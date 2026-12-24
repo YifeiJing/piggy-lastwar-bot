@@ -2728,6 +2728,77 @@ class TestSupervisor(unittest.TestCase):
             # Without deducting in-loop work_dt, alt would launch at 42.0s instead of 30.0s
             self.assertEqual(alt_launch_times, [30.0])
 
+    def test_reload_alt_schedule_trigger_reschedules_waiting_alt_without_touching_main(self):
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        alt_script = os.path.join(repo_root, 'alt_main.py')
+        config_path = os.path.join(repo_root, 'config.py')
+
+        base_ep = 1_700_000_000.0
+        mono = [0.0]
+        alt_launch_times = []
+        triggered = [False]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            next_run_path = os.path.join(tmp, '.next_run')
+            reload_flag = os.path.join(tmp, '.reload_alt_schedule')
+            # Stale flag at startup should be removed cleanly
+            with open(reload_flag, 'w', encoding='utf-8') as f:
+                f.write('stale\n')
+
+            def fake_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                if script == 'main.py':
+                    return _FakeProc(script, mono[0] + 400.0, 0, lambda: mono[0])
+                alt_launch_times.append(mono[0])
+                if len(alt_launch_times) == 1:
+                    # First cycle schedules slot1 at +50s and VS slot2 at +200s
+                    cur_ep = base_ep + mono[0] + 5.0
+                    supervisor._write_schedule_queue(
+                        next_run_path,
+                        [
+                            {'ts': cur_ep + 50.0, 'reason': 'Gather', 'pin': False},
+                            {'ts': cur_ep + 200.0, 'reason': 'VS daily', 'pin': True},
+                        ],
+                        cur_ep,
+                        merge_gap_seconds=10.0,
+                    )
+                    return _FakeProc(script, mono[0] + 5.0, supervisor.EXIT_ALT_RESCHEDULE, lambda: mono[0])
+                return _FakeProc(script, mono[0] + 5.0, 0, lambda: mono[0])
+
+            def fake_sleep(dt):
+                mono[0] += dt
+                # At t=20s (while alt is waiting for t=55s), simulate /skip_alt_cycle updating .next_run to +200s (t=205s)
+                if not triggered[0] and mono[0] >= 20.0:
+                    triggered[0] = True
+                    cur_ep = base_ep + mono[0]
+                    supervisor._write_schedule_queue(
+                        next_run_path,
+                        [{'ts': base_ep + 205.0, 'reason': 'VS daily', 'pin': True}],
+                        cur_ep,
+                        merge_gap_seconds=10.0,
+                    )
+                    with open(reload_flag, 'w', encoding='utf-8') as f:
+                        f.write('skip_cycle\n')
+
+            rc = supervisor.run_supervisor(
+                supervisor.parse_args(['-s', '--alt-reboot-delay', '0']),
+                spawn_fn=fake_spawn,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: mono[0],
+                now_epoch_fn=lambda: base_ep + mono[0],
+                exists_fn=lambda p: p in (alt_script, config_path),
+                has_alt_fn=lambda _: True,
+                poll_interval=1.0,
+                alt_reboot_flag_path=os.path.join(tmp, '.reboot_alt'),
+                alt_reload_schedule_flag_path=reload_flag,
+                alt_next_run_path=next_run_path,
+            )
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(reload_flag))
+            # First launch at t=0, skipped t=55s, second launch at t=205s (VS slot)
+            self.assertEqual(alt_launch_times, [0.0, 205.0])
+
 
 if __name__ == '__main__':
     unittest.main()

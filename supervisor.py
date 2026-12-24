@@ -1112,6 +1112,7 @@ def run_supervisor(
     now_epoch_fn=time.time,
     alt_crash_report_fn=None,
     alt_run_vs_flag_path: str = None,
+    alt_reload_schedule_flag_path: str = None,
     log_path: str = None,
 ) -> int:
     global _LOG_FILE_PATH
@@ -1152,6 +1153,7 @@ def run_supervisor(
             now_epoch_fn=now_epoch_fn,
             alt_crash_report_fn=alt_crash_report_fn,
             alt_run_vs_flag_path=alt_run_vs_flag_path,
+            alt_reload_schedule_flag_path=alt_reload_schedule_flag_path,
         )
     finally:
         _LOG_FILE_PATH = prev_log_path
@@ -1174,6 +1176,7 @@ def _run_supervisor_inner(
     now_epoch_fn=time.time,
     alt_crash_report_fn=None,
     alt_run_vs_flag_path: str = None,
+    alt_reload_schedule_flag_path: str = None,
 ) -> int:
     if _LOG_FILE_PATH:
         removed_logs = _cleanup_old_supervisor_logs(_LOG_FILE_PATH, now=now_epoch_fn())
@@ -1190,6 +1193,9 @@ def _run_supervisor_inner(
     default_alt_dir = None if is_mocked_spawn else os.path.join(repo_root, 'logs_alt')
     flag_path = alt_reboot_flag_path or (os.path.join(default_alt_dir, '.reboot_alt') if default_alt_dir else '')
     run_vs_flag_path = alt_run_vs_flag_path or (os.path.join(default_alt_dir, '.run_vs_records') if default_alt_dir else '')
+    reload_schedule_flag_path = alt_reload_schedule_flag_path or (
+        os.path.join(default_alt_dir, '.reload_alt_schedule') if default_alt_dir else ''
+    )
     next_run_path = alt_next_run_path or (os.path.join(default_alt_dir, '.next_run') if default_alt_dir else '')
 
     min_backoff = max(0.0, float(args.min_backoff))
@@ -1255,6 +1261,8 @@ def _run_supervisor_inner(
         _log('[alt] Removed stale .reboot_alt trigger file at startup.')
     if _consume_run_vs_flag(run_vs_flag_path) is not None:
         _log('[alt] Removed stale .run_vs_records trigger file at startup.')
+    if _consume_reboot_flag(reload_schedule_flag_path):
+        _log('[alt] Removed stale .reload_alt_schedule trigger file at startup.')
     missed_pin_startup = _find_recently_missed_pin_entry(
         next_run_path, now_epoch_fn=now_epoch_fn
     )
@@ -1354,9 +1362,10 @@ def _run_supervisor_inner(
                             f"{int(SUPERVISOR_LOG_RETENTION_DAYS)} days."
                         )
 
-            # 0. Check for independent /reboot alt, /join_DGET, or /record_vs_* trigger files
+            # 0. Check for independent /reboot alt, /join_DGET, /record_vs_*, or /skip_alt_cycle trigger files
             trigger_payload = _consume_reboot_flag_payload(flag_path)
             vs_trigger = _consume_run_vs_flag(run_vs_flag_path)
+            reload_schedule_triggered = _consume_reboot_flag(reload_schedule_flag_path)
             if trigger_payload is not None or vs_trigger is not None:
                 launch_args = []
                 if trigger_payload is not None:
@@ -1401,6 +1410,37 @@ def _run_supervisor_inner(
                 else:
                     label = 'VS Records' if vs_trigger is not None and trigger_payload is None else 'Reboot'
                     _log(f"[alt] {label} trigger detected ({trigger_label}), but alt_main.py is not supervised — ignoring.")
+            elif reload_schedule_triggered:
+                if alt_child is not None:
+                    if alt_child.proc is None and alt_child.active:
+                        scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
+                            next_run_path,
+                            now_epoch_fn=now_epoch_fn,
+                            merge_gap_seconds=_load_alt_merge_gap_seconds(config_path),
+                        )
+                        if scheduled_delay is None:
+                            delay = _load_alt_interval_seconds(config_path)
+                        else:
+                            delay = scheduled_delay
+                        alt_child.wait_remaining = delay
+                        alt_child.scheduled_run_at = next_run_at
+                        alt_child.error_retry_count = 0
+                        alt_child.next_launch_args = []
+                        queue_note = f", {queue_len} queued" if queue_len > 1 else ''
+                        _log(
+                            f"[alt] Schedule reload trigger detected (.reload_alt_schedule) — "
+                            f"next run rescheduled in {delay:.0f}s ({_format_duration(delay)}{queue_note})."
+                        )
+                    else:
+                        _log(
+                            '[alt] Schedule reload trigger detected (.reload_alt_schedule), '
+                            'but alt_main.py is currently running or inactive — ignoring.'
+                        )
+                else:
+                    _log(
+                        '[alt] Schedule reload trigger detected (.reload_alt_schedule), '
+                        'but alt_main.py is not supervised — ignoring.'
+                    )
 
             # 1. Launch any active child whose backoff/settle timer has elapsed
             for child in children:

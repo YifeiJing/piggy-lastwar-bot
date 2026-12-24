@@ -6418,6 +6418,111 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
             self.assertEqual(reloc_called, [True])
             self.assertEqual(sched_recovered['outcome'], 'success')
 
+    def test_skip_next_alt_cycle_skips_non_vs_and_blocks_vs_or_merged_vs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = types.SimpleNamespace(
+                BASE_DIR=tmp,
+                ACCOUNTS=[{'user_id': 'alt_test', 'mode': 'alt', 'interval_hours': 5.0}],
+            )
+            now_ep = 1_700_000_000.0
+            next_run_path = os.path.join(tmp, 'logs_alt', '.next_run')
+
+            # 1. Missing .next_run -> status='empty'
+            res_empty = alt_main.skip_next_alt_cycle(
+                cfg=cfg, now_epoch=now_ep, next_run_path=next_run_path
+            )
+            self.assertEqual(res_empty['status'], 'empty')
+            self.assertIn('/skip_alt_cycle', res_empty['message'])
+
+            # 2. Pure VS slot next -> blocked_vs, file untouched
+            alt_main.update_schedule_file(
+                next_run_path,
+                [],
+                now_epoch_fn=lambda: now_ep,
+                merge_gap_seconds=900.0,
+                replace_existing=True,
+                new_entries=[
+                    {'ts': now_ep + 1800.0, 'reason': 'VS daily', 'pin': True},
+                    {'ts': now_ep + 7200.0, 'reason': 'Gather', 'pin': False},
+                ],
+            )
+            before_pure_vs = alt_main.load_scheduled_entries(next_run_path)
+            res_vs = alt_main.skip_next_alt_cycle(
+                cfg=cfg, now_epoch=now_ep, next_run_path=next_run_path
+            )
+            self.assertEqual(res_vs['status'], 'blocked_vs')
+            self.assertIn('VS', res_vs['message'])
+            self.assertEqual(alt_main.load_scheduled_entries(next_run_path), before_pure_vs)
+
+            # 3. Merged slot containing VS (Gather + VS daily) -> blocked_vs, file untouched
+            alt_main.update_schedule_file(
+                next_run_path,
+                [],
+                now_epoch_fn=lambda: now_ep,
+                merge_gap_seconds=900.0,
+                replace_existing=True,
+                new_entries=[
+                    {'ts': now_ep + 1500.0, 'reason': 'Gather', 'pin': False},
+                    {'ts': now_ep + 1800.0, 'reason': 'VS daily', 'pin': True},
+                    {'ts': now_ep + 7200.0, 'reason': 'Gather', 'pin': False},
+                ],
+            )
+            before_merged_vs = alt_main.load_scheduled_entries(next_run_path)
+            res_merged_vs = alt_main.skip_next_alt_cycle(
+                cfg=cfg, now_epoch=now_ep, next_run_path=next_run_path
+            )
+            self.assertEqual(res_merged_vs['status'], 'blocked_vs')
+            self.assertIn('Gather + VS daily', res_merged_vs['message'])
+            self.assertEqual(alt_main.load_scheduled_entries(next_run_path), before_merged_vs)
+
+            # 4. Regular Gather slot followed by VS daily -> skips Gather, preserves VS daily
+            alt_main.update_schedule_file(
+                next_run_path,
+                [],
+                now_epoch_fn=lambda: now_ep,
+                merge_gap_seconds=900.0,
+                replace_existing=True,
+                new_entries=[
+                    {'ts': now_ep + 1800.0, 'reason': 'Gather', 'pin': False},
+                    {'ts': now_ep + 7200.0, 'reason': 'VS daily', 'pin': True},
+                ],
+            )
+            res_skip = alt_main.skip_next_alt_cycle(
+                cfg=cfg, now_epoch=now_ep, next_run_path=next_run_path
+            )
+            self.assertEqual(res_skip['status'], 'skipped')
+            self.assertEqual(res_skip['skipped']['reason'], 'Gather')
+            self.assertEqual(res_skip['next_entry']['reason'], 'VS daily')
+            self.assertTrue(res_skip['next_entry']['pin'])
+            self.assertEqual(
+                alt_main.load_scheduled_entries(next_run_path),
+                [{'ts': now_ep + 7200.0, 'reason': 'VS daily', 'pin': True}],
+            )
+
+            # 5. Only one non-VS slot in queue -> synthesizes fallback Cycle at skipped_ts + interval
+            alt_main.update_schedule_file(
+                next_run_path,
+                [],
+                now_epoch_fn=lambda: now_ep,
+                merge_gap_seconds=900.0,
+                replace_existing=True,
+                new_entries=[
+                    {'ts': now_ep + 1800.0, 'reason': 'Gather', 'pin': False},
+                ],
+            )
+            res_only = alt_main.skip_next_alt_cycle(
+                cfg=cfg, now_epoch=now_ep, next_run_path=next_run_path
+            )
+            self.assertEqual(res_only['status'], 'skipped')
+            after_only = alt_main.load_scheduled_entries(next_run_path)
+            self.assertEqual(len(after_only), 1)
+            self.assertEqual(after_only[0]['reason'], 'Cycle')
+            self.assertAlmostEqual(
+                after_only[0]['ts'],
+                now_ep + 1800.0 + alt_main.DEFAULT_ALT_INTERVAL_HOURS * 3600.0,
+                delta=1.0,
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

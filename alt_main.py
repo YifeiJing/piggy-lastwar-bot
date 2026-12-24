@@ -3324,6 +3324,149 @@ def write_next_run_file(
     return os.path.abspath(path)
 
 
+def _is_vs_schedule_entry(entry: dict) -> bool:
+    """Return True if a schedule entry is a VS slot or merged with a VS slot."""
+    if not isinstance(entry, dict):
+        return False
+    if bool(entry.get('pin', False)):
+        return True
+    reason = str(entry.get('reason') or '')
+    for part in reason.split(' + '):
+        low = part.strip().lower()
+        if low == 'vs' or low.startswith('vs ') or low.startswith('vs_'):
+            return True
+    return False
+
+
+def skip_next_alt_cycle(
+    cfg=None,
+    now_epoch: Optional[float] = None,
+    next_run_path: Optional[str] = None,
+) -> dict:
+    """Skip the next non-VS cycle in logs_alt/.next_run without skipping VS slots.
+
+    If the next merged slot is a VS slot (or merged with VS), makes no changes and
+    returns status='blocked_vs' with an explanatory message.
+    """
+    effective_cfg = config if cfg is None else cfg
+    paths = resolve_alt_paths(effective_cfg)
+    resolved_next_run_path = next_run_path or paths['next_run_path']
+    now = time.time() if now_epoch is None else float(now_epoch)
+
+    raw_entries = load_scheduled_entries(resolved_next_run_path)
+    future_entries = [e for e in raw_entries if float(e['ts']) > now]
+    merge_gap_s = SCHEDULE_MERGE_GAP_SECONDS
+    try:
+        if resolved_next_run_path and os.path.isfile(resolved_next_run_path):
+            with open(resolved_next_run_path, 'r', encoding='utf-8') as f:
+                nr_data = json.load(f)
+            if isinstance(nr_data, dict) and _is_finite_number(nr_data.get('merge_gap_seconds')):
+                merge_gap_s = max(0.0, float(nr_data['merge_gap_seconds']))
+    except Exception:
+        pass
+
+    merged_entries = (
+        compute_merged_schedule_entries(future_entries, merge_gap_seconds=merge_gap_s)
+        if future_entries
+        else []
+    )
+    if not merged_entries:
+        return {
+            'status': 'empty',
+            'skipped': None,
+            'next_entry': None,
+            'remaining_count': 0,
+            'message': (
+                '⚠️ /skip_alt_cycle ignored — no upcoming scheduled alt cycle found in '
+                'logs_alt/.next_run (alt_main.py may be running now or unscheduled).'
+            ),
+        }
+
+    first = merged_entries[0]
+    first_ts = float(first['ts'])
+    first_dt = datetime.fromtimestamp(first_ts, tz=JST)
+    first_dur = format_duration_human(max(0.0, first_ts - now))
+    first_reason = str(first.get('reason') or '').strip() or 'Scheduled'
+
+    if _is_vs_schedule_entry(first):
+        return {
+            'status': 'blocked_vs',
+            'skipped': first,
+            'next_entry': first,
+            'remaining_count': len(merged_entries),
+            'message': (
+                f"⏭️ /skip_alt_cycle ignored — next slot is a VS slot "
+                f"({first_dt.strftime('%Y-%m-%d %H:%M:%S')}, in {first_dur} — {first_reason}). "
+                f"Schedule unchanged."
+            ),
+        }
+
+    remaining = list(merged_entries[1:])
+    if not remaining:
+        alt_accounts = []
+        try:
+            alt_accounts = get_alt_accounts(effective_cfg)
+        except Exception:
+            alt_accounts = []
+        interval_vals = []
+        vs_entries = []
+        vs_state_store = VSRecordsStateStore(paths['vs_state_path'])
+        now_jst = datetime.fromtimestamp(now, tz=JST)
+        for acc in alt_accounts:
+            raw_iv = acc.get('interval_hours', DEFAULT_ALT_INTERVAL_HOURS)
+            if _is_finite_number(raw_iv) and float(raw_iv) > 0:
+                interval_vals.append(float(raw_iv) * 3600.0)
+            vs_entries.extend(
+                compute_next_vs_entries(now_jst, acc.get('vs_records'), state_store=vs_state_store)
+            )
+        interval_s = min(interval_vals) if interval_vals else (DEFAULT_ALT_INTERVAL_HOURS * 3600.0)
+        fallback_entry = {
+            'ts': first_ts + interval_s,
+            'reason': 'Cycle',
+            'pin': False,
+        }
+        synthesized = merge_scheduled_entries(
+            [],
+            [fallback_entry] + vs_entries,
+            now_epoch=now,
+            merge_gap_seconds=1.0,
+        )
+        remaining = compute_merged_schedule_entries(
+            synthesized,
+            merge_gap_seconds=merge_gap_s,
+        )
+
+    remaining_runs = [float(e['ts']) for e in remaining]
+    next_entry = remaining[0]
+    next_ts = float(next_entry['ts'])
+    payload = {
+        'delay_seconds': max(0.0, next_ts - now),
+        'run_at': next_ts,
+        'merge_gap_seconds': merge_gap_s,
+        'scheduled_runs': remaining_runs,
+        'scheduled_entries': remaining,
+        'scheduled_runs_human': [
+            datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
+            for ts in remaining_runs
+        ],
+    }
+    _write_next_run_payload(os.path.abspath(resolved_next_run_path), payload)
+
+    next_dt = datetime.fromtimestamp(next_ts, tz=JST)
+    next_dur = format_duration_human(max(0.0, next_ts - now))
+    next_reason = str(next_entry.get('reason') or '').strip() or 'Scheduled'
+    return {
+        'status': 'skipped',
+        'skipped': first,
+        'next_entry': next_entry,
+        'remaining_count': len(remaining),
+        'message': (
+            f"⏭️ Skipped next alt cycle: {first_dt.strftime('%Y-%m-%d %H:%M:%S')} ({first_reason})\n"
+            f"📅 New next run: {next_dt.strftime('%Y-%m-%d %H:%M:%S')} (in {next_dur}) — {next_reason}"
+        ),
+    }
+
+
 def format_cycle_report(summary: dict) -> str:
     """Format a concise multi-line Telegram cycle report from structured summary data."""
     uid = summary.get('user_id') or 'alt'

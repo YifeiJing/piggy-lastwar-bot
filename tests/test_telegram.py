@@ -1928,6 +1928,7 @@ class TestStatsAltCommand(unittest.TestCase):
         for alt_cmd in (
             '/stats alt',
             '/reboot alt',
+            '/skip_alt_cycle',
             '/join_DGET',
             '/record_vs_daily',
             '/record_vs_weekly',
@@ -1951,6 +1952,64 @@ class TestStatsAltCommand(unittest.TestCase):
             mock_replace.assert_called_once()
             with open(target, 'r', encoding='utf-8') as f:
                 self.assertEqual(f.read(), 'join_dget\n')
+
+    def test_skip_alt_cycle_command_iam_supervised_skipped_and_blocked_vs(self):
+        orig_access = tg_mod.TELEGRAM_CHAT_ACCESS
+        tg_mod.TELEGRAM_CHAT_ACCESS = {100: 'admin', 200: ['a']}
+        try:
+            ctrl = TelegramController({'a': self.eng}, {'a': FakeDriver()})
+
+            async def _verify():
+                with tempfile.TemporaryDirectory() as tmp:
+                    reload_flag = os.path.join(tmp, 'logs_alt', '.reload_alt_schedule')
+                    with unittest.mock.patch.object(tg_mod, 'BASE_DIR', tmp):
+                        # 1. Non-admin denied
+                        with unittest.mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}, clear=False):
+                            msg_denied = FakeMessage()
+                            await ctrl._dispatch('/skip_alt_cycle', [], msg_denied, 200)
+                            self.assertEqual(
+                                msg_denied.replies,
+                                ['⛔ Admin access required for /skip_alt_cycle.'],
+                            )
+                            self.assertFalse(os.path.exists(reload_flag))
+
+                        # 2. Admin when NOT supervised -> warning, no trigger file
+                        with unittest.mock.patch.dict(os.environ, {}, clear=False) as env_dict:
+                            env_dict.pop('BOT_SUPERVISED', None)
+                            msg_unsup = FakeMessage()
+                            await ctrl._dispatch('/skip_alt_cycle', [], msg_unsup, 100)
+                            self.assertTrue(
+                                any('supervisor.py' in r for r in msg_unsup.replies),
+                                msg_unsup.replies,
+                            )
+                            self.assertFalse(os.path.exists(reload_flag))
+
+                        # 3. Admin + supervised + blocked_vs -> replies explanation, does NOT write trigger
+                        with unittest.mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}, clear=False):
+                            blocked_res = {
+                                'status': 'blocked_vs',
+                                'message': '⏭️ /skip_alt_cycle ignored — next slot is a VS slot (Gather + VS daily). Schedule unchanged.',
+                            }
+                            with unittest.mock.patch.object(ctrl, '_skip_alt_cycle', return_value=blocked_res):
+                                msg_vs = FakeMessage()
+                                await ctrl._dispatch('/skip_alt_cycle', [], msg_vs, 100)
+                            self.assertEqual(msg_vs.replies, [blocked_res['message']])
+                            self.assertFalse(os.path.exists(reload_flag))
+
+                            # 4. Admin + supervised + skipped -> writes .reload_alt_schedule and replies summary
+                            skipped_res = {
+                                'status': 'skipped',
+                                'message': '⏭️ Skipped next alt cycle: 2026-12-24 22:00:00 (Gather)\n📅 New next run: 2026-12-25 10:55:00 (in 12h 55m) — VS daily',
+                            }
+                            with unittest.mock.patch.object(ctrl, '_skip_alt_cycle', return_value=skipped_res):
+                                msg_ok = FakeMessage()
+                                await ctrl._dispatch('/skip_alt_cycle', [], msg_ok, 100)
+                            self.assertEqual(msg_ok.replies, [skipped_res['message']])
+                            self.assertTrue(os.path.isfile(reload_flag))
+
+            self._run(_verify())
+        finally:
+            tg_mod.TELEGRAM_CHAT_ACCESS = orig_access
 
 
 if __name__ == '__main__':

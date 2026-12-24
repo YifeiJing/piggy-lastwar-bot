@@ -67,6 +67,14 @@ def _run_vs_records_trigger_path() -> str:
     return os.path.join(BASE_DIR, 'logs_alt', '.run_vs_records')
 
 
+def _reload_alt_schedule_trigger_path() -> str:
+    return os.path.join(BASE_DIR, 'logs_alt', '.reload_alt_schedule')
+
+
+def _write_reload_alt_schedule_trigger(path: str, payload: str = 'skip_cycle') -> None:
+    _write_reboot_alt_trigger(path, payload=payload)
+
+
 def _write_run_vs_records_trigger(
     path: str,
     slot: str,
@@ -560,6 +568,7 @@ class TelegramController:
             '🤖 Alt Bot (alt_main.py):\n'
             '/stats alt — AltBot cycles & next schedule (no /setuser needed)\n'
             '/reboot alt — restart alt_main.py independently without stopping main.py (admin, supervised only)\n'
+            '/skip_alt_cycle — skip the next non-VS alt cycle without skipping VS slots (admin, supervised only)\n'
             '/join_DGET — launch alt_main.py to apply to alliance DGET, then continue normal cycle (admin, supervised only)\n'
             '/record_vs_daily [today] [test] — run VS daily capture & upload on alt_main.py without stopping main.py (admin, supervised only; today = current game day, test = isolated test key)\n'
             '/record_vs_weekly [test] — run VS weekly ranking + contribution capture & upload on alt_main.py without stopping main.py (admin, supervised only)\n'
@@ -572,6 +581,10 @@ class TelegramController:
     def _format_alt_stats(self) -> str:
         import alt_main
         return alt_main.format_alt_stats_report()
+
+    def _skip_alt_cycle(self) -> dict:
+        import alt_main
+        return alt_main.skip_next_alt_cycle()
 
     # ---- message handling (async handlers, PTB v21) ----
 
@@ -1173,6 +1186,31 @@ class TelegramController:
             await msg.reply_text(
                 '🛡️ Launching alt_main.py to apply to alliance DGET (then continuing normal cycle).'
             )
+        elif cmd == '/skip_alt_cycle':
+            if self._get_accessible_users(chat_id) is not None:
+                await msg.reply_text('⛔ Admin access required for /skip_alt_cycle.')
+                return
+            if os.environ.get('BOT_SUPERVISED') != '1':
+                await msg.reply_text(
+                    '⚠️ /skip_alt_cycle requires running under supervisor.py (BOT_SUPERVISED=1).'
+                )
+                return
+            try:
+                result = await asyncio.to_thread(self._skip_alt_cycle)
+            except Exception as e:
+                await msg.reply_text(f'❌ Failed to skip next alt cycle: {e}')
+                return
+            if result.get('status') == 'skipped':
+                trigger_path = _reload_alt_schedule_trigger_path()
+                try:
+                    await asyncio.to_thread(_write_reload_alt_schedule_trigger, trigger_path)
+                except Exception as e:
+                    await msg.reply_text(
+                        f"{result.get('message', '⏭️ Skipped next alt cycle.')}\n"
+                        f"⚠️ Schedule updated, but failed to notify supervisor: {e}"
+                    )
+                    return
+            await msg.reply_text(result.get('message') or '⚠️ /skip_alt_cycle did not take effect.')
         elif cmd in ('/record_vs_daily', '/record_vs_weekly'):
             label = '/record_vs_daily' if cmd == '/record_vs_daily' else '/record_vs_weekly'
             if self._get_accessible_users(chat_id) is not None:
