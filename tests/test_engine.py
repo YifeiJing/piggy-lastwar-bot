@@ -5018,6 +5018,91 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
         self.assertNotIn(':any', txt_all4)
         self.assertNotIn('leads', txt_all4)
 
+    def test_dead_squad_detection_state_exclusion_formatting_and_recovery_to_idle(self):
+        import cv2
+        from unittest import mock
+        from config import ASSETS_DIR
+        from tasks.daily_tasks import build_squad_preview_image
+
+        TeamState = engine_mod.TeamState
+        e = BotEngine(
+            RecoverDriver(), cycle_interval=0.1, logger=self.logger,
+            user_id='dead_sq_u', enabled_tasks={'rally'}, recover_mode='safe',
+        )
+        e.set_ZB_preference(True, 80)
+        e.set_rally_squads('ZB', [1])
+        e.set_ZB_any_squad_level(60)
+        e.set_DE_preference(True, 20, 30)
+        e.set_rally_squads('DE', [2])
+
+        # Load real Carlie (Squad 1) & Kane (Squad 2) alive 40x58 templates
+        ca_full = cv2.resize(cv2.imread(os.path.join(ASSETS_DIR, 'sq_status_carlie_alive.png')), (70, 70))
+        ka_full = cv2.resize(cv2.imread(os.path.join(ASSETS_DIR, 'sq_status_kane_alive.png')), (70, 70))
+        cd_full = cv2.resize(cv2.imread(os.path.join(ASSETS_DIR, 'sq_status_carlie_die.png')), (70, 70))
+        kd_full = cv2.resize(cv2.imread(os.path.join(ASSETS_DIR, 'sq_status_kane_die.png')), (70, 70))
+        e._squad_templates = {
+            1: ca_full[1:41, 7:65].copy(),
+            2: ka_full[0:40, 6:64].copy(),
+        }
+
+        # Frame 1: Squad 1 dead (skull over Carlie) at y=360, Squad 2 alive (Kane) at y=460
+        frame_dead = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        frame_dead[360:430, 25:95] = cd_full
+        frame_dead[460:530, 25:95] = ka_full
+
+        def fake_sidebar_ocr(_screen, pos, _ocr):
+            if pos and pos[1] < 440:
+                return '返回中', 45
+            return '行軍中', 20
+
+        with mock.patch.object(engine_mod, 'read_sidebar_status_and_remaining', side_effect=fake_sidebar_ocr):
+            e._update_squad_state(frame_dead)
+
+        self.assertIs(e.squad_states[1], TeamState.DEAD)
+        self.assertIs(e.team_state, TeamState.DEAD)
+        self.assertIn('返回中', e.squad_status_details[1])
+        self.assertIn('00:00:45', e.squad_status_details[1])
+        self.assertIs(e.squad_states[2], TeamState.MOVING)
+
+        # DEAD squad is NOT idle, NOT returning, and NOT eligible for rally or _all_squads_idle
+        self.assertNotIn(1, e._get_returning_squads())
+        self.assertFalse(e._all_squads_idle())
+        e.squad_states[2] = TeamState.DEAD
+        e.squad_states[3] = TeamState.BUSY
+        e.squad_states[4] = TeamState.BUSY
+        self.assertEqual(e._eligible_rally_check(), (False, set()))
+
+        # format_squads shows skull icon and DEAD label
+        e.squad_states[2] = TeamState.MOVING
+        txt = e.format_squads(refresh=False)
+        self.assertIn('💀 Squad 1', txt)
+        self.assertIn('DEAD (返回中 00:00:45)', txt)
+
+        # build_squad_preview_image renders red accent border for DEAD state
+        preview = build_squad_preview_image(e._squad_templates, e.squad_states, squad_ids=(1, 2))
+        self.assertIsNotNone(preview)
+        self.assertTrue(np.array_equal(preview[14, 22], np.array([70, 70, 235], dtype=np.uint8)))
+
+        # Frame 2 & 3: Squad 1 returns home (skull disappears) -> after 2 misses transitions DEAD -> IDLE
+        frame_home = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        frame_home[460:530, 25:95] = ka_full
+        with mock.patch.object(engine_mod, 'read_sidebar_status_and_remaining', side_effect=fake_sidebar_ocr):
+            e._update_squad_state(frame_home)
+            self.assertIs(e.squad_states[1], TeamState.DEAD)  # 1st miss holds DEAD
+            e._update_squad_state(frame_home)
+            self.assertIs(e.squad_states[1], TeamState.IDLE)  # 2nd miss -> IDLE
+            self.assertIs(e.team_state, TeamState.IDLE)
+            self.assertEqual(e.squad_status_details[1], '')
+
+        # Simultaneous 2 dead squads (Squad 1 Carlie + Squad 2 Kane) both identified cleanly
+        frame_both_dead = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        frame_both_dead[360:430, 25:95] = cd_full
+        frame_both_dead[500:570, 25:95] = kd_full
+        with mock.patch.object(engine_mod, 'read_sidebar_status_and_remaining', return_value=('返回中', 30)):
+            e._update_squad_state(frame_both_dead)
+        self.assertIs(e.squad_states[1], TeamState.DEAD)
+        self.assertIs(e.squad_states[2], TeamState.DEAD)
+
 
 if __name__ == '__main__':
     unittest.main()
