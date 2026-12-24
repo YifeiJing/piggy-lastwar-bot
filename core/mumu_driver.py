@@ -584,11 +584,15 @@ class MuMu12IPC:
             if "errcode" in stdout:
                 try:
                     payload = json.loads(stdout)
-                    has_nonzero_errcode = bool(payload.get("errcode"))
                 except Exception:
                     has_nonzero_errcode = bool(re.search(r'"?errcode"?\s*[:=]\s*(?!0\b)', stdout))
+                else:
+                    if isinstance(payload, dict):
+                        errcode = payload.get("errcode")
+                        has_nonzero_errcode = errcode not in (None, 0, "0", False, "")
             if result.returncode != 0 or has_nonzero_errcode:
-                logger.error(f"MuMuManager {label} failed: {stdout.strip()}{(result.stderr or '').strip()}")
+                details = " ".join(part for part in (stdout.strip(), (result.stderr or "").strip()) if part)
+                logger.error(f"MuMuManager {label} failed: {details}")
                 return False
             return True
 
@@ -826,15 +830,21 @@ class MuMu12IPC:
         host_ok = True
         if os.path.isdir(host_dir):
             try:
-                for entry in os.listdir(host_dir):
-                    entry_path = os.path.join(host_dir, entry)
+                entries = os.listdir(host_dir)
+            except OSError as e:
+                logger.error(f'清理共享相册目录失败 ({host_dir}): {e}')
+                host_ok = False
+                entries = []
+            for entry in entries:
+                entry_path = os.path.join(host_dir, entry)
+                try:
                     if os.path.isdir(entry_path):
                         shutil.rmtree(entry_path)
                     else:
                         os.unlink(entry_path)
-            except Exception as e:
-                logger.error(f'清理共享相册目录失败 ({host_dir}): {e}')
-                host_ok = False
+                except OSError as e:
+                    logger.error(f'清理共享相册条目失败 ({entry_path}): {e}')
+                    host_ok = False
         if notify_android:
             android_dir = f'/sdcard/Pictures/{subdir}'
             self._player_shell(f'rm -rf {android_dir}/*')

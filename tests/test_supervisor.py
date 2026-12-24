@@ -2799,6 +2799,38 @@ class TestSupervisor(unittest.TestCase):
             # First launch at t=0, skipped t=55s, second launch at t=205s (VS slot)
             self.assertEqual(alt_launch_times, [0.0, 205.0])
 
+    def test_collapse_merged_entries_preserves_pinned_anchor_ts(self):
+        # Pinned anchor followed by unpinned entry within < 1.0s must keep anchor_ts
+        collapsed = supervisor._collapse_merged_entries(
+            [
+                {'ts': 1000.0, 'reason': 'VS daily', 'pin': True},
+                {'ts': 1000.6, 'reason': 'Gather', 'pin': False},
+                {'ts': 1002.0, 'reason': 'Gather', 'pin': False},
+            ],
+            merge_gap_seconds=900.0,
+        )
+        self.assertEqual(len(collapsed), 2)
+        self.assertEqual(collapsed[0]['ts'], 1000.0)
+        self.assertEqual(collapsed[0]['reason'], 'VS daily + Gather')
+        self.assertTrue(collapsed[0]['pin'])
+        self.assertEqual(collapsed[1]['ts'], 1002.0)
+        self.assertFalse(collapsed[1]['pin'])
+
+        # Unpinned anchor still merges forward to the latest entry in window (stopping at pin)
+        collapsed_unpinned = supervisor._collapse_merged_entries(
+            [
+                {'ts': 2000.0, 'reason': 'Gather', 'pin': False},
+                {'ts': 2300.0, 'reason': 'VS daily', 'pin': True},
+                {'ts': 2400.0, 'reason': 'Gather', 'pin': False},
+            ],
+            merge_gap_seconds=900.0,
+        )
+        self.assertEqual(len(collapsed_unpinned), 2)
+        self.assertEqual(collapsed_unpinned[0]['ts'], 2300.0)
+        self.assertEqual(collapsed_unpinned[0]['reason'], 'Gather + VS daily')
+        self.assertTrue(collapsed_unpinned[0]['pin'])
+        self.assertEqual(collapsed_unpinned[1]['ts'], 2400.0)
+
 
 if __name__ == '__main__':
     unittest.main()

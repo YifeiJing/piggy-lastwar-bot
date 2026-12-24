@@ -639,7 +639,7 @@ def _collapse_merged_entries(
                 group.append(entries[j])
                 j += 1
         collapsed.append({
-            'ts': group[-1]['ts'],
+            'ts': anchor_ts if anchor['pin'] else group[-1]['ts'],
             'reason': _combine_schedule_reasons(*(e['reason'] for e in group)),
             'pin': any(e['pin'] for e in group),
         })

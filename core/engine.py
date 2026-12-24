@@ -871,6 +871,16 @@ class BotEngine:
             return False
         return float(img.std()) >= cls.SQUAD_TEMPLATE_MIN_STD
 
+    @staticmethod
+    def _read_image_unicode(path: str):
+        try:
+            raw = np.fromfile(path, dtype=np.uint8)
+            if raw.size == 0:
+                return None
+            return cv2.imdecode(raw, cv2.IMREAD_COLOR)
+        except Exception:
+            return None
+
     def _load_initial_squad_templates(self):
         """Load per-account learned squad leader portraits, falling back to assets/."""
         for sid in self.SQUAD_IDS:
@@ -882,7 +892,7 @@ class BotEngine:
                 candidates.append(os.path.join(ASSETS_DIR, 'quad_leader.png'))
             for path in candidates:
                 if os.path.exists(path):
-                    img = cv2.imread(path, cv2.IMREAD_COLOR)
+                    img = self._read_image_unicode(path)
                     if self._is_valid_squad_template(img):
                         self._squad_templates[sid] = img
                         break
@@ -904,8 +914,14 @@ class BotEngine:
             self._squad_templates[squad_id] = copied
         try:
             out_path = self._squad_template_path(squad_id)
-            os.makedirs(os.path.dirname(out_path), exist_ok=True)
-            cv2.imwrite(out_path, copied)
+            parent = os.path.dirname(out_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            ok, encoded = cv2.imencode('.png', copied)
+            if not ok:
+                raise RuntimeError('cv2.imencode(.png) failed')
+            with open(out_path, 'wb') as f:
+                f.write(encoded.tobytes())
         except Exception as e:
             print(f"[-] Failed to persist Squad {squad_id} avatar: {e}")
         print(f"[*] Learned Squad {squad_id} leader avatar")
@@ -2632,11 +2648,17 @@ class BotEngine:
         print("[*] Bot engine loop exited.")
 
     def _sleep(self, seconds: float):
-        end = time.time() + seconds
-        while time.time() < end and not self.exit_event.is_set():
+        if seconds <= 0:
+            return
+        end = time.monotonic() + seconds
+        while not self.exit_event.is_set():
             if self.stop_event.is_set() or self.pause_event.is_set() or self.kill_event.is_set():
                 return
-            time.sleep(min(0.5, end - time.time()))
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            if self.exit_event.wait(min(0.5, remaining)):
+                return
 
     def _drain_commands(self):
         while True:

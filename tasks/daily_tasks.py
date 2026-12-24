@@ -26,10 +26,19 @@ def get_rally_ds_name() -> str:
 
 class MonsterType(Enum):
     DE = 'Doom Elite'
-    DS = get_rally_ds_name()
+    DS = 'DS'
     DW = 'Doom Walker'
     ZB = 'Zombie'
     UN = 'UNKNOWN'
+
+
+def get_monster_display_name(monster_type) -> str:
+    """Return the user-facing display name for a MonsterType (dynamic for DS)."""
+    if monster_type is MonsterType.DS:
+        return get_rally_ds_name()
+    if isinstance(monster_type, MonsterType):
+        return monster_type.value
+    return str(monster_type)
 
 class DigType(Enum):
     Excavator = 'Excavator'
@@ -400,13 +409,22 @@ def _poll_and_click_any(
                 timeout=timeout,
                 interval=interval,
                 scan_area=scan_area,
+                threshold=threshold,
             )
         except TypeError:
-            return task.wait_and_click(
-                template_paths[0],
-                timeout=timeout,
-                interval=interval,
-            )
+            try:
+                return task.wait_and_click(
+                    template_paths[0],
+                    timeout=timeout,
+                    interval=interval,
+                    scan_area=scan_area,
+                )
+            except TypeError:
+                return task.wait_and_click(
+                    template_paths[0],
+                    timeout=timeout,
+                    interval=interval,
+                )
 
     deadline = time.monotonic() + max(0.0, float(timeout))
     while True:
@@ -1773,8 +1791,9 @@ class JoinRallyTask(BaseTask):
                     if current_target < len(self._last_join_positions) and self._last_join_positions[current_target] is not None
                     else rally_join_btns[current_target]
                 )
+                monster_label = get_monster_display_name(monster[0])
                 print(
-                    f"[Rally] Tapping join at {join_pos} for {monster[0].value} "
+                    f"[Rally] Tapping join at {join_pos} for {monster_label} "
                     f"Lv.{monster[1]} (lead={monster[3]!r})"
                 )
                 self.driver.tap(join_pos[0], join_pos[1])
@@ -1815,8 +1834,8 @@ class JoinRallyTask(BaseTask):
                             slot = DISPATCH_SQUAD_SLOTS.get(sid)
                             if slot is None:
                                 continue
-                            _, cx = slot
-                            badge_area = (cx - 75, 1390, cx + 75, 1450)
+                            sx1, cx = slot
+                            badge_area = (sx1 - 6, 1388, sx1 + 56, 1452)
                             is_idle = self.matcher.find_template(
                                 disp, idle_path, threshold=0.78, scan_area=badge_area
                             ) is not None
@@ -1849,13 +1868,13 @@ class JoinRallyTask(BaseTask):
                     if self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=3):
                         self.dispatched_squad = chosen_sid
                         self.last_joined_type = monster[0]
-                        self.last_join_info = f'{monster[0].value} Lv.{monster[1]}'
+                        self.last_join_info = f'{monster_label} Lv.{monster[1]}'
                         print(
                             f"[Rally] Joined {monster[0].name} rally with Squad {chosen_sid}: "
-                            f"{monster[0].value} Lv.{monster[1]}, lead={monster[3]!r}"
+                            f"{monster_label} Lv.{monster[1]}, lead={monster[3]!r}"
                         )
                         self._notify(
-                            f'Joining rally: {monster[0].value}, Lv.{monster[1]}, '
+                            f'Joining rally: {monster_label}, Lv.{monster[1]}, '
                             f'lead: {monster[3]} (Squad {chosen_sid})'
                         )
                         succeeded = True
@@ -1873,9 +1892,9 @@ class JoinRallyTask(BaseTask):
                     else:
                         self.dispatched_squad = 1
                     self.last_joined_type = monster[0]
-                    self.last_join_info = f'{monster[0].value} Lv.{monster[1]}'
-                    print(f"[Rally] Joined rally: {monster[0].value} Lv.{monster[1]}, lead={monster[3]!r}")
-                    self._notify(f'Joining rally: {monster[0].value}, Lv.{monster[1]}, lead: {monster[3]}')
+                    self.last_join_info = f'{monster_label} Lv.{monster[1]}'
+                    print(f"[Rally] Joined rally: {monster_label} Lv.{monster[1]}, lead={monster[3]!r}")
+                    self._notify(f'Joining rally: {monster_label}, Lv.{monster[1]}, lead: {monster[3]}')
                     succeeded = True
                     return monster
                 else:

@@ -36,6 +36,23 @@ class TestAdbDriver(unittest.TestCase):
         self.assertEqual(fake_pipe.communicate.call_count, 2)
         mock_reconn.assert_called_once()
 
+    def test_screenshot_keyboard_interrupt_cleans_up_popen_and_pipes(self):
+        drv = self._make_driver()
+        fake_pipe = MagicMock()
+        fake_pipe.stdout = MagicMock()
+        fake_pipe.stderr = MagicMock()
+        fake_pipe.communicate.side_effect = KeyboardInterrupt()
+        with patch('core.adb_driver.subprocess.Popen', return_value=fake_pipe), \
+             patch.object(drv, '_ensure_connection', return_value=True) as mock_reconn:
+            with self.assertRaises(KeyboardInterrupt):
+                drv.screenshot()
+
+        fake_pipe.kill.assert_called_once()
+        fake_pipe.wait.assert_called_once_with(timeout=2)
+        fake_pipe.stdout.close.assert_called_once()
+        fake_pipe.stderr.close.assert_called_once()
+        mock_reconn.assert_not_called()
+
     def test_shell_timeout_retries_once_and_returns_false(self):
         drv = self._make_driver()
         with patch('core.adb_driver.subprocess.run', side_effect=subprocess.TimeoutExpired(cmd='adb', timeout=1.0)) as mock_run, \
@@ -372,6 +389,74 @@ class TestMuMuDriver(unittest.TestCase):
         mock_ready.assert_called_once_with()
         raw2 = '測試'.encode('utf-8')
         m2._dll.nemu_input_text.assert_called_once_with(7, len(raw2), raw2)
+
+    def test_run_manager_errcode_parsing_and_space_joined_error_output(self):
+        m = self._make_mumu()
+
+        # Success JSON payloads: non-dict JSON, missing/None/0/"0"/False/"" errcode
+        for stdout in (
+            '{"errcode": 0}',
+            '{"errcode": "0"}',
+            '{"errcode": false}',
+            '{"errcode": ""}',
+            '{"errcode": null}',
+            '{"note": "errcode ok"}',
+            '["errcode"]',
+            '"errcode"',
+        ):
+            proc = MagicMock(returncode=0, stdout=stdout, stderr='')
+            with patch('core.mumu_driver.subprocess.run', return_value=proc):
+                self.assertTrue(m._run_manager(['sh'], 'ok-case'), stdout)
+
+        # Failure JSON payloads: nonzero int/str or True errcode
+        for stdout in (
+            '{"errcode": 1}',
+            '{"errcode": "1"}',
+            '{"errcode": true}',
+            '{"errcode": -5}',
+        ):
+            proc = MagicMock(returncode=0, stdout=stdout, stderr='')
+            with patch('core.mumu_driver.subprocess.run', return_value=proc), \
+                 patch('core.mumu_driver.logger.error'):
+                self.assertFalse(m._run_manager(['sh'], 'fail-case'), stdout)
+
+        # Non-empty stdout & stderr are joined with a space in logged error details
+        fail_proc = MagicMock(returncode=1, stdout='out msg\n', stderr='err msg\n')
+        with patch('core.mumu_driver.subprocess.run', return_value=fail_proc), \
+             patch('core.mumu_driver.logger.error') as mock_err:
+            self.assertFalse(m._run_manager(['sh'], 'join-case'))
+        mock_err.assert_called_once()
+        self.assertIn('out msg err msg', mock_err.call_args.args[0])
+
+    def test_clear_gallery_dir_continues_after_locked_file_oserror(self):
+        m = self._make_mumu()
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = os.path.join(tmp, 'MuMuShared')
+            vs_dir = os.path.join(shared, 'Pictures', 'vs_records')
+            os.makedirs(vs_dir, exist_ok=True)
+            f_a = os.path.join(vs_dir, 'a_ok.png')
+            f_locked = os.path.join(vs_dir, 'b_locked.png')
+            f_c = os.path.join(vs_dir, 'c_ok.png')
+            for p in (f_a, f_locked, f_c):
+                with open(p, 'wb') as f:
+                    f.write(b'data')
+
+            real_unlink = os.unlink
+
+            def flaky_unlink(path):
+                if os.path.basename(path) == 'b_locked.png':
+                    raise PermissionError('file is locked')
+                return real_unlink(path)
+
+            with patch('core.mumu_driver.os.unlink', side_effect=flaky_unlink), \
+                 patch('core.mumu_driver.logger.error') as mock_err:
+                ok = m.clear_gallery_dir(gallery_subdir='vs_records', shared_dir=shared, notify_android=False)
+
+            self.assertFalse(ok)
+            self.assertFalse(os.path.exists(f_a))
+            self.assertTrue(os.path.exists(f_locked))
+            self.assertFalse(os.path.exists(f_c))
+            mock_err.assert_called_once()
 
 
 if __name__ == '__main__':

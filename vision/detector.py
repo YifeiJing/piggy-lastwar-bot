@@ -82,7 +82,11 @@ class GameObjectDetector:
         return np.expand_dims(blob, axis=0), scale, pad_x, pad_y
 
     def detect(self, screenshot_bgr):
-        if screenshot_bgr is None or getattr(screenshot_bgr, "size", 0) == 0:
+        if (
+            screenshot_bgr is None
+            or getattr(screenshot_bgr, "ndim", 0) < 2
+            or getattr(screenshot_bgr, "size", 0) == 0
+        ):
             return []
 
         orig_h, orig_w = screenshot_bgr.shape[:2]

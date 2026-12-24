@@ -32,6 +32,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 import urllib.request
 
 import cv2
+import numpy as np
 
 import config
 from core.adb_driver import AdbDriver
@@ -319,6 +320,31 @@ def _is_saturday_gather_pause(now_dt: Optional[datetime] = None) -> bool:
     return (now.weekday() == 5 and now.hour >= 11) or (now.weekday() == 6 and now.hour < 11)
 
 
+def _read_image_unicode(path: str, flags: int = cv2.IMREAD_COLOR):
+    """Read an image via np.fromfile + cv2.imdecode so non-ASCII Windows paths work."""
+    try:
+        raw = np.fromfile(path, dtype=np.uint8)
+    except (OSError, ValueError):
+        return None
+    if raw.size == 0:
+        return None
+    try:
+        return cv2.imdecode(raw, flags)
+    except cv2.error:
+        return None
+
+
+def _write_image_unicode(path: str, image) -> bool:
+    """Write an image via cv2.imencode + open('wb') so non-ASCII Windows paths work."""
+    ext = os.path.splitext(path)[1] or '.png'
+    ok, buf = cv2.imencode(ext, image)
+    if not ok:
+        return False
+    with open(path, 'wb') as f:
+        f.write(buf.tobytes())
+    return True
+
+
 def _save_alt_squad_template(log_dir: str, user_id: str, squad_id: int, template_img) -> None:
     """Persist a learned squad leader portrait inside logs_alt/ (never logs/)."""
     if template_img is None or getattr(template_img, 'size', 0) == 0:
@@ -329,7 +355,8 @@ def _save_alt_squad_template(log_dir: str, user_id: str, squad_id: int, template
     out_path = os.path.join(log_dir, f'squad_{uid_slug}_{squad_id}.png')
     try:
         os.makedirs(log_dir, exist_ok=True)
-        cv2.imwrite(out_path, template_img)
+        if not _write_image_unicode(out_path, template_img):
+            print(f"[-] [alt] Failed to encode Squad {squad_id} avatar for {out_path}")
     except Exception as e:
         print(f"[-] [alt] Failed to save Squad {squad_id} avatar to {out_path}: {e}")
 
@@ -864,9 +891,14 @@ def _share_location_via_chat(
         print(traceback.format_exc())
         return False
     finally:
-        _return_to_world_map(
-            driver, assets_dir, matcher, stop_event, stuck_task_cls=stuck_task_cls
-        )
+        try:
+            _return_to_world_map(
+                driver, assets_dir, matcher, stop_event, stuck_task_cls=stuck_task_cls
+            )
+        except TaskKilled:
+            raise
+        except Exception as exc:
+            print(f"[-] [alt] Cleanup _return_to_world_map failed after location share: {exc}")
 
 
 def _handle_base_relocated(
@@ -1191,9 +1223,14 @@ def _join_alliance(
         print(traceback.format_exc())
         return False, f'Error: {e}'
     finally:
-        _return_to_world_map(
-            driver, assets_dir, matcher, stop_event, stuck_task_cls=stuck_task_cls
-        )
+        try:
+            _return_to_world_map(
+                driver, assets_dir, matcher, stop_event, stuck_task_cls=stuck_task_cls
+            )
+        except TaskKilled:
+            raise
+        except Exception as exc:
+            print(f"[-] [alt] Cleanup _return_to_world_map failed after join alliance: {exc}")
 
 
 def _parse_crystal_boss_remaining_attacks(texts) -> Tuple[Optional[int], Optional[int]]:
@@ -1768,9 +1805,14 @@ def _attack_crystal_boss(
                 result['error_screenshot'] = driver.screenshot()
             except Exception as e:
                 print(f"[-] [alt] Failed to capture Crystal Boss error screenshot: {e}")
-        _return_to_world_map(
-            driver, assets_dir, matcher, stop_event, stuck_task_cls=stuck_task_cls
-        )
+        try:
+            _return_to_world_map(
+                driver, assets_dir, matcher, stop_event, stuck_task_cls=stuck_task_cls
+            )
+        except TaskKilled:
+            raise
+        except Exception as exc:
+            print(f"[-] [alt] Cleanup _return_to_world_map failed after Crystal Boss: {exc}")
 
 
 def _tap_base_and_gold_mine(
@@ -2714,7 +2756,7 @@ def _scan_sidebar_gather_remaining(
                 print(f"[*] [alt] Xi scan sq{sid}: template=no -> skipped")
                 continue
 
-            tmpl_img = cv2.imread(tmpl_path)
+            tmpl_img = _read_image_unicode(tmpl_path)
             if tmpl_img is None or getattr(tmpl_img, 'size', 0) == 0:
                 print(f"[*] [alt] Xi scan sq{sid}: template=no (unreadable) -> skipped")
                 continue

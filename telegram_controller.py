@@ -257,7 +257,7 @@ class TelegramController:
         access = TELEGRAM_CHAT_ACCESS.get(chat_id)
         if access == 'admin':
             return None
-        if isinstance(access, (list, set, frozenset)):
+        if isinstance(access, (list, tuple, set, frozenset)):
             return frozenset(access)
         # Legacy TELEGRAM_ALLOWED_CHATS entries are admins.
         if chat_id in TELEGRAM_ALLOWED_CHATS:
@@ -1101,11 +1101,14 @@ class TelegramController:
             if preview is not None:
                 img_bytes = await asyncio.to_thread(_encode_jpeg, preview, 85)
                 if img_bytes is not None:
-                    await self.application.bot.send_photo(
-                        chat_id=chat_id,
-                        photo=BytesIO(img_bytes),
-                        caption='👥 Tracked Squad 1-4 Leader Avatars',
-                    )
+                    try:
+                        await self.application.bot.send_photo(
+                            chat_id=chat_id,
+                            photo=BytesIO(img_bytes),
+                            caption='👥 Tracked Squad 1-4 Leader Avatars',
+                        )
+                    except Exception as e:
+                        await msg.reply_text(f"⚠️ Couldn't send squad preview photo: {e}")
         elif cmd == '/learnsquads':
             if hasattr(engine, 'queue_task'):
                 engine.queue_task('learn_squads')

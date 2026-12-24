@@ -98,6 +98,49 @@ class TestTemplateMatcher(unittest.TestCase):
         with mock.patch('vision.matcher.cv2.minMaxLoc', return_value=(0.0, float('nan'), (0, 0), (10, 10))):
             self.assertIsNone(TemplateMatcher.find_template_img(screen, tmpl, threshold=0.5))
 
+    def test_unicode_template_path_loads_and_matches(self):
+        uni_path = os.path.join(self._tmp.name, '中文_模板.png')
+        ok, buf = cv2.imencode('.png', self.tpl)
+        self.assertTrue(ok)
+        buf.tofile(uni_path)
+
+        screen = np.zeros((240, 240, 3), dtype=np.uint8)
+        screen[60:100, 80:140] = self.tpl
+
+        self.assertEqual(TemplateMatcher.find_template(screen, uni_path, threshold=0.9), (110, 80))
+        self.assertEqual(TemplateMatcher.find_template_color(screen, uni_path, threshold=0.9), (110, 80))
+        self.assertIn((110, 80), TemplateMatcher.find_all_templates(screen, uni_path, threshold=0.9))
+
+        bgra_tpl = np.dstack([self.tpl, np.full((40, 60), 255, dtype=np.uint8)])
+        masked_path = os.path.join(self._tmp.name, '中文_遮罩.png')
+        ok_m, buf_m = cv2.imencode('.png', bgra_tpl)
+        self.assertTrue(ok_m)
+        buf_m.tofile(masked_path)
+
+        hits = TemplateMatcher.find_all_masked(screen, masked_path, threshold=0.9)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual((hits[0][0], hits[0][1]), (110, 80))
+
+    def test_find_all_templates_converts_bgra_to_bgr_for_color_matching(self):
+        rng = np.random.RandomState(42)
+        color_tpl = np.zeros((40, 60, 3), dtype=np.uint8)
+        color_tpl[:20, :, 2] = rng.randint(120, 255, (20, 60), dtype=np.uint8)  # bright red top
+        color_tpl[20:, :, 0] = rng.randint(120, 255, (20, 60), dtype=np.uint8)  # bright blue bottom
+        color_tpl_path = os.path.join(self._tmp.name, 'color_tpl.png')
+        cv2.imwrite(color_tpl_path, color_tpl)
+
+        # Grayscale-identical decoy: matches in gray space, but differs in BGR color space
+        gray_decoy = cv2.cvtColor(cv2.cvtColor(color_tpl, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+
+        screen_bgr = np.zeros((300, 300, 3), dtype=np.uint8)
+        screen_bgr[40:80, 40:100] = color_tpl
+        screen_bgr[160:200, 160:220] = gray_decoy
+        screen_bgra = cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2BGRA)
+
+        hits = TemplateMatcher.find_all_templates(screen_bgra, color_tpl_path, threshold=0.95)
+        self.assertIn((70, 60), hits)
+        self.assertFalse(any(abs(x - 190) <= 5 and abs(y - 180) <= 5 for x, y in hits))
+
 
 class _FakeSession:
     def __init__(self, output):
@@ -124,6 +167,14 @@ class TestGameObjectDetector(unittest.TestCase):
         det = self._make_detector([[320, 320, 40, 40, 0.9, 0.1]])
         self.assertEqual(det.detect(None), [])
         self.assertEqual(det.detect(np.zeros((0, 0, 3), dtype=np.uint8)), [])
+
+    def test_sub_2d_and_empty_arrays_return_empty(self):
+        det = self._make_detector([[320, 320, 40, 40, 0.9, 0.1]])
+        self.assertEqual(det.detect(np.array(1, dtype=np.uint8)), [])
+        self.assertEqual(det.detect(np.array([1, 2, 3], dtype=np.uint8)), [])
+        self.assertEqual(det.detect(np.zeros((0,), dtype=np.uint8)), [])
+        self.assertEqual(det.detect(np.zeros((0, 10), dtype=np.uint8)), [])
+        self.assertEqual(det.detect(np.zeros((10, 0, 3), dtype=np.uint8)), [])
 
     def test_nms_and_descending_confidence_sorting(self):
         # Anchor 0: low-conf overlapping class 0 at (320, 320)

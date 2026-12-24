@@ -8,6 +8,20 @@ import cv2
 import numpy as np
 
 
+def _read_image(path: str, flags: int = cv2.IMREAD_COLOR) -> Optional[np.ndarray]:
+    """Read an image via np.fromfile + cv2.imdecode so non-ASCII Windows paths work."""
+    try:
+        raw = np.fromfile(path, dtype=np.uint8)
+    except (OSError, ValueError):
+        return None
+    if raw.size == 0:
+        return None
+    try:
+        return cv2.imdecode(raw, flags)
+    except cv2.error:
+        return None
+
+
 def _to_gray(img: np.ndarray) -> Optional[np.ndarray]:
     if img is None or getattr(img, 'size', 0) == 0:
         return None
@@ -56,7 +70,7 @@ class TemplateMatcher:
                 if cached is not None and cached[0] == mtime:
                     return cached[1]
 
-        template = cv2.imread(template_path)
+        template = _read_image(template_path, cv2.IMREAD_COLOR)
         if template is None or getattr(template, 'size', 0) == 0:
             if mtime is not None:
                 with cls._cache_lock:
@@ -90,7 +104,7 @@ class TemplateMatcher:
                 if cached is not None and cached[0] == mtime:
                     return cached[1]
 
-        raw = cv2.imread(template_path, cv2.IMREAD_UNCHANGED)
+        raw = _read_image(template_path, cv2.IMREAD_UNCHANGED)
         if raw is None or getattr(raw, 'size', 0) == 0 or raw.ndim != 3 or raw.shape[2] != 4:
             if mtime is not None:
                 with cls._cache_lock:
@@ -285,10 +299,18 @@ class TemplateMatcher:
         if screen_crop.ndim != template.ndim or (
             screen_crop.ndim == 3 and screen_crop.shape[2] != template.shape[2]
         ):
-            screen_crop = _to_gray(screen_crop)
-            template = _to_gray(template)
-            if screen_crop is None or template is None:
-                return []
+            if (
+                screen_crop.ndim == 3
+                and screen_crop.shape[2] == 4
+                and template.ndim == 3
+                and template.shape[2] == 3
+            ):
+                screen_crop = cv2.cvtColor(screen_crop, cv2.COLOR_BGRA2BGR)
+            else:
+                screen_crop = _to_gray(screen_crop)
+                template = _to_gray(template)
+                if screen_crop is None or template is None:
+                    return []
 
         t_h, t_w = template.shape[:2]
         s_h, s_w = screen_crop.shape[:2]

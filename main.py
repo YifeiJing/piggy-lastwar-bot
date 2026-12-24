@@ -127,10 +127,15 @@ def main(argv=None) -> int:
 
     engines = {}
     drivers = {}
+    seen_uids = set()
     ocr_warmed = False
 
     for acc in filter_main_accounts(ACCOUNTS):
         uid = acc.get('user_id', '<unknown>')
+        if uid in seen_uids:
+            print(f"[!] Duplicate user_id {uid!r} in ACCOUNTS — skipping to avoid overwriting earlier engine/driver.")
+            continue
+        seen_uids.add(uid)
         drv = None
         try:
             drv = build_driver(acc)

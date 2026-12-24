@@ -6523,6 +6523,144 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
                 delta=1.0,
             )
 
+    def test_save_and_read_squad_template_with_non_ascii_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            unicode_dir = os.path.join(tmp, '小號日誌_日本語')
+            uid = '測試小號1'
+            # High-contrast synthetic portrait (std >> SQUAD_TEMPLATE_MIN_STD)
+            rng = np.random.RandomState(42)
+            tmpl = rng.randint(0, 255, size=(40, 58, 3), dtype=np.uint8)
+
+            alt_main._save_alt_squad_template(unicode_dir, uid, 2, tmpl)
+            saved_path = os.path.join(unicode_dir, f'squad_{uid}_2.png')
+            self.assertTrue(os.path.isfile(saved_path))
+
+            decoded = alt_main._read_image_unicode(saved_path)
+            self.assertIsNotNone(decoded)
+            self.assertTrue(np.array_equal(decoded, tmpl))
+
+            # Verify _scan_sidebar_gather_remaining reads the non-ASCII template path cleanly
+            screen = np.zeros((1600, 900, 3), dtype=np.uint8)
+            screen[420:460, 20:78] = tmpl
+
+            class FakeSidebarMatcher:
+                def find_template_img(self, scr, img, threshold=0.80, scan_area=None):
+                    self.last_img = img
+                    return (49, 440)
+
+            class FakeSidebarOCR:
+                def extract_texts(self, scr, scan_area=None):
+                    return ['採集中', '01:00:00']
+
+            matcher = FakeSidebarMatcher()
+            durations, matched_sids = alt_main._scan_sidebar_gather_remaining(
+                screen=screen,
+                ocr_engine=FakeSidebarOCR(),
+                alt_log_dir=unicode_dir,
+                user_id=uid,
+                matcher=matcher,
+                assets_dir='',
+                expected_count=1,
+                return_matched_sids=True,
+            )
+            self.assertEqual(matched_sids, {2})
+            self.assertEqual(durations, [3600.0])
+            self.assertTrue(np.array_equal(matcher.last_img, tmpl))
+
+    def test_finally_return_to_world_map_guards_errors_and_propagates_task_killed(self):
+        frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+
+        class MinimalDriver:
+            def screenshot(self):
+                return frame
+
+            def tap(self, *a, **kw):
+                pass
+
+            def swipe(self, *a, **kw):
+                pass
+
+        class EntryOnlyMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                if os.path.basename(path) == alt_main.CRYSTAL_BOSS_ENTRY_TEMPLATE:
+                    return (800, 500)
+                return None
+
+        class EmptyOCR:
+            def extract_texts(self, *a, **kw):
+                return []
+
+        drv = MinimalDriver()
+        matcher = EntryOnlyMatcher()
+        ocr = EmptyOCR()
+        acc = {'relocate_notify_target': 'TargetFriend'}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            entry_file = os.path.join(tmp, alt_main.CRYSTAL_BOSS_ENTRY_TEMPLATE)
+            with open(entry_file, 'wb') as f:
+                f.write(b'stub')
+
+            # 1. Non-TaskKilled exception in finally _return_to_world_map must NOT escape
+            calls = []
+
+            def boom_cleanup(*a, **kw):
+                calls.append(True)
+                raise RuntimeError('cleanup boom')
+
+            with mock.patch.object(
+                alt_main, '_return_to_world_map', side_effect=boom_cleanup
+            ), mock.patch.object(
+                alt_main, '_poll_template_pos', return_value=None
+            ), mock.patch.object(
+                alt_main, '_poll_ocr_target_center', return_value=None
+            ), mock.patch.object(
+                alt_main, '_poll_template_with_screen', return_value=(None, None)
+            ), mock.patch.object(
+                alt_main, '_interruptible_sleep', return_value=False
+            ):
+                ok_share = alt_main._share_location_via_chat(
+                    driver=drv, acc=acc, assets_dir=tmp, matcher=matcher, ocr_engine=ocr, stop_event=None
+                )
+                self.assertFalse(ok_share)
+
+                ok_join, reason_join = alt_main._join_alliance(
+                    driver=drv, target_alliance='DGET', assets_dir=tmp, matcher=matcher, ocr_engine=ocr, stop_event=None
+                )
+                self.assertFalse(ok_join)
+                self.assertIsInstance(reason_join, str)
+
+                cb_res = alt_main._attack_crystal_boss(
+                    driver=drv, acc=acc, assets_dir=tmp, matcher=matcher, ocr_engine=ocr, stop_event=None
+                )
+                self.assertIsInstance(cb_res, dict)
+                self.assertTrue(cb_res['detected'])
+            self.assertEqual(len(calls), 3)
+
+            # 2. TaskKilled in finally _return_to_world_map MUST still propagate
+            with mock.patch.object(
+                alt_main, '_return_to_world_map', side_effect=alt_main.TaskKilled('killed in cleanup')
+            ), mock.patch.object(
+                alt_main, '_poll_template_pos', return_value=None
+            ), mock.patch.object(
+                alt_main, '_poll_ocr_target_center', return_value=None
+            ), mock.patch.object(
+                alt_main, '_poll_template_with_screen', return_value=(None, None)
+            ), mock.patch.object(
+                alt_main, '_interruptible_sleep', return_value=False
+            ):
+                with self.assertRaises(alt_main.TaskKilled):
+                    alt_main._share_location_via_chat(
+                        driver=drv, acc=acc, assets_dir=tmp, matcher=matcher, ocr_engine=ocr, stop_event=None
+                    )
+                with self.assertRaises(alt_main.TaskKilled):
+                    alt_main._join_alliance(
+                        driver=drv, target_alliance='DGET', assets_dir=tmp, matcher=matcher, ocr_engine=ocr, stop_event=None
+                    )
+                with self.assertRaises(alt_main.TaskKilled):
+                    alt_main._attack_crystal_boss(
+                        driver=drv, acc=acc, assets_dir=tmp, matcher=matcher, ocr_engine=ocr, stop_event=None
+                    )
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -67,12 +67,16 @@ if __name__ == "__main__":
                 buf = [part.strip() for part in line.split(',')]
                 if len(buf) < 2:
                     continue
+                try:
+                    label = int(buf[1])
+                except (ValueError, IndexError):
+                    continue
                 img = cv2.imread(buf[0])
                 if img is None:
                     print(f'[-] Failed to read image: {buf[0]}')
                     continue
                 determine_dig_type(img, detector)
-                expected = 'drone' if int(buf[1]) == 0 else 'excavator'
+                expected = 'drone' if label == 0 else 'excavator'
                 print(f'file: {buf[0]}, type: {expected}')
     else:
         parser.error('Expected <image_path> or: list <csv_path>')

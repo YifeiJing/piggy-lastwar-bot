@@ -45,6 +45,18 @@ class TestAnnotateCoordinates(unittest.TestCase):
         # y-axis label starts at step=100, so (0..18, 0..24) contains only a single '0' label without overlap
         self.assertTrue(np.any(np.all(out[100:120, 0:40] == LABEL_FG, axis=2)))
 
+    def test_bgra_input_converted_to_bgr_and_annotated(self):
+        bgr = self._noise(h=300, w=300)
+        bgra = np.dstack([bgr, np.full((300, 300), 255, dtype=np.uint8)])
+        original = bgra.copy()
+        out = annotate_coordinates(bgra, step=100)
+        self.assertEqual(out.shape, (300, 300, 3))
+        self.assertTrue(np.array_equal(bgra, original))
+        self.assertTrue(np.array_equal(out[100, 200], GRID_COLOR))
+        corner = out[0:20, 0:30]
+        self.assertTrue(np.any(np.all(corner == LABEL_FG, axis=2)))
+        self.assertTrue(np.any(np.all(corner == LABEL_BG, axis=2)))
+
 
 if __name__ == '__main__':
     unittest.main()

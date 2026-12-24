@@ -1768,8 +1768,9 @@ class TestJoinRallyTaskRegressions(unittest.TestCase):
         class Squad2IdleMatcher:
             def find_template(self, scr, path, threshold=0.78, scan_area=None):
                 name = os.path.basename(path)
-                if name == 'squad_idle_zz.png' and scan_area and scan_area[0] < dt_mod.DISPATCH_SQUAD_SLOTS[2][1] < scan_area[2]:
-                    return (dt_mod.DISPATCH_SQUAD_SLOTS[2][1], 1410)
+                s2_sx1 = dt_mod.DISPATCH_SQUAD_SLOTS[2][0]
+                if name == 'squad_idle_zz.png' and scan_area and scan_area[0] < s2_sx1 < scan_area[2]:
+                    return (s2_sx1 + 20, 1410)
                 return None
 
         t2.matcher = Squad2IdleMatcher()
@@ -1803,8 +1804,8 @@ class TestJoinRallyTaskRegressions(unittest.TestCase):
 
     def test_de_dispatch_selects_squad_3_when_2_busy_and_aborts_when_both_busy(self):
         prefs = [{'name': 'DE', 'enabled': True, 'level': [20, 30], 'whitelist': []}]
-        s2_cx = dt_mod.DISPATCH_SQUAD_SLOTS[2][1]
-        s3_cx = dt_mod.DISPATCH_SQUAD_SLOTS[3][1]
+        s2_sx1, s2_cx = dt_mod.DISPATCH_SQUAD_SLOTS[2]
+        s3_sx1, s3_cx = dt_mod.DISPATCH_SQUAD_SLOTS[3]
         disp_frame = np.zeros((1600, 900, 3), dtype=np.uint8)
 
         # Case A: Squad 2 busy, Squad 3 idle -> taps Squad 3 card then send_out_btn
@@ -1823,10 +1824,10 @@ class TestJoinRallyTaskRegressions(unittest.TestCase):
                 name = os.path.basename(path)
                 if not scan_area:
                     return None
-                if scan_area[0] < s2_cx < scan_area[2] and name == 'squad_busy_arrow.png':
-                    return (s2_cx, 1410)
-                if scan_area[0] < s3_cx < scan_area[2] and name == 'squad_idle_zz.png':
-                    return (s3_cx, 1410)
+                if scan_area[0] < s2_sx1 < scan_area[2] and name == 'squad_busy_arrow.png':
+                    return (s2_sx1 + 20, 1410)
+                if scan_area[0] < s3_sx1 < scan_area[2] and name == 'squad_idle_zz.png':
+                    return (s3_sx1 + 20, 1410)
                 return None
 
         task_a.matcher = Squad2BusySquad3IdleMatcher()
@@ -1938,8 +1939,8 @@ class TestJoinRallyTaskRegressions(unittest.TestCase):
         self.assertFalse(t_skip.run(trigger_pos=(800, 1000), available_squads={1, 3}))
 
         # Custom DW squads=[2, 4]: Squad 2 busy, Squad 4 idle -> taps Squad 4 card + send_out_btn
-        s2_cx = dt_mod.DISPATCH_SQUAD_SLOTS[2][1]
-        s4_cx = dt_mod.DISPATCH_SQUAD_SLOTS[4][1]
+        s2_sx1, s2_cx = dt_mod.DISPATCH_SQUAD_SLOTS[2]
+        s4_sx1, s4_cx = dt_mod.DISPATCH_SQUAD_SLOTS[4]
         disp_frame = np.zeros((1600, 900, 3), dtype=np.uint8)
         drv_ok = FakeDriver()
         t_ok = JoinRallyTask(drv_ok, rally_preference=prefs)
@@ -1956,10 +1957,10 @@ class TestJoinRallyTaskRegressions(unittest.TestCase):
                 name = os.path.basename(path)
                 if not scan_area:
                     return None
-                if scan_area[0] < s2_cx < scan_area[2] and name == 'squad_busy_arrow.png':
-                    return (s2_cx, 1410)
-                if scan_area[0] < s4_cx < scan_area[2] and name == 'squad_idle_zz.png':
-                    return (s4_cx, 1410)
+                if scan_area[0] < s2_sx1 < scan_area[2] and name == 'squad_busy_arrow.png':
+                    return (s2_sx1 + 20, 1410)
+                if scan_area[0] < s4_sx1 < scan_area[2] and name == 'squad_idle_zz.png':
+                    return (s4_sx1 + 20, 1410)
                 return None
 
         t_ok.matcher = S2BusyS4IdleMatcher()
@@ -2007,12 +2008,12 @@ class TestJoinRallyTaskRegressions(unittest.TestCase):
                     name = os.path.basename(path)
                     if not scan_area:
                         return None
-                    for sid, (_, cx) in dt_mod.DISPATCH_SQUAD_SLOTS.items():
-                        if scan_area[0] < cx < scan_area[2]:
+                    for sid, (sx1, _) in dt_mod.DISPATCH_SQUAD_SLOTS.items():
+                        if scan_area[0] < sx1 < scan_area[2]:
                             if sid in idle_sids and name == 'squad_idle_zz.png':
-                                return (cx, 1410)
+                                return (sx1 + 20, 1410)
                             if sid not in idle_sids and name == 'squad_busy_arrow.png':
-                                return (cx, 1410)
+                                return (sx1 + 20, 1410)
                     return None
             return DispatchMatcher()
 
@@ -2092,12 +2093,12 @@ class TestJoinRallyTaskRegressions(unittest.TestCase):
                     name = os.path.basename(path)
                     if not scan_area:
                         return None
-                    for sid, (_, cx) in dt_mod.DISPATCH_SQUAD_SLOTS.items():
-                        if scan_area[0] < cx < scan_area[2]:
+                    for sid, (sx1, _) in dt_mod.DISPATCH_SQUAD_SLOTS.items():
+                        if scan_area[0] < sx1 < scan_area[2]:
                             if sid in idle_sids and name == 'squad_idle_zz.png':
-                                return (cx, 1410)
+                                return (sx1 + 20, 1410)
                             if sid not in idle_sids and name == 'squad_busy_arrow.png':
-                                return (cx, 1410)
+                                return (sx1 + 20, 1410)
                     return None
             return DispatchMatcher()
 
@@ -4136,8 +4137,9 @@ class TestReviewFixesTasks(unittest.TestCase):
                 if name == 'send_out_btn.png':
                     return (450, 1300)
                 if name == 'squad_idle_zz.png':
-                    # Only Squad 2 is IDLE when scan_area covers Squad 2 (cx=370)
-                    return (370, 1410) if scan_area and scan_area[0] <= 370 <= scan_area[2] else None
+                    # Only Squad 2 is IDLE when scan_area covers Squad 2 badge (sx1=282)
+                    s2_sx1 = dt_mod.DISPATCH_SQUAD_SLOTS[2][0]
+                    return (s2_sx1 + 20, 1410) if scan_area and scan_area[0] <= s2_sx1 <= scan_area[2] else None
                 return None
 
         t_ocr = dt_mod.JoinRallyTask(FakeDriver(screen=frame))
@@ -4559,6 +4561,193 @@ class TestAllianceDonateTask(unittest.TestCase):
         self.assertTrue(ok2)
         self.assertEqual(task.last_donated_count, 4)
         self.assertEqual(taps.count((635, 1205)), 4)
+
+    def test_return_to_home_checks_home_after_final_max_click(self):
+        from unittest import mock
+
+        def _make_step_task(frames):
+            driver = FakeDriver()
+            task = LuckyGiftTask(driver)
+
+            class FrameSequenceMatcher:
+                def __init__(self):
+                    self.screen_idx = -1
+
+                def find_template(self, screen, path, threshold=0.82, scan_area=None):
+                    cur = frames[min(self.screen_idx, len(frames) - 1)]
+                    return cur.get(os.path.basename(path))
+
+            matcher = FrameSequenceMatcher()
+            orig_screenshot = driver.screenshot
+
+            def step_screenshot():
+                matcher.screen_idx += 1
+                return orig_screenshot()
+
+            driver.screenshot = step_screenshot
+            task.matcher = matcher
+            return task, driver
+
+        with mock.patch('tasks.base_task.time.sleep'):
+            # Lands on home right after the 2nd (max_clicks-th) tap -> must return True
+            t_ok, drv_ok = _make_step_task([
+                {'go_back_btn.png': (50, 1500)},
+                {'go_back_btn.png': (50, 1500)},
+                {'base_btn.png': (100, 100)},
+            ])
+            self.assertTrue(t_ok.return_to_home(max_clicks=2))
+            self.assertEqual(len(drv_ok.taps), 2)
+
+            # Still showing go_back_btn after max_clicks taps -> must NOT tap again and return False
+            t_stuck, drv_stuck = _make_step_task([
+                {'go_back_btn.png': (50, 1500)},
+                {'go_back_btn.png': (50, 1500)},
+                {'go_back_btn.png': (50, 1500), 'base_btn.png': (100, 100)},
+            ])
+            self.assertFalse(t_stuck.return_to_home(max_clicks=2))
+            self.assertEqual(len(drv_stuck.taps), 2)
+
+    def test_monster_type_ds_canonical_value_and_dynamic_display_name(self):
+        from unittest import mock
+        import config as cfg_mod
+
+        # Canonical enum value is distinct from DE/DW/ZB/UN and never aliases them
+        self.assertIsNot(MonsterType.DS, MonsterType.DE)
+        self.assertIsNot(MonsterType.DS, MonsterType.DW)
+        self.assertIsNot(MonsterType.DS, MonsterType.ZB)
+        self.assertEqual(MonsterType.DS.name, 'DS')
+        self.assertEqual(dt_mod.get_monster_display_name(MonsterType.DE), 'Doom Elite')
+        self.assertEqual(dt_mod.get_monster_display_name(MonsterType.DW), 'Doom Walker')
+        self.assertEqual(dt_mod.get_monster_display_name(MonsterType.ZB), 'Zombie')
+
+        # Even if RALLY_DS_NAME matches DE's value, DS remains distinct and display helper is dynamic
+        with mock.patch.object(cfg_mod, 'RALLY_DS_NAME', 'Doom Elite'):
+            self.assertIsNot(MonsterType.DS, MonsterType.DE)
+            self.assertEqual(dt_mod.get_monster_display_name(MonsterType.DS), 'Doom Elite')
+
+        # Dynamic RALLY_DS_NAME update flows into JoinRallyTask notifications and last_join_info
+        frame = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        s2_sx1 = dt_mod.DISPATCH_SQUAD_SLOTS[2][0]
+
+        class DSMatcher:
+            def find_template(self, _img, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'go_back_btn.png':
+                    return (50, 50)
+                if name == 'send_out_btn.png':
+                    return (450, 1300)
+                if name == 'squad_idle_zz.png' and scan_area and scan_area[0] <= s2_sx1 <= scan_area[2]:
+                    return (s2_sx1 + 20, 1410)
+                return None
+
+        with mock.patch.object(cfg_mod, 'RALLY_DS_NAME', '自訂BOSS'):
+            self.assertEqual(dt_mod.get_monster_display_name(MonsterType.DS), '自訂BOSS')
+            notes = []
+            task = JoinRallyTask(
+                FakeDriver(screen=frame),
+                rally_preference=[{'name': 'DS', 'enabled': True, 'level': [1, 30], 'squads': [2], 'whitelist': []}],
+            )
+            task._sleep = lambda _s: None
+            task.matcher = DSMatcher()
+            task.set_notifier(notes.append)
+            task.analyze_rally_info = lambda: [(MonsterType.DS, 28, True, 'LeadCustom')]
+            task._last_join_positions = [(460, 460)]
+            res = task.run(trigger_pos=(800, 1000), available_squads={2})
+            self.assertIsNot(res, False)
+            self.assertIs(task.last_joined_type, MonsterType.DS)
+            self.assertEqual(task.last_join_info, '自訂BOSS Lv.28')
+            self.assertTrue(any('自訂BOSS' in n for n in notes), notes)
+
+    def test_poll_and_click_any_forwards_threshold_for_single_template(self):
+        seen_calls = []
+
+        class RecordingTask:
+            def _raise_if_killed(self):
+                pass
+
+            def wait_and_click(self, path, timeout=10, interval=0.8, scan_area=None, threshold=0.82):
+                seen_calls.append((path, timeout, interval, scan_area, threshold))
+                return True
+
+        ok = dt_mod._poll_and_click_any(
+            RecordingTask(),
+            ['single_tmpl.png'],
+            timeout=2.5,
+            interval=0.2,
+            threshold=0.75,
+            scan_area=(10, 20, 30, 40),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(
+            seen_calls,
+            [('single_tmpl.png', 2.5, 0.2, (10, 20, 30, 40), 0.75)],
+        )
+
+        # Default threshold=0.8 must also be passed explicitly (not dropped to 0.82)
+        seen_calls.clear()
+        dt_mod._poll_and_click_any(RecordingTask(), ['default_thresh.png'])
+        self.assertEqual(seen_calls[0][4], 0.8)
+
+        # Legacy stub without threshold/scan_area kwargs still works via TypeError fallback
+        legacy_calls = []
+
+        class LegacyTask:
+            def _raise_if_killed(self):
+                pass
+
+            def wait_and_click(self, path, timeout=10, interval=0.8):
+                legacy_calls.append((path, timeout, interval))
+                return True
+
+        self.assertTrue(
+            dt_mod._poll_and_click_any(LegacyTask(), ['legacy.png'], timeout=1.5, interval=0.3)
+        )
+        self.assertEqual(legacy_calls, [('legacy.png', 1.5, 0.3)])
+
+    def test_join_rally_dispatch_badge_roi_matches_gather_gold_calibration(self):
+        frame = np.full((1600, 900, 3), 30, dtype=np.uint8)
+        s2_sx1 = dt_mod.DISPATCH_SQUAD_SLOTS[2][0]
+        s3_sx1 = dt_mod.DISPATCH_SQUAD_SLOTS[3][0]
+        expected_s2_roi = (s2_sx1 - 6, 1388, s2_sx1 + 56, 1452)
+        expected_s3_roi = (s3_sx1 - 6, 1388, s3_sx1 + 56, 1452)
+        seen_badge_rois = []
+
+        class RoiRecordingMatcher:
+            def find_template(self, _img, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'go_back_btn.png':
+                    return (50, 50)
+                if name == 'send_out_btn.png':
+                    return (450, 1300)
+                if name in ('squad_idle_zz.png', 'squad_busy_arrow.png'):
+                    seen_badge_rois.append((name, scan_area))
+                    if scan_area == expected_s2_roi and name == 'squad_busy_arrow.png':
+                        return (s2_sx1 + 20, 1410)
+                    if scan_area == expected_s3_roi and name == 'squad_idle_zz.png':
+                        return (s3_sx1 + 20, 1410)
+                return None
+
+        task = JoinRallyTask(
+            FakeDriver(screen=frame),
+            rally_preference=[{'name': 'DE', 'enabled': True, 'level': [1, 30], 'squads': [2, 3], 'whitelist': []}],
+        )
+        task._sleep = lambda _s: None
+        task._wait_for_send_out_screen = lambda timeout=5.0: frame
+        task.matcher = RoiRecordingMatcher()
+        task.analyze_rally_info = lambda: [(MonsterType.DE, 25, True, 'LeadROI')]
+        task._last_join_positions = [(460, 460)]
+        res = task.run(trigger_pos=(800, 1000), available_squads={2, 3})
+        self.assertIsNot(res, False)
+        self.assertEqual(task.dispatched_squad, 3)
+        self.assertEqual(
+            seen_badge_rois,
+            [
+                ('squad_idle_zz.png', expected_s2_roi),
+                ('squad_busy_arrow.png', expected_s2_roi),
+                ('squad_idle_zz.png', expected_s3_roi),
+                ('squad_busy_arrow.png', expected_s3_roi),
+            ],
+        )
 
 
 if __name__ == '__main__':

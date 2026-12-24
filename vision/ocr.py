@@ -58,6 +58,19 @@ def _format_texts_preview(texts: List[str], max_chars: int = 200) -> str:
     return preview
 
 
+def _parse_score(value) -> Optional[float]:
+    """Return a finite float score, or None for None/bool/non-numeric/non-finite values."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(parsed):
+        return None
+    return parsed
+
+
 class OCREngine:
     """Shared, lazily-loaded rapidocr engine.
 
@@ -116,15 +129,21 @@ class OCREngine:
         end_time = time.perf_counter()
         txts = getattr(result, 'txts', None) if result is not None else None
         scores = getattr(result, 'scores', None) if result is not None else None
+        threshold = _parse_score(min_score)
+        if threshold is None or threshold < 0.0:
+            threshold = 0.0
         if txts is None:
             texts: List[str] = []
-        elif min_score > 0.0 and scores is not None:
-            texts = [
-                t for t, s in zip(txts, scores)
-                if s is not None and float(s) >= min_score
-            ]
+        elif threshold > 0.0 and scores is not None:
+            texts = []
+            for t, s in zip(txts, scores):
+                if not isinstance(t, str) or not t:
+                    continue
+                parsed = _parse_score(s)
+                if parsed is not None and parsed >= threshold:
+                    texts.append(t)
         else:
-            texts = list(txts)
+            texts = [t for t in txts if isinstance(t, str) and t]
         if debug or self.verbose:
             print(f'[OCR] area={scan_area} ({end_time - start_time:.2f}s) -> {_format_texts_preview(texts)}')
         return texts
@@ -138,6 +157,8 @@ class OCREngine:
         debug: bool = False,
     ) -> bool:
         """True if target_text appears (as a substring) on the screen."""
+        if not isinstance(target_text, str) or not target_text:
+            return False
         return any(
             target_text in text
             for text in self.extract_texts(image, scan_area=scan_area, min_score=min_score, debug=debug)
@@ -160,6 +181,8 @@ class OCREngine:
         case_sensitive: bool = True,
     ) -> Optional[List[int]]:
         """Returns [min_x, min_y, max_x, max_y] of target_text in full-image coordinates, else None."""
+        if not isinstance(target_text, str) or not target_text:
+            return None
         start_time = time.perf_counter()
         cropped, off_x, off_y = _crop_image(image, scan_area)
         if cropped is None:
@@ -173,19 +196,30 @@ class OCREngine:
         txts = getattr(result, 'txts', None) if result is not None else None
         boxes = getattr(result, 'boxes', None) if result is not None else None
         scores = getattr(result, 'scores', None) if result is not None else None
-        texts = list(txts) if txts is not None else []
+        texts = [t for t in txts if isinstance(t, str) and t] if txts is not None else []
         if debug or self.verbose:
             print(f'[OCR] target={target_text!r} area={scan_area} ({end_time - start_time:.2f}s) -> {_format_texts_preview(texts)}')
         if txts is None or boxes is None:
             return None
-        use_scores = (min_score > 0.0 and scores is not None)
+        threshold = _parse_score(min_score)
+        if threshold is None or threshold < 0.0:
+            threshold = 0.0
+        scores_list = None
+        if threshold > 0.0 and scores is not None:
+            try:
+                scores_list = list(scores)
+            except TypeError:
+                scores_list = None
+        use_scores = scores_list is not None
         needle = target_text if case_sensitive else target_text.lower()
         for idx, (text, box) in enumerate(zip(txts, boxes)):
-            if not text:
+            if not isinstance(text, str) or not text:
                 continue
-            if use_scores and idx < len(scores):
-                sc = scores[idx]
-                if sc is None or float(sc) < min_score:
+            if use_scores:
+                if idx >= len(scores_list):
+                    continue
+                parsed = _parse_score(scores_list[idx])
+                if parsed is None or parsed < threshold:
                     continue
             haystack = text if case_sensitive else text.lower()
             if needle in haystack:

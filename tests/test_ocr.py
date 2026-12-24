@@ -138,6 +138,50 @@ class TestOCREngine(unittest.TestCase):
         self.assertIsNotNone(engine.get_text_position(img, 'ok', case_sensitive=False))
         self.assertIsNotNone(engine.get_text_position(img, 'confirm', case_sensitive=False))
 
+    def test_min_score_and_none_empty_text_guards(self):
+        class ScoredResult:
+            def __init__(self, txts, boxes, scores):
+                self.txts = txts
+                self.boxes = boxes
+                self.scores = scores
+
+        boxes = np.array([
+            [[0, 0], [10, 0], [10, 10], [0, 10]],
+            [[10, 0], [20, 0], [20, 10], [10, 10]],
+            [[20, 0], [30, 0], [30, 10], [20, 10]],
+            [[30, 0], [40, 0], [40, 10], [30, 10]],
+            [[40, 0], [50, 0], [50, 10], [40, 10]],
+            [[50, 20], [90, 20], [90, 40], [50, 40]],
+        ], dtype=np.float32)
+        FakeRapidOCR.next_result = ScoredResult(
+            (None, '', 'Low', 'BadScore', 'NanScore', 'Good'),
+            boxes,
+            (0.99, 0.99, 0.3, 'not-a-number', float('nan'), 0.95),
+        )
+        engine = OCREngine()
+        img = np.zeros((200, 200, 3), np.uint8)
+
+        # extract_texts filters None/empty texts and handles bad/NaN scores & bad min_score
+        self.assertEqual(engine.extract_texts(img, min_score=0.7), ['Good'])
+        self.assertEqual(engine.extract_texts(img, min_score=0.0), ['Low', 'BadScore', 'NanScore', 'Good'])
+        self.assertEqual(engine.extract_texts(img, min_score='bad'), ['Low', 'BadScore', 'NanScore', 'Good'])
+        self.assertEqual(engine.extract_texts(img, min_score=None), ['Low', 'BadScore', 'NanScore', 'Good'])
+        self.assertEqual(engine.extract_texts(img, min_score=float('nan')), ['Low', 'BadScore', 'NanScore', 'Good'])
+
+        # None/empty target_text guarded cleanly in get_text_position and check_text_exists
+        self.assertIsNone(engine.get_text_position(img, None))
+        self.assertIsNone(engine.get_text_position(img, ''))
+        self.assertIsNone(engine.get_text_position(img, None, case_sensitive=False))
+        self.assertIsNone(engine.get_text_position(img, '', case_sensitive=False))
+        self.assertFalse(engine.check_text_exists(img, None))
+        self.assertFalse(engine.check_text_exists(img, ''))
+
+        # Bad/NaN scores are rejected under min_score > 0 without raising
+        self.assertIsNone(engine.get_text_position(img, 'BadScore', min_score=0.7))
+        self.assertIsNone(engine.get_text_position(img, 'NanScore', min_score=0.7))
+        self.assertEqual(engine.get_text_position(img, 'Good', min_score=0.7), [50, 20, 90, 40])
+        self.assertEqual(engine.get_text_position(img, 'Good', min_score='bad'), [50, 20, 90, 40])
+
 
 class FakeSharedOCR:
     def __init__(self):

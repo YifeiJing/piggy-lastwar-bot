@@ -2063,6 +2063,121 @@ class TestStatsAltCommand(unittest.TestCase):
         finally:
             tg_mod.TELEGRAM_CHAT_ACCESS = orig_access
 
+    def test_get_accessible_users_accepts_tuple_list_set_frozenset(self):
+        orig_access = tg_mod.TELEGRAM_CHAT_ACCESS
+        orig_allowed = tg_mod.TELEGRAM_ALLOWED_CHATS
+        tg_mod.TELEGRAM_ALLOWED_CHATS = []
+        tg_mod.TELEGRAM_CHAT_ACCESS = {
+            100: 'admin',
+            201: ['a'],
+            202: ('a', 'b'),
+            203: {'a'},
+            204: frozenset({'b'}),
+        }
+        try:
+            eng_b = RecordingEngine(self.logger)
+            ctrl = TelegramController({'a': self.eng, 'b': eng_b}, {'a': FakeDriver(), 'b': FakeDriver()})
+            self.assertIsNone(ctrl._get_accessible_users(100))
+            self.assertEqual(ctrl._get_accessible_users(201), frozenset({'a'}))
+            self.assertEqual(ctrl._get_accessible_users(202), frozenset({'a', 'b'}))
+            self.assertEqual(ctrl._get_accessible_users(203), frozenset({'a'}))
+            self.assertEqual(ctrl._get_accessible_users(204), frozenset({'b'}))
+            self.assertTrue(ctrl._can_access_user(202, 'a'))
+            self.assertTrue(ctrl._can_access_user(202, 'b'))
+            self.assertFalse(ctrl._can_access_user(202, 'c'))
+            self.assertEqual(set(ctrl._accessible_engine_uids(202).keys()), {'a', 'b'})
+        finally:
+            tg_mod.TELEGRAM_CHAT_ACCESS = orig_access
+            tg_mod.TELEGRAM_ALLOWED_CHATS = orig_allowed
+
+    def test_squads_send_photo_error_replies_concise_message(self):
+        ctrl = TelegramController({'a': self.eng}, {'a': FakeDriver()})
+        ctrl.application.bot = FakeBot(photo_error=RuntimeError('upload timeout'))
+        msg = FakeMessage()
+        self._run(ctrl._dispatch('/squads', [], msg, 100))
+        self.assertTrue(any('Squad status:' in r for r in msg.replies), msg.replies)
+        self.assertTrue(
+            any("Couldn't send squad preview photo" in r and 'upload timeout' in r for r in msg.replies),
+            msg.replies,
+        )
+
+    def test_main_skips_duplicate_user_id_without_instantiating_or_overwriting(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        import main as main_mod
+
+        built_drivers = []
+        built_engines = []
+        captured = {}
+
+        class DummyDriver:
+            def __init__(self, device_id):
+                self.device_id = device_id
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class DummyEngine:
+            def __init__(self, drv, cycle_interval=3.0, user_id='', enabled_tasks=None, settings_path=None):
+                self.drv = drv
+                self.user_id = user_id
+                self.ocr_engine = type('OCR', (), {'_engine': lambda self: None})()
+                built_engines.append((user_id, drv.device_id))
+
+            def set_notifier(self, fn):
+                pass
+
+            def set_photo_notifier(self, fn):
+                pass
+
+            def set_image_notifier(self, fn):
+                pass
+
+            def start(self):
+                pass
+
+        class DummyController:
+            def __init__(self, engines, drivers, auto_start=False):
+                captured['engines'] = dict(engines)
+                captured['drivers'] = dict(drivers)
+
+            def run(self):
+                return 0
+
+        def fake_build_driver(acc):
+            drv = DummyDriver(acc['device_id'])
+            built_drivers.append((acc['user_id'], acc['device_id']))
+            return drv
+
+        accounts = [
+            {'user_id': 'dup_u', 'device_id': 'dev1'},
+            {'user_id': 'dup_u', 'device_id': 'dev2'},
+            {'user_id': 'other_u', 'device_id': 'dev3'},
+        ]
+        buf = io.StringIO()
+        with (
+            mock.patch.object(main_mod, 'setup_file_logging'),
+            mock.patch.object(main_mod, 'cleanup_old_files', return_value=0),
+            mock.patch.object(main_mod, 'prune_activity_db', return_value=0),
+            mock.patch.object(main_mod, 'ACCOUNTS', accounts),
+            mock.patch.object(main_mod, 'build_driver', side_effect=fake_build_driver),
+            mock.patch.object(main_mod, 'BotEngine', DummyEngine),
+            mock.patch.object(main_mod, 'TELEGRAM_BOT_TOKEN', 'dummy-token'),
+            mock.patch.object(main_mod, 'TelegramController', DummyController),
+            mock.patch.object(main_mod, '_shutdown'),
+            redirect_stdout(buf),
+        ):
+            rc = main_mod.main([])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(built_drivers, [('dup_u', 'dev1'), ('other_u', 'dev3')])
+        self.assertEqual(built_engines, [('dup_u', 'dev1'), ('other_u', 'dev3')])
+        self.assertEqual(set(captured['engines'].keys()), {'dup_u', 'other_u'})
+        self.assertEqual(captured['drivers']['dup_u'].device_id, 'dev1')
+        self.assertIn("Duplicate user_id 'dup_u'", buf.getvalue())
+
 
 if __name__ == '__main__':
     unittest.main()

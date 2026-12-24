@@ -2619,6 +2619,7 @@ class TestPeriodicCaptureCleanup(EngineTestCase):
             )
             e.logger.prune_old_records = fake_prune
             e._update_squad_state = lambda _scr: None
+            e._sleep = lambda _s: None
             e.stop_event.clear()
             self.assertEqual(e._last_capture_cleanup_ts, 1000.0)
 
@@ -5393,6 +5394,74 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
             e._update_squad_state(frame_both_dead)
         self.assertIs(e.squad_states[1], TeamState.DEAD)
         self.assertIs(e.squad_states[2], TeamState.DEAD)
+
+    def test_sleep_uses_monotonic_and_wakes_on_exit_stop_pause_kill(self):
+        from unittest import mock
+
+        e = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger)
+        e.stop_event.clear()
+
+        # Non-positive sleep returns immediately without waiting
+        with mock.patch.object(e.exit_event, 'wait', side_effect=AssertionError('should not wait')):
+            e._sleep(0)
+            e._sleep(-3.0)
+
+        # Uses time.monotonic(), never wall-clock time.time() (immune to clock jumps)
+        with mock.patch.object(engine_mod.time, 'time', side_effect=AssertionError('wall clock used')):
+            e._sleep(0.03)
+
+        # Wakes promptly when exit_event is set during a long sleep
+        def _set_exit_soon():
+            time.sleep(0.05)
+            e.exit_event.set()
+
+        t = threading.Thread(target=_set_exit_soon)
+        t.start()
+        t0 = time.monotonic()
+        e._sleep(10.0)
+        elapsed = time.monotonic() - t0
+        t.join(timeout=2)
+        self.assertLess(elapsed, 0.5)
+
+        # Preserves immediate return when stop / pause / kill events are set
+        for ev_name in ('stop_event', 'pause_event', 'kill_event'):
+            e2 = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger)
+            e2.stop_event.clear()
+            getattr(e2, ev_name).set()
+            with mock.patch.object(e2.exit_event, 'wait', side_effect=AssertionError('should exit early')):
+                e2._sleep(5.0)
+
+    def test_squad_template_persistence_with_non_ascii_user_id(self):
+        from unittest import mock
+
+        rng = np.random.RandomState(123)
+        tmpl = rng.randint(0, 256, (40, 58, 3), dtype=np.uint8)
+        unicode_uid = '測試玩家_中文帳號'
+        with tempfile.TemporaryDirectory() as tmp_log, tempfile.TemporaryDirectory() as tmp_assets:
+            with (
+                mock.patch.object(engine_mod, 'LOG_DIR', tmp_log),
+                mock.patch.object(engine_mod, 'ASSETS_DIR', tmp_assets),
+            ):
+                e = BotEngine(
+                    RecoverDriver(),
+                    cycle_interval=0.1,
+                    logger=self.logger,
+                    user_id=unicode_uid,
+                )
+                e.set_squad_template(2, tmpl)
+                saved_path = e._squad_template_path(2)
+                self.assertIn(unicode_uid, saved_path)
+                self.assertTrue(os.path.isfile(saved_path))
+                self.assertGreater(os.path.getsize(saved_path), 0)
+
+                e_reload = BotEngine(
+                    RecoverDriver(),
+                    cycle_interval=0.1,
+                    logger=self.logger,
+                    user_id=unicode_uid,
+                )
+                self.assertIn(2, e_reload._squad_templates)
+                self.assertTrue(np.array_equal(e_reload._squad_templates[2], tmpl))
 
 
 if __name__ == '__main__':

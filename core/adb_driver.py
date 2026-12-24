@@ -87,9 +87,15 @@ class AdbDriver:
                 if pipe is not None:
                     try:
                         pipe.kill()
-                        pipe.communicate(timeout=2)
                     except Exception:
                         pass
+                    try:
+                        pipe.communicate(timeout=2)
+                    except Exception:
+                        try:
+                            pipe.wait(timeout=2)
+                        except Exception:
+                            pass
                 self._ensure_connection()
                 return None
             except Exception as e:
@@ -97,11 +103,36 @@ class AdbDriver:
                 if pipe is not None:
                     try:
                         pipe.kill()
-                        pipe.communicate(timeout=2)
                     except Exception:
                         pass
+                    try:
+                        pipe.communicate(timeout=2)
+                    except Exception:
+                        try:
+                            pipe.wait(timeout=2)
+                        except Exception:
+                            pass
                 self._ensure_connection()
                 return None
+            except BaseException:
+                if pipe is not None:
+                    try:
+                        pipe.kill()
+                    except Exception:
+                        pass
+                    try:
+                        pipe.wait(timeout=2)
+                    except Exception:
+                        pass
+                raise
+            finally:
+                if pipe is not None:
+                    for stream in (getattr(pipe, 'stdout', None), getattr(pipe, 'stderr', None)):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except Exception:
+                                pass
 
             if pipe.returncode != 0 or not raw_data:
                 err = (err_data or b'').decode('utf-8', errors='replace').strip()

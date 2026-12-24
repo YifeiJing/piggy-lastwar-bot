@@ -85,7 +85,7 @@ class BaseTask:
             for _ in range(max_clicks):
                 screen = self.driver.screenshot()
                 if screen is None:
-                    break
+                    return False
                 pos = self.matcher.find_template(
                     screen, lucky_exit_path, threshold=0.8, scan_area=(775, 135, 885, 245)
                 )
@@ -98,7 +98,19 @@ class BaseTask:
                 if (self.matcher.find_template(screen, base_path, threshold=0.82) is not None
                         or self.matcher.find_template(screen, world_path, threshold=0.82) is not None):
                     return True
-                break
+                return False
+            screen = self.driver.screenshot()
+            if screen is not None:
+                pos = self.matcher.find_template(
+                    screen, lucky_exit_path, threshold=0.8, scan_area=(775, 135, 885, 245)
+                )
+                if pos is None:
+                    pos = self.matcher.find_template(screen, back_path, threshold=0.8)
+                if pos is None and (
+                    self.matcher.find_template(screen, base_path, threshold=0.82) is not None
+                    or self.matcher.find_template(screen, world_path, threshold=0.82) is not None
+                ):
+                    return True
         except Exception:
             return False
         return False
