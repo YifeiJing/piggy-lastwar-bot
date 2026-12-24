@@ -4416,6 +4416,68 @@ class TestAllianceDonateTask(unittest.TestCase):
                 task.run(trigger_pos=(820, 1510))
         self.assertEqual(cleaned, [])  # raised before opening any menu
 
+    def test_normal_donate_respects_max_count_cap(self):
+        from unittest import mock
+
+        f_home = np.full((1600, 900, 3), 10, dtype=np.uint8)
+        f_detail = np.full((1600, 900, 3), 40, dtype=np.uint8)
+        taps = []
+
+        class CapDriver:
+            def screenshot(self):
+                return f_detail if taps else f_home
+
+            def tap(self, x, y, **kw):
+                taps.append((x, y))
+
+        class CapMatcher:
+            def find_template(self, screen, template_path, threshold=0.8, scan_area=None):
+                name = os.path.basename(template_path)
+                if name == 'alliance_tech_like_icon.png':
+                    return (300, 600)
+                if name == 'base_btn.png':
+                    return (100, 1500)
+                return None
+
+            def find_template_color(self, screen, template_path, threshold=0.8, scan_area=None):
+                if os.path.basename(template_path) == 'contribute_btn.png':
+                    return (635, 1205)
+                return None
+
+        class CapOCR:
+            def get_text_position(self, screen, text, scan_area=None):
+                return (400, 880, 500, 920) if text == '同盟科技' else None
+
+            def extract_texts(self, screen, scan_area=None):
+                return ['捐献次数:25/30']
+
+        msgs = []
+        task = dt_mod.AllianceDonateTask(CapDriver())
+        task.matcher = CapMatcher()
+        task.ocr_engine = CapOCR()
+        task.set_notifier(msgs.append)
+        task._sleep = lambda _s: None
+
+        with mock.patch('tasks.daily_tasks.time.sleep'):
+            ok = task.run(trigger_pos=(820, 1510), max_count=10)
+
+        self.assertTrue(ok)
+        self.assertEqual(task.last_donated_count, 10)
+        self.assertEqual(task.last_remaining_before, 25)
+        self.assertEqual(task.last_total, 30)
+        self.assertEqual(task.last_donate_info, '10/30')
+        self.assertEqual(taps.count((635, 1205)), 10)
+        self.assertTrue(any('donated 10/30' in m for m in msgs))
+
+        # When max_count exceeds remaining, caps at remaining (not max_count)
+        taps.clear()
+        task.ocr_engine.extract_texts = lambda screen, scan_area=None: ['捐献次数:4/30']
+        with mock.patch('tasks.daily_tasks.time.sleep'):
+            ok2 = task.run(trigger_pos=(820, 1510), max_count=10)
+        self.assertTrue(ok2)
+        self.assertEqual(task.last_donated_count, 4)
+        self.assertEqual(taps.count((635, 1205)), 4)
+
 
 if __name__ == '__main__':
     unittest.main()

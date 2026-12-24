@@ -3221,7 +3221,7 @@ class AllianceDonateTask(BaseTask):
             return False
         return False
 
-    def run(self, trigger_pos=None) -> bool:
+    def run(self, trigger_pos=None, max_count=None) -> bool:
         self._raise_if_killed()
         self.last_donated_count = 0
         self.last_remaining_before = None
@@ -3326,8 +3326,13 @@ class AllianceDonateTask(BaseTask):
                 print('[-] [Donate] contribute_btn.png not matched — skipping normal donations.')
                 return False
 
-            print(f"[*] [Donate] Tapping contribute_btn at {contribute_pos} x{remaining}...")
-            for _ in range(remaining):
+            limit = None
+            if isinstance(max_count, int) and not isinstance(max_count, bool) and max_count > 0:
+                limit = int(max_count)
+            target_taps = min(remaining, limit) if limit is not None else remaining
+
+            print(f"[*] [Donate] Tapping contribute_btn at {contribute_pos} x{target_taps}...")
+            for _ in range(target_taps):
                 self._raise_if_killed()
                 self.driver.tap(contribute_pos[0], contribute_pos[1])
                 self.last_donated_count += 1

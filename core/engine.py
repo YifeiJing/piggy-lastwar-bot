@@ -328,6 +328,7 @@ class BotEngine:
                  daily_de_target: Optional[int] = None,
                  daily_ds_target: Optional[int] = None,
                  daily_alliance_donate: Optional[bool] = None,
+                 daily_alliance_donate_count: Optional[int] = None,
                  settings_path: Optional[str] = None):
         self.user_id = user_id
         # JSON file where settings changed at runtime (Telegram) are saved so a
@@ -397,6 +398,7 @@ class BotEngine:
         self._daily_de_joined_count = 0
         self._daily_ds_target = self.DAILY_DS_DEFAULT_TARGET
         self._daily_alliance_donate = True
+        self._daily_alliance_donate_count: Optional[int] = None
         self._daily_donate_done_date: Optional[str] = None
         self._daily_donate_attempt_date: Optional[str] = None
         self._daily_donate_attempts = 0
@@ -522,6 +524,16 @@ class BotEngine:
             self._daily_alliance_donate = bool(matched_acc['daily_alliance_donate'])
         else:
             self._daily_alliance_donate = True
+
+        raw_donate_count = (
+            daily_alliance_donate_count
+            if daily_alliance_donate_count is not None
+            else (matched_acc.get('daily_alliance_donate_count') if matched_acc else None)
+        )
+        if isinstance(raw_donate_count, int) and not isinstance(raw_donate_count, bool) and raw_donate_count > 0:
+            self._daily_alliance_donate_count = int(raw_donate_count)
+        else:
+            self._daily_alliance_donate_count = None
 
         raw_gather_squads = (
             gather_squads
@@ -1875,6 +1887,11 @@ class BotEngine:
         with self._config_lock:
             return self._daily_alliance_donate
 
+    @property
+    def daily_alliance_donate_count(self) -> Optional[int]:
+        with self._config_lock:
+            return self._daily_alliance_donate_count
+
     @_persist_settings_after
     def set_daily_alliance_donate(self, enabled: bool) -> bool:
         with self._config_lock:
@@ -2084,6 +2101,7 @@ class BotEngine:
             daily_de_active = self._daily_de_active_date
             daily_ds_target = self._daily_ds_target
             daily_donate = self._daily_alliance_donate
+            daily_donate_count = self._daily_alliance_donate_count
             daily_donate_done = self._daily_donate_done_date
         daily_de_joined = self._get_today_de_count()
         daily_ds_joined = self._get_today_ds_count()
@@ -2189,8 +2207,9 @@ class BotEngine:
             lines.append(f'{icon} {name} {desc}')
 
         donate_icon = '✅' if daily_donate else '❌'
+        donate_limit = f", max {daily_donate_count}" if daily_donate_count is not None else ''
         donate_suffix = ' [done today]' if daily_donate_done == today_fmt else ''
-        donate_line = f"{donate_icon} daily_donate (05:00): {'ON' if daily_donate else 'OFF'}{donate_suffix}"
+        donate_line = f"{donate_icon} daily_donate (05:00{donate_limit}): {'ON' if daily_donate else 'OFF'}{donate_suffix}"
         recover_icon = '✅' if mode != 'off' else '❌'
         recover_line = f"{recover_icon} recover: {mode}"
         if recent > 0:
@@ -3900,6 +3919,7 @@ class BotEngine:
         """
         with self._config_lock:
             enabled = self._daily_alliance_donate
+            max_count = self._daily_alliance_donate_count
             done_date = self._daily_donate_done_date
         if not enabled:
             return False
@@ -3926,9 +3946,13 @@ class BotEngine:
         if task is None:
             return False
 
-        print(f"[Engine] Triggering daily 05:00 Alliance Tech normal donate at {entry_pos}")
+        limit_str = f" (max {max_count})" if max_count is not None else ""
+        print(f"[Engine] Triggering daily 05:00 Alliance Tech normal donate at {entry_pos}{limit_str}")
         self._reset_frozen_watchdog()
-        ok = task.run(trigger_pos=entry_pos)
+        if max_count is not None:
+            ok = task.run(trigger_pos=entry_pos, max_count=max_count)
+        else:
+            ok = task.run(trigger_pos=entry_pos)
         if ok:
             self._consecutive_stuck = 0
             with self._config_lock:

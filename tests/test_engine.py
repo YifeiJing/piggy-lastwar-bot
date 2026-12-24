@@ -4997,6 +4997,91 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
             engine_mod.TASK_MAP['donate'] = orig_donate_cls
             engine_mod.TASK_MAP['help'] = orig_help_cls
 
+    def test_daily_0500_alliance_donate_count_limit_only_applies_to_auto_donate(self):
+        from datetime import datetime
+        from unittest import mock
+
+        frame = np.full((1600, 900, 3), 50, dtype=np.uint8)
+
+        class StaticDriver(FakeDriver):
+            def screenshot(self):
+                self.screenshots += 1
+                return frame
+
+        recorded_calls = []
+
+        class CapFakeDonateTask:
+            def __init__(self, driver):
+                self.driver = driver
+                self.last_donated_count = 0
+                self.last_donate_info = None
+
+            def set_notifier(self, fn):
+                pass
+
+            def set_photo_notifier(self, fn):
+                pass
+
+            def set_image_notifier(self, fn):
+                pass
+
+            def set_kill_event(self, ev):
+                pass
+
+            def run(self, trigger_pos=None, max_count=None):
+                recorded_calls.append((trigger_pos, max_count))
+                self.last_donated_count = max_count if max_count is not None else 25
+                self.last_donate_info = f'{self.last_donated_count}/30'
+                return True
+
+        class DonateMatcher:
+            def find_template(self, screen, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'base_btn.png':
+                    return (100, 1500)
+                if name == 'alliance_entry.png':
+                    return (820, 1510)
+                return None
+
+        drv = StaticDriver()
+        clock = {'now': datetime(2026, 12, 24, 5, 0, 0)}
+
+        orig_donate_cls = engine_mod.TASK_MAP['donate']
+        orig_accounts = engine_mod.ACCOUNTS
+        engine_mod.TASK_MAP['donate'] = CapFakeDonateTask
+        engine_mod.ACCOUNTS = [
+            {'user_id': 'donate_cap_test', 'daily_alliance_donate': True, 'daily_alliance_donate_count': 10},
+        ]
+        try:
+            e = BotEngine(
+                drv, cycle_interval=0.1, logger=self.logger,
+                user_id='donate_cap_test', enabled_tasks={'help'},
+            )
+            e._now_fn = lambda: clock['now']
+            e.is_fresh_start = False
+            e._pending_world_nav = False
+            e._pending_squad_confirm = False
+            e.matcher = DonateMatcher()
+
+            self.assertEqual(e.daily_alliance_donate_count, 10)
+            self.assertIn('✅ daily_donate (05:00, max 10): ON', e.format_tasks())
+
+            with mock.patch.object(engine_mod, 'GameLaunchTask', lambda d: FakeResultTask(d, True)), \
+                 mock.patch.object(engine_mod, 'ExitStuckStateTask', lambda d: FakeResultTask(d, True)):
+                # Daily 05:00 auto-donate passes max_count=10
+                e._cycle_tasks()
+                self.assertEqual(recorded_calls, [((820, 1510), 10)])
+                self.assertEqual(e.stats.today_alliance_donate_count, 10)
+
+                # Manual /run donate does NOT pass max_count (donates all remaining)
+                clock['now'] = datetime(2026, 12, 24, 15, 0, 0)
+                e._run_task_once('donate')
+                self.assertEqual(recorded_calls, [((820, 1510), 10), (None, None)])
+                self.assertEqual(e.stats.alliance_donate_count, 35)
+        finally:
+            engine_mod.TASK_MAP['donate'] = orig_donate_cls
+            engine_mod.ACCOUNTS = orig_accounts
+
     def test_format_squads_includes_rally_config_and_zb_any_squad_lead_map(self):
         e = BotEngine(FakeDriver(), cycle_interval=0.1, logger=self.logger, enabled_tasks={'gather'})
         e.set_rally_preference([

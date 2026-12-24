@@ -28,6 +28,8 @@ ACCOUNTS = [
         'recover': 'safe',
         # Daily 05:00 Alliance Tech normal donation (default True; toggle via /enable donate or /disable donate)
         'daily_alliance_donate': True,
+        # Optional max normal donations for daily 05:00 auto-donate (None or 0 = donate all remaining; manual /run donate is unaffected)
+        # 'daily_alliance_donate_count': 10,
         'game_package': 'com.fun.lastwar.gp',
         'gather_preference': {
             'squads': [2, 3],
