@@ -366,8 +366,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                 drv.texts,
                 [
                     'Starting VS daily (Monday) records capture',
-                    'Start sending daily (Monday) VS records, captured time 2026-12-22 12:01:00 JST',
-                    'Finished sending daily (Monday) screenshots (2/2)',
+                    'Finished sending daily (Monday) screenshots (2/2), captured time 2026-12-22 12:01:00 JST',
                     'VS daily (Monday) Summary (< 7.2M):\n(no rows extracted)',
                 ],
             )
@@ -479,8 +478,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                 drv.texts,
                 [
                     'Starting VS weekly Top 30 (end of Friday) records capture',
-                    'Start sending weekly Top 30 (end of Friday) VS records, captured time 2026-12-26 10:59:40 JST (cutoff)',
-                    'Finished sending weekly Top 30 (end of Friday) screenshots (1/1)',
+                    'Finished sending weekly Top 30 (end of Friday) screenshots (1/1), captured time 2026-12-26 10:59:40 JST (cutoff)',
                     'VS weekly Top 30 (end of Friday) Summary:\n(no rows extracted)',
                 ],
             )
@@ -624,11 +622,9 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                 drv.texts,
                 [
                     'Starting VS weekly Top 30 (end of Friday) records capture',
-                    'Start sending weekly Top 30 (end of Friday) VS records, captured time 2026-12-26 10:50:00 JST',
-                    'Finished sending weekly Top 30 (end of Friday) screenshots (1/1)',
+                    'Finished sending weekly Top 30 (end of Friday) screenshots (1/1), captured time 2026-12-26 10:50:00 JST',
                     'VS weekly Top 30 (end of Friday) Summary:\n(no rows extracted)',
-                    'Start sending alliance contribute Top 30 records, captured time 2026-12-26 10:50:00 JST',
-                    'Finished sending alliance contribute Top 30 screenshots (1/1)',
+                    'Finished sending alliance contribute Top 30 screenshots (1/1), captured time 2026-12-26 10:50:00 JST',
                     'Alliance contribute Top 30 Summary:\n(no rows extracted)',
                 ],
             )
@@ -833,17 +829,14 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                 chat_timeline,
                 [
                     ('TEXT', 'Starting VS daily (Saturday) + weekly Top 30 (end of Saturday) records capture'),
-                    ('TEXT', 'Start sending daily (Saturday) VS records, captured time 2026-12-27 10:50:00 JST'),
                     'IMAGE',
-                    ('TEXT', 'Finished sending daily (Saturday) screenshots (1/1)'),
+                    ('TEXT', 'Finished sending daily (Saturday) screenshots (1/1), captured time 2026-12-27 10:50:00 JST'),
                     ('TEXT', 'VS daily (Saturday) Summary (< 7.2M):\n(no rows extracted)'),
-                    ('TEXT', 'Start sending weekly Top 30 (end of Saturday) VS records, captured time 2026-12-27 10:50:00 JST'),
                     'IMAGE',
-                    ('TEXT', 'Finished sending weekly Top 30 (end of Saturday) screenshots (1/1)'),
+                    ('TEXT', 'Finished sending weekly Top 30 (end of Saturday) screenshots (1/1), captured time 2026-12-27 10:50:00 JST'),
                     ('TEXT', 'VS weekly Top 30 (end of Saturday) Summary:\n(no rows extracted)'),
-                    ('TEXT', 'Start sending alliance contribute Top 30 records, captured time 2026-12-27 10:50:00 JST'),
                     'IMAGE',
-                    ('TEXT', 'Finished sending alliance contribute Top 30 screenshots (1/1)'),
+                    ('TEXT', 'Finished sending alliance contribute Top 30 screenshots (1/1), captured time 2026-12-27 10:50:00 JST'),
                     ('TEXT', 'Alliance contribute Top 30 Summary:\n(no rows extracted)'),
                 ],
             )
@@ -904,8 +897,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                 drv3.texts,
                 [
                     '[TEST] Starting VS daily (Monday) records capture',
-                    '[TEST] Start sending daily (Monday) VS records, captured time 2026-12-22 12:01:00 JST',
-                    '[TEST] Finished sending daily (Monday) screenshots (1/1)',
+                    '[TEST] Finished sending daily (Monday) screenshots (1/1), captured time 2026-12-22 12:01:00 JST',
                     '[TEST] VS daily (Monday) Summary (< 7.2M):\n(no rows extracted)',
                 ],
             )
@@ -952,7 +944,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             self.assertEqual(
                 drv_resume.texts,
                 [
-                    'Finished sending daily (Monday) screenshots (1/1)',
+                    'Finished sending daily (Monday) screenshots (1/1), captured time 2026-12-22 12:01:00 JST',
                     'VS daily (Monday) Summary (< 7.2M):\n(no rows extracted)',
                 ],
             )
@@ -1540,9 +1532,9 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             self.assertEqual(drv.pushed, [[d1], [w1], [c1]])
             self.assertTrue(slot_s['images'][1].get('skipped_duplicate'))
             self.assertTrue(slot_s['images'][3].get('skipped_duplicate'))
-            self.assertIn('[TEST] Finished sending daily (Saturday) screenshots (1/1)', drv.texts)
-            self.assertIn('[TEST] Finished sending weekly Top 100 (end of Saturday) screenshots (1/1)', drv.texts)
-            self.assertIn('[TEST] Finished sending alliance contribute Top 50 screenshots (1/1)', drv.texts)
+            self.assertIn('[TEST] Finished sending daily (Saturday) screenshots (1/1), captured time 2026-12-27 10:50:00 JST', drv.texts)
+            self.assertIn('[TEST] Finished sending weekly Top 100 (end of Saturday) screenshots (1/1), captured time 2026-12-27 10:51:00 JST', drv.texts)
+            self.assertIn('[TEST] Finished sending alliance contribute Top 50 screenshots (1/1), captured time 2026-12-27 10:52:00 JST', drv.texts)
 
             # Verify summaries sent to in-game group chat (sorted descending for daily, rounded x.xxM) and daily count TG log
             self.assertIn(

@@ -414,7 +414,7 @@ class VSRecordsStateStore:
                 continue
             if not any(img.get('stage') == st_name for img in images):
                 continue
-            if not txt.get(f'{st_name}_start_sent', False) or not txt.get(f'{st_name}_finish_sent', False):
+            if not txt.get(f'{st_name}_finish_sent', False):
                 return True
             if not txt.get(f'{st_name}_summary_sent', True):
                 return True
@@ -2192,7 +2192,7 @@ class VSRecordsTask:
             all_daily_imgs = [img for img in slot_state.get('images', []) if img.get('stage') == 'daily']
             txt_flags = slot_state.get('text_messages') or {}
             if (
-                not txt_flags.get('daily_start_sent', False)
+                not txt_flags.get('daily_finish_sent', False)
                 and not any(img.get('sent', False) for img in all_daily_imgs)
             ):
                 now_iso = self._now_jst().isoformat()
@@ -2306,7 +2306,7 @@ class VSRecordsTask:
         chat_name: str,
         album_idx_start: int,
     ) -> Tuple[int, int]:
-        """Upload one stage ('daily', 'weekly', 'contribute') as start text -> unique images -> finish text -> summary."""
+        """Upload one stage ('daily', 'weekly', 'contribute') as unique images -> finish text -> summary."""
         st_info = (slot_state.get('stages') or {}).get(stage_name) or {}
         txt_flags = slot_state.setdefault('text_messages', {})
         all_stage_imgs = [img for img in slot_state.get('images', []) if img.get('stage') == stage_name]
@@ -2322,7 +2322,6 @@ class VSRecordsTask:
                 self._send_chat_text(f'{test_prefix}{msg}')
                 self._notify_stage(slot_state, msg)
                 txt_flags['daily_all_reached_sent'] = True
-                txt_flags['daily_start_sent'] = True
                 txt_flags['daily_finish_sent'] = True
                 txt_flags['daily_summary_sent'] = True
                 txt_flags['daily_merged_summary_sent'] = True
@@ -2332,14 +2331,13 @@ class VSRecordsTask:
         if not all_stage_imgs:
             return 0, album_idx_start
 
-        need_start = not txt_flags.get(f'{stage_name}_start_sent', False)
         need_finish = not txt_flags.get(f'{stage_name}_finish_sent', False)
         need_summary = not txt_flags.get(f'{stage_name}_summary_sent', False)
         need_merged = (
             stage_name == 'daily'
             and not txt_flags.get('daily_merged_summary_sent', False)
         )
-        if not stage_unsent_raw and not need_start and not need_finish and not need_summary and not need_merged:
+        if not stage_unsent_raw and not need_finish and not need_summary and not need_merged:
             return 0, album_idx_start
 
         stage_unsent = self._filter_and_parse_stage_images(
@@ -2356,7 +2354,6 @@ class VSRecordsTask:
                 self._send_chat_text(f'{test_prefix}{msg}')
                 self._notify_stage(slot_state, msg)
                 txt_flags['daily_all_reached_sent'] = True
-                txt_flags['daily_start_sent'] = True
                 txt_flags['daily_finish_sent'] = True
                 txt_flags['daily_summary_sent'] = True
                 txt_flags['daily_merged_summary_sent'] = True
@@ -2364,22 +2361,14 @@ class VSRecordsTask:
             return 0, album_idx_start
 
         stage_label = self._stage_progress_label(slot_state, stage_name)
-        record_label, shot_label = self._stage_chat_labels(slot_state, stage_name)
+        _, shot_label = self._stage_chat_labels(slot_state, stage_name)
         test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
 
-        if stage_unsent or need_start or need_finish:
+        if stage_unsent or need_finish:
             self._notify_stage(
                 slot_state,
                 f"Sending {stage_label} screenshots to {chat_name} ({len(stage_unsent)} image(s))...",
             )
-
-        if need_start:
-            cap_str = self._format_captured_at_ascii(st_info.get('captured_at'))
-            cutoff_suffix = ' (cutoff)' if st_info.get('status') == 'cutoff_partial' else ''
-            start_msg = f"{test_prefix}Start sending {record_label}, captured time {cap_str}{cutoff_suffix}"
-            self._send_chat_text(start_msg)
-            txt_flags[f'{stage_name}_start_sent'] = True
-            self._persist_slot(root_state, slot_state)
 
         subdir = self.cfg['gallery_subdir']
         shared_dir = self.cfg['mumu_shared_dir']
@@ -2450,12 +2439,17 @@ class VSRecordsTask:
         total_sent = sum(1 for img in active_stage_imgs if img.get('sent'))
         stage_total = len(active_stage_imgs)
         if need_finish:
-            finish_msg = f"{test_prefix}Finished sending {shot_label} ({total_sent}/{stage_total})"
+            cap_str = self._format_captured_at_ascii(st_info.get('captured_at'))
+            cutoff_suffix = ' (cutoff)' if st_info.get('status') == 'cutoff_partial' else ''
+            finish_msg = (
+                f"{test_prefix}Finished sending {shot_label} ({total_sent}/{stage_total}), "
+                f"captured time {cap_str}{cutoff_suffix}"
+            )
             self._send_chat_text(finish_msg)
             txt_flags[f'{stage_name}_finish_sent'] = True
             self._persist_slot(root_state, slot_state)
 
-        if stage_unsent or need_start or need_finish:
+        if stage_unsent or need_finish:
             self._notify_stage(
                 slot_state,
                 f"{stage_label} screenshots sent -> {chat_name} ({total_sent}/{stage_total} image(s))",
@@ -2474,8 +2468,7 @@ class VSRecordsTask:
         if any(not img.get('sent', False) for img in imgs):
             return True
         if (
-            not txt.get(f'{stage_name}_start_sent', False)
-            or not txt.get(f'{stage_name}_finish_sent', False)
+            not txt.get(f'{stage_name}_finish_sent', False)
             or not txt.get(f'{stage_name}_summary_sent', True)
         ):
             return True
@@ -2548,15 +2541,12 @@ class VSRecordsTask:
             'parsed_rows': {},
             'text_messages': {
                 'capture_start_sent': False,
-                'daily_start_sent': False,
                 'daily_finish_sent': False,
                 'daily_summary_sent': False,
                 'daily_merged_summary_sent': False,
                 'daily_all_reached_sent': False,
-                'weekly_start_sent': False,
                 'weekly_finish_sent': False,
                 'weekly_summary_sent': False,
-                'contribute_start_sent': False,
                 'contribute_finish_sent': False,
                 'contribute_summary_sent': False,
             },
