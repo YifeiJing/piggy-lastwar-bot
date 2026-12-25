@@ -6853,5 +6853,578 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
             self.assertEqual(len(reads), 1)
 
 
+class TestAltUnifiedShieldIntegration(unittest.TestCase):
+    def test_resolve_alt_account_normalizes_auto_shield_and_unified_tasks(self):
+        acc_default = alt_main.resolve_alt_account({'user_id': 'alt_def', 'mode': 'alt'})
+        sh_def = acc_default['auto_shield']
+        self.assertFalse(sh_def['enabled'])
+        self.assertEqual(sh_def['priority'], [24])
+        self.assertEqual(sh_def['duration_hours'], 24)
+        self.assertFalse(sh_def['allow_diamond_buy'])
+        self.assertTrue(sh_def['overwrite_active'])
+        self.assertEqual(sh_def['base_heart_pos'], (704, 550))
+
+        acc_unified = alt_main.resolve_alt_account({
+            'user_id': 'alt_uni',
+            'mode': 'alt',
+            'auto_shield': {'enabled': False, 'duration_hours': 24, 'overwrite_active': True},
+            'tasks': {
+                'shield': {
+                    'enabled': True,
+                    'priority': [72, 24, 12],
+                    'allow_diamond_buy': True,
+                    'overwrite_active': False,
+                    'base_heart_pos': (695, 545),
+                },
+            },
+        })
+        sh_uni = acc_unified['auto_shield']
+        self.assertTrue(sh_uni['enabled'])
+        self.assertEqual(sh_uni['priority'], [72, 24, 12])
+        self.assertEqual(sh_uni['duration_hours'], 72)
+        self.assertTrue(sh_uni['allow_diamond_buy'])
+        self.assertFalse(sh_uni['overwrite_active'])
+        self.assertEqual(sh_uni['base_heart_pos'], (695, 545))
+
+    def test_run_cycle_strict_order_share_join_shield_vs_scheduled_and_forced(self):
+        from tasks.shield_task import JST
+
+        f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        sat_1104 = datetime(2026, 12, 26, 11, 4, 0, tzinfo=JST)
+        sun_1400 = datetime(2026, 12, 27, 14, 0, 0, tzinfo=JST)
+
+        for mode_label, now_dt, force_shield, shield_enabled in (
+            ('scheduled', sat_1104, False, True),
+            ('forced', sun_1400, True, False),
+        ):
+            order = []
+
+            class FakeLaunchTask:
+                just_launched = False
+
+                def __init__(self, driver, **kwargs):
+                    pass
+
+                def run(self, screen=None, allow_launch=True):
+                    return True
+
+            class RecordingShieldTask:
+                def __init__(self, **kwargs):
+                    pass
+
+                def run(self, slot):
+                    order.append(('shield', bool(slot.get('forced'))))
+                    return {
+                        'status': 'activated',
+                        'duration_hours': 12,
+                        'active_shield_detected': False,
+                        'overwrote_existing': False,
+                        'kept_existing': False,
+                        'bought_with_diamonds': False,
+                        'owned_after': 2,
+                    }
+
+            class RecordingVSTask:
+                def __init__(self, **kwargs):
+                    pass
+
+                def run(self, due_slot):
+                    order.append(('vs_records', due_slot['slot_name']))
+                    return {'slot_name': due_slot['slot_name'], 'status': 'completed', 'images_sent': 1}
+
+            class RecordingGatherTask:
+                def __init__(self, driver, **kwargs):
+                    self.dispatched_squad = None
+                    self.last_gather_info = None
+                    self.last_badge_diag = {}
+
+                def run(self, available_squads=None):
+                    return False
+
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = _make_merged_cfg(tmp)
+                cfg.ACCOUNTS[1]['relocate_notify_target'] = 'Olivia小明'
+                cfg.ACCOUNTS[1]['post_gather_wait'] = 0.0
+                cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2]
+                cfg.ACCOUNTS[1]['auto_shield'] = {
+                    'enabled': shield_enabled,
+                    'weekdays': [6],
+                    'time': '11:04',
+                    'valid_until': '12:00',
+                    'priority': [24, 12],
+                    'overwrite_active': True,
+                }
+                cfg.ASSETS_DIR = tmp
+                for asset_name in ('base_btn.png', 'world_btn.png', 'go_back_btn.png'):
+                    with open(os.path.join(cfg.ASSETS_DIR, asset_name), 'wb') as f:
+                        f.write(b'')
+
+                call_log = []
+                driver = _FakeDriver(call_log, [f_world] * 8)
+
+                def fake_share(**kwargs):
+                    order.append(('share_location', True))
+                    return True
+
+                def fake_join(**kwargs):
+                    order.append(('join_alliance', kwargs['target_alliance']))
+                    return True, 'Applied'
+
+                with (
+                    mock.patch.object(alt_main.time, 'time', return_value=now_dt.timestamp()),
+                    mock.patch.object(alt_main, '_interruptible_sleep', return_value=False),
+                    mock.patch.object(alt_main, '_is_base_relocated_popup', return_value=False),
+                    mock.patch.object(alt_main, '_share_location_via_chat', side_effect=fake_share),
+                    mock.patch.object(alt_main, '_join_alliance', side_effect=fake_join),
+                    mock.patch.object(
+                        alt_main,
+                        'resolve_due_vs_slot',
+                        return_value={'slot_name': 'daily', 'wait_seconds': 0.0, 'target_weekday': 1},
+                    ),
+                ):
+                    ok = alt_main.run_cycle(
+                        driver=driver,
+                        cfg=cfg,
+                        matcher=_FakeMatcher({}),
+                        ocr_engine=types.SimpleNamespace(extract_texts=lambda *a, **kw: []),
+                        launch_task_cls=FakeLaunchTask,
+                        gather_task_cls=RecordingGatherTask,
+                        shield_task_cls=RecordingShieldTask,
+                        vs_task_cls=RecordingVSTask,
+                        force_share_location=True,
+                        join_alliance='DGET',
+                        force_activate_shield=force_shield,
+                        now_fn=lambda: now_dt,
+                        report_fn=lambda _: None,
+                    )
+
+            self.assertTrue(ok, mode_label)
+            self.assertEqual(
+                order,
+                [
+                    ('share_location', True),
+                    ('join_alliance', 'DGET'),
+                    ('shield', force_shield),
+                    ('vs_records', 'daily'),
+                ],
+                mode_label,
+            )
+
+    def test_kept_existing_treated_as_success_and_reports_overwrite_vs_kept(self):
+        from tasks.shield_task import JST
+
+        f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        sat_1104 = datetime(2026, 12, 26, 11, 4, 0, tzinfo=JST)
+
+        class FakeLaunchTask:
+            just_launched = False
+
+            def __init__(self, driver, **kwargs):
+                pass
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class KeptShieldTask:
+            def __init__(self, **kwargs):
+                pass
+
+            def run(self, slot):
+                return {
+                    'status': 'kept_existing',
+                    'duration_hours': 24,
+                    'active_shield_detected': True,
+                    'overwrote_existing': False,
+                    'kept_existing': True,
+                    'bought_with_diamonds': False,
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['post_gather_wait'] = 0.0
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = []
+            cfg.ACCOUNTS[1]['auto_shield'] = {
+                'enabled': True,
+                'weekdays': [6],
+                'time': '11:04',
+                'valid_until': '12:00',
+                'priority': [24],
+                'overwrite_active': False,
+            }
+            cfg.ASSETS_DIR = tmp
+            for asset_name in ('base_btn.png', 'world_btn.png', 'go_back_btn.png'):
+                with open(os.path.join(cfg.ASSETS_DIR, asset_name), 'wb') as f:
+                    f.write(b'')
+
+            driver = _FakeDriver([], [f_world] * 4)
+            reports = []
+            photos = []
+            sched_out = {}
+
+            with (
+                mock.patch.object(alt_main.time, 'time', return_value=sat_1104.timestamp()),
+                mock.patch.object(alt_main, '_interruptible_sleep', return_value=False),
+                mock.patch.object(alt_main, '_is_base_relocated_popup', return_value=False),
+            ):
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=_FakeMatcher({'world_btn.png': (806, 1529)}),
+                    ocr_engine=types.SimpleNamespace(extract_texts=lambda *a, **kw: []),
+                    launch_task_cls=FakeLaunchTask,
+                    shield_task_cls=KeptShieldTask,
+                    now_fn=lambda: sat_1104,
+                    report_fn=reports.append,
+                    photo_report_fn=lambda img, cap: photos.append((img, cap)),
+                    schedule_out=sched_out,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(sched_out['outcome'], 'success')
+            self.assertEqual(photos, [])
+            self.assertIn(
+                'Shield: Active shield already present — kept without overwriting',
+                reports[0],
+            )
+            stats_txt = alt_main.format_alt_stats_report(cfg=cfg, now_epoch=sat_1104.timestamp())
+            self.assertIn('OK (active shield kept)', stats_txt)
+
+        # Direct format_cycle_report check for overwritten + diamond-bought shield
+        overwrite_report = alt_main.format_cycle_report({
+            'user_id': 'alt1',
+            'outcome': 'success',
+            'launch_ok': True,
+            'shield_ran': True,
+            'shield_status': 'activated',
+            'shield_duration_hours': 24,
+            'shield_active_detected': True,
+            'shield_overwrote': True,
+            'shield_bought_with_diamonds': True,
+            'shield_owned_after': 0,
+        })
+        self.assertIn('Shield: Activated (24h, overwrote existing, bought with diamonds, left: 0)', overwrite_report)
+        self.assertIn('Active Shield: Detected — existing shield was overwritten', overwrite_report)
+
+    def test_force_activate_shield_honors_pre_wait_and_marks_scheduled_slot_completed(self):
+        from tasks.shield_task import JST, ShieldStateStore
+
+        f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        sat_1059_30 = datetime(2026, 12, 26, 10, 59, 30, tzinfo=JST)
+        clock = {'now': sat_1059_30}
+        sleeps = []
+        seen_slots = []
+
+        class FakeLaunchTask:
+            just_launched = False
+
+            def __init__(self, driver, **kwargs):
+                pass
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class RecordingShieldTask:
+            def __init__(self, **kwargs):
+                self.state_path = kwargs['state_path']
+
+            def run(self, slot):
+                seen_slots.append(dict(slot))
+                ShieldStateStore(self.state_path).mark_slot_completed(slot['slot_key'])
+                return {
+                    'status': 'activated',
+                    'duration_hours': 24,
+                    'overwrote_existing': False,
+                    'kept_existing': False,
+                    'bought_with_diamonds': False,
+                }
+
+        def fake_sleep(secs, ev=None):
+            sleeps.append(secs)
+            clock['now'] = clock['now'] + timedelta(seconds=secs)
+            return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['post_gather_wait'] = 0.0
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = []
+            cfg.ACCOUNTS[1]['auto_shield'] = {
+                'enabled': True,
+                'weekdays': [6],
+                'time': '11:04',
+                'pre_wait_minutes': 5,
+                'priority': [24],
+            }
+            cfg.ASSETS_DIR = tmp
+            for asset_name in ('base_btn.png', 'world_btn.png', 'go_back_btn.png'):
+                with open(os.path.join(cfg.ASSETS_DIR, asset_name), 'wb') as f:
+                    f.write(b'')
+
+            driver = _FakeDriver([], [f_world] * 4)
+            with (
+                mock.patch.object(alt_main.time, 'time', side_effect=lambda: clock['now'].timestamp()),
+                mock.patch.object(alt_main, '_interruptible_sleep', side_effect=fake_sleep),
+                mock.patch.object(alt_main, '_is_base_relocated_popup', return_value=False),
+            ):
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=_FakeMatcher({'world_btn.png': (806, 1529)}),
+                    ocr_engine=types.SimpleNamespace(extract_texts=lambda *a, **kw: []),
+                    launch_task_cls=FakeLaunchTask,
+                    shield_task_cls=RecordingShieldTask,
+                    force_activate_shield=True,
+                    now_fn=lambda: clock['now'],
+                    report_fn=lambda _: None,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(sleeps, [270.0])
+            self.assertEqual(len(seen_slots), 1)
+            self.assertEqual(seen_slots[0]['slot_key'], 'shield:2026-12-26')
+            self.assertFalse(seen_slots[0]['forced'])
+            paths = alt_main.resolve_alt_paths(cfg)
+            self.assertTrue(ShieldStateStore(paths['shield_state_path']).is_slot_completed('shield:2026-12-26'))
+
+    def test_pre_wait_shield_defers_to_due_sat_weekly_vs_before_sleeping_to_1104(self):
+        from tasks.shield_task import JST, ShieldStateStore
+
+        f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        sat_1059_10 = datetime(2026, 12, 26, 10, 59, 10, tzinfo=JST)
+        clock = {'now': sat_1059_10}
+        events = []
+
+        class FakeLaunchTask:
+            just_launched = False
+
+            def __init__(self, driver, **kwargs):
+                pass
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        class RecordingVSTask:
+            def __init__(self, **kwargs):
+                pass
+
+            def run(self, due_slot, **kwargs):
+                events.append(('vs_records', due_slot['slot_name']))
+                clock['now'] = clock['now'] + timedelta(seconds=20)  # 10:59:30 JST after VS finishes
+                return {'slot_name': due_slot['slot_name'], 'status': 'completed', 'images_sent': 2}
+
+        class RecordingShieldTask:
+            def __init__(self, **kwargs):
+                self.state_path = kwargs['state_path']
+
+            def run(self, slot):
+                events.append(('shield', slot['slot_key']))
+                ShieldStateStore(self.state_path).mark_slot_completed(slot['slot_key'])
+                return {'status': 'activated', 'duration_hours': 24}
+
+        def fake_sleep(secs, ev=None):
+            events.append(('sleep', round(secs, 1)))
+            clock['now'] = clock['now'] + timedelta(seconds=secs)
+            return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['post_gather_wait'] = 0.0
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = []
+            cfg.ACCOUNTS[1]['auto_shield'] = {
+                'enabled': True,
+                'weekdays': [6],
+                'time': '11:04',
+                'pre_wait_minutes': 5,
+                'priority': [24],
+            }
+            cfg.ASSETS_DIR = tmp
+            for asset_name in ('base_btn.png', 'world_btn.png', 'go_back_btn.png'):
+                with open(os.path.join(cfg.ASSETS_DIR, asset_name), 'wb') as f:
+                    f.write(b'')
+
+            driver = _FakeDriver([], [f_world] * 4)
+            with (
+                mock.patch.object(alt_main.time, 'time', side_effect=lambda: clock['now'].timestamp()),
+                mock.patch.object(alt_main, '_interruptible_sleep', side_effect=fake_sleep),
+                mock.patch.object(alt_main, '_is_base_relocated_popup', return_value=False),
+                mock.patch.object(
+                    alt_main,
+                    'resolve_due_vs_slot',
+                    return_value={'slot_name': 'sat_weekly', 'wait_seconds': 0.0, 'target_weekday': 5},
+                ),
+            ):
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=_FakeMatcher({'world_btn.png': (806, 1529)}),
+                    ocr_engine=types.SimpleNamespace(extract_texts=lambda *a, **kw: []),
+                    launch_task_cls=FakeLaunchTask,
+                    shield_task_cls=RecordingShieldTask,
+                    vs_task_cls=RecordingVSTask,
+                    now_fn=lambda: clock['now'],
+                    report_fn=lambda _: None,
+                )
+
+        self.assertTrue(ok)
+        self.assertEqual(
+            events,
+            [
+                ('vs_records', 'sat_weekly'),
+                ('sleep', 270.0),  # 10:59:30 -> 11:04:00 JST
+                ('shield', 'shield:2026-12-26'),
+            ],
+        )
+
+    def test_supervisor_stop_defers_during_screenshot_and_vs_and_breaks_on_vs_yield(self):
+        from tasks.shield_task import JST
+
+        f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
+        tue_1205 = datetime(2026, 12, 22, 12, 5, 0, tzinfo=JST)
+
+        class FakeLaunchTask:
+            just_launched = False
+
+            def __init__(self, driver, **kwargs):
+                pass
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_merged_cfg(tmp)
+            cfg.ACCOUNTS[1]['post_gather_wait'] = 0.0
+            cfg.ACCOUNTS[1]['gather_preference']['squads'] = [2]
+            cfg.ACCOUNTS[1]['gold_mine_pos'] = (115, 456)
+            cfg.ASSETS_DIR = tmp
+            for asset_name in ('base_btn.png', 'world_btn.png', 'go_back_btn.png'):
+                with open(os.path.join(cfg.ASSETS_DIR, asset_name), 'wb') as f:
+                    f.write(b'')
+
+            stop_flag_path = os.path.join(tmp, '.supervisor_stop')
+            busy_flag_path = os.path.join(tmp, '.supervisor_busy')
+
+            # Case 1: .supervisor_stop arrives during VSRecordsTask capture; stop_event stays unset
+            # during VS capture, .supervisor_busy records 'vs_capture', VS yields before upload,
+            # and run_cycle breaks cleanly skipping Gather & Base mine!
+            observed = {'gather_called': False, 'busy_during_vs': None, 'stop_during_vs': None}
+            stop_ev = threading.Event()
+            sup_stop_ev = threading.Event()
+
+            class YieldingVSTask:
+                def __init__(self, supervisor_stop_fn=None, phase_cb=None, **kwargs):
+                    self.supervisor_stop_fn = supervisor_stop_fn
+                    self.phase_cb = phase_cb
+
+                def run(self, due_slot):
+                    self.phase_cb('vs_capture')
+                    with open(stop_flag_path, 'w', encoding='utf-8') as f:
+                        f.write('stop\n')
+                    sup_stop_ev.set()
+                    if os.path.isfile(busy_flag_path):
+                        with open(busy_flag_path, 'r', encoding='utf-8') as f:
+                            observed['busy_during_vs'] = json.load(f)
+                    observed['stop_during_vs'] = stop_ev.is_set()
+                    self.phase_cb(None)
+                    return {
+                        'slot_name': due_slot['slot_name'],
+                        'status': 'yielded_before_upload',
+                        'yielded': True,
+                        'counts': {'daily': 2},
+                        'images_captured': 2,
+                        'images_sent': 0,
+                    }
+
+            class ForbiddenGatherTask:
+                def __init__(self, driver, **kwargs):
+                    self.dispatched_squad = None
+                    self.last_gather_info = None
+                    self.last_badge_diag = {}
+
+                def run(self, available_squads=None):
+                    observed['gather_called'] = True
+                    return True
+
+            driver = _FakeDriver([], [f_world] * 4)
+            reports = []
+            with (
+                mock.patch.object(alt_main.time, 'time', return_value=tue_1205.timestamp()),
+                mock.patch.object(alt_main, '_interruptible_sleep', return_value=False),
+                mock.patch.object(alt_main, '_is_base_relocated_popup', return_value=False),
+                mock.patch.object(
+                    alt_main,
+                    'resolve_due_vs_slot',
+                    return_value={'slot_name': 'daily', 'wait_seconds': 0.0, 'target_weekday': 1},
+                ),
+            ):
+                ok = alt_main.run_cycle(
+                    driver=driver,
+                    cfg=cfg,
+                    matcher=_FakeMatcher({}),
+                    ocr_engine=types.SimpleNamespace(extract_texts=lambda *a, **kw: []),
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=ForbiddenGatherTask,
+                    vs_task_cls=YieldingVSTask,
+                    stop_event=stop_ev,
+                    supervisor_stop_event=sup_stop_ev,
+                    supervisor_stop_path=stop_flag_path,
+                    supervisor_busy_path=busy_flag_path,
+                    now_fn=lambda: tue_1205,
+                    report_fn=reports.append,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual((observed['busy_during_vs'] or {}).get('phase'), 'vs_capture')
+            self.assertFalse(observed['stop_during_vs'])
+            self.assertFalse(observed['gather_called'])
+            self.assertNotIn((115, 456), driver.taps)  # Base gold mine skipped
+            self.assertTrue(stop_ev.is_set())
+            self.assertFalse(os.path.exists(busy_flag_path))
+            self.assertIn('yielded - resume next cycle', reports[0])
+
+            # Case 2: Standalone screenshot protection (report_crash_screenshot writes 'screenshot' busy flag)
+            busy_during_shot = []
+
+            class ShotDriver:
+                def screenshot(self):
+                    if os.path.isfile(busy_flag_path):
+                        with open(busy_flag_path, 'r', encoding='utf-8') as f:
+                            busy_during_shot.append(json.load(f))
+                    return f_world
+
+                def close_app(self, pkg):
+                    return True
+
+            alt_main.report_crash_screenshot(
+                driver=ShotDriver(),
+                cfg=cfg,
+                supervisor_busy_path=busy_flag_path,
+                report_fn=lambda _: None,
+                photo_report_fn=lambda *_a: None,
+            )
+            self.assertEqual([d.get('phase') for d in busy_during_shot], ['screenshot'])
+            self.assertFalse(os.path.exists(busy_flag_path))
+
+            # Case 3: Outside protected phases, .supervisor_stop propagates to stop_ev
+            os.remove(stop_flag_path) if os.path.exists(stop_flag_path) else None
+            stop_ev3 = threading.Event()
+            sup_stop_ev3 = threading.Event()
+            with open(stop_flag_path, 'w', encoding='utf-8') as f:
+                f.write('stop\n')
+            ok3 = alt_main.run_cycle(
+                driver=_FakeDriver([], [f_world]),
+                cfg=cfg,
+                matcher=_FakeMatcher({}),
+                ocr_engine=types.SimpleNamespace(extract_texts=lambda *a, **kw: []),
+                launch_task_cls=FakeLaunchTask,
+                stop_event=stop_ev3,
+                supervisor_stop_event=sup_stop_ev3,
+                supervisor_stop_path=stop_flag_path,
+                supervisor_busy_path=busy_flag_path,
+                now_fn=lambda: tue_1205,
+                report_fn=lambda _: None,
+            )
+            self.assertFalse(ok3)
+            self.assertTrue(stop_ev3.is_set())
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -6394,5 +6394,730 @@ class TestUnifiedTasksConfigSchema(EngineTestCase):
         self.assertEqual(seen_kwargs[1]['enabled_tasks'], ['help', 'dig'])
 
 
+class TestMainShieldIntegration(EngineTestCase):
+    def test_normalize_account_tasks_config_populates_shield_config(self):
+        norm_default = engine_mod.normalize_account_tasks_config({
+            'user_id': 'u_default',
+            'driver': 'mumu',
+            'simulator_index': 0,
+        })
+        self.assertIn('shield_config', norm_default)
+        self.assertFalse(norm_default['shield_config']['enabled'])
+        self.assertEqual(norm_default['shield_config']['priority'], [24])
+        self.assertTrue(norm_default['shield_config']['overwrite_active'])
+        self.assertFalse(norm_default['shield_config']['allow_diamond_buy'])
+        self.assertEqual(norm_default['shield_config']['base_heart_pos'], (704, 550))
+
+        norm_custom = engine_mod.normalize_account_tasks_config({
+            'user_id': 'u_custom',
+            'driver': 'mumu',
+            'simulator_index': 0,
+            'tasks': {
+                'help': {'enabled': True},
+                'shield': {
+                    'enabled': True,
+                    'priority': [72, 24, 12],
+                    'allow_diamond_buy': True,
+                    'overwrite_active': False,
+                    'base_heart_pos': (710, 560),
+                },
+            },
+        })
+        sc = norm_custom['shield_config']
+        self.assertTrue(sc['enabled'])
+        self.assertEqual(sc['priority'], [72, 24, 12])
+        self.assertEqual(sc['duration_hours'], 72)
+        self.assertTrue(sc['allow_diamond_buy'])
+        self.assertFalse(sc['overwrite_active'])
+        self.assertEqual(sc['base_heart_pos'], (710, 560))
+
+    def test_scheduled_saturday_1104_jst_runs_once_and_notifies_overwrite_vs_kept(self):
+        from datetime import datetime
+        from unittest import mock
+        from tasks.shield_task import JST, ShieldStateStore
+
+        frame = np.full((1600, 900, 3), 50, dtype=np.uint8)
+
+        class StaticDriver(FakeDriver):
+            def screenshot(self):
+                self.screenshots += 1
+                return frame
+
+        class ReadyMatcher:
+            def find_template(self, screen, path, threshold=0.8, scan_area=None):
+                if os.path.basename(path) == 'base_btn.png':
+                    return (100, 1500)
+                return None
+
+        orig_shield_cls = engine_mod.TASK_MAP['shield']
+        try:
+            # 1. overwrite_active=True -> activates & overwrites once per Saturday window
+            shield_runs = []
+
+            class OverwriteShieldTask:
+                def __init__(self, **kwargs):
+                    self.state_path = kwargs['state_path']
+
+                def set_notifier(self, fn):
+                    pass
+
+                def set_photo_notifier(self, fn):
+                    pass
+
+                def set_image_notifier(self, fn):
+                    pass
+
+                def set_kill_event(self, ev):
+                    pass
+
+                def run(self, slot=None):
+                    shield_runs.append(slot)
+                    ShieldStateStore(self.state_path).mark_slot_completed(
+                        slot['slot_key'], {'status': 'activated'}
+                    )
+                    return {
+                        'status': 'activated',
+                        'duration_hours': 24,
+                        'active_shield_detected': True,
+                        'overwrote_existing': True,
+                        'kept_existing': False,
+                        'bought_with_diamonds': False,
+                        'owned_after': 3,
+                    }
+
+            engine_mod.TASK_MAP['shield'] = OverwriteShieldTask
+            clock = {'now': datetime(2026, 12, 26, 11, 3, 0, tzinfo=JST)}
+            e1 = BotEngine(
+                StaticDriver(),
+                cycle_interval=0.1,
+                logger=self.logger,
+                user_id='main_sh1',
+                enabled_tasks={'help'},
+                shield_config={'enabled': True, 'priority': [24, 12], 'overwrite_active': True},
+                shield_state_path=os.path.join(self._tmp.name, 'sh_state_1.json'),
+                settings_path=os.path.join(self._tmp.name, 'settings_sh1.json'),
+            )
+            msgs1 = []
+            e1.set_notifier(msgs1.append)
+            e1._now_fn = lambda: clock['now']
+            e1.is_fresh_start = False
+            e1._pending_world_nav = False
+            e1._pending_squad_confirm = False
+            e1.matcher = ReadyMatcher()
+
+            with mock.patch.object(engine_mod, 'GameLaunchTask', lambda d: FakeResultTask(d, True)), \
+                 mock.patch.object(engine_mod, 'ExitStuckStateTask', lambda d: FakeResultTask(d, True)):
+                # 11:03 JST -> not due yet
+                e1._cycle_tasks()
+                self.assertEqual(len(shield_runs), 0)
+
+                # 11:04 JST -> due, runs and notifies overwrite
+                clock['now'] = datetime(2026, 12, 26, 11, 4, 0, tzinfo=JST)
+                e1._cycle_tasks()
+                self.assertEqual(len(shield_runs), 1)
+                self.assertEqual(shield_runs[0]['slot_key'], 'shield:2026-12-26')
+                self.assertTrue(
+                    any('Active shield detected — existing shield overwritten with 24h shield' in m for m in msgs1),
+                    msgs1,
+                )
+                self.assertTrue(
+                    any(r['event'] == 'shield' and 'overwrote_existing' in (r.get('info') or '') for r in self.logger.fetch_all())
+                )
+
+                # 11:10 JST -> already completed, does not re-run
+                clock['now'] = datetime(2026, 12, 26, 11, 10, 0, tzinfo=JST)
+                e1._cycle_tasks()
+                self.assertEqual(len(shield_runs), 1)
+
+            # 2. overwrite_active=False -> kept_existing notification, idempotent, no error
+            kept_runs = []
+
+            class KeptShieldTask:
+                def __init__(self, **kwargs):
+                    self.state_path = kwargs['state_path']
+
+                def set_notifier(self, fn):
+                    pass
+
+                def set_photo_notifier(self, fn):
+                    pass
+
+                def set_image_notifier(self, fn):
+                    pass
+
+                def set_kill_event(self, ev):
+                    pass
+
+                def run(self, slot=None):
+                    kept_runs.append(slot)
+                    ShieldStateStore(self.state_path).mark_slot_completed(
+                        slot['slot_key'], {'status': 'kept_existing'}
+                    )
+                    return {
+                        'status': 'kept_existing',
+                        'duration_hours': 24,
+                        'active_shield_detected': True,
+                        'overwrote_existing': False,
+                        'kept_existing': True,
+                        'bought_with_diamonds': False,
+                    }
+
+            engine_mod.TASK_MAP['shield'] = KeptShieldTask
+            e2 = BotEngine(
+                StaticDriver(),
+                cycle_interval=0.1,
+                logger=self.logger,
+                user_id='main_sh2',
+                enabled_tasks={'help'},
+                shield_config={'enabled': True, 'priority': [24], 'overwrite_active': False},
+                shield_state_path=os.path.join(self._tmp.name, 'sh_state_2.json'),
+                settings_path=os.path.join(self._tmp.name, 'settings_sh2.json'),
+            )
+            msgs2 = []
+            e2.set_notifier(msgs2.append)
+            e2._now_fn = lambda: datetime(2026, 12, 26, 11, 5, 0, tzinfo=JST)
+            e2.is_fresh_start = False
+            e2._pending_world_nav = False
+            e2._pending_squad_confirm = False
+            e2.matcher = ReadyMatcher()
+
+            with mock.patch.object(engine_mod, 'GameLaunchTask', lambda d: FakeResultTask(d, True)), \
+                 mock.patch.object(engine_mod, 'ExitStuckStateTask', lambda d: FakeResultTask(d, True)):
+                e2._cycle_tasks()
+                e2._cycle_tasks()
+            self.assertEqual(len(kept_runs), 1)
+            self.assertTrue(
+                any('Active shield already present — kept without overwriting' in m for m in msgs2),
+                msgs2,
+            )
+
+            # 3. Failure sets cooldown and emits error + image notification
+            fail_runs = []
+
+            class FailingShieldTask:
+                def __init__(self, **kwargs):
+                    pass
+
+                def set_notifier(self, fn):
+                    pass
+
+                def set_photo_notifier(self, fn):
+                    pass
+
+                def set_image_notifier(self, fn):
+                    pass
+
+                def set_kill_event(self, ev):
+                    pass
+
+                def run(self, slot=None):
+                    fail_runs.append(slot)
+                    return {
+                        'status': 'failed',
+                        'duration_hours': 24,
+                        'error_detail': '24h shield out of stock (diamond buy disabled)',
+                        'error_screenshot': frame,
+                    }
+
+            engine_mod.TASK_MAP['shield'] = FailingShieldTask
+            e3 = BotEngine(
+                StaticDriver(),
+                cycle_interval=0.1,
+                logger=self.logger,
+                user_id='main_sh3',
+                enabled_tasks={'help'},
+                shield_config={'enabled': True, 'priority': [24]},
+                shield_state_path=os.path.join(self._tmp.name, 'sh_state_3.json'),
+                settings_path=os.path.join(self._tmp.name, 'settings_sh3.json'),
+            )
+            msgs3 = []
+            imgs3 = []
+            e3.set_notifier(msgs3.append)
+            e3.set_image_notifier(lambda name, img: imgs3.append((name, img)))
+            e3._now_fn = lambda: datetime(2026, 12, 26, 11, 4, 0, tzinfo=JST)
+            e3.is_fresh_start = False
+            e3._pending_world_nav = False
+            e3._pending_squad_confirm = False
+            e3.matcher = ReadyMatcher()
+
+            with mock.patch.object(engine_mod, 'GameLaunchTask', lambda d: FakeResultTask(d, True)), \
+                 mock.patch.object(engine_mod, 'ExitStuckStateTask', lambda d: FakeResultTask(d, True)):
+                e3._cycle_tasks()
+                e3._cycle_tasks()  # blocked by 300s cooldown
+            self.assertEqual(len(fail_runs), 1)
+            self.assertGreater(e3._shield_cooldown_until, time.monotonic())
+            self.assertTrue(any('Base shield activation failed' in m for m in msgs3), msgs3)
+            self.assertEqual(len(imgs3), 1)
+            self.assertEqual(imgs3[0][0], 'shield_failed')
+        finally:
+            engine_mod.TASK_MAP['shield'] = orig_shield_cls
+
+    def test_queued_shield_does_not_interrupt_running_task_runs_next_and_resumes_loop(self):
+        from unittest import mock
+
+        frame = np.full((1600, 900, 3), 50, dtype=np.uint8)
+
+        class StaticDriver(FakeDriver):
+            def screenshot(self):
+                self.screenshots += 1
+                return frame
+
+        class HelpMatcher:
+            def find_template(self, screen, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'base_btn.png':
+                    return (100, 1500)
+                if name == 'help_btn.png':
+                    return (750, 1120)
+                return None
+
+        events = []
+        help_started = threading.Event()
+        help_release = threading.Event()
+        second_cycle_seen = threading.Event()
+
+        class BlockingHelpTask:
+            def __init__(self, driver):
+                self.driver = driver
+                self._kill_event = None
+
+            def set_notifier(self, fn):
+                pass
+
+            def set_photo_notifier(self, fn):
+                pass
+
+            def set_image_notifier(self, fn):
+                pass
+
+            def set_kill_event(self, ev):
+                self._kill_event = ev
+
+            def run(self, trigger_pos=None):
+                idx = sum(1 for ev in events if ev.startswith('help_start:')) + 1
+                events.append(f'help_start:{idx}')
+                if idx == 1:
+                    help_started.set()
+                    help_release.wait(timeout=5.0)
+                    events.append(f'help_end:{idx}:killed={bool(self._kill_event and self._kill_event.is_set())}')
+                else:
+                    events.append(f'help_end:{idx}')
+                    second_cycle_seen.set()
+                return True
+
+        shield_results = [
+            {
+                'status': 'activated',
+                'duration_hours': 12,
+                'active_shield_detected': True,
+                'overwrote_existing': True,
+                'kept_existing': False,
+                'bought_with_diamonds': False,
+                'owned_after': 1,
+            },
+            {
+                'status': 'kept_existing',
+                'duration_hours': 12,
+                'active_shield_detected': True,
+                'overwrote_existing': False,
+                'kept_existing': True,
+                'bought_with_diamonds': False,
+            },
+        ]
+
+        class ScriptedShieldTask:
+            def __init__(self, **kwargs):
+                pass
+
+            def set_notifier(self, fn):
+                pass
+
+            def set_photo_notifier(self, fn):
+                pass
+
+            def set_image_notifier(self, fn):
+                pass
+
+            def set_kill_event(self, ev):
+                pass
+
+            def run(self, slot=None):
+                events.append(f"shield_run:forced={bool(slot and slot.get('forced'))}")
+                return shield_results.pop(0)
+
+        orig_shield_cls = engine_mod.TASK_MAP['shield']
+        engine_mod.TASK_MAP['help'] = BlockingHelpTask
+        engine_mod.TASK_MAP['shield'] = ScriptedShieldTask
+        e = None
+        try:
+            e = BotEngine(
+                StaticDriver(),
+                cycle_interval=60.0,  # Large interval proves queued shield & loop resumption do not sleep 60s
+                logger=self.logger,
+                user_id='main_queue_sh',
+                enabled_tasks={'help'},
+                shield_config={'enabled': False, 'priority': [12, 8], 'overwrite_active': True},
+                shield_state_path=os.path.join(self._tmp.name, 'sh_state_q.json'),
+                settings_path=os.path.join(self._tmp.name, 'settings_q.json'),
+            )
+            msgs = []
+            e.set_notifier(msgs.append)
+            e.is_fresh_start = False
+            e._pending_world_nav = False
+            e._pending_squad_confirm = False
+            e.matcher = HelpMatcher()
+
+            with mock.patch.object(engine_mod, 'GameLaunchTask', lambda d: FakeResultTask(d, True)), \
+                 mock.patch.object(engine_mod, 'ExitStuckStateTask', lambda d: FakeResultTask(d, True)):
+                e.start()
+                e.start_loop()
+                self.assertTrue(help_started.wait(timeout=5.0))
+
+                # Queue /shield while 'help' sub-task is mid-execution
+                e.queue_task('shield')
+                self.assertFalse(e.kill_event.is_set())
+                self.assertNotIn('shield_run:forced=True', events)
+
+                # Release 'help' -> 'shield' runs immediately after help finishes, then cycle 2 resumes
+                help_release.set()
+                self.assertTrue(second_cycle_seen.wait(timeout=5.0))
+                e.stop_loop()
+                self.assertTrue(wait_for(lambda: e.status == 'STOPPED', timeout=5.0))
+
+            self.assertEqual(
+                events[:4],
+                ['help_start:1', 'help_end:1:killed=False', 'shield_run:forced=True', 'help_start:2'],
+            )
+            self.assertTrue(
+                any('Active shield detected — existing shield overwritten with 12h shield' in m for m in msgs),
+                msgs,
+            )
+
+            # Also verify one-off kept_existing notification when overwrite_active=False
+            msgs.clear()
+            e._run_task_once('shield')
+            self.assertTrue(
+                any('Active shield already present — kept without overwriting' in m for m in msgs),
+                msgs,
+            )
+            self.assertTrue(any("✅ Task 'shield' succeeded." == m for m in msgs), msgs)
+        finally:
+            engine_mod.TASK_MAP['shield'] = orig_shield_cls
+            if e is not None:
+                e.exit_event.set()
+                if e._thread:
+                    e._thread.join(timeout=5)
+
+    def test_scheduled_shield_check_uses_allow_pre_wait_false_and_open_ended_window(self):
+        from datetime import datetime
+        from tasks.shield_task import JST, ShieldStateStore
+
+        ran_slots = []
+
+        class StubShieldTask:
+            def __init__(self, **kwargs):
+                self.state_path = kwargs['state_path']
+
+            def set_notifier(self, fn):
+                pass
+
+            def set_photo_notifier(self, fn):
+                pass
+
+            def set_image_notifier(self, fn):
+                pass
+
+            def set_kill_event(self, ev):
+                pass
+
+            def run(self, slot=None):
+                ran_slots.append(slot)
+                ShieldStateStore(self.state_path).mark_slot_completed(slot['slot_key'])
+                return {'status': 'activated', 'duration_hours': 24}
+
+        orig_shield_cls = engine_mod.TASK_MAP['shield']
+        engine_mod.TASK_MAP['shield'] = StubShieldTask
+        try:
+            clock = {'now': datetime(2026, 12, 26, 10, 59, 0, tzinfo=JST)}
+            e = BotEngine(
+                FakeDriver(),
+                cycle_interval=0.1,
+                logger=self.logger,
+                user_id='main_prewait_off',
+                enabled_tasks={'help'},
+                shield_config={'enabled': True, 'pre_wait_minutes': 5},  # valid_until=None
+                shield_state_path=os.path.join(self._tmp.name, 'sh_pre.json'),
+                settings_path=os.path.join(self._tmp.name, 'settings_pre.json'),
+            )
+            e._now_fn = lambda: clock['now']
+
+            # 10:59 JST (inside pre_wait_minutes=5) -> allow_pre_wait=False does NOT trigger
+            self.assertFalse(e._run_scheduled_shield_check())
+            self.assertEqual(ran_slots, [])
+
+            # 15:30 JST (after old 12:00 cutoff, valid_until=None) -> DOES trigger!
+            clock['now'] = datetime(2026, 12, 26, 15, 30, 0, tzinfo=JST)
+            self.assertTrue(e._run_scheduled_shield_check())
+            self.assertEqual(len(ran_slots), 1)
+            self.assertEqual(ran_slots[0]['slot_key'], 'shield:2026-12-26')
+
+            # Fresh state at Sun 11:00 JST -> closed
+            e2 = BotEngine(
+                FakeDriver(),
+                cycle_interval=0.1,
+                logger=self.logger,
+                user_id='main_prewait_sun',
+                enabled_tasks={'help'},
+                shield_config={'enabled': True},
+                shield_state_path=os.path.join(self._tmp.name, 'sh_sun.json'),
+                settings_path=os.path.join(self._tmp.name, 'settings_sun.json'),
+            )
+            e2._now_fn = lambda: datetime(2026, 12, 27, 11, 0, 0, tzinfo=JST)
+            self.assertFalse(e2._run_scheduled_shield_check())
+        finally:
+            engine_mod.TASK_MAP['shield'] = orig_shield_cls
+
+    def test_is_in_protected_task_and_exit_event_stops_after_dig_or_learn_squads_without_kill(self):
+        from unittest import mock
+
+        frame = np.full((1600, 900, 3), 50, dtype=np.uint8)
+
+        class StaticDriver(FakeDriver):
+            def screenshot(self):
+                self.screenshots += 1
+                return frame
+
+        class DigMatcher:
+            def find_template(self, screen, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'base_btn.png':
+                    return (100, 1500)
+                if name == 'search_btn.png':
+                    return (50, 1240)
+                if name == 'extravacator_notification.png':
+                    return (600, 1350)
+                if name == 'help_btn.png':
+                    return (750, 1120)
+                return None
+
+        dig_started = threading.Event()
+        dig_release = threading.Event()
+        dig_killed_flag = []
+        help_calls = []
+
+        class BlockingDigTask:
+            def __init__(self, driver):
+                self.driver = driver
+                self._kill_event = None
+                self.dig_strategy = 'check_and_tap'
+
+            def set_notifier(self, fn):
+                pass
+
+            def set_photo_notifier(self, fn):
+                pass
+
+            def set_image_notifier(self, fn):
+                pass
+
+            def set_kill_event(self, ev):
+                self._kill_event = ev
+
+            def run(self, trigger_pos=None):
+                dig_started.set()
+                dig_release.wait(timeout=5.0)
+                dig_killed_flag.append(bool(self._kill_event and self._kill_event.is_set()))
+                return True
+
+        class SpyHelpTask(FakeResultTask):
+            def run(self, *args, **kwargs):
+                help_calls.append(1)
+                return True
+
+        orig_dig = engine_mod.TASK_MAP['dig']
+        orig_help = engine_mod.TASK_MAP['help']
+        orig_learn = engine_mod.TASK_MAP['learn_squads']
+        engine_mod.TASK_MAP['dig'] = BlockingDigTask
+        engine_mod.TASK_MAP['help'] = SpyHelpTask
+        try:
+            e = BotEngine(
+                StaticDriver(),
+                cycle_interval=0.1,
+                logger=self.logger,
+                user_id='prot_dig',
+                enabled_tasks={'dig', 'help'},
+                settings_path=os.path.join(self._tmp.name, 'settings_prot.json'),
+            )
+            self.assertFalse(e.is_in_protected_task())
+            e.current_task = 'help'
+            self.assertFalse(e.is_in_protected_task())
+            e.current_task = 'dig'
+            self.assertTrue(e.is_in_protected_task())
+            e.current_task = 'learn_squads'
+            self.assertTrue(e.is_in_protected_task())
+            e.current_task = None
+
+            e.is_fresh_start = False
+            e._pending_world_nav = False
+            e._pending_squad_confirm = False
+            e.matcher = DigMatcher()
+
+            def _run_cycle():
+                with mock.patch.object(engine_mod, 'GameLaunchTask', lambda d: FakeResultTask(d, True)), \
+                     mock.patch.object(engine_mod, 'ExitStuckStateTask', lambda d: FakeResultTask(d, True)):
+                    e._cycle_tasks()
+
+            t = threading.Thread(target=_run_cycle, daemon=True)
+            t.start()
+            self.assertTrue(dig_started.wait(timeout=5.0))
+            self.assertTrue(e.is_in_protected_task())
+            # Signal supervisor exit_event while dig is active -> does NOT set kill_event
+            e.exit_event.set()
+            self.assertFalse(e.kill_event.is_set())
+            dig_release.set()
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+            self.assertFalse(e.is_in_protected_task())
+            self.assertEqual(dig_killed_flag, [False])
+            self.assertEqual(help_calls, [])
+
+            # Verify learn_squads protection + early exit_event return before CYCLE_DETECTORS
+            learn_states = []
+
+            class RecordingLearnTask:
+                def __init__(self, driver, **kwargs):
+                    pass
+
+                def set_notifier(self, fn):
+                    pass
+
+                def set_photo_notifier(self, fn):
+                    pass
+
+                def set_image_notifier(self, fn):
+                    pass
+
+                def set_kill_event(self, ev):
+                    pass
+
+                def run(self):
+                    learn_states.append((e2.current_task, e2.is_in_protected_task()))
+                    e2.exit_event.set()
+                    return True
+
+            engine_mod.TASK_MAP['learn_squads'] = RecordingLearnTask
+            e2 = BotEngine(
+                StaticDriver(),
+                cycle_interval=0.1,
+                logger=self.logger,
+                user_id='prot_learn',
+                enabled_tasks={'help'},
+                settings_path=os.path.join(self._tmp.name, 'settings_prot2.json'),
+            )
+            e2.is_fresh_start = False
+            e2._pending_world_nav = False
+            e2._pending_squad_confirm = True
+            e2.matcher = DigMatcher()
+            with mock.patch.object(engine_mod, 'GameLaunchTask', lambda d: FakeResultTask(d, True)), \
+                 mock.patch.object(engine_mod, 'ExitStuckStateTask', lambda d: FakeResultTask(d, True)):
+                ret = e2._cycle_tasks()
+            self.assertTrue(ret)
+            self.assertEqual(learn_states, [('learn_squads', True)])
+            self.assertFalse(e2.is_in_protected_task())
+            self.assertEqual(help_calls, [])
+        finally:
+            engine_mod.TASK_MAP['dig'] = orig_dig
+            engine_mod.TASK_MAP['help'] = orig_help
+            engine_mod.TASK_MAP['learn_squads'] = orig_learn
+
+    def test_main_supervisor_stop_and_busy_lifecycle_and_shutdown_protection(self):
+        import json
+        import main as main_mod
+
+        class DummyEng:
+            def __init__(self):
+                self.exit_event = threading.Event()
+                self.kill_event = threading.Event()
+                self.current_task = 'dig'
+                self._thread = None
+                self.logger = type('L', (), {'closed': False, 'close': lambda s: setattr(s, 'closed', True)})()
+
+            def is_in_protected_task(self):
+                return self.current_task in ('dig', 'learn_squads')
+
+        class DummyCtrl:
+            def __init__(self):
+                self.capturing = False
+                self.stop_calls = 0
+
+            def is_capturing_screenshot(self):
+                return self.capturing
+
+            def request_stop(self):
+                self.stop_calls += 1
+
+        class DummyDrv:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        stop_path = os.path.join(self._tmp.name, '.supervisor_stop')
+        busy_path = os.path.join(self._tmp.name, '.supervisor_busy')
+        eng = DummyEng()
+        ctrl = DummyCtrl()
+        drv = DummyDrv()
+        state = {'stop_seen': False, 'controller_stopped': False, 'busy_phase': None}
+
+        # 1. Dig active -> busy flag has 'dig'; stop flag sets exit_event (NOT kill_event) and defers controller stop
+        with open(stop_path, 'w', encoding='utf-8') as f:
+            f.write('stop\n')
+        done = main_mod._poll_supervisor_stop_and_busy(
+            {'a': eng}, controller=ctrl, stop_path=stop_path, busy_path=busy_path, state=state
+        )
+        self.assertFalse(done)
+        self.assertTrue(eng.exit_event.is_set())
+        self.assertFalse(eng.kill_event.is_set())
+        self.assertEqual(ctrl.stop_calls, 0)
+        with open(busy_path, 'r', encoding='utf-8') as f:
+            self.assertEqual(json.load(f), {'phase': 'dig'})
+
+        # 2. Dig finishes, screenshot active -> busy flag switches to 'screenshot', still deferred
+        eng.current_task = None
+        ctrl.capturing = True
+        done2 = main_mod._poll_supervisor_stop_and_busy(
+            {'a': eng}, controller=ctrl, stop_path=stop_path, busy_path=busy_path, state=state
+        )
+        self.assertFalse(done2)
+        self.assertEqual(ctrl.stop_calls, 0)
+        with open(busy_path, 'r', encoding='utf-8') as f:
+            self.assertEqual(json.load(f), {'phase': 'screenshot'})
+
+        # 3. Screenshot finishes -> busy flag removed, controller.request_stop() called once, returns True
+        ctrl.capturing = False
+        done3 = main_mod._poll_supervisor_stop_and_busy(
+            {'a': eng}, controller=ctrl, stop_path=stop_path, busy_path=busy_path, state=state
+        )
+        self.assertTrue(done3)
+        self.assertEqual(ctrl.stop_calls, 1)
+        self.assertFalse(os.path.exists(busy_path))
+
+        # 4. _shutdown(..., graceful_supervisor_stop=True) never sets kill_event and closes cleanly
+        eng2 = DummyEng()
+        eng2.current_task = None
+        release_worker = threading.Event()
+        eng2._thread = threading.Thread(target=lambda: release_worker.wait(timeout=5.0), daemon=True)
+        eng2._thread.start()
+        release_worker.set()
+        main_mod._shutdown(
+            {'a': eng2}, {'a': drv}, graceful_supervisor_stop=True, controller=ctrl
+        )
+        self.assertTrue(eng2.exit_event.is_set())
+        self.assertFalse(eng2.kill_event.is_set())
+        self.assertTrue(eng2.logger.closed)
+        self.assertTrue(drv.closed)
+
+
 if __name__ == '__main__':
     unittest.main()

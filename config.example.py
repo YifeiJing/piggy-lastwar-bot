@@ -38,6 +38,16 @@ ACCOUNTS = [
                 'enabled': True,      # Daily 05:00 Alliance Tech normal donation (/enable donate | /disable donate)
                 'daily_count': None,  # Optional max normal donations (None or 0 = donate all remaining; manual /run donate unaffected)
             },
+            'shield': {
+                'enabled': False,             # Automated Saturday 11:04 JST Base Shield activation
+                'weekdays': [6],              # ISO Saturday (6)
+                'time': '11:04',              # JST trigger time
+                'pre_wait_minutes': 5,        # Pre-wait window before trigger time (alt/supervisor)
+                'priority': [24, 12, 8],      # Shield duration priority order (hours; e.g. 72 for 3天)
+                'allow_diamond_buy': False,   # Set True to allow diamond purchase when inventory is out of stock
+                'overwrite_active': True,     # True = overwrite active shield; False = keep existing and notify
+                'base_heart_pos': (704, 550), # Base-view HQ tap coordinate before shield_entry.png
+            },
             'gather': {
                 'enabled': True,
                 'squads': [2, 3],
@@ -111,6 +121,16 @@ ACCOUNTS = [
     #     'gold_mine_pos': (115, 456),       # Base-view Gold Mine coordinate (900x1600)
     #     'purple_mine_pos': (227, 326),     # Optional base-view Purple Crystal Mine coordinate (900x1600)
     #     'relocate_notify_target': '',      # Optional private-chat recipient to share new coords if base relocated
+    #     'auto_shield': {
+    #         'enabled': False,              # Automated weekly Base Shield activation (JST)
+    #         'weekdays': [6],               # ISO Saturday (6)
+    #         'time': '11:04',               # JST trigger time (pinned in logs_alt/.next_run)
+    #         'pre_wait_minutes': 5,         # If launched <= 5m before 11:04, wait until trigger time
+    #         'priority': [24, 12, 8],       # Shield duration priority order (hours; legacy 'duration_hours' alias also supported)
+    #         'base_heart_pos': (704, 550),  # Base-view HQ tap coordinate before shield_entry.png
+    #         'allow_diamond_buy': False,    # Set True to allow 购买并使用 when inventory is 0
+    #         'overwrite_active': True,      # Confirm overwrite popup if a shield is already active
+    #     },
     #     'vs_records': {
     #         'enabled': False,              # Automated VS Records screenshots + group chat upload
     #         'chat_name': 'VS Records',

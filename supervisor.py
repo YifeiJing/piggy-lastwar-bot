@@ -36,7 +36,7 @@ terminates all running children cleanly on KeyboardInterrupt.
 Stdlib-only by design so the supervisor stays tiny and resilient.
 """
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as dt_time, timedelta, timezone
 import importlib.util
 import json
 import os
@@ -63,6 +63,10 @@ POLL_INTERVAL_SECONDS = 0.25
 CLEAN_EXIT_TIMEOUT = 10.0
 TERMINATE_TIMEOUT = 5.0
 KILL_TIMEOUT = 2.0
+SUPERVISOR_STOP_GRACE_SECONDS = 30.0
+SUPERVISOR_PROTECTED_STOP_TIMEOUT = 480.0
+DEFAULT_SHIELD_PRE_WAIT_MINUTES = 5
+_PROTECTED_BUSY_PHASES = frozenset({'dig', 'screenshot', 'vs_capture'})
 SUPERVISOR_LOG_MAX_BYTES = 5 * 1024 * 1024
 SUPERVISOR_LOG_BACKUP_COUNT = 5
 SUPERVISOR_LOG_RETENTION_DAYS = 30
@@ -72,6 +76,7 @@ SUPERVISOR_LOG_CLEANUP_INTERVAL_SECONDS = 86400.0
 _LOG_FILE_PATH = None
 _LOG_ENSURED_DIRS = set()
 _CONFIG_CACHE = {}
+_CONFIG_AUTO_SHIELD_CACHE = {}
 _UNSET = object()
 
 
@@ -250,12 +255,16 @@ class _ChildState:
         handles_reboot_codes: bool,
         auto_start: bool,
         backoff: float,
+        stop_flag_path: str = '',
+        busy_flag_path: str = '',
     ) -> None:
         self.name = name
         self.script_path = script_path
         self.handles_reboot_codes = handles_reboot_codes
         self.auto_start = auto_start
         self.backoff = backoff
+        self.stop_flag_path = str(stop_flag_path or '')
+        self.busy_flag_path = str(busy_flag_path or '')
         self.active = True
         self.proc = None
         self.started_at = 0.0
@@ -264,6 +273,11 @@ class _ChildState:
         self.next_launch_args = []
         self.last_launch_args = []
         self.error_retry_count = 0
+        self.stopping_started_at = None
+        self.stopping_until = None
+        self.pending_restart_args = None
+        self.pending_shield_request = False
+        self.shield_retry_not_before = 0.0
 
     def build_cmd(self):
         cmd = [sys.executable, self.script_path]
@@ -297,11 +311,13 @@ def _load_config_accounts(config_path: str, log_error: bool = False):
         st = os.stat(abs_path)
     except OSError as exc:
         _CONFIG_CACHE.pop(abs_path, None)
+        _CONFIG_AUTO_SHIELD_CACHE.pop(abs_path, None)
         if log_error:
             _log(f"[alt] Could not inspect config.py ({exc}) — skipping alt supervision.")
         return None
     if not os.path.isfile(abs_path):
         _CONFIG_CACHE.pop(abs_path, None)
+        _CONFIG_AUTO_SHIELD_CACHE.pop(abs_path, None)
         return None
     sig = (st.st_mtime_ns, st.st_size)
     cached = _CONFIG_CACHE.get(abs_path)
@@ -316,10 +332,15 @@ def _load_config_accounts(config_path: str, log_error: bool = False):
         accounts = getattr(mod, 'ACCOUNTS', None)
         if not isinstance(accounts, (list, tuple)):
             accounts = None
+        top_auto_shield = getattr(mod, 'AUTO_SHIELD', None)
+        if not isinstance(top_auto_shield, dict):
+            top_auto_shield = None
         _CONFIG_CACHE[abs_path] = (sig, accounts)
+        _CONFIG_AUTO_SHIELD_CACHE[abs_path] = (sig, top_auto_shield)
         return accounts
     except Exception as exc:
         _CONFIG_CACHE.pop(abs_path, None)
+        _CONFIG_AUTO_SHIELD_CACHE.pop(abs_path, None)
         if log_error:
             _log(f"[alt] Could not inspect config.py ({exc}) — skipping alt supervision.")
         return None
@@ -331,6 +352,56 @@ def _has_alt_accounts(config_path: str) -> bool:
     if not accounts:
         return False
     return any(isinstance(acc, dict) and acc.get('mode') == 'alt' for acc in accounts)
+
+
+def _remove_file_if_exists(path: str) -> None:
+    if not path:
+        return
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _clear_child_stop_and_busy_flags(child: _ChildState) -> None:
+    _remove_file_if_exists(child.stop_flag_path)
+    _remove_file_if_exists(child.busy_flag_path)
+
+
+def _write_stop_flag(stop_flag_path: str) -> bool:
+    if not stop_flag_path:
+        return False
+    abs_path = os.path.abspath(stop_flag_path)
+    parent = os.path.dirname(abs_path)
+    tmp_path = f"{abs_path}.{os.getpid()}.tmp"
+    try:
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            f.write('stop\n')
+        os.replace(tmp_path, abs_path)
+        return True
+    except OSError:
+        _remove_file_if_exists(tmp_path)
+        return False
+
+
+def _read_busy_phase(busy_flag_path: str):
+    if not busy_flag_path:
+        return None
+    try:
+        if not os.path.isfile(busy_flag_path):
+            return None
+        with open(busy_flag_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            phase = data.get('phase')
+            if isinstance(phase, str) and phase.strip():
+                return phase.strip()
+    except Exception:
+        return None
+    return None
 
 
 def _terminate_and_kill(children, clock_fn=time.monotonic) -> None:
@@ -369,34 +440,130 @@ def _terminate_and_kill(children, clock_fn=time.monotonic) -> None:
             child.proc = None
 
 
-def _terminate_children(children, clock_fn=time.monotonic) -> None:
+def _terminate_children(children, clock_fn=time.monotonic, sleep_fn=time.sleep) -> None:
     running = [c for c in children if c.proc is not None]
     if not running:
+        for c in children:
+            _clear_child_stop_and_busy_flags(c)
         return
 
     _log('KeyboardInterrupt received — waiting for running child processes to exit cleanly...')
-    deadline = clock_fn() + CLEAN_EXIT_TIMEOUT
-    for child in running:
-        remaining = max(0.0, deadline - clock_fn())
-        try:
-            child.proc.wait(timeout=remaining)
-            child.proc = None
-        except subprocess.TimeoutExpired:
-            _log(f"[{child.name}] Child did not exit in {CLEAN_EXIT_TIMEOUT:.0f}s — terminating...")
-        except KeyboardInterrupt:
-            _log(f"[{child.name}] Interrupted while waiting — terminating...")
-        except Exception:
-            pass
+    graceful = [c for c in running if c.stop_flag_path]
+    legacy = [c for c in running if not c.stop_flag_path]
+
+    for child in graceful:
+        _write_stop_flag(child.stop_flag_path)
+
+    if graceful:
+        started = clock_fn()
+        deadlines = {c: started + SUPERVISOR_STOP_GRACE_SECONDS for c in graceful}
+        max_deadline = started + SUPERVISOR_PROTECTED_STOP_TIMEOUT
+        while True:
+            remaining = []
+            for child in graceful:
+                if child.proc is None:
+                    continue
+                if child.proc.poll() is not None:
+                    child.proc = None
+                    _clear_child_stop_and_busy_flags(child)
+                else:
+                    remaining.append(child)
+            if not remaining:
+                break
+            now = clock_fn()
+            next_deadline = None
+            for child in remaining:
+                if _read_busy_phase(child.busy_flag_path) in _PROTECTED_BUSY_PHASES:
+                    deadlines[child] = max(deadlines[child], min(now + 10.0, max_deadline))
+                if now < deadlines[child]:
+                    if next_deadline is None or deadlines[child] < next_deadline:
+                        next_deadline = deadlines[child]
+            if next_deadline is None:
+                for child in remaining:
+                    _log(f"[{child.name}] Graceful stop timed out — terminating...")
+                break
+            sleep_fn(min(POLL_INTERVAL_SECONDS, max(0.01, next_deadline - now)))
+
+    if legacy:
+        deadline = clock_fn() + CLEAN_EXIT_TIMEOUT
+        for child in legacy:
+            remaining = max(0.0, deadline - clock_fn())
+            try:
+                child.proc.wait(timeout=remaining)
+                child.proc = None
+            except subprocess.TimeoutExpired:
+                _log(f"[{child.name}] Child did not exit in {CLEAN_EXIT_TIMEOUT:.0f}s — terminating...")
+            except KeyboardInterrupt:
+                _log(f"[{child.name}] Interrupted while waiting — terminating...")
+            except Exception:
+                pass
 
     _terminate_and_kill(running, clock_fn=clock_fn)
+    for child in running:
+        _clear_child_stop_and_busy_flags(child)
 
 
-def _stop_child(child: _ChildState, clock_fn=time.monotonic) -> None:
-    """Cleanly terminate a single running child without treating it as KeyboardInterrupt."""
+def _stop_child(child: _ChildState, clock_fn=time.monotonic, sleep_fn=time.sleep) -> None:
+    """Cleanly stop a single running child, honoring .supervisor_stop/.supervisor_busy when configured."""
     if child.proc is None:
+        _clear_child_stop_and_busy_flags(child)
         return
     _log(f"[{child.name}] Stopping {os.path.basename(child.script_path)}...")
+    if child.stop_flag_path:
+        _write_stop_flag(child.stop_flag_path)
+        started = clock_fn()
+        deadline = started + SUPERVISOR_STOP_GRACE_SECONDS
+        max_deadline = started + SUPERVISOR_PROTECTED_STOP_TIMEOUT
+        while child.proc is not None:
+            if child.proc.poll() is not None:
+                child.proc = None
+                _clear_child_stop_and_busy_flags(child)
+                return
+            now = clock_fn()
+            if _read_busy_phase(child.busy_flag_path) in _PROTECTED_BUSY_PHASES:
+                deadline = max(deadline, min(now + 10.0, max_deadline))
+            if now >= deadline:
+                _log(f"[{child.name}] Graceful stop timed out — terminating...")
+                break
+            sleep_fn(min(POLL_INTERVAL_SECONDS, max(0.01, deadline - now)))
     _terminate_and_kill([child], clock_fn=clock_fn)
+    _clear_child_stop_and_busy_flags(child)
+
+
+def _begin_graceful_stop(
+    child: _ChildState,
+    restart_args,
+    clock_fn=time.monotonic,
+    sleep_fn=time.sleep,
+    min_backoff: float = 5.0,
+) -> None:
+    """Initiate non-blocking graceful stop on a child (or synchronous fallback when no stop flag)."""
+    args_copy = list(restart_args or [])
+    settle = 0.0 if '--activate-shield' in args_copy else REBOOT_SETTLE_SECONDS
+    if child.proc is None:
+        child.active = True
+        child.backoff = min_backoff
+        child.wait_remaining = settle
+        child.scheduled_run_at = None
+        child.next_launch_args = args_copy
+        child.error_retry_count = 0
+        return
+    if not child.stop_flag_path:
+        _stop_child(child, clock_fn=clock_fn, sleep_fn=sleep_fn)
+        child.active = True
+        child.backoff = min_backoff
+        child.wait_remaining = settle
+        child.scheduled_run_at = None
+        child.next_launch_args = args_copy
+        child.error_retry_count = 0
+        return
+    if child.stopping_until is None:
+        _write_stop_flag(child.stop_flag_path)
+        started = clock_fn()
+        child.stopping_started_at = started
+        child.stopping_until = started + SUPERVISOR_STOP_GRACE_SECONDS
+        _log(f"[{child.name}] Requested graceful stop (waiting for safe boundary)...")
+    child.pending_restart_args = args_copy
 
 
 def _consume_reboot_flag_payload(flag_path: str):
@@ -437,6 +604,8 @@ def _parse_alt_trigger_args(payload: str) -> list:
         target = raw.split(':', 1)[1].strip()
         if target:
             return ['--join-alliance', target]
+    if low == 'activate_shield':
+        return ['--activate-shield']
     return ['--share-location']
 
 
@@ -505,7 +674,10 @@ def _prepare_alt_retry_args(child: _ChildState, now_epoch_fn=time.time) -> None:
     """Populate `child.next_launch_args` for an alt retry, respecting Sat/Sun 11:00 JST reset."""
     vs_args, slot_name = _extract_vs_launch_args(child.last_launch_args)
     if not vs_args:
-        child.next_launch_args = []
+        if child.last_launch_args and '--activate-shield' in child.last_launch_args:
+            child.next_launch_args = ['--activate-shield']
+        else:
+            child.next_launch_args = []
         return
     now_jst = datetime.fromtimestamp(float(now_epoch_fn()), JST)
     is_weekend_post_11 = now_jst.isoweekday() in (6, 7) and now_jst.hour >= 11
@@ -564,6 +736,213 @@ def _load_alt_interval_seconds(config_path: str) -> float:
     if vals:
         return min(vals)
     return DEFAULT_ALT_FALLBACK_INTERVAL_SECONDS
+
+
+def _parse_hhmmss_parts(value):
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().split(':')
+    if len(parts) not in (2, 3):
+        return None
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+    h, m = nums[0], nums[1]
+    s = nums[2] if len(nums) == 3 else 0
+    if not (0 <= h <= 23 and 0 <= m <= 59 and 0 <= s <= 59):
+        return None
+    return h, m, s
+
+
+def _load_alt_shield_config(config_path: str) -> dict:
+    """Pure-stdlib normalization of alt account's shield schedule from config.py."""
+    defaults = {
+        'enabled': False,
+        'weekdays': [6],
+        'time': '11:04',
+        'valid_until': None,
+        'pre_wait_minutes': DEFAULT_SHIELD_PRE_WAIT_MINUTES,
+    }
+    if not config_path:
+        return defaults
+    accounts = _load_config_accounts(config_path, log_error=False)
+    abs_path = os.path.abspath(config_path)
+    top_cached = _CONFIG_AUTO_SHIELD_CACHE.get(abs_path)
+    top_auto_shield = top_cached[1] if top_cached is not None else None
+
+    alt_acc = None
+    if accounts:
+        for acc in accounts:
+            if isinstance(acc, dict) and str(acc.get('mode', '')).strip().lower() == 'alt':
+                alt_acc = acc
+                break
+
+    merged = {}
+    if isinstance(top_auto_shield, dict):
+        merged.update(top_auto_shield)
+    if alt_acc is not None:
+        for top_key in ('shield', 'auto_shield'):
+            val = alt_acc.get(top_key)
+            if isinstance(val, dict):
+                merged.update(val)
+        tasks_cfg = alt_acc.get('tasks')
+        if isinstance(tasks_cfg, dict):
+            for t_key in ('auto_shield', 'shield'):
+                t_val = tasks_cfg.get(t_key)
+                if isinstance(t_val, bool):
+                    merged['enabled'] = t_val
+                elif isinstance(t_val, dict):
+                    merged.update(t_val)
+
+    enabled = bool(merged.get('enabled', False))
+
+    raw_wds = merged.get('weekdays', [6])
+    weekdays = []
+    if isinstance(raw_wds, str):
+        tokens = [t.strip() for t in raw_wds.replace(',', ' ').split() if t.strip()]
+    elif isinstance(raw_wds, (list, tuple, set)):
+        tokens = list(raw_wds)
+    else:
+        tokens = []
+    for tok in tokens:
+        if isinstance(tok, bool):
+            continue
+        try:
+            wd = int(tok)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= wd <= 7 and wd not in weekdays:
+            weekdays.append(wd)
+    if not weekdays:
+        weekdays = [6]
+
+    raw_time = merged.get('time', '11:04')
+    if _parse_hhmmss_parts(raw_time) is not None:
+        time_str = str(raw_time).strip()
+    else:
+        time_str = '11:04'
+
+    raw_until = merged.get('valid_until')
+    if raw_until is None or (isinstance(raw_until, str) and not raw_until.strip()):
+        valid_until = None
+    elif _parse_hhmmss_parts(raw_until) is not None:
+        valid_until = str(raw_until).strip()
+    else:
+        valid_until = None
+
+    raw_pre = merged.get('pre_wait_minutes', DEFAULT_SHIELD_PRE_WAIT_MINUTES)
+    if isinstance(raw_pre, bool):
+        pre_wait_minutes = DEFAULT_SHIELD_PRE_WAIT_MINUTES
+    else:
+        try:
+            pre_wait_minutes = max(0, int(raw_pre))
+        except (TypeError, ValueError):
+            pre_wait_minutes = DEFAULT_SHIELD_PRE_WAIT_MINUTES
+
+    return {
+        'enabled': enabled,
+        'weekdays': weekdays,
+        'time': time_str,
+        'valid_until': valid_until,
+        'pre_wait_minutes': pre_wait_minutes,
+    }
+
+
+def _load_shield_state(shield_state_path: str) -> dict:
+    if not shield_state_path:
+        return {'completed_slots': {}}
+    try:
+        if not os.path.isfile(shield_state_path):
+            return {'completed_slots': {}}
+        with open(shield_state_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {'completed_slots': {}}
+        completed = data.get('completed_slots')
+        if not isinstance(completed, dict):
+            completed = {}
+        return {'completed_slots': completed}
+    except Exception:
+        return {'completed_slots': {}}
+
+
+def _has_due_alt_shield(
+    config_path: str,
+    shield_state_path: str,
+    now_epoch: float,
+    allow_pre_wait: bool = True,
+) -> bool:
+    """Return True iff alt has an enabled, uncompleted due (or pre-wait) shield window in JST."""
+    cfg = _load_alt_shield_config(config_path)
+    if not cfg.get('enabled'):
+        return False
+
+    completed = _load_shield_state(shield_state_path).get('completed_slots', {})
+    jst = datetime.fromtimestamp(float(now_epoch), JST)
+    base_date = jst.date()
+
+    start_parts = _parse_hhmmss_parts(cfg['time']) or (11, 4, 0)
+    start_t = dt_time(start_parts[0], start_parts[1], start_parts[2])
+    pre_delta = timedelta(minutes=int(cfg.get('pre_wait_minutes', DEFAULT_SHIELD_PRE_WAIT_MINUTES)))
+    valid_until = cfg.get('valid_until')
+    end_parts = _parse_hhmmss_parts(valid_until) if valid_until else None
+
+    instances = []
+    for day_offset in range(-2, 3):
+        d = base_date + timedelta(days=day_offset)
+        if d.isoweekday() not in cfg['weekdays']:
+            continue
+        start_dt = datetime.combine(d, start_t, tzinfo=JST)
+        early_dt = (start_dt - pre_delta) if allow_pre_wait else start_dt
+        if end_parts is not None:
+            end_t = dt_time(end_parts[0], end_parts[1], end_parts[2])
+            end_d = (d + timedelta(days=1)) if end_t <= start_t else d
+            end_dt = datetime.combine(end_d, end_t, tzinfo=JST)
+        elif start_t >= dt_time(11, 0, 0):
+            end_dt = datetime.combine(d + timedelta(days=1), dt_time(11, 0, 0), tzinfo=JST)
+        else:
+            end_dt = start_dt + timedelta(hours=24)
+        instances.append({
+            'slot_key': f'shield:{d.isoformat()}',
+            'start_dt': start_dt,
+            'early_dt': early_dt,
+            'end_dt': end_dt,
+        })
+
+    instances.sort(key=lambda item: item['start_dt'])
+    if end_parts is None:
+        for idx in range(len(instances) - 1):
+            nxt_start = instances[idx + 1]['start_dt']
+            if instances[idx]['end_dt'] > nxt_start:
+                instances[idx]['end_dt'] = nxt_start
+
+    for inst in instances:
+        if inst['slot_key'] in completed:
+            continue
+        if inst['early_dt'] <= jst < inst['end_dt']:
+            return True
+    return False
+
+
+def _has_blocking_alt_defer(next_run_path: str, now_epoch: float) -> bool:
+    """Return True if .next_run holds an active Maintenance/Logout defer entry beyond now_epoch."""
+    if not next_run_path:
+        return False
+    status, data = _read_next_run_json_once(next_run_path)
+    if status != 'ok' or not isinstance(data, dict):
+        return False
+    entries = _extract_schedule_entries_from_data(data)
+    if not entries:
+        return False
+    now_ep = float(now_epoch)
+    for entry in entries:
+        if float(entry.get('ts', 0.0)) <= now_ep:
+            continue
+        reason_low = str(entry.get('reason', '')).lower()
+        if 'maintenance' in reason_low or 'logout' in reason_low:
+            return True
+    return False
 
 
 def _default_alt_crash_report(alt_script: str, rc: int, cwd: str) -> None:
@@ -1154,6 +1533,11 @@ def run_supervisor(
     alt_run_vs_flag_path: str = None,
     alt_reload_schedule_flag_path: str = None,
     log_path: str = None,
+    alt_shield_state_path: str = None,
+    alt_stop_flag_path: str = None,
+    main_stop_flag_path: str = None,
+    alt_busy_flag_path: str = None,
+    main_busy_flag_path: str = None,
 ) -> int:
     global _LOG_FILE_PATH
     is_mocked_spawn = (spawn_fn is not None) or (runner is not None)
@@ -1194,6 +1578,11 @@ def run_supervisor(
             alt_crash_report_fn=alt_crash_report_fn,
             alt_run_vs_flag_path=alt_run_vs_flag_path,
             alt_reload_schedule_flag_path=alt_reload_schedule_flag_path,
+            alt_shield_state_path=alt_shield_state_path,
+            alt_stop_flag_path=alt_stop_flag_path,
+            main_stop_flag_path=main_stop_flag_path,
+            alt_busy_flag_path=alt_busy_flag_path,
+            main_busy_flag_path=main_busy_flag_path,
         )
     finally:
         _LOG_FILE_PATH = prev_log_path
@@ -1217,6 +1606,11 @@ def _run_supervisor_inner(
     alt_crash_report_fn=None,
     alt_run_vs_flag_path: str = None,
     alt_reload_schedule_flag_path: str = None,
+    alt_shield_state_path: str = None,
+    alt_stop_flag_path: str = None,
+    main_stop_flag_path: str = None,
+    alt_busy_flag_path: str = None,
+    main_busy_flag_path: str = None,
 ) -> int:
     if _LOG_FILE_PATH:
         removed_logs = _cleanup_old_supervisor_logs(_LOG_FILE_PATH, now=now_epoch_fn())
@@ -1230,6 +1624,7 @@ def _run_supervisor_inner(
     main_script = os.path.join(repo_root, 'main.py')
     alt_script = os.path.join(repo_root, 'alt_main.py')
     config_path = os.path.join(repo_root, 'config.py')
+    default_main_dir = None if is_mocked_spawn else os.path.join(repo_root, 'logs')
     default_alt_dir = None if is_mocked_spawn else os.path.join(repo_root, 'logs_alt')
     flag_path = alt_reboot_flag_path or (os.path.join(default_alt_dir, '.reboot_alt') if default_alt_dir else '')
     run_vs_flag_path = alt_run_vs_flag_path or (os.path.join(default_alt_dir, '.run_vs_records') if default_alt_dir else '')
@@ -1237,6 +1632,31 @@ def _run_supervisor_inner(
         os.path.join(default_alt_dir, '.reload_alt_schedule') if default_alt_dir else ''
     )
     next_run_path = alt_next_run_path or (os.path.join(default_alt_dir, '.next_run') if default_alt_dir else '')
+    shield_state_path = (
+        alt_shield_state_path
+        if alt_shield_state_path is not None
+        else (os.path.join(default_alt_dir, 'shield_state.json') if default_alt_dir else '')
+    )
+    alt_stop_path = (
+        alt_stop_flag_path
+        if alt_stop_flag_path is not None
+        else (os.path.join(default_alt_dir, '.supervisor_stop') if default_alt_dir else '')
+    )
+    alt_busy_path = (
+        alt_busy_flag_path
+        if alt_busy_flag_path is not None
+        else (os.path.join(default_alt_dir, '.supervisor_busy') if default_alt_dir else '')
+    )
+    main_stop_path = (
+        main_stop_flag_path
+        if main_stop_flag_path is not None
+        else (os.path.join(default_main_dir, '.supervisor_stop') if default_main_dir else '')
+    )
+    main_busy_path = (
+        main_busy_flag_path
+        if main_busy_flag_path is not None
+        else (os.path.join(default_main_dir, '.supervisor_busy') if default_main_dir else '')
+    )
 
     min_backoff = max(0.0, float(args.min_backoff))
     max_backoff = max(min_backoff, float(args.max_backoff))
@@ -1270,6 +1690,8 @@ def _run_supervisor_inner(
                 handles_reboot_codes=False,
                 auto_start=False,
                 backoff=min_backoff,
+                stop_flag_path=alt_stop_path,
+                busy_flag_path=alt_busy_path,
             )
         )
     else:
@@ -1280,6 +1702,8 @@ def _run_supervisor_inner(
                 handles_reboot_codes=True,
                 auto_start=bool(args.start),
                 backoff=min_backoff,
+                stop_flag_path=main_stop_path,
+                busy_flag_path=main_busy_path,
             )
         )
         if no_alt:
@@ -1291,10 +1715,15 @@ def _run_supervisor_inner(
                 handles_reboot_codes=False,
                 auto_start=False,
                 backoff=min_backoff,
+                stop_flag_path=alt_stop_path,
+                busy_flag_path=alt_busy_path,
             )
             children.append(alt_entry)
         else:
             _log("[alt] Skipping alt supervision (alt_main.py missing or no 'mode': 'alt' account in config.py).")
+
+    for child in children:
+        _clear_child_stop_and_busy_flags(child)
 
     alt_child = next((c for c in children if c.name == 'alt'), None)
     if _consume_reboot_flag(flag_path):
@@ -1448,13 +1877,16 @@ def _run_supervisor_inner(
                             f"[alt] Pruned {removed_n} expired slot(s) from .next_run "
                             f"({remaining_n} future slot(s) kept)."
                         )
-                    _stop_child(alt_child, clock_fn=clock_fn)
-                    alt_child.active = True
-                    alt_child.backoff = min_backoff
-                    alt_child.wait_remaining = REBOOT_SETTLE_SECONDS
-                    alt_child.scheduled_run_at = None
-                    alt_child.next_launch_args = launch_args
-                    alt_child.error_retry_count = 0
+                    if '--activate-shield' in launch_args:
+                        alt_child.pending_shield_request = True
+                        alt_child.shield_retry_not_before = 0.0
+                    _begin_graceful_stop(
+                        alt_child,
+                        launch_args,
+                        clock_fn=clock_fn,
+                        sleep_fn=sleep_fn,
+                        min_backoff=min_backoff,
+                    )
                 else:
                     label = 'VS Records' if vs_trigger is not None and trigger_payload is None else 'Reboot'
                     _log(f"[alt] {label} trigger detected ({trigger_label}), but alt_main.py is not supervised — ignoring.")
@@ -1490,6 +1922,80 @@ def _run_supervisor_inner(
                         'but alt_main.py is not supervised — ignoring.'
                     )
 
+            # 0b. Poll any active non-blocking graceful stop on running children
+            for child in children:
+                if not (child.active and child.proc is not None and child.stopping_until is not None):
+                    continue
+                rc = child.proc.poll()
+                if rc is None:
+                    phase = _read_busy_phase(child.busy_flag_path)
+                    if phase in _PROTECTED_BUSY_PHASES:
+                        child.stopping_until = max(
+                            child.stopping_until,
+                            min(now + 10.0, child.stopping_started_at + SUPERVISOR_PROTECTED_STOP_TIMEOUT),
+                        )
+                    if now >= child.stopping_until:
+                        _log(f"[{child.name}] Graceful stop timed out — terminating child.")
+                        _terminate_and_kill([child], clock_fn=clock_fn)
+                        rc = -15
+                if rc is not None:
+                    child.proc = None
+                    _clear_child_stop_and_busy_flags(child)
+                    if (
+                        (not child.handles_reboot_codes)
+                        and int(rc) in (0, EXIT_ALT_RESCHEDULE)
+                        and '--activate-shield' in (child.last_launch_args or [])
+                    ):
+                        child.pending_shield_request = False
+                        child.shield_retry_not_before = 0.0
+                    restart_args = list(child.pending_restart_args or [])
+                    child.stopping_started_at = None
+                    child.stopping_until = None
+                    child.pending_restart_args = None
+                    child.active = True
+                    child.backoff = min_backoff
+                    child.error_retry_count = 0
+                    child.scheduled_run_at = None
+                    child.next_launch_args = restart_args
+                    child.wait_remaining = (
+                        0.0 if '--activate-shield' in restart_args else REBOOT_SETTLE_SECONDS
+                    )
+
+            # 0c. Immediate alt shield launch when alt is due/requested and not yet shielded
+            if alt_child is not None and alt_child.active:
+                due_shield = bool(shield_state_path) and _has_due_alt_shield(
+                    config_path, shield_state_path, now_epoch_fn(), allow_pre_wait=False
+                )
+                if due_shield or alt_child.pending_shield_request:
+                    skip_shield_promo = (
+                        alt_child.error_retry_count > 0
+                        or now < alt_child.shield_retry_not_before
+                        or _has_blocking_alt_defer(next_run_path, now_epoch_fn())
+                    )
+                    if not skip_shield_promo:
+                        if alt_child.proc is None:
+                            if '--activate-shield' not in alt_child.next_launch_args:
+                                alt_child.next_launch_args = list(alt_child.next_launch_args) + ['--activate-shield']
+                            if alt_child.wait_remaining > 0.0 or alt_child.scheduled_run_at is not None:
+                                _log(
+                                    '[alt] Shield due/requested and alt not yet shielded — '
+                                    'launching alt_main.py --activate-shield immediately.'
+                                )
+                            alt_child.wait_remaining = 0.0
+                            alt_child.scheduled_run_at = None
+                        elif (
+                            '--activate-shield' not in (alt_child.last_launch_args or [])
+                            and alt_child.stopping_until is None
+                            and alt_child.pending_shield_request
+                        ):
+                            _begin_graceful_stop(
+                                alt_child,
+                                ['--activate-shield'],
+                                clock_fn=clock_fn,
+                                sleep_fn=sleep_fn,
+                                min_backoff=min_backoff,
+                            )
+
             # 1. Launch any active child whose backoff/settle timer has elapsed
             for child in children:
                 if not (child.active and child.proc is None and child.wait_remaining <= 0.0):
@@ -1505,6 +2011,7 @@ def _run_supervisor_inner(
                         f"({rem_count} future slot(s) remaining in .next_run)."
                     )
                     child.scheduled_run_at = None
+                _clear_child_stop_and_busy_flags(child)
                 cmd = child.build_cmd()
                 env = os.environ.copy()
                 env['BOT_SUPERVISED'] = '1'
@@ -1526,10 +2033,14 @@ def _run_supervisor_inner(
 
                 rc = int(rc)
                 child.proc = None
+                _clear_child_stop_and_busy_flags(child)
                 uptime = max(0.0, clock_fn() - child.started_at)
                 script_name = os.path.basename(child.script_path)
 
                 if rc == 0:
+                    if (not child.handles_reboot_codes) and '--activate-shield' in (child.last_launch_args or []):
+                        child.pending_shield_request = False
+                        child.shield_retry_not_before = 0.0
                     _log(
                         f"[{child.name}] {script_name} exited cleanly "
                         f"(code=0, uptime={uptime:.1f}s) — not restarting."
@@ -1561,9 +2072,12 @@ def _run_supervisor_inner(
                                 f"[alt] Pruned {removed_n} expired slot(s) from .next_run "
                                 f"({remaining_n} future slot(s) kept)."
                             )
-                        _stop_child(alt_child, clock_fn=clock_fn)
+                        _stop_child(alt_child, clock_fn=clock_fn, sleep_fn=sleep_fn)
                         alt_child.active = True
                         alt_child.backoff = min_backoff
+                        alt_child.stopping_started_at = None
+                        alt_child.stopping_until = None
+                        alt_child.pending_restart_args = None
                         base_wait = REBOOT_SETTLE_SECONDS + alt_delay
                         if alt_delay > 0.0 and missed_pin_linked is not None:
                             eff_gap = _load_alt_merge_gap_seconds(config_path)
@@ -1581,7 +2095,9 @@ def _run_supervisor_inner(
                             )
                             alt_child.wait_remaining = eff_wait
                             alt_child.scheduled_run_at = target_ts
-                            alt_child.next_launch_args = []
+                            alt_child.next_launch_args = (
+                                ['--activate-shield'] if alt_child.pending_shield_request else []
+                            )
                             alt_child.error_retry_count = 0
                             missed_ts_str = datetime.fromtimestamp(missed_pin_linked['ts']).strftime('%H:%M:%S')
                             reason_label = missed_pin_linked['reason'] or 'pinned slot'
@@ -1614,7 +2130,9 @@ def _run_supervisor_inner(
                                 eff_wait, merged_run_at, target_ts = base_wait, None, None
                             alt_child.wait_remaining = eff_wait
                             alt_child.scheduled_run_at = target_ts
-                            alt_child.next_launch_args = []
+                            alt_child.next_launch_args = (
+                                ['--activate-shield'] if alt_child.pending_shield_request else []
+                            )
                             alt_child.error_retry_count = 0
                             if merged_run_at is not None:
                                 merged_ts_str = datetime.fromtimestamp(merged_run_at).strftime('%H:%M:%S')
@@ -1633,6 +2151,9 @@ def _run_supervisor_inner(
 
                 if (not child.handles_reboot_codes) and rc == EXIT_ALT_RESCHEDULE:
                     child.error_retry_count = 0
+                    if '--activate-shield' in (child.last_launch_args or []):
+                        child.pending_shield_request = False
+                        child.shield_retry_not_before = 0.0
                     scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
                         next_run_path,
                         now_epoch_fn=now_epoch_fn,
@@ -1665,6 +2186,9 @@ def _run_supervisor_inner(
                         _prepare_alt_retry_args(child, now_epoch_fn=now_epoch_fn)
                     else:
                         child.error_retry_count = 0
+                        if child.pending_shield_request or ('--activate-shield' in (child.last_launch_args or [])):
+                            child.pending_shield_request = False
+                            child.shield_retry_not_before = clock_fn() + max(error_retry_delay, 300.0)
                         scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
                             next_run_path,
                             now_epoch_fn=now_epoch_fn,
@@ -1712,6 +2236,9 @@ def _run_supervisor_inner(
                         _prepare_alt_retry_args(child, now_epoch_fn=now_epoch_fn)
                     else:
                         child.error_retry_count = 0
+                        if child.pending_shield_request or ('--activate-shield' in (child.last_launch_args or [])):
+                            child.pending_shield_request = False
+                            child.shield_retry_not_before = clock_fn() + max(error_retry_delay, 300.0)
                         scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
                             next_run_path,
                             now_epoch_fn=now_epoch_fn,
@@ -1796,12 +2323,14 @@ def _run_supervisor_inner(
             prev_after_sleep = after
 
     except KeyboardInterrupt:
-        _terminate_children(children, clock_fn=clock_fn)
+        _terminate_children(children, clock_fn=clock_fn, sleep_fn=sleep_fn)
         _log('Interrupted — exiting supervisor cleanly.')
         return 0
     except Exception as exc:
         _log(f"Supervisor crashed with unhandled exception: {exc}\n{traceback.format_exc().rstrip()}")
         _terminate_and_kill(children, clock_fn=clock_fn)
+        for child in children:
+            _clear_child_stop_and_busy_flags(child)
         return 1
 
 

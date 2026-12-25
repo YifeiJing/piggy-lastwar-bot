@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import asyncio
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -47,6 +48,7 @@ _BASE_BOT_COMMANDS = (
     ('resume', 'Resume the auto loop'),
     ('kill', 'Abort the running task (dead-loop rescue)'),
     ('run', 'Run a single task once (/run <task>)'),
+    ('shield', 'Activate Base Shield (/shield main|alt)'),
     # Status & Logs
     ('status', 'Engine state and screenshot'),
     ('report', 'Stats and settings (text)'),
@@ -84,6 +86,7 @@ _ADMIN_BOT_COMMANDS = (
     ('logs', 'Last N lines from bot log (/logs [n])'),
     ('skip_alt_cycle', 'Skip next non-VS alt cycle'),
     ('join_dget', 'Run alt bot to apply to DGET'),
+    ('shield_alt', 'Activate 24h shield on alt bot'),
     ('record_vs_daily', 'Run VS daily capture/upload on alt bot'),
     ('record_vs_weekly', 'Run VS weekly capture/upload on alt bot'),
 )
@@ -286,8 +289,11 @@ class TelegramController:
         self._auto_started = False
         self.exit_code: int = 0
         self._stop_event = None
+        self._stop_requested = False
         self._loop = None
         self._loop_lock = threading.Lock()
+        self._screenshot_lock = threading.Lock()
+        self._active_screenshots = 0
         self.application = self._build_application()
 
     def _build_application(self) -> Application:
@@ -362,6 +368,52 @@ class TelegramController:
     def _all_authorized_chat_ids(self) -> set:
         return set(TELEGRAM_CHAT_ACCESS.keys()) | set(TELEGRAM_ALLOWED_CHATS)
 
+    def _ensure_screenshot_state(self):
+        lock = getattr(self, '_screenshot_lock', None)
+        if lock is None:
+            lock = self.__dict__.setdefault('_screenshot_lock', threading.Lock())
+        if '_active_screenshots' not in self.__dict__ or self._active_screenshots is None:
+            self.__dict__.setdefault('_active_screenshots', 0)
+            if self._active_screenshots is None:
+                self._active_screenshots = 0
+        return lock
+
+    @contextmanager
+    def _screenshot_guard(self):
+        lock = self._ensure_screenshot_state()
+        with lock:
+            self._active_screenshots += 1
+        try:
+            yield
+        finally:
+            with lock:
+                self._active_screenshots = max(0, self._active_screenshots - 1)
+
+    def is_capturing_screenshot(self) -> bool:
+        lock = self._ensure_screenshot_state()
+        with lock:
+            return self._active_screenshots > 0
+
+    def request_stop(self) -> None:
+        """Thread-safe request to stop the Telegram polling loop cleanly."""
+        self._stop_requested = True
+        lock = getattr(self, '_loop_lock', None)
+        if lock is not None:
+            with lock:
+                loop = getattr(self, '_loop', None)
+                ev = getattr(self, '_stop_event', None)
+        else:
+            loop = getattr(self, '_loop', None)
+            ev = getattr(self, '_stop_event', None)
+        if ev is not None:
+            if loop is not None and not loop.is_closed() and hasattr(loop, 'call_soon_threadsafe'):
+                try:
+                    loop.call_soon_threadsafe(ev.set)
+                    return
+                except RuntimeError:
+                    pass
+            ev.set()
+
     # ---- Telegram polling loop ----
 
     def run(self) -> int:
@@ -401,7 +453,9 @@ class TelegramController:
                 with self._loop_lock:
                     self._loop = loop
                     self._stop_event = stop_event
-                if self._auto_start and not self._auto_started:
+                    if getattr(self, '_stop_requested', False):
+                        stop_event.set()
+                if self._auto_start and not self._auto_started and not getattr(self, '_stop_requested', False):
                     self._auto_started = True
                     for uid, eng in self.engines.items():
                         try:
@@ -435,7 +489,9 @@ class TelegramController:
                     except Exception as exc:
                         print(f'[-] Error shutting down Telegram application: {exc}')
 
-            if self.engines and all(eng.exit_event.is_set() for eng in self.engines.values()):
+            if getattr(self, '_stop_requested', False) or (
+                self.engines and all(eng.exit_event.is_set() for eng in self.engines.values())
+            ):
                 return
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2.0, 30.0)
@@ -629,6 +685,7 @@ class TelegramController:
             '/resume — resume the auto loop\n'
             '/kill — abort the running task (dead-loop rescue)\n'
             f"/run <task> — run once: {', '.join(TASK_MAP)}\n"
+            '/shield <main|alt|user_id> — activate Base Shield now on main or alt\n'
             '/reboot [start|alt] — restart main.py (paused, or start/-s to auto-start; supervised also restarts alt 10m later) or alt_main.py only (alt)\n'
             '\n'
             '📊 Status & Logs (Main Bot):\n'
@@ -670,6 +727,7 @@ class TelegramController:
             '/reboot alt — restart alt_main.py without stopping main.py (admin, supervised)\n'
             '/skip_alt_cycle — skip next non-VS alt cycle, keeping VS slots (admin, supervised)\n'
             '/join_DGET — run alt_main.py to apply to DGET, then resume cycle (admin, supervised)\n'
+            '/shield_alt — activate 24h base shield on alt_main.py now (admin, supervised)\n'
             '/record_vs_daily [today] [test] — VS daily capture/upload on alt_main.py (admin, supervised; today=current day, test=test key)\n'
             '/record_vs_weekly [test] — VS weekly ranking + contribution capture/upload on alt_main.py (admin, supervised)\n'
             '\n'
@@ -685,6 +743,37 @@ class TelegramController:
     def _skip_alt_cycle(self) -> dict:
         import alt_main
         return alt_main.skip_next_alt_cycle()
+
+    def _get_alt_user_ids(self) -> set:
+        try:
+            import alt_main
+            accounts = alt_main.get_alt_accounts()
+        except Exception:
+            return set()
+        uids = set()
+        for acc in accounts or ():
+            if isinstance(acc, dict):
+                uid = str(acc.get('user_id') or '').strip().lower()
+                if uid:
+                    uids.add(uid)
+        return uids
+
+    async def _trigger_alt_shield(self, msg, chat_id: int, cmd_label: str, reply_text: str):
+        if self._get_accessible_users(chat_id) is not None:
+            await msg.reply_text(f'⛔ Admin access required for {cmd_label}.')
+            return
+        if os.environ.get('BOT_SUPERVISED') != '1':
+            await msg.reply_text(
+                f'⚠️ {cmd_label} requires running under supervisor.py (BOT_SUPERVISED=1).'
+            )
+            return
+        trigger_path = _reboot_alt_trigger_path()
+        try:
+            await asyncio.to_thread(_write_reboot_alt_trigger, trigger_path, 'activate_shield')
+        except Exception as e:
+            await msg.reply_text(f'❌ Failed to request alt_main.py shield activation: {e}')
+            return
+        await msg.reply_text(reply_text)
 
     # ---- message handling (async handlers, PTB v21) ----
 
@@ -1190,26 +1279,27 @@ class TelegramController:
             elif not getattr(engine, '_notifier', None):
                 await msg.reply_text(f'✅ Recover mode set to: {mode}')
         elif cmd == '/squads':
-            def _format_squads_live():
-                try:
-                    return engine.format_squads(refresh=True)
-                except TypeError:
-                    return engine.format_squads()
-
-            text_status = await asyncio.to_thread(_format_squads_live)
-            await msg.reply_text(text_status)
-            preview = await asyncio.to_thread(engine.build_squad_preview)
-            if preview is not None:
-                img_bytes = await asyncio.to_thread(_encode_jpeg, preview, 85)
-                if img_bytes is not None:
+            with self._screenshot_guard():
+                def _format_squads_live():
                     try:
-                        await self.application.bot.send_photo(
-                            chat_id=chat_id,
-                            photo=BytesIO(img_bytes),
-                            caption='👥 Tracked Squad 1-4 Leader Avatars',
-                        )
-                    except Exception as e:
-                        await msg.reply_text(f"⚠️ Couldn't send squad preview photo: {e}")
+                        return engine.format_squads(refresh=True)
+                    except TypeError:
+                        return engine.format_squads()
+
+                text_status = await asyncio.to_thread(_format_squads_live)
+                await msg.reply_text(text_status)
+                preview = await asyncio.to_thread(engine.build_squad_preview)
+                if preview is not None:
+                    img_bytes = await asyncio.to_thread(_encode_jpeg, preview, 85)
+                    if img_bytes is not None:
+                        try:
+                            await self.application.bot.send_photo(
+                                chat_id=chat_id,
+                                photo=BytesIO(img_bytes),
+                                caption='👥 Tracked Squad 1-4 Leader Avatars',
+                            )
+                        except Exception as e:
+                            await msg.reply_text(f"⚠️ Couldn't send squad preview photo: {e}")
         elif cmd == '/learnsquads':
             if hasattr(engine, 'queue_task'):
                 engine.queue_task('learn_squads')
@@ -1327,6 +1417,75 @@ class TelegramController:
                 return
             await msg.reply_text(
                 '🛡️ Launching alt_main.py to apply to alliance DGET (then continuing normal cycle).'
+            )
+        elif cmd == '/shield':
+            if len(args) != 1 or not str(args[0]).strip():
+                await msg.reply_text('Usage: /shield <main|alt|user_id>')
+                return
+            target = str(args[0]).strip()
+            target_low = target.lower()
+            if target_low == 'alt' or target_low in self._get_alt_user_ids():
+                await self._trigger_alt_shield(
+                    msg,
+                    chat_id,
+                    '/shield alt',
+                    '🛡️ Launching alt_main.py to activate base shield (then continuing normal cycle).',
+                )
+                return
+
+            matched_uid = None
+            if target in self.engines:
+                matched_uid = target
+            else:
+                for uid in self.engines:
+                    if str(uid).lower() == target_low:
+                        matched_uid = uid
+                        break
+
+            if matched_uid is not None:
+                if not self._can_access_user(chat_id, matched_uid):
+                    await msg.reply_text(f"⛔ You don't have access to '{matched_uid}'.")
+                    return
+                target_engine = self.engines[matched_uid]
+                if hasattr(target_engine, 'queue_task'):
+                    target_engine.queue_task('shield')
+                else:
+                    target_engine.run_task('shield')
+                if not getattr(target_engine, '_notifier', None):
+                    await msg.reply_text(
+                        f"🛡️ Queued Base Shield activation for '{matched_uid}' (will run after the current task finishes)."
+                    )
+                return
+
+            if target_low == 'main':
+                if engine is None:
+                    accessible = self._accessible_engine_uids(chat_id)
+                    if not accessible:
+                        await msg.reply_text('⛔ You have no access to any account.')
+                    else:
+                        await msg.reply_text(
+                            f'⚠️ Select an account first.\n'
+                            f'/setuser <user_id>  available: {", ".join(accessible)}'
+                        )
+                    return
+                if hasattr(engine, 'queue_task'):
+                    engine.queue_task('shield')
+                else:
+                    engine.run_task('shield')
+                if not getattr(engine, '_notifier', None):
+                    uid_label = getattr(engine, 'user_id', '') or 'main'
+                    await msg.reply_text(
+                        f'🛡️ Queued Base Shield activation for {uid_label} (will run after the current task finishes).'
+                    )
+                return
+
+            await msg.reply_text(f"❌ Unknown shield target '{args[0]}'. Usage: /shield <main|alt|user_id>")
+        elif cmd == '/shield_alt':
+            await self._trigger_alt_shield(
+                msg,
+                chat_id,
+                '/shield_alt',
+                '🛡️ Launching alt_main.py to activate 24h base shield (then continuing normal cycle).',
             )
         elif cmd == '/skip_alt_cycle':
             if self._get_accessible_users(chat_id) is not None:
@@ -1460,68 +1619,72 @@ class TelegramController:
     # ---- helpers ----
 
     async def _send_screenshot(self, chat_id: int, driver, annotated: bool = False) -> bool:
-        img = await asyncio.to_thread(driver.screenshot)
-        if img is None:
-            return False
-        caption = None
-        if annotated:
-            img = await asyncio.to_thread(annotate_coordinates, img)
-            caption = '🖊️ Grid step = 100 px — x along the top, y along the left.'
-        img_bytes = await asyncio.to_thread(_encode_jpeg, img, 80)
-        if img_bytes is None:
-            return False
-        try:
-            await self.application.bot.send_photo(
-                chat_id=chat_id, photo=BytesIO(img_bytes), caption=caption)
-        except Exception as exc:
-            print(f'[-] Telegram screenshot send failed: {exc}')
-            return False
-        return True
+        with self._screenshot_guard():
+            img = await asyncio.to_thread(driver.screenshot)
+            if img is None:
+                return False
+            caption = None
+            if annotated:
+                img = await asyncio.to_thread(annotate_coordinates, img)
+                caption = '🖊️ Grid step = 100 px — x along the top, y along the left.'
+            img_bytes = await asyncio.to_thread(_encode_jpeg, img, 80)
+            if img_bytes is None:
+                return False
+            try:
+                await self.application.bot.send_photo(
+                    chat_id=chat_id, photo=BytesIO(img_bytes), caption=caption)
+            except Exception as exc:
+                print(f'[-] Telegram screenshot send failed: {exc}')
+                return False
+            return True
 
     async def _save_capture(self, chat_id: int, driver, prefix: str) -> bool:
         """Save the current screen into dig_captures/ without sending it."""
-        img = await asyncio.to_thread(driver.screenshot)
-        file_name = await asyncio.to_thread(
-            save_capture, img, prefix=prefix, capture_dir=DIG_CAPTURE_DIR
-        )
-        if file_name:
+        with self._screenshot_guard():
+            img = await asyncio.to_thread(driver.screenshot)
+            file_name = await asyncio.to_thread(
+                save_capture, img, prefix=prefix, capture_dir=DIG_CAPTURE_DIR
+            )
+            if file_name:
+                await self.application.bot.send_message(
+                    chat_id=chat_id, text=f'💾 Saved {file_name} to dig_captures/.')
+                return True
             await self.application.bot.send_message(
-                chat_id=chat_id, text=f'💾 Saved {file_name} to dig_captures/.')
-            return True
-        await self.application.bot.send_message(
-            chat_id=chat_id, text='❌ Screenshot failed (device not reachable?)')
-        return False
+                chat_id=chat_id, text='❌ Screenshot failed (device not reachable?)')
+            return False
 
     async def _recognize_text(self, chat_id: int, engine, driver):
         """OCR the current screen and send all recognized text fragments."""
-        img = await asyncio.to_thread(driver.screenshot)
-        if img is None:
-            await self.application.bot.send_message(
-                chat_id=chat_id, text='❌ Screenshot failed (device not reachable?)')
-            return
-        texts = await asyncio.to_thread(engine.ocr_engine.extract_texts, img)
-        if not texts:
-            await self.application.bot.send_message(chat_id=chat_id, text='🔤 No text recognized.')
-            return
-        joined = ' | '.join(texts)
-        if len(joined) > 3000:
-            joined = joined[:3000] + '…'
-        await self.application.bot.send_message(chat_id=chat_id, text=f'🔤 Recognized:\n{joined}')
+        with self._screenshot_guard():
+            img = await asyncio.to_thread(driver.screenshot)
+            if img is None:
+                await self.application.bot.send_message(
+                    chat_id=chat_id, text='❌ Screenshot failed (device not reachable?)')
+                return
+            texts = await asyncio.to_thread(engine.ocr_engine.extract_texts, img)
+            if not texts:
+                await self.application.bot.send_message(chat_id=chat_id, text='🔤 No text recognized.')
+                return
+            joined = ' | '.join(texts)
+            if len(joined) > 3000:
+                joined = joined[:3000] + '…'
+            await self.application.bot.send_message(chat_id=chat_id, text=f'🔤 Recognized:\n{joined}')
 
     async def _check_text(self, chat_id: int, engine, driver, target: str):
         """Check whether target text is visible on the current screen."""
-        img = await asyncio.to_thread(driver.screenshot)
-        if img is None:
-            await self.application.bot.send_message(
-                chat_id=chat_id, text='❌ Screenshot failed (device not reachable?)')
-            return
-        found = await asyncio.to_thread(engine.ocr_engine.check_text_exists, img, target)
-        if found:
-            await self.application.bot.send_message(
-                chat_id=chat_id, text=f"✅ Found '{target}' on screen.")
-        else:
-            await self.application.bot.send_message(
-                chat_id=chat_id, text=f"❌ '{target}' not found on screen.")
+        with self._screenshot_guard():
+            img = await asyncio.to_thread(driver.screenshot)
+            if img is None:
+                await self.application.bot.send_message(
+                    chat_id=chat_id, text='❌ Screenshot failed (device not reachable?)')
+                return
+            found = await asyncio.to_thread(engine.ocr_engine.check_text_exists, img, target)
+            if found:
+                await self.application.bot.send_message(
+                    chat_id=chat_id, text=f"✅ Found '{target}' on screen.")
+            else:
+                await self.application.bot.send_message(
+                    chat_id=chat_id, text=f"❌ '{target}' not found on screen.")
 
     async def _send_history(self, chat_id: int, engine, limit: int):
         """Send the last N activity records as text (no images)."""

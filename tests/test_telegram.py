@@ -2375,5 +2375,331 @@ class TestStatsAltCommand(unittest.TestCase):
         self._run(_run_case())
 
 
+class TestUnifiedShieldCommand(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.logger = ActivityLogger(os.path.join(self._tmp.name, 'activity.db'))
+        self.eng_a = RecordingEngine(self.logger)
+        self.eng_a.user_id = 'player1'
+        self.eng_b = RecordingEngine(self.logger)
+        self.eng_b.user_id = 'player2'
+        self._orig_access = tg_mod.TELEGRAM_CHAT_ACCESS
+        self._orig_allowed = tg_mod.TELEGRAM_ALLOWED_CHATS
+        tg_mod.TELEGRAM_ALLOWED_CHATS = []
+        tg_mod.TELEGRAM_CHAT_ACCESS = {
+            100: 'admin',
+            200: ['player1'],
+            300: ['player1', 'player2'],
+            400: ['nonexistent'],
+        }
+
+    def tearDown(self):
+        tg_mod.TELEGRAM_CHAT_ACCESS = self._orig_access
+        tg_mod.TELEGRAM_ALLOWED_CHATS = self._orig_allowed
+        self.logger.close()
+        self._tmp.cleanup()
+
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    def test_shield_usage_and_unknown_target(self):
+        ctrl = TelegramController(
+            {'player1': self.eng_a, 'player2': self.eng_b},
+            {'player1': FakeDriver(), 'player2': FakeDriver()},
+        )
+        m_empty = FakeMessage()
+        self._run(ctrl._dispatch('/shield', [], m_empty, 100))
+        self.assertEqual(m_empty.replies, ['Usage: /shield <main|alt|user_id>'])
+
+        m_blank = FakeMessage()
+        self._run(ctrl._dispatch('/shield', ['   '], m_blank, 100))
+        self.assertEqual(m_blank.replies, ['Usage: /shield <main|alt|user_id>'])
+
+        m_unknown = FakeMessage()
+        self._run(ctrl._dispatch('/shield', ['unknown_acc'], m_unknown, 100))
+        self.assertIn("Unknown shield target 'unknown_acc'", m_unknown.replies[0])
+        self.assertEqual(self.eng_a.queued_tasks, [])
+        self.assertEqual(self.eng_b.queued_tasks, [])
+
+    def test_shield_main_and_user_id_routing_iam_and_notifier_dedup(self):
+        ctrl = TelegramController(
+            {'player1': self.eng_a, 'player2': self.eng_b},
+            {'player1': FakeDriver(), 'player2': FakeDriver()},
+        )
+
+        # Single-account non-admin chat 200 -> /shield main resolves player1 and replies when _notifier is None
+        m_main_200 = FakeMessage()
+        self._run(ctrl._dispatch('/shield', ['main'], m_main_200, 200))
+        self.assertEqual(self.eng_a.queued_tasks, ['shield'])
+        self.assertIn('Queued Base Shield activation for player1', m_main_200.replies[0])
+
+        # Multi-account chat 300 without /setuser -> /shield main prompts /setuser
+        m_multi_no_sel = FakeMessage()
+        self._run(ctrl._dispatch('/shield', ['main'], m_multi_no_sel, 300))
+        self.assertIn('/setuser <user_id>', m_multi_no_sel.replies[0])
+
+        # Chat 400 with no accessible engine -> /shield main denied
+        m_no_acc = FakeMessage()
+        self._run(ctrl._dispatch('/shield', ['main'], m_no_acc, 400))
+        self.assertEqual(m_no_acc.replies, ['⛔ You have no access to any account.'])
+
+        # Direct target user_id (case-insensitive) without /setuser & IAM enforcement
+        m_iam_deny = FakeMessage()
+        self._run(ctrl._dispatch('/shield', ['player2'], m_iam_deny, 200))
+        self.assertEqual(m_iam_deny.replies, ["⛔ You don't have access to 'player2'."])
+        self.assertEqual(self.eng_b.queued_tasks, [])
+
+        m_uid_ci = FakeMessage()
+        self._run(ctrl._dispatch('/shield', ['PLAYER2'], m_uid_ci, 300))
+        self.assertEqual(self.eng_b.queued_tasks, ['shield'])
+        self.assertIn("Queued Base Shield activation for 'player2'", m_uid_ci.replies[0])
+
+        # _notifier deduplication: when engine._notifier is set, controller sends no duplicate reply
+        self.eng_a._notifier = lambda _t: None
+        self.eng_b._notifier = lambda _t: None
+        m_dedup_main = FakeMessage()
+        self._run(ctrl._dispatch('/shield', ['main'], m_dedup_main, 200))
+        self.assertEqual(self.eng_a.queued_tasks, ['shield', 'shield'])
+        self.assertEqual(m_dedup_main.replies, [])
+
+        m_dedup_uid = FakeMessage()
+        self._run(ctrl._dispatch('/shield', ['player2'], m_dedup_uid, 100))
+        self.assertEqual(self.eng_b.queued_tasks, ['shield', 'shield'])
+        self.assertEqual(m_dedup_uid.replies, [])
+
+    def test_shield_alt_and_alt_uid_guards_trigger_and_backward_compat(self):
+        from unittest import mock
+        import alt_main
+
+        ctrl = TelegramController(
+            {'player1': self.eng_a},
+            {'player1': FakeDriver()},
+        )
+        trig = os.path.join(self._tmp.name, 'logs_alt', '.reboot_alt')
+        fake_alts = [{'user_id': 'alt1', 'mode': 'alt'}]
+
+        with (
+            mock.patch.object(tg_mod, '_reboot_alt_trigger_path', return_value=trig),
+            mock.patch.object(alt_main, 'get_alt_accounts', return_value=fake_alts),
+        ):
+            # Non-admin denied for /shield alt and /shield alt1
+            for target in ('alt', 'ALT1'):
+                m_deny = FakeMessage()
+                self._run(ctrl._dispatch('/shield', [target], m_deny, 200))
+                self.assertIn('Admin access required', m_deny.replies[0])
+
+            # Unsupervised rejected
+            with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '0'}):
+                m_unsup = FakeMessage()
+                self._run(ctrl._dispatch('/shield', ['alt'], m_unsup, 100))
+                self.assertIn('BOT_SUPERVISED=1', m_unsup.replies[0])
+
+            # Admin + supervised writes 'activate_shield' for both /shield alt and /shield alt1
+            with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}):
+                m_alt = FakeMessage()
+                self._run(ctrl._dispatch('/shield', ['alt'], m_alt, 100))
+                self.assertIn('activate base shield', m_alt.replies[0])
+                with open(trig, 'r', encoding='utf-8') as f:
+                    self.assertEqual(f.read().strip(), 'activate_shield')
+
+                os.remove(trig)
+                m_alt_uid = FakeMessage()
+                self._run(ctrl._dispatch('/shield', ['alt1'], m_alt_uid, 100))
+                self.assertIn('activate base shield', m_alt_uid.replies[0])
+                with open(trig, 'r', encoding='utf-8') as f:
+                    self.assertEqual(f.read().strip(), 'activate_shield')
+
+                # Backward-compatible /shield_alt alias
+                os.remove(trig)
+                m_compat = FakeMessage()
+                self._run(ctrl._dispatch('/shield_alt', [], m_compat, 100))
+                self.assertIn('24h base shield', m_compat.replies[0])
+                with open(trig, 'r', encoding='utf-8') as f:
+                    self.assertEqual(f.read().strip(), 'activate_shield')
+
+    def test_build_bot_commands_and_help_text_for_unified_shield(self):
+        ctrl = TelegramController(
+            {'player1': self.eng_a, 'player2': self.eng_b},
+            {'player1': FakeDriver(), 'player2': FakeDriver()},
+        )
+        default_names = {c.command for c in ctrl.build_bot_commands(0)}
+        admin_names = {c.command for c in ctrl.build_bot_commands(100)}
+        single_names = {c.command for c in ctrl.build_bot_commands(200)}
+        multi_names = {c.command for c in ctrl.build_bot_commands(300)}
+
+        for scope_names in (default_names, admin_names, single_names, multi_names):
+            self.assertIn('shield', scope_names)
+
+        self.assertIn('shield_alt', admin_names)
+        self.assertNotIn('shield_alt', default_names)
+        self.assertNotIn('shield_alt', single_names)
+        self.assertNotIn('shield_alt', multi_names)
+        self.assertIn('/shield <main|alt|user_id>', ctrl.help_text())
+
+
+class TestTelegramScreenshotGuardAndStop(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.logger = ActivityLogger(os.path.join(self._tmp.name, 'activity.db'))
+        self._orig_capture_dir = tg_mod.DIG_CAPTURE_DIR
+        tg_mod.DIG_CAPTURE_DIR = self._tmp.name
+        self._orig_access = tg_mod.TELEGRAM_CHAT_ACCESS
+        self._orig_allowed = tg_mod.TELEGRAM_ALLOWED_CHATS
+        tg_mod.TELEGRAM_ALLOWED_CHATS = []
+        tg_mod.TELEGRAM_CHAT_ACCESS = {100: 'admin'}
+
+    def tearDown(self):
+        tg_mod.DIG_CAPTURE_DIR = self._orig_capture_dir
+        tg_mod.TELEGRAM_CHAT_ACCESS = self._orig_access
+        tg_mod.TELEGRAM_ALLOWED_CHATS = self._orig_allowed
+        self.logger.close()
+        self._tmp.cleanup()
+
+    def test_is_capturing_screenshot_counter_across_commands_lazy_init_and_exception(self):
+        # Lazy initialization on object.__new__(TelegramController)
+        lazy_ctrl = object.__new__(TelegramController)
+        self.assertFalse(lazy_ctrl.is_capturing_screenshot())
+
+        eng = RecordingEngine(self.logger)
+        eng.user_id = 'player1'
+        eng.ocr_engine = FakeOCREngine()
+        observed = []
+
+        class SpyDriver(FakeDriver):
+            def screenshot(self):
+                observed.append(('screenshot', ctrl.is_capturing_screenshot()))
+                return super().screenshot()
+
+        drv = SpyDriver()
+        ctrl = TelegramController({'player1': eng}, {'player1': drv})
+        ctrl.application.bot = FakeBot()
+
+        def _spy_format_squads(refresh=False):
+            observed.append(('squads_format', ctrl.is_capturing_screenshot(), refresh))
+            return 'Squad status: OK'
+
+        def _spy_build_preview():
+            observed.append(('squads_preview', ctrl.is_capturing_screenshot()))
+            return eng.preview_img
+
+        eng.format_squads = _spy_format_squads
+        eng.build_squad_preview = _spy_build_preview
+
+        async def _exercise():
+            self.assertFalse(ctrl.is_capturing_screenshot())
+            await ctrl._dispatch('/screenshot', [], FakeMessage(), 100)
+            self.assertFalse(ctrl.is_capturing_screenshot())
+
+            await ctrl._dispatch('/capture', ['testcap'], FakeMessage(), 100)
+            self.assertFalse(ctrl.is_capturing_screenshot())
+
+            await ctrl._dispatch('/ocr', [], FakeMessage(), 100)
+            self.assertFalse(ctrl.is_capturing_screenshot())
+
+            await ctrl._dispatch('/ocr', ['Gift'], FakeMessage(), 100)
+            self.assertFalse(ctrl.is_capturing_screenshot())
+
+            await ctrl._dispatch('/squads', [], FakeMessage(), 100)
+            self.assertFalse(ctrl.is_capturing_screenshot())
+
+        asyncio.run(_exercise())
+
+        self.assertEqual(
+            observed,
+            [
+                ('screenshot', True),
+                ('screenshot', True),
+                ('screenshot', True),
+                ('screenshot', True),
+                ('squads_format', True, True),
+                ('squads_preview', True),
+            ],
+        )
+
+        # Exception inside _screenshot_guard must still decrement counter to 0
+        class BoomDriver:
+            def screenshot(self):
+                observed.append(('boom', ctrl.is_capturing_screenshot()))
+                raise RuntimeError('ipc read error')
+
+        with self.assertRaises(RuntimeError):
+            asyncio.run(ctrl._send_screenshot(100, BoomDriver()))
+        self.assertEqual(observed[-1], ('boom', True))
+        self.assertFalse(ctrl.is_capturing_screenshot())
+
+    def test_request_stop_wakes_run_loop_cleanly(self):
+        import threading
+        import time
+        from unittest import mock
+
+        eng = RecordingEngine(self.logger)
+        eng.user_id = 'player1'
+        ctrl = TelegramController({'player1': eng}, {'player1': FakeDriver()}, auto_start=False)
+
+        async def _init():
+            pass
+
+        async def _start():
+            pass
+
+        async def _stop():
+            pass
+
+        async def _shutdown():
+            pass
+
+        stop_events_seen = []
+        trigger_threads = []
+
+        async def _start_polling(**kwargs):
+            # Trigger request_stop() from a worker thread once polling has started
+            def _trigger():
+                deadline = time.monotonic() + 5.0
+                ev = None
+                while time.monotonic() < deadline:
+                    with ctrl._loop_lock:
+                        ev = getattr(ctrl, '_stop_event', None)
+                    if ev is not None:
+                        break
+                    time.sleep(0.01)
+                if ev is not None:
+                    stop_events_seen.append(ev)
+                    ctrl.request_stop()
+
+            t = threading.Thread(target=_trigger, daemon=True)
+            trigger_threads.append(t)
+            t.start()
+
+        async def _stop_polling():
+            if stop_events_seen:
+                stop_events_seen.append(stop_events_seen[0].is_set())
+
+        ctrl.application = type('FakeApp', (), {
+            'bot': FakeBot(),
+            'initialize': staticmethod(_init),
+            'start': staticmethod(_start),
+            'stop': staticmethod(_stop),
+            'shutdown': staticmethod(_shutdown),
+            'updater': type('FakeUpd', (), {
+                'running': True,
+                'start_polling': staticmethod(_start_polling),
+                'stop': staticmethod(_stop_polling),
+            })(),
+        })()
+
+        with mock.patch.object(ctrl, '_register_bot_commands', side_effect=_init):
+            asyncio.run(ctrl._run())
+
+        for t in trigger_threads:
+            t.join(timeout=2.0)
+            self.assertFalse(t.is_alive())
+
+        self.assertTrue(ctrl._stop_requested)
+        self.assertIsNone(ctrl._stop_event)  # cleared on _run() finally cleanup
+        self.assertEqual(len(stop_events_seen), 2)
+        self.assertTrue(stop_events_seen[0].is_set())
+        self.assertTrue(stop_events_seen[1])
+
+
 if __name__ == '__main__':
     unittest.main()

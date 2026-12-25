@@ -762,6 +762,8 @@ class VSRecordsTask:
         user_id: str = 'alt1',
         notify_fn: Optional[Callable[[str], Any]] = None,
         will_retry_on_error: bool = False,
+        supervisor_stop_fn: Optional[Callable[[], bool]] = None,
+        phase_cb: Optional[Callable[[Optional[str]], None]] = None,
     ):
         self.driver = driver
         self.cfg = normalize_vs_config(vs_cfg)
@@ -777,10 +779,41 @@ class VSRecordsTask:
         self.user_id = str(user_id or 'alt1')
         self.notify_fn = notify_fn
         self.will_retry_on_error = bool(will_retry_on_error)
+        self.supervisor_stop_fn = supervisor_stop_fn
+        self.phase_cb = phase_cb
+        self._active_supervisor_stop_fn: Optional[Callable[[], bool]] = supervisor_stop_fn
+        self._last_upload_yielded: bool = False
         self._ocr_cache: Dict[
             Tuple[str, Tuple[int, int, int, int], int],
             Tuple[int, int, List[Tuple[List[int], str, float]]],
         ] = {}
+
+    def _should_supervisor_yield(
+        self,
+        supervisor_stop_fn: Optional[Callable[[], bool]] = None,
+    ) -> bool:
+        fn = supervisor_stop_fn if supervisor_stop_fn is not None else self._active_supervisor_stop_fn
+        if fn is None:
+            fn = self.supervisor_stop_fn
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+
+    def _emit_phase(
+        self,
+        phase: Optional[str],
+        phase_cb: Optional[Callable[[Optional[str]], None]] = None,
+    ) -> None:
+        cb = phase_cb if phase_cb is not None else self.phase_cb
+        if not callable(cb):
+            return
+        try:
+            cb(phase)
+        except Exception as exc:
+            self._log('warning', f'[VS] Phase callback failed ({phase!r}): {exc}')
 
     def _notify(self, text: str) -> None:
         print(text)
@@ -2059,7 +2092,7 @@ class VSRecordsTask:
         lines: List[str],
         max_chars: int = 900,
         max_utf8_bytes: Optional[int] = None,
-    ) -> None:
+    ) -> bool:
         """Send header + lines to VS Records chat, chunked to <= max_chars and <= max_utf8_bytes (chunk 2+ omit header)."""
         byte_limit = max_chars if max_utf8_bytes is None else max_utf8_bytes
         raw_chunks: List[List[str]] = []
@@ -2085,10 +2118,14 @@ class VSRecordsTask:
             raw_chunks.append(cur_lines)
 
         for idx, chunk_lines in enumerate(raw_chunks, start=1):
+            if self._should_supervisor_yield():
+                self._last_upload_yielded = True
+                return False
             if idx == 1:
                 self._send_chat_text('\n'.join([header] + chunk_lines))
             else:
                 self._send_chat_text('\n'.join(chunk_lines))
+        return True
 
     def _filter_and_parse_stage_images(
         self,
@@ -2234,6 +2271,10 @@ class VSRecordsTask:
                 daily_json = self._save_daily_below_threshold_json(slot_state, sorted_rows)
 
             if need_summary:
+                if self._should_supervisor_yield():
+                    self._last_upload_yielded = True
+                    self._persist_slot(root_state, slot_state)
+                    return
                 if sorted_rows:
                     count_label = '1 member' if daily_cnt == 1 else f'{daily_cnt} members'
                     header = f'{test_prefix}VS daily ({wd}) Summary (< {thresh}, {count_label}):'
@@ -2244,18 +2285,26 @@ class VSRecordsTask:
                 else:
                     header = f'{test_prefix}VS daily ({wd}) Summary (< {thresh}):'
                     lines = ['(no rows extracted)']
-                self._send_chunked_chat_summary(header, lines)
+                if not self._send_chunked_chat_summary(header, lines):
+                    self._persist_slot(root_state, slot_state)
+                    return
                 txt_flags['daily_summary_sent'] = True
                 self._persist_slot(root_state, slot_state)
 
             if need_merged:
+                if self._should_supervisor_yield():
+                    self._last_upload_yielded = True
+                    self._persist_slot(root_state, slot_state)
+                    return
                 merged_cnt = 0
                 if sorted_rows and daily_json is not None:
                     m_header, m_lines, merged_cnt = self._build_merged_daily_summary(
                         daily_json, thresh, test_prefix=test_prefix
                     )
                     if m_header and m_lines:
-                        self._send_chunked_chat_summary(m_header, m_lines)
+                        if not self._send_chunked_chat_summary(m_header, m_lines):
+                            self._persist_slot(root_state, slot_state)
+                            return
                 txt_flags['daily_merged_summary_sent'] = True
                 self._persist_slot(root_state, slot_state)
                 if sorted_rows:
@@ -2293,7 +2342,13 @@ class VSRecordsTask:
             else:
                 lines = ['(no rows extracted)']
 
-        self._send_chunked_chat_summary(header, lines)
+        if self._should_supervisor_yield():
+            self._last_upload_yielded = True
+            self._persist_slot(root_state, slot_state)
+            return
+        if not self._send_chunked_chat_summary(header, lines):
+            self._persist_slot(root_state, slot_state)
+            return
         txt_flags[f'{stage_name}_summary_sent'] = True
         self._persist_slot(root_state, slot_state)
 
@@ -2314,6 +2369,10 @@ class VSRecordsTask:
 
         if stage_name == 'daily' and st_info.get('all_reached'):
             if not txt_flags.get('daily_all_reached_sent', False):
+                if self._should_supervisor_yield():
+                    self._last_upload_yielded = True
+                    self._persist_slot(root_state, slot_state)
+                    return 0, album_idx_start
                 self._save_daily_below_threshold_json(slot_state, [])
                 test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
                 wd = self._stage_weekday_name(slot_state)
@@ -2346,6 +2405,10 @@ class VSRecordsTask:
 
         if stage_name == 'daily' and st_info.get('all_reached'):
             if not txt_flags.get('daily_all_reached_sent', False):
+                if self._should_supervisor_yield():
+                    self._last_upload_yielded = True
+                    self._persist_slot(root_state, slot_state)
+                    return 0, album_idx_start
                 self._save_daily_below_threshold_json(slot_state, [])
                 test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
                 wd = self._stage_weekday_name(slot_state)
@@ -2363,6 +2426,11 @@ class VSRecordsTask:
         stage_label = self._stage_progress_label(slot_state, stage_name)
         _, shot_label = self._stage_chat_labels(slot_state, stage_name)
         test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
+
+        if stage_unsent and self._should_supervisor_yield():
+            self._last_upload_yielded = True
+            self._persist_slot(root_state, slot_state)
+            return 0, album_idx_start
 
         if stage_unsent or need_finish:
             self._notify_stage(
@@ -2386,6 +2454,10 @@ class VSRecordsTask:
         sent_now = 0
         total_unsent = len(stage_unsent)
         for batch_start in range(0, total_unsent, batch_size):
+            if self._should_supervisor_yield():
+                self._last_upload_yielded = True
+                self._persist_slot(root_state, slot_state)
+                return sent_now, album_idx
             batch = stage_unsent[batch_start:batch_start + batch_size]
             self.driver.clear_gallery_dir(
                 gallery_subdir=subdir,
@@ -2405,6 +2477,10 @@ class VSRecordsTask:
             self._sleep(0.8)
 
             for slot_idx, img in enumerate(batch):
+                if self._should_supervisor_yield():
+                    self._last_upload_yielded = True
+                    self._persist_slot(root_state, slot_state)
+                    return sent_now, album_idx
                 screen = self._check_safety(None, None, check_cutoff=False)
                 album_pos = self.matcher.find_template(screen, self._tpl(TEMPLATE_CHAT_ALBUM_BTN), threshold=0.8)
                 if album_pos is None:
@@ -2439,6 +2515,10 @@ class VSRecordsTask:
         total_sent = sum(1 for img in active_stage_imgs if img.get('sent'))
         stage_total = len(active_stage_imgs)
         if need_finish:
+            if self._should_supervisor_yield():
+                self._last_upload_yielded = True
+                self._persist_slot(root_state, slot_state)
+                return sent_now, album_idx
             cap_str = self._format_captured_at_ascii(st_info.get('captured_at'))
             cutoff_suffix = ' (cutoff)' if st_info.get('status') == 'cutoff_partial' else ''
             finish_msg = (
@@ -2477,6 +2557,7 @@ class VSRecordsTask:
         return False
 
     def _upload_pending_to_chat(self, root_state: dict, slot_state: dict) -> int:
+        self._last_upload_yielded = False
         stages_dict = slot_state.get('stages') or {}
         pending_stages = [
             st for st in ('daily', 'weekly', 'contribute')
@@ -2484,6 +2565,11 @@ class VSRecordsTask:
         ]
         unsent = [img for img in slot_state.get('images', []) if not img.get('sent', False)]
         if not pending_stages:
+            return 0
+
+        if self._should_supervisor_yield():
+            self._last_upload_yielded = True
+            self._persist_slot(root_state, slot_state)
             return 0
 
         self._log('info', f'[VS] Step 5: Uploading {len(unsent)} image(s) across {pending_stages}')
@@ -2496,6 +2582,10 @@ class VSRecordsTask:
         sent_total = 0
         album_idx = 0
         for stage_name in pending_stages:
+            if self._should_supervisor_yield():
+                self._last_upload_yielded = True
+                self._persist_slot(root_state, slot_state)
+                break
             stage_sent, album_idx = self._send_stage_upload_bundle(
                 root_state=root_state,
                 slot_state=slot_state,
@@ -2505,6 +2595,8 @@ class VSRecordsTask:
                 album_idx_start=album_idx,
             )
             sent_total += stage_sent
+            if self._last_upload_yielded:
+                break
 
         try:
             self.driver.clear_gallery_dir(
@@ -2568,36 +2660,70 @@ class VSRecordsTask:
             'threshold_label': self._format_threshold_label(float(self.cfg['alliance_score_max'])),
         }
 
-    def flush_pending_uploads(self) -> Optional[dict]:
+    def flush_pending_uploads(
+        self,
+        supervisor_stop_fn: Optional[Callable[[], bool]] = None,
+    ) -> Optional[dict]:
         """Finish any leftover unsent images/texts from an interrupted earlier slot."""
-        root_state = self.state_store.load()
-        active = root_state.get('active_slot')
-        if not isinstance(active, dict) or not self.state_store._data_has_pending_uploads(root_state):
-            return None
-        sent = self._upload_pending_to_chat(root_state, active)
-        active['completed_at'] = self._now_jst().isoformat()
-        root_state['completed_slots'][active['slot_key']] = {
-            'completed_at': active['completed_at'],
-            'incomplete_due_to_cutoff': bool(active.get('incomplete_due_to_cutoff', False)),
-            'counts': {k: v.get('count', 0) for k, v in active.get('stages', {}).items()},
-        }
-        root_state['active_slot'] = None
-        self.state_store.save(root_state)
-        result = {
-            'slot_name': active.get('slot_name', ''),
-            'slot_key': active.get('slot_key', ''),
-            'is_test': bool(active.get('is_test', False)),
-            'target_weekday': active.get('target_weekday'),
-            'chat_name': self.cfg['chat_name'],
-            'status': 'cutoff_partial' if active.get('incomplete_due_to_cutoff') else 'uploaded_resume',
-            'images_captured': sum(
-                1 for img in active.get('images', []) if not img.get('skipped_all_reached')
-            ),
-            'images_sent': sent,
-            'incomplete_due_to_cutoff': bool(active.get('incomplete_due_to_cutoff', False)),
-        }
-        result.update(self._daily_result_fields(active))
-        return result
+        prev_stop_fn = self._active_supervisor_stop_fn
+        self._active_supervisor_stop_fn = (
+            supervisor_stop_fn if supervisor_stop_fn is not None else self.supervisor_stop_fn
+        )
+        self._last_upload_yielded = False
+        try:
+            root_state = self.state_store.load()
+            active = root_state.get('active_slot')
+            if not isinstance(active, dict) or not self.state_store._data_has_pending_uploads(root_state):
+                return None
+            sent = self._upload_pending_to_chat(root_state, active)
+            if self._last_upload_yielded:
+                self._persist_slot(root_state, active)
+                self._log(
+                    'info',
+                    f"[VS] Yielded mid-upload for {active.get('slot_key', '')} — "
+                    "preserving remaining pending_uploads for next cycle.",
+                )
+                result = {
+                    'slot_name': active.get('slot_name', ''),
+                    'slot_key': active.get('slot_key', ''),
+                    'is_test': bool(active.get('is_test', False)),
+                    'target_weekday': active.get('target_weekday'),
+                    'chat_name': self.cfg['chat_name'],
+                    'status': 'yielded_during_upload',
+                    'yielded': True,
+                    'images_captured': sum(
+                        1 for img in active.get('images', []) if not img.get('skipped_all_reached')
+                    ),
+                    'images_sent': sent,
+                    'incomplete_due_to_cutoff': bool(active.get('incomplete_due_to_cutoff', False)),
+                }
+                result.update(self._daily_result_fields(active))
+                return result
+            active['completed_at'] = self._now_jst().isoformat()
+            root_state['completed_slots'][active['slot_key']] = {
+                'completed_at': active['completed_at'],
+                'incomplete_due_to_cutoff': bool(active.get('incomplete_due_to_cutoff', False)),
+                'counts': {k: v.get('count', 0) for k, v in active.get('stages', {}).items()},
+            }
+            root_state['active_slot'] = None
+            self.state_store.save(root_state)
+            result = {
+                'slot_name': active.get('slot_name', ''),
+                'slot_key': active.get('slot_key', ''),
+                'is_test': bool(active.get('is_test', False)),
+                'target_weekday': active.get('target_weekday'),
+                'chat_name': self.cfg['chat_name'],
+                'status': 'cutoff_partial' if active.get('incomplete_due_to_cutoff') else 'uploaded_resume',
+                'images_captured': sum(
+                    1 for img in active.get('images', []) if not img.get('skipped_all_reached')
+                ),
+                'images_sent': sent,
+                'incomplete_due_to_cutoff': bool(active.get('incomplete_due_to_cutoff', False)),
+            }
+            result.update(self._daily_result_fields(active))
+            return result
+        finally:
+            self._active_supervisor_stop_fn = prev_stop_fn
 
     def _send_error_notice_to_chat(
         self,
@@ -2634,9 +2760,18 @@ class VSRecordsTask:
         except Exception as exc:
             self._log('warning', f'[VS] Failed to send VS chat error notice: {exc}')
 
-    def run(self, slot_instance: dict) -> dict:
+    def run(
+        self,
+        slot_instance: dict,
+        supervisor_stop_fn: Optional[Callable[[], bool]] = None,
+        phase_cb: Optional[Callable[[Optional[str]], None]] = None,
+    ) -> dict:
         """Execute (or resume) a due VS Records slot through Steps 1-5."""
         self._ocr_cache.clear()
+        prev_stop_fn = self._active_supervisor_stop_fn
+        eff_stop_fn = supervisor_stop_fn if supervisor_stop_fn is not None else self.supervisor_stop_fn
+        self._active_supervisor_stop_fn = eff_stop_fn
+        self._last_upload_yielded = False
         try:
             root_state = self.state_store.load()
             active = root_state.get('active_slot')
@@ -2645,7 +2780,9 @@ class VSRecordsTask:
                 slot_state = active
             else:
                 if isinstance(active, dict) and self.state_store._data_has_pending_uploads(root_state):
-                    self.flush_pending_uploads()
+                    flush_res = self.flush_pending_uploads(supervisor_stop_fn=eff_stop_fn)
+                    if flush_res and flush_res.get('yielded'):
+                        return flush_res
                     root_state = self.state_store.load()
                 slot_state = self._new_slot_state(slot_instance, self._now_jst())
                 self._persist_slot(root_state, slot_state)
@@ -2682,51 +2819,109 @@ class VSRecordsTask:
                     self._persist_slot(root_state, slot_state)
                     self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
 
+                if has_pending_capture:
+                    self._emit_phase('vs_capture', phase_cb=phase_cb)
                 try:
-                    for st_name, st_fn in capture_plan:
-                        if st_name not in stages_dict:
-                            continue
-                        if stages_dict[st_name].get('status') in ('done', 'cutoff_partial'):
-                            continue
-                        active_stage = st_name
-                        captured_any_stage = True
-                        stage_label = self._stage_progress_label(slot_state, st_name)
-                        self._notify_stage(slot_state, f"Starting {stage_label} capture...")
-                        st_fn(root_state, slot_state, cutoff_dt)
-                        n_cnt = int(stages_dict[st_name].get('count', 0))
-                        if not (st_name == 'daily' and stages_dict[st_name].get('all_reached')):
+                    try:
+                        for st_name, st_fn in capture_plan:
+                            if st_name not in stages_dict:
+                                continue
+                            if stages_dict[st_name].get('status') in ('done', 'cutoff_partial'):
+                                continue
+                            active_stage = st_name
+                            captured_any_stage = True
+                            stage_label = self._stage_progress_label(slot_state, st_name)
+                            self._notify_stage(slot_state, f"Starting {stage_label} capture...")
+                            st_fn(root_state, slot_state, cutoff_dt)
+                            n_cnt = int(stages_dict[st_name].get('count', 0))
+                            if not (st_name == 'daily' and stages_dict[st_name].get('all_reached')):
+                                self._notify_stage(
+                                    slot_state,
+                                    f"{stage_label} capture complete ({n_cnt} image(s))",
+                                )
+                        if captured_any_stage and active_stage != 'contribute':
+                            self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+                    except VSCutoffReached:
+                        cutoff_hit = True
+                        slot_state['incomplete_due_to_cutoff'] = True
+                        for st_info in stages_dict.values():
+                            if st_info['status'] == 'pending':
+                                st_info['status'] = 'cutoff_partial'
+                        self._persist_slot(root_state, slot_state)
+                        self._log('warning', f'[VS] Cutoff reached for {slot_key}; uploading partial captures')
+                        if active_stage is not None:
+                            n_cnt = int(stages_dict[active_stage].get('count', 0))
+                            stage_label = self._stage_progress_label(slot_state, active_stage)
                             self._notify_stage(
                                 slot_state,
-                                f"{stage_label} capture complete ({n_cnt} image(s))",
+                                f"{stage_label} capture complete ({n_cnt} image(s)) (cutoff reached)",
                             )
-                    if captured_any_stage and active_stage != 'contribute':
                         self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
-                except VSCutoffReached:
-                    cutoff_hit = True
-                    slot_state['incomplete_due_to_cutoff'] = True
-                    for st_info in stages_dict.values():
-                        if st_info['status'] == 'pending':
-                            st_info['status'] = 'cutoff_partial'
+                        if not slot_state.get('images'):
+                            self._send_error_notice_to_chat(
+                                slot_state, cutoff_dt, zero_captured_on_cutoff=True
+                            )
+                            try:
+                                self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
+                            except Exception:
+                                pass
+                finally:
+                    if has_pending_capture:
+                        self._emit_phase(None, phase_cb=phase_cb)
+
+                # Safe-Yield Gate A: strictly after all screenshots are captured, BEFORE upload.
+                if self._should_supervisor_yield(eff_stop_fn):
                     self._persist_slot(root_state, slot_state)
-                    self._log('warning', f'[VS] Cutoff reached for {slot_key}; uploading partial captures')
-                    if active_stage is not None:
-                        n_cnt = int(stages_dict[active_stage].get('count', 0))
-                        stage_label = self._stage_progress_label(slot_state, active_stage)
-                        self._notify_stage(
-                            slot_state,
-                            f"{stage_label} capture complete ({n_cnt} image(s)) (cutoff reached)",
-                        )
-                    self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
-                    if not slot_state.get('images'):
-                        self._send_error_notice_to_chat(
-                            slot_state, cutoff_dt, zero_captured_on_cutoff=True
-                        )
-                        try:
-                            self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
-                        except Exception:
-                            pass
+                    self._log(
+                        'info',
+                        f'[VS] Supervisor stop requested after capture for {slot_key} — '
+                        'yielding before upload (pending_uploads preserved).',
+                    )
+                    counts = {k: int(v.get('count', 0)) for k, v in slot_state.get('stages', {}).items()}
+                    result = {
+                        'slot_name': slot_instance['slot_name'],
+                        'slot_key': slot_key,
+                        'is_test': bool(slot_state.get('is_test', False)),
+                        'target_weekday': slot_state.get('target_weekday'),
+                        'chat_name': self.cfg['chat_name'],
+                        'status': 'yielded_before_upload',
+                        'yielded': True,
+                        'counts': counts,
+                        'images_captured': sum(
+                            1 for img in slot_state.get('images', []) if not img.get('skipped_all_reached')
+                        ),
+                        'images_sent': 0,
+                        'incomplete_due_to_cutoff': bool(slot_state.get('incomplete_due_to_cutoff', False)),
+                    }
+                    result.update(self._daily_result_fields(slot_state))
+                    return result
 
                 sent_now = self._upload_pending_to_chat(root_state, slot_state)
+                if self._last_upload_yielded:
+                    self._persist_slot(root_state, slot_state)
+                    self._log(
+                        'info',
+                        f'[VS] Supervisor stop requested mid-upload for {slot_key} — '
+                        'yielding cleanly with remaining pending_uploads preserved.',
+                    )
+                    counts = {k: int(v.get('count', 0)) for k, v in slot_state.get('stages', {}).items()}
+                    result = {
+                        'slot_name': slot_instance['slot_name'],
+                        'slot_key': slot_key,
+                        'is_test': bool(slot_state.get('is_test', False)),
+                        'target_weekday': slot_state.get('target_weekday'),
+                        'chat_name': self.cfg['chat_name'],
+                        'status': 'yielded_during_upload',
+                        'yielded': True,
+                        'counts': counts,
+                        'images_captured': sum(
+                            1 for img in slot_state.get('images', []) if not img.get('skipped_all_reached')
+                        ),
+                        'images_sent': sent_now,
+                        'incomplete_due_to_cutoff': bool(slot_state.get('incomplete_due_to_cutoff', False)),
+                    }
+                    result.update(self._daily_result_fields(slot_state))
+                    return result
             except TaskKilled:
                 raise
             except Exception:
@@ -2759,4 +2954,5 @@ class VSRecordsTask:
             result.update(self._daily_result_fields(slot_state))
             return result
         finally:
+            self._active_supervisor_stop_fn = prev_stop_fn
             self._ocr_cache.clear()

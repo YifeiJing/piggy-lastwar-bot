@@ -46,6 +46,15 @@ from tasks.daily_tasks import (
     parse_zb_any_squad_max_level,
     read_sidebar_status_and_remaining,
 )
+from tasks.shield_task import (
+    ActivateShieldTask,
+    JST,
+    ShieldStateStore,
+    extract_account_shield_config,
+    normalize_shield_config,
+    resolve_due_shield_slot,
+    to_jst,
+)
 from vision.matcher import TemplateMatcher
 from vision.ocr import OCREngine
 
@@ -60,6 +69,7 @@ TASK_MAP = {
     'gather': GatherGoldTask,
     'learn_squads': LearnSquadsTask,
     'donate': AllianceDonateTask,
+    'shield': ActivateShieldTask,
 }
 
 # Tasks that participate in the automatic cycle and can be toggled on/off.
@@ -67,6 +77,7 @@ TASK_MAP = {
 # and 'learn_squads' is manual/on-demand only.
 CYCLE_TASKS = frozenset({'help', 'dig', 'lucky_gift', 'rally', 'congratulations', 'gather'})
 SIMPLE_CYCLE_TASKS = ('help', 'dig', 'lucky_gift', 'congratulations')
+PROTECTED_SUPERVISOR_TASKS = frozenset({'dig', 'learn_squads'})
 RALLY_SUBTASKS = ('de', 'ds', 'dw', 'zb')
 _DEFAULT_RALLY_LEVELS = {'DE': [30, 30], 'DS': [30, 30], 'DW': [210, 220], 'ZB': 70}
 DEFAULT_DAILY_DE_TARGET = 40
@@ -318,6 +329,8 @@ def normalize_account_tasks_config(acc: Optional[dict]) -> dict:
     else:
         enabled_set.add('rally')
 
+    shield_config = extract_account_shield_config(acc)
+
     return {
         'uses_unified_tasks': has_tasks_dict,
         'enabled_tasks': enabled_set,
@@ -334,6 +347,7 @@ def normalize_account_tasks_config(acc: Optional[dict]) -> dict:
         'daily_ds_target': daily_ds_target,
         'daily_alliance_donate': daily_alliance_donate,
         'daily_alliance_donate_count': daily_alliance_donate_count,
+        'shield_config': shield_config,
     }
 
 # Priority-ordered trigger detection for the automatic cycle: task name →
@@ -692,7 +706,9 @@ class BotEngine:
                  daily_ds_target: Optional[int] = None,
                  daily_alliance_donate: Optional[bool] = None,
                  daily_alliance_donate_count: Optional[int] = None,
-                 settings_path: Optional[str] = None):
+                 settings_path: Optional[str] = None,
+                 shield_config: Optional[dict] = None,
+                 shield_state_path: Optional[str] = None):
         self.user_id = user_id
         # JSON file where settings changed at runtime (Telegram) are saved so a
         # /reboot or crash restart keeps them. None = no persistence.
@@ -845,6 +861,27 @@ class BotEngine:
         self._gather_levels = (
             list(gather_levels) if gather_levels else list(norm_cfg['gather_levels'])
         )
+        self._shield_cfg = (
+            normalize_shield_config(shield_config)
+            if shield_config is not None
+            else norm_cfg['shield_config']
+        )
+        if shield_state_path:
+            resolved_shield_state_path = str(shield_state_path)
+        else:
+            uid_slug = (user_id or 'default').replace('/', '_').replace('\\', '_')
+            if settings_path:
+                state_dir = os.path.dirname(os.path.abspath(settings_path)) or LOG_DIR
+            else:
+                db_path = getattr(self.logger, 'db_path', None)
+                if db_path and str(db_path) != ':memory:':
+                    state_dir = os.path.dirname(os.path.abspath(str(db_path))) or LOG_DIR
+                else:
+                    state_dir = LOG_DIR
+            resolved_shield_state_path = os.path.join(state_dir, f'shield_state_{uid_slug}.json')
+        self._shield_state_path = resolved_shield_state_path
+        self._shield_state_store = ShieldStateStore(self._shield_state_path)
+        self._shield_cooldown_until = 0.0
 
         raw_mode = recover_mode if recover_mode is not None else (
             matched_acc.get('recover', 'safe') if matched_acc else 'safe'
@@ -1471,6 +1508,23 @@ class BotEngine:
                 )
             except TypeError:
                 return cls(self.driver)
+        if name == 'shield':
+            with self._config_lock:
+                shield_cfg = dict(self._shield_cfg)
+            try:
+                return cls(
+                    driver=self.driver,
+                    shield_cfg=shield_cfg,
+                    assets_dir=ASSETS_DIR,
+                    state_path=self._shield_state_path,
+                    matcher=self.matcher,
+                    ocr_engine=self.ocr_engine,
+                    stop_event=self.kill_event,
+                    post_base_delay=shield_cfg.get('post_base_delay', 7.0),
+                    now_fn=self._now_jst,
+                )
+            except TypeError:
+                return cls(self.driver)
         return cls(self.driver)
 
     def _wire_task_notifiers(self, task):
@@ -1528,6 +1582,9 @@ class BotEngine:
         if self.stop_event.is_set():
             return 'STOPPED'
         return 'RUNNING'
+
+    def is_in_protected_task(self) -> bool:
+        return self.current_task in PROTECTED_SUPERVISOR_TASKS
 
     def start(self):
         """Spawn the engine loop thread."""
@@ -2908,6 +2965,7 @@ class BotEngine:
         self._tuesday_recall_cooldown_until = 0.0
         self._daily_recall_cooldown_until = 0.0
         self._daily_donate_cooldown_until = 0.0
+        self._shield_cooldown_until = 0.0
         self.stop_event.clear()
         self.pause_event.clear()
         self.is_fresh_start = True
@@ -3158,14 +3216,18 @@ class BotEngine:
             # While stopped or paused, only service queued commands.
             while (self.stop_event.is_set() or self.pause_event.is_set()) and not self.exit_event.is_set():
                 self._drain_commands()
-                time.sleep(0.5)
+                if self.command_queue.empty():
+                    self.exit_event.wait(0.2)
             if self.exit_event.is_set():
                 break
             self._drain_commands()
             if self.exit_event.is_set() or self.stop_event.is_set() or self.pause_event.is_set():
                 continue
             self._game_cycle()
-            if not (self.stop_event.is_set() or self.pause_event.is_set() or self.exit_event.is_set()):
+            if (
+                self.command_queue.empty()
+                and not (self.stop_event.is_set() or self.pause_event.is_set() or self.exit_event.is_set())
+            ):
                 self._sleep(self.cycle_interval)
         print("[*] Bot engine loop exited.")
 
@@ -3174,7 +3236,12 @@ class BotEngine:
             return
         end = time.monotonic() + seconds
         while not self.exit_event.is_set():
-            if self.stop_event.is_set() or self.pause_event.is_set() or self.kill_event.is_set():
+            if (
+                self.stop_event.is_set()
+                or self.pause_event.is_set()
+                or self.kill_event.is_set()
+                or not self.command_queue.empty()
+            ):
                 return
             remaining = end - time.monotonic()
             if remaining <= 0:
@@ -3183,7 +3250,7 @@ class BotEngine:
                 return
 
     def _drain_commands(self):
-        while True:
+        while not self.exit_event.is_set():
             try:
                 action, name = self.command_queue.get_nowait()
             except queue.Empty:
@@ -3406,7 +3473,7 @@ class BotEngine:
             dig_strategy = self._dig_strategy
         if name == 'rally':
             task = TASK_MAP[name](self.driver, rally_pref)
-        elif name in ('gather', 'learn_squads'):
+        elif name in ('gather', 'learn_squads', 'shield'):
             task = self._build_task_instance(name)
         else:
             task = TASK_MAP[name](self.driver)
@@ -3416,6 +3483,24 @@ class BotEngine:
         self.current_task = name
         self._notify(f"▶️ Starting task: {name}")
         try:
+            if name == 'shield':
+                with self._config_lock:
+                    shield_cfg = dict(self._shield_cfg)
+                forced_slot = resolve_due_shield_slot(
+                    self._now_jst(),
+                    shield_cfg,
+                    state_store=self._shield_state_store,
+                    forced=True,
+                )
+                self._reset_frozen_watchdog()
+                try:
+                    result = task.run(slot=forced_slot)
+                except TypeError:
+                    result = task.run()
+                ok = self._handle_shield_result(result, scheduled=False)
+                icon = '✅' if ok else '❌'
+                self._notify(f"{icon} Task '{name}' {'succeeded.' if ok else 'failed.'}")
+                return
             if name == 'rally':
                 _, idle_squads = self._eligible_rally_check()
                 returning_squads = self._get_returning_squads()
@@ -3484,6 +3569,8 @@ class BotEngine:
             self._notify(f"❌ Task '{name}' error: {e}")
         finally:
             self.current_task = None
+            if name == 'shield':
+                self._reset_frozen_watchdog()
 
     def _record_task(self, name: str, task):
         """Append a completion record to the activity log."""
@@ -4887,6 +4974,137 @@ class BotEngine:
         self._reset_frozen_watchdog()
         return True
 
+    def _now_jst(self) -> datetime:
+        if self._now_fn is datetime.now:
+            return datetime.now(JST)
+        return to_jst(self._now_fn())
+
+    def _handle_shield_result(self, res, scheduled: bool = False) -> bool:
+        with self._config_lock:
+            default_dur = int(self._shield_cfg.get('duration_hours', 24))
+        if isinstance(res, dict):
+            status = str(res.get('status') or 'failed').strip().lower()
+            dur = int(res.get('duration_hours') or default_dur)
+            overwrote = bool(res.get('overwrote_existing', False))
+            kept_existing = bool(res.get('kept_existing', False)) or status == 'kept_existing'
+            bought_diamonds = bool(res.get('bought_with_diamonds', False))
+            no_usable_shield = bool(res.get('no_usable_shield', False))
+            insufficient_diamonds = bool(res.get('insufficient_diamonds', False))
+            diamond_cost = res.get('diamond_cost')
+            owned_after = res.get('owned_after')
+            error_detail = str(res.get('error_detail') or '').strip()
+            error_screenshot = res.get('error_screenshot')
+            ok = status in ('activated', 'kept_existing')
+        else:
+            ok = bool(res)
+            status = 'activated' if ok else 'failed'
+            dur = default_dur
+            overwrote = False
+            kept_existing = False
+            bought_diamonds = False
+            no_usable_shield = False
+            insufficient_diamonds = False
+            diamond_cost = None
+            owned_after = None
+            error_detail = ''
+            error_screenshot = None
+
+        if ok:
+            self._consecutive_stuck = 0
+            info_parts = [f"{dur}h", status]
+            if overwrote:
+                info_parts.append('overwrote_existing')
+            elif kept_existing:
+                info_parts.append('kept_existing')
+            if bought_diamonds:
+                info_parts.append('bought_with_diamonds')
+            if owned_after is not None:
+                info_parts.append(f'left={owned_after}')
+            if scheduled:
+                info_parts.append('scheduled')
+            self.logger.log_shield(', '.join(info_parts))
+
+            extras = []
+            if bought_diamonds:
+                if diamond_cost is not None:
+                    extras.append(f'bought with diamonds: {diamond_cost}')
+                else:
+                    extras.append('bought with diamonds')
+            if owned_after is not None:
+                extras.append(f'left: {owned_after}')
+
+            icon = '💎🛡️' if bought_diamonds else '🛡️'
+            if overwrote:
+                extra_str = f" ({', '.join(extras)})" if extras else ''
+                self._notify(
+                    f"{icon} Active shield detected — existing shield overwritten with {dur}h shield{extra_str}."
+                )
+            elif kept_existing:
+                self._notify(
+                    "🛡️ Active shield already present — kept without overwriting (overwrite_active=False)."
+                )
+            else:
+                extra_str = f", {', '.join(extras)}" if extras else ''
+                self._notify(f"{icon} Base shield activated ({dur}h{extra_str}).")
+            return True
+
+        if scheduled:
+            self._shield_cooldown_until = time.monotonic() + 300.0
+        err_msg = error_detail or 'unknown error'
+        if insufficient_diamonds:
+            self._notify(f"🚨 Shield Alert: insufficient diamonds to buy {dur}h shield ({err_msg})")
+        elif no_usable_shield:
+            self._notify(f"⚠️ Shield Alert: no usable shield available ({err_msg})")
+        else:
+            self._notify(f"❌ Base shield activation failed: {err_msg}")
+        if error_screenshot is not None:
+            self._image_notify('shield_failed', error_screenshot)
+        return False
+
+    def _run_scheduled_shield_check(self) -> bool:
+        with self._config_lock:
+            shield_cfg = dict(self._shield_cfg)
+        if not shield_cfg.get('enabled') or time.monotonic() < self._shield_cooldown_until:
+            return False
+
+        due = resolve_due_shield_slot(
+            self._now_jst(),
+            shield_cfg,
+            state_store=self._shield_state_store,
+            forced=False,
+            allow_pre_wait=False,
+        )
+        if due is None or float(due.get('wait_seconds', 0.0)) > 0.0:
+            return False
+
+        task = self._build_task_instance('shield')
+        self._wire_task_notifiers(task)
+        print(f"[Engine] Triggering scheduled shield activation (slot={due.get('slot_key')})")
+        self._reset_frozen_watchdog()
+        prev_task = self.current_task
+        self.current_task = 'shield'
+        try:
+            try:
+                res = task.run(slot=due)
+            except TypeError:
+                res = task.run()
+            self._handle_shield_result(res, scheduled=True)
+        except TaskKilled:
+            raise
+        except Exception as e:
+            self._handle_shield_result(
+                {
+                    'status': 'failed',
+                    'duration_hours': shield_cfg.get('duration_hours', 24),
+                    'error_detail': str(e),
+                },
+                scheduled=True,
+            )
+        finally:
+            self.current_task = prev_task
+            self._reset_frozen_watchdog()
+        return True
+
     def _maybe_cleanup_old_captures(self):
         now_mono = time.monotonic()
         if now_mono - self._last_capture_cleanup_ts < self.CAPTURE_CLEANUP_INTERVAL_SECONDS:
@@ -5079,6 +5297,8 @@ class BotEngine:
                             is not None
                         )
                         if has_search_btn and 'learn_squads' in self._task_instances:
+                            if self.exit_event.is_set():
+                                return True
                             self._squad_confirm_base_attempts += 1
                             print(
                                 '[*] Auto-learning Squad 1-4 leader avatars on /start '
@@ -5087,6 +5307,8 @@ class BotEngine:
                             )
                             self._reset_frozen_watchdog()
                             learned = None
+                            prev_task = self.current_task
+                            self.current_task = 'learn_squads'
                             try:
                                 learned = self._task_instances['learn_squads'].run()
                             except TaskKilled:
@@ -5094,7 +5316,10 @@ class BotEngine:
                             except Exception as e:
                                 print(f"[-] Auto-learn squads on /start failed: {e}")
                             finally:
+                                self.current_task = prev_task
                                 frame_cache.clear()
+                            if self.exit_event.is_set():
+                                return True
                             if not learned:
                                 check_scr = self.driver.screenshot()
                                 maint_scr = check_scr if check_scr is not None else screen
@@ -5125,11 +5350,20 @@ class BotEngine:
                     preview = self.build_squad_preview()
                     if preview is not None:
                         self._image_notify('squads', preview)
+            if self.exit_event.is_set():
+                return True
             self._run_daily_dw_check()
+            if self.exit_event.is_set():
+                return True
+            if self._run_scheduled_shield_check():
+                frame_cache.clear()
+                return
             with self._config_lock:
                 enabled_snapshot = set(self.enabled_tasks)
             detector_img = frame_cache.match_image(self.matcher)
             for name, asset, threshold, scan_area in CYCLE_DETECTORS:
+                if self.exit_event.is_set():
+                    return True
                 if name not in enabled_snapshot:
                     continue
                 idle_squads = None
@@ -5142,25 +5376,32 @@ class BotEngine:
                 )
                 if not pos:
                     continue
+                if self.exit_event.is_set():
+                    return True
 
                 task = self._task_instances[name]
                 print(f"[Engine] Trigger matched: {name} at {pos}")
                 self._reset_frozen_watchdog()
-                if name == 'rally':
-                    returning_squads = self._get_returning_squads()
-                    try:
-                        task_result = task.run(
-                            trigger_pos=pos,
-                            available_squads=idle_squads,
-                            returning_squads=returning_squads,
-                        )
-                    except TypeError:
+                prev_task = self.current_task
+                self.current_task = name
+                try:
+                    if name == 'rally':
+                        returning_squads = self._get_returning_squads()
                         try:
-                            task_result = task.run(trigger_pos=pos, available_squads=idle_squads)
+                            task_result = task.run(
+                                trigger_pos=pos,
+                                available_squads=idle_squads,
+                                returning_squads=returning_squads,
+                            )
                         except TypeError:
-                            task_result = task.run(trigger_pos=pos)
-                else:
-                    task_result = task.run(trigger_pos=pos)
+                            try:
+                                task_result = task.run(trigger_pos=pos, available_squads=idle_squads)
+                            except TypeError:
+                                task_result = task.run(trigger_pos=pos)
+                    else:
+                        task_result = task.run(trigger_pos=pos)
+                finally:
+                    self.current_task = prev_task
                 if task_result:
                     self._consecutive_stuck = 0
                     if name == 'help':
@@ -5197,6 +5438,8 @@ class BotEngine:
 
             # Daily 05:00 Alliance Tech normal donation (lower priority than live
             # notification triggers, independent of gather/rally toggles).
+            if self.exit_event.is_set():
+                return True
             if getattr(self._run_daily_donate_check, '__func__', None) is BotEngine._run_daily_donate_check:
                 donate_ran = self._run_daily_donate_check(screen, _frame_cache=frame_cache)
             else:
@@ -5208,6 +5451,8 @@ class BotEngine:
             # All automatic gathering (Monday Gather weekly schedule, Saturday pause,
             # and normal idle-squad gathering) is gated by the master 'gather' toggle.
             if 'gather' in enabled_snapshot:
+                if self.exit_event.is_set():
+                    return True
                 # Weekly repeating Monday Gather schedule (still strictly lower priority
                 # than all CYCLE_DETECTORS; suppresses normal gather only during active windows).
                 if getattr(self._run_monday_gather_check, '__func__', None) is BotEngine._run_monday_gather_check:
@@ -5265,6 +5510,8 @@ class BotEngine:
                                 if self.squad_states.get(sid, TeamState.IDLE) is TeamState.IDLE
                             ]
                         if idle_squads:
+                            if self.exit_event.is_set():
+                                return True
                             print(f"[Engine] Triggering gather (idle squads: {idle_squads})")
                             self._reset_frozen_watchdog()
                             task = self._task_instances['gather']

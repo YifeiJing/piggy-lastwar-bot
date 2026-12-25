@@ -50,8 +50,17 @@ from tasks.daily_tasks import (
     ExitStuckStateTask,
     GameLaunchTask,
     GatherGoldTask,
+    RecallGatheringSquadTask,
     parse_hms_seconds,
     read_sidebar_status_and_remaining,
+)
+from tasks.shield_task import (
+    ActivateShieldTask,
+    ShieldStateStore,
+    compute_next_shield_entries,
+    extract_account_shield_config,
+    normalize_shield_config,
+    resolve_due_shield_slot,
 )
 from tasks.vs_records_task import (
     JST,
@@ -213,6 +222,15 @@ def resolve_alt_paths(cfg=config) -> dict:
     vs_state_path = getattr(
         cfg, 'ALT_VS_STATE_PATH', os.path.join(alt_log_dir, 'vs_records_state.json')
     )
+    shield_state_path = getattr(
+        cfg, 'ALT_SHIELD_STATE_PATH', os.path.join(alt_log_dir, 'shield_state.json')
+    )
+    supervisor_stop_path = getattr(
+        cfg, 'ALT_SUPERVISOR_STOP_PATH', os.path.join(alt_log_dir, '.supervisor_stop')
+    )
+    supervisor_busy_path = getattr(
+        cfg, 'ALT_SUPERVISOR_BUSY_PATH', os.path.join(alt_log_dir, '.supervisor_busy')
+    )
     return {
         'base_dir': base_dir,
         'assets_dir': assets_dir,
@@ -226,6 +244,9 @@ def resolve_alt_paths(cfg=config) -> dict:
         'capture_dir': alt_capture_dir,
         'vs_output_dir': vs_output_dir,
         'vs_state_path': vs_state_path,
+        'shield_state_path': shield_state_path,
+        'supervisor_stop_path': supervisor_stop_path,
+        'supervisor_busy_path': supervisor_busy_path,
     }
 
 
@@ -270,6 +291,7 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
             'pause_sat': False,
         }
     acc['vs_records'] = normalize_vs_config(acc.get('vs_records'))
+    acc['auto_shield'] = extract_account_shield_config(acc)
     return acc
 
 
@@ -324,6 +346,94 @@ def _is_saturday_gather_pause(now_dt: Optional[datetime] = None) -> bool:
     """True during Saturday 11:00 -> Sunday 11:00 (JST)."""
     now = to_jst(now_dt)
     return (now.weekday() == 5 and now.hour >= 11) or (now.weekday() == 6 and now.hour < 11)
+
+
+def _is_saturday_gather_recall_window(now_dt: Optional[datetime] = None) -> bool:
+    """True during Saturday 11:04 -> Sunday 11:00 (JST)."""
+    now = to_jst(now_dt)
+    return (
+        (now.weekday() == 5 and (now.hour > 11 or (now.hour == 11 and now.minute >= 4)))
+        or (now.weekday() == 6 and now.hour < 11)
+    )
+
+
+def _recall_gathering_squads_on_world_map(
+    driver,
+    acc: dict,
+    assets_dir: str,
+    alt_log_dir: str,
+    matcher: TemplateMatcher,
+    ocr_engine,
+    stop_event: Optional[threading.Event],
+    stuck_task_cls=ExitStuckStateTask,
+    recall_task_cls=RecallGatheringSquadTask,
+) -> List[int]:
+    """Recall any currently gathering squads (1..4) on World Map sidebar."""
+    screen = _ensure_world_map_screen(
+        driver=driver,
+        assets_dir=assets_dir,
+        matcher=matcher,
+        stop_event=stop_event,
+        stuck_task_cls=stuck_task_cls,
+    )
+    if screen is None:
+        return []
+    base_btn_path = os.path.join(assets_dir, 'base_btn.png')
+    if matcher.find_template(screen, base_btn_path, threshold=0.82) is None:
+        return []
+
+    uid = str(acc.get('user_id') or 'alt1')
+    uid_slug = uid.replace('/', '_').replace('\\', '_')
+    recalled: List[int] = []
+
+    for sid in (1, 2, 3, 4):
+        if stop_event is not None and stop_event.is_set():
+            raise TaskKilled('alt cycle stopped during Saturday gather recall')
+        tmpl_path = None
+        learned_path = os.path.join(alt_log_dir, f'squad_{uid_slug}_{sid}.png')
+        if os.path.isfile(learned_path):
+            tmpl_path = learned_path
+        elif assets_dir:
+            for cand in (f'squad_{sid}_leader.png', 'quad_leader.png' if sid == 1 else ''):
+                if not cand:
+                    continue
+                cand_path = os.path.join(assets_dir, cand)
+                if os.path.isfile(cand_path):
+                    tmpl_path = cand_path
+                    break
+        if not tmpl_path:
+            continue
+        tmpl_img = _read_image_unicode(tmpl_path)
+        if tmpl_img is None or getattr(tmpl_img, 'size', 0) == 0:
+            continue
+        try:
+            task = recall_task_cls(
+                driver,
+                squad_id=sid,
+                avatar_pos=None,
+                avatar_template=tmpl_img,
+                kill_event=stop_event,
+                reason='Saturday pause',
+                min_remaining_seconds=0,
+            )
+        except TypeError:
+            task = recall_task_cls(driver, squad_id=sid, avatar_pos=None)
+        if hasattr(task, 'matcher'):
+            task.matcher = matcher
+        if hasattr(task, 'ocr_engine'):
+            task.ocr_engine = ocr_engine
+        try:
+            if task.run():
+                recalled.append(sid)
+                print(f"[*] [alt] Recalled gathering Squad {sid} (Saturday pause >= 11:04 JST).")
+                if _interruptible_sleep(0.5, stop_event):
+                    raise TaskKilled('alt cycle stopped after recalling squad')
+        except TaskKilled:
+            raise
+        except Exception as exc:
+            print(f"[-] [alt] Recall Squad {sid} error: {exc}")
+
+    return recalled
 
 
 def _read_image_unicode(path: str, flags: int = cv2.IMREAD_COLOR):
@@ -2577,6 +2687,37 @@ def send_telegram_photo(
     return sent
 
 
+def _write_supervisor_busy(busy_path: Optional[str], phase: Optional[str]) -> None:
+    """Atomically write or clear logs_alt/.supervisor_busy with {'phase': phase}."""
+    if not busy_path:
+        return
+    abs_path = os.path.abspath(busy_path)
+    if not phase:
+        try:
+            if os.path.exists(abs_path):
+                os.remove(abs_path)
+        except OSError:
+            pass
+        return
+    parent = os.path.dirname(abs_path)
+    try:
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix='.sup_busy_', suffix='.tmp', dir=parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump({'phase': str(phase), 'ts': time.time()}, f)
+            os.replace(tmp_path, abs_path)
+            tmp_path = None
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
 def report_crash_screenshot(
     cfg=config,
     reason: str = '',
@@ -2586,6 +2727,7 @@ def report_crash_screenshot(
     driver_builder=build_alt_driver,
     report_fn: Optional[Callable[[str], object]] = None,
     photo_report_fn: Optional[Callable[[object, str], object]] = None,
+    supervisor_busy_path: Optional[str] = None,
 ) -> int:
     """Best-effort capture screenshot, close game app, and send Telegram crash report + photo.
 
@@ -2597,6 +2739,8 @@ def report_crash_screenshot(
         targets = get_alt_accounts(cfg)
     if not targets:
         return 0
+
+    resolved_busy_path = supervisor_busy_path or resolve_alt_paths(cfg).get('supervisor_busy_path')
 
     detail = str(reason or '').strip()
     if not detail and exit_code is not None:
@@ -2616,6 +2760,7 @@ def report_crash_screenshot(
             if drv is None:
                 drv = driver_builder(acc, cfg)
             if drv is not None and hasattr(drv, 'screenshot'):
+                _write_supervisor_busy(resolved_busy_path, 'screenshot')
                 try:
                     img = drv.screenshot()
                     if img is None and hasattr(drv, 'reconnect'):
@@ -2623,6 +2768,8 @@ def report_crash_screenshot(
                         img = drv.screenshot()
                 except Exception as e:
                     print(f"[-] [alt] Crash screenshot capture failed ({uid}): {e}")
+                finally:
+                    _write_supervisor_busy(resolved_busy_path, None)
             if drv is not None and hasattr(drv, 'close_app') and game_package:
                 try:
                     app_closed = bool(drv.close_app(game_package))
@@ -3565,13 +3712,20 @@ def skip_next_alt_cycle(
     first_reason = str(first.get('reason') or '').strip() or 'Scheduled'
 
     if _is_vs_schedule_entry(first):
+        is_vs_reason = any(
+            part.strip().lower() == 'vs'
+            or part.strip().lower().startswith('vs ')
+            or part.strip().lower().startswith('vs_')
+            for part in first_reason.split(' + ')
+        )
+        slot_kind_label = 'VS slot' if is_vs_reason else 'pinned slot'
         return {
             'status': 'blocked_vs',
             'skipped': first,
             'next_entry': first,
             'remaining_count': len(merged_entries),
             'message': (
-                f"⏭️ /skip_alt_cycle ignored — next slot is a VS slot "
+                f"⏭️ /skip_alt_cycle ignored — next slot is a {slot_kind_label} "
                 f"({first_dt.strftime('%Y-%m-%d %H:%M:%S')}, in {first_dur} — {first_reason}). "
                 f"Schedule unchanged."
             ),
@@ -3586,7 +3740,9 @@ def skip_next_alt_cycle(
             alt_accounts = []
         interval_vals = []
         vs_entries = []
+        shield_entries = []
         vs_state_store = VSRecordsStateStore(paths['vs_state_path'])
+        shield_state_store = ShieldStateStore(paths['shield_state_path'])
         now_jst = datetime.fromtimestamp(now, tz=JST)
         for acc in alt_accounts:
             raw_iv = acc.get('interval_hours', DEFAULT_ALT_INTERVAL_HOURS)
@@ -3594,6 +3750,11 @@ def skip_next_alt_cycle(
                 interval_vals.append(float(raw_iv) * 3600.0)
             vs_entries.extend(
                 compute_next_vs_entries(now_jst, acc.get('vs_records'), state_store=vs_state_store)
+            )
+            shield_entries.extend(
+                compute_next_shield_entries(
+                    now_jst, acc.get('auto_shield'), state_store=shield_state_store
+                )
             )
         interval_s = min(interval_vals) if interval_vals else (DEFAULT_ALT_INTERVAL_HOURS * 3600.0)
         fallback_entry = {
@@ -3603,7 +3764,7 @@ def skip_next_alt_cycle(
         }
         synthesized = merge_scheduled_entries(
             [],
-            [fallback_entry] + vs_entries,
+            [fallback_entry] + vs_entries + shield_entries,
             now_epoch=now,
             merge_gap_seconds=1.0,
         )
@@ -3682,6 +3843,32 @@ def format_cycle_report(summary: dict) -> str:
         )
         lines.append(f"Join Alliance ({join_target}): {join_status}")
 
+    if summary.get('shield_ran'):
+        sh_status = str(summary.get('shield_status') or '').strip().lower()
+        sh_dur = summary.get('shield_duration_hours') or 24
+        if sh_status == 'activated':
+            parts = [f"{sh_dur}h"]
+            if summary.get('shield_overwrote'):
+                parts.append('overwrote existing')
+            if summary.get('shield_bought_with_diamonds'):
+                d_cost = summary.get('shield_diamond_cost')
+                if d_cost is not None:
+                    parts.append(f"bought with diamonds: {d_cost}")
+                else:
+                    parts.append('bought with diamonds')
+            rem_stock = summary.get('shield_owned_after')
+            if rem_stock is not None:
+                parts.append(f"left: {rem_stock}")
+            lines.append(f"Shield: Activated ({', '.join(parts)})")
+            if summary.get('shield_overwrote') or summary.get('shield_active_detected'):
+                lines.append('Active Shield: Detected — existing shield was overwritten')
+        elif sh_status == 'kept_existing':
+            lines.append('Shield: Active shield already present — kept without overwriting')
+        else:
+            sh_err = str(summary.get('shield_error_detail') or '').strip()
+            detail = f" ({sh_err})" if sh_err else ''
+            lines.append(f"Shield: Failed{detail}")
+
     if summary.get('vs_records_ran') or summary.get('vs_records_status'):
         vs_slot = str(summary.get('vs_records_slot') or 'auto')
         vs_status = str(summary.get('vs_records_status') or '')
@@ -3747,6 +3934,12 @@ def format_cycle_report(summary: dict) -> str:
                 lines.append(f"{prefix} — {counts_s} ({', '.join(partial_details)})")
             else:
                 lines.append(f"{prefix} ({', '.join(partial_details)})")
+        elif vs_status in ('yielded_before_upload', 'yielded_during_upload') or summary.get('vs_records_yielded'):
+            yield_details = list(detail_parts) + ['yielded - resume next cycle']
+            if counts_s:
+                lines.append(f"{prefix} — {counts_s} ({', '.join(yield_details)})")
+            else:
+                lines.append(f"{prefix} ({', '.join(yield_details)})")
         elif counts_s and detail_parts:
             lines.append(f"{prefix} — {counts_s} ({', '.join(detail_parts)})")
         elif counts_s:
@@ -4028,6 +4221,23 @@ def record_alt_cycle_stats(
     else:
         last_vs_state = prev_vs
 
+    prev_shield = existing.get('last_shield') if isinstance(existing.get('last_shield'), dict) else None
+    if s.get('shield_ran'):
+        sh_status = str(s.get('shield_status') or '').strip().lower()
+        sh_ok = sh_status in ('activated', 'kept_existing')
+        last_shield_state = {
+            'at': ts_str,
+            'epoch': end_ep,
+            'duration_hours': _safe_opt_int(s.get('shield_duration_hours')) or 24,
+            'overwrote': bool(s.get('shield_overwrote', False)),
+            'kept_existing': bool(s.get('shield_kept_existing', False)) or sh_status == 'kept_existing',
+            'bought_with_diamonds': bool(s.get('shield_bought_with_diamonds', False)),
+            'status': sh_status or ('activated' if sh_ok else 'failed'),
+            'ok': sh_ok,
+        }
+    else:
+        last_shield_state = prev_shield
+
     payload = {
         'user_id': resolved_uid,
         'today_key': day_key,
@@ -4042,6 +4252,7 @@ def record_alt_cycle_stats(
         'total_tech_rmd_donated': total_tech_rmd_donated,
         'crystal_boss': crystal_boss_state,
         'last_vs': last_vs_state,
+        'last_shield': last_shield_state,
     }
 
     parent = os.path.dirname(abs_path)
@@ -4100,6 +4311,8 @@ def _format_alt_stats_last_vs_line(last_vs: Optional[dict]) -> str:
         outcome_s = 'FAILED'
     elif status == 'cutoff_partial':
         outcome_s = 'OK (partial)'
+    elif status in ('yielded_before_upload', 'yielded_during_upload'):
+        outcome_s = 'OK (yielded)'
     else:
         outcome_s = 'OK'
     detail = f"{outcome_s} — {slot}" if slot else outcome_s
@@ -4159,6 +4372,20 @@ def format_alt_stats_report(
             stats_data.get('crystal_boss'), current_day_key
         )
         vs_line = _format_alt_stats_last_vs_line(stats_data.get('last_vs'))
+        last_shield_data = stats_data.get('last_shield')
+        shield_line = None
+        if isinstance(last_shield_data, dict) and str(last_shield_data.get('at') or '').strip():
+            sh_at = str(last_shield_data.get('at')).strip()
+            sh_ok = bool(last_shield_data.get('ok', False))
+            sh_status = str(last_shield_data.get('status') or '').strip().lower()
+            sh_dur = _safe_opt_int(last_shield_data.get('duration_hours')) or 24
+            if not sh_ok:
+                sh_out = 'FAILED'
+            elif sh_status == 'kept_existing' or last_shield_data.get('kept_existing'):
+                sh_out = 'OK (active shield kept)'
+            else:
+                sh_out = f"OK ({sh_dur}h)"
+            shield_line = f"Last Shield: {sh_at} ({sh_out})"
     else:
         today_cycles = 0
         total_cycles = 0
@@ -4169,6 +4396,7 @@ def format_alt_stats_report(
         last_cycle_line = 'Last Cycle: none'
         cb_line = 'Crystal Boss: none'
         vs_line = 'Last VS Record: none'
+        shield_line = None
 
     lines = [
         f"📊 Alt Stats ({resolved_uid})",
@@ -4181,9 +4409,13 @@ def format_alt_stats_report(
         ),
         cb_line,
         vs_line,
+    ]
+    if shield_line:
+        lines.append(shield_line)
+    lines.extend([
         '',
         '📅 Next Schedule:',
-    ]
+    ])
 
     raw_entries, merge_gap_s = _load_scheduled_entries_and_gap(resolved_next_run_path)
     future_entries = [e for e in raw_entries if float(e['ts']) > now]
@@ -4231,6 +4463,8 @@ def run_cycle(
     now_fn: Optional[Callable[[], datetime]] = None,
     force_share_location: bool = False,
     join_alliance: str = '',
+    force_activate_shield: bool = False,
+    shield_task_cls=ActivateShieldTask,
     run_vs_records_slot: str = '',
     vs_target_day: Optional[str] = None,
     vs_test: bool = False,
@@ -4238,6 +4472,9 @@ def run_cycle(
     report_fn: Optional[Callable[[str], object]] = None,
     photo_report_fn: Optional[Callable[[object, str], object]] = None,
     schedule_out: Optional[dict] = None,
+    supervisor_stop_event: Optional[threading.Event] = None,
+    supervisor_stop_path: Optional[str] = None,
+    supervisor_busy_path: Optional[str] = None,
 ) -> bool:
     """Execute one alt-account cycle inside try/finally so the game is always closed."""
     if account is not None:
@@ -4273,6 +4510,17 @@ def run_cycle(
         'join_alliance_target': str(join_alliance or '').strip(),
         'join_alliance_ok': False,
         'join_alliance_status': '',
+        'shield_ran': False,
+        'shield_status': '',
+        'shield_duration_hours': None,
+        'shield_priority': [],
+        'shield_active_detected': False,
+        'shield_overwrote': False,
+        'shield_kept_existing': False,
+        'shield_bought_with_diamonds': False,
+        'shield_owned_before': None,
+        'shield_owned_after': None,
+        'shield_error_detail': '',
         'vs_records_ran': False,
         'vs_records_slot': '',
         'vs_records_status': '',
@@ -4319,8 +4567,92 @@ def run_cycle(
     error_screenshot = None
     cycle_errors: List[str] = []
 
+    stop_ev = stop_event if stop_event is not None else threading.Event()
+    supervisor_stop_ev = (
+        supervisor_stop_event if supervisor_stop_event is not None else threading.Event()
+    )
+    resolved_stop_path = (
+        supervisor_stop_path
+        if supervisor_stop_path is not None
+        else paths.get('supervisor_stop_path')
+    )
+    resolved_busy_path = (
+        supervisor_busy_path
+        if supervisor_busy_path is not None
+        else paths.get('supervisor_busy_path')
+    )
+    phase_lock = threading.Lock()
+    phase_state = {'vs_active': False, 'screenshot_active': False, 'busy_phase': None}
+
+    def _sync_busy_and_stop_locked() -> None:
+        if phase_state['screenshot_active']:
+            desired_phase = 'screenshot'
+        elif phase_state['vs_active']:
+            desired_phase = phase_state['busy_phase']
+        else:
+            desired_phase = None
+        _write_supervisor_busy(resolved_busy_path, desired_phase)
+        if (
+            not phase_state['vs_active']
+            and not phase_state['screenshot_active']
+            and supervisor_stop_ev.is_set()
+        ):
+            stop_ev.set()
+
+    def _vs_phase_cb(phase_name: Optional[str]) -> None:
+        with phase_lock:
+            phase_state['busy_phase'] = str(phase_name) if phase_name else None
+            _sync_busy_and_stop_locked()
+
+    def _capture_error_screenshot_protected() -> None:
+        nonlocal error_screenshot
+        if error_screenshot is not None or driver is None:
+            return
+        with phase_lock:
+            phase_state['screenshot_active'] = True
+            _sync_busy_and_stop_locked()
+        try:
+            error_screenshot = driver.screenshot()
+        except Exception as exc:
+            print(f"[-] [alt] Failed to capture error screenshot: {exc}")
+        finally:
+            with phase_lock:
+                phase_state['screenshot_active'] = False
+                _sync_busy_and_stop_locked()
+
+    def _poll_supervisor_stop() -> None:
+        if supervisor_stop_ev.is_set():
+            with phase_lock:
+                _sync_busy_and_stop_locked()
+            return
+        if resolved_stop_path and os.path.exists(resolved_stop_path):
+            supervisor_stop_ev.set()
+            with phase_lock:
+                _sync_busy_and_stop_locked()
+
+    cycle_done_ev = threading.Event()
+    stop_watcher_thread: Optional[threading.Thread] = None
+    if resolved_stop_path:
+        _poll_supervisor_stop()
+
+        def _watch_supervisor_stop() -> None:
+            while not cycle_done_ev.is_set():
+                _poll_supervisor_stop()
+                if supervisor_stop_ev.is_set():
+                    return
+                cycle_done_ev.wait(0.15)
+
+        stop_watcher_thread = threading.Thread(
+            target=_watch_supervisor_stop,
+            name='alt-supervisor-stop-watch',
+            daemon=True,
+        )
+        stop_watcher_thread.start()
+
     vs_cfg = normalize_vs_config(acc.get('vs_records'))
     vs_state_store = VSRecordsStateStore(paths['vs_state_path'])
+    shield_cfg = normalize_shield_config(acc.get('auto_shield'))
+    shield_state_store = ShieldStateStore(paths['shield_state_path'])
     forced_vs_slot = str(run_vs_records_slot or '').strip() or None
     forced_vs_target_day = str(vs_target_day or '').strip() or None
     pre_due_vs = resolve_due_vs_slot(
@@ -4352,7 +4684,7 @@ def run_cycle(
     print(f"[*] [alt] Starting cycle for {uid} (pkg={game_package})...")
     try:
         while True:
-            if stop_event is not None and stop_event.is_set():
+            if stop_ev.is_set():
                 was_killed = True
                 break
 
@@ -4385,7 +4717,7 @@ def run_cycle(
                 launch_timeout=launch_timeout,
                 assets_dir=assets_dir,
                 matcher=tm,
-                stop_event=stop_event,
+                stop_event=stop_ev,
                 launch_task_cls=launch_task_cls,
                 activity_logger=activity_logger,
                 ocr_engine=ocr,
@@ -4402,7 +4734,7 @@ def run_cycle(
                         assets_dir=assets_dir,
                         matcher=tm,
                         ocr_engine=ocr,
-                        stop_event=stop_event,
+                        stop_event=stop_ev,
                         launch_task_cls=launch_task_cls,
                     ):
                         summary['maintenance'] = True
@@ -4418,7 +4750,7 @@ def run_cycle(
 
             post_launch_delay = float(acc.get('post_launch_delay', DEFAULT_ALT_POST_LAUNCH_DELAY))
             if post_launch_delay > 0:
-                if _interruptible_sleep(post_launch_delay, stop_event):
+                if _interruptible_sleep(post_launch_delay, stop_ev):
                     raise TaskKilled('alt cycle stopped during post-launch settle')
 
             # Check server maintenance/update FIRST (before base relocated popup and cycle tasks).
@@ -4431,7 +4763,7 @@ def run_cycle(
                     assets_dir=assets_dir,
                     matcher=tm,
                     ocr_engine=ocr,
-                    stop_event=stop_event,
+                    stop_event=stop_ev,
                     launch_task_cls=launch_task_cls,
                 ):
                     reloc_screen = driver.screenshot()
@@ -4451,7 +4783,7 @@ def run_cycle(
                     assets_dir=assets_dir,
                     matcher=tm,
                     ocr_engine=ocr,
-                    stop_event=stop_event,
+                    stop_event=stop_ev,
                     stuck_task_cls=stuck_task_cls,
                     share_outcome=share_outcome,
                 )
@@ -4466,7 +4798,7 @@ def run_cycle(
                         assets_dir=assets_dir,
                         matcher=tm,
                         ocr_engine=ocr,
-                        stop_event=stop_event,
+                        stop_event=stop_ev,
                         stuck_task_cls=stuck_task_cls,
                     )
                 )
@@ -4479,35 +4811,125 @@ def run_cycle(
                     assets_dir=assets_dir,
                     matcher=tm,
                     ocr_engine=ocr,
-                    stop_event=stop_event,
+                    stop_event=stop_ev,
                     stuck_task_cls=stuck_task_cls,
                 )
                 summary['join_alliance_ok'] = bool(join_ok)
                 summary['join_alliance_status'] = join_status
 
-            # Step 1.5: Automated VS Records capture & chat upload (if due or pending upload).
-            vs_now_jst = to_jst(now_fn() if now_fn else None)
-            due_vs = resolve_due_vs_slot(
-                vs_now_jst,
-                vs_cfg,
-                state_store=vs_state_store,
-                forced_slot=forced_vs_slot,
-                target_day_override=forced_vs_target_day,
-                is_test=bool(vs_test),
-            )
-            if due_vs is not None and due_vs.get('wait_seconds', 0.0) > 0:
-                wait_s = float(due_vs['wait_seconds'])
-                print(
-                    f"[*] [alt] Pre-wait {wait_s:.1f}s before VS slot {due_vs['slot_name']}..."
+            def _run_shield_step(shield_slot: dict) -> None:
+                nonlocal error_screenshot
+                summary['shield_ran'] = True
+                summary['shield_priority'] = list(
+                    shield_slot.get('priority')
+                    or shield_cfg.get('priority')
+                    or [shield_cfg['duration_hours']]
                 )
-                if _interruptible_sleep(wait_s, stop_event):
-                    raise TaskKilled('alt cycle stopped during VS pre-wait')
-            if due_vs is not None or vs_state_store.has_pending_uploads():
+                summary['shield_duration_hours'] = int(
+                    shield_slot.get('duration_hours') or shield_cfg['duration_hours']
+                )
+                try:
+                    post_base_delay = float(
+                        acc.get(
+                            'post_base_delay',
+                            shield_cfg.get('post_base_delay', DEFAULT_ALT_POST_BASE_DELAY),
+                        )
+                    )
+                    shield_kwargs = dict(
+                        driver=driver,
+                        shield_cfg=shield_cfg,
+                        assets_dir=assets_dir,
+                        state_path=paths['shield_state_path'],
+                        matcher=tm,
+                        ocr_engine=ocr,
+                        stop_event=stop_ev,
+                        post_base_delay=post_base_delay,
+                        stuck_task_cls=stuck_task_cls,
+                    )
+                    try:
+                        shield_task = shield_task_cls(now_fn=now_fn, **shield_kwargs)
+                    except TypeError:
+                        shield_task = shield_task_cls(**shield_kwargs)
+                    sh_res = shield_task.run(shield_slot)
+                    if isinstance(sh_res, dict):
+                        sh_status = str(sh_res.get('status') or 'failed').strip().lower()
+                        summary['shield_status'] = sh_status
+                        summary['shield_duration_hours'] = (
+                            sh_res.get('duration_hours') or summary['shield_duration_hours']
+                        )
+                        overwrote = bool(sh_res.get('overwrote_existing', False))
+                        kept_existing = (
+                            bool(sh_res.get('kept_existing', False))
+                            or sh_status == 'kept_existing'
+                        )
+                        summary['shield_active_detected'] = bool(
+                            sh_res.get('active_shield_detected', False)
+                            or overwrote
+                            or kept_existing
+                        )
+                        summary['shield_overwrote'] = overwrote
+                        summary['shield_kept_existing'] = kept_existing
+                        summary['shield_bought_with_diamonds'] = bool(
+                            sh_res.get('bought_with_diamonds', False)
+                        )
+                        summary['shield_no_usable'] = bool(sh_res.get('no_usable_shield', False))
+                        summary['shield_insufficient_diamonds'] = bool(
+                            sh_res.get('insufficient_diamonds', False)
+                        )
+                        summary['shield_diamond_cost'] = sh_res.get('diamond_cost')
+                        summary['shield_diamond_balance'] = sh_res.get('diamond_balance')
+                        summary['shield_owned_before'] = sh_res.get('owned_before')
+                        summary['shield_owned_after'] = sh_res.get('owned_after')
+                        summary['shield_error_detail'] = str(sh_res.get('error_detail') or '').strip()
+                        if sh_status in ('activated', 'kept_existing'):
+                            if activity_logger is not None and hasattr(activity_logger, 'log_shield'):
+                                info_parts = [f"{summary['shield_duration_hours']}h", sh_status]
+                                if overwrote:
+                                    info_parts.append('overwrote_existing')
+                                elif kept_existing:
+                                    info_parts.append('kept_existing')
+                                if summary['shield_bought_with_diamonds']:
+                                    info_parts.append('bought_with_diamonds')
+                                if summary['shield_owned_after'] is not None:
+                                    info_parts.append(f"left={summary['shield_owned_after']}")
+                                activity_logger.log_shield(', '.join(info_parts))
+                        else:
+                            detail = summary['shield_error_detail']
+                            cycle_errors.append(
+                                f"Shield failed ({detail})" if detail else 'Shield failed'
+                            )
+                            if error_screenshot is None:
+                                sh_img = sh_res.get('error_screenshot')
+                                if sh_img is not None:
+                                    error_screenshot = sh_img
+                                else:
+                                    _capture_error_screenshot_protected()
+                    else:
+                        sh_ok = bool(sh_res)
+                        summary['shield_status'] = 'activated' if sh_ok else 'failed'
+                        if sh_ok:
+                            if activity_logger is not None and hasattr(activity_logger, 'log_shield'):
+                                activity_logger.log_shield(
+                                    f"{summary['shield_duration_hours']}h, activated"
+                                )
+                        else:
+                            cycle_errors.append('Shield failed')
+                except TaskKilled:
+                    raise
+                except Exception as sh_exc:
+                    summary['shield_status'] = 'failed'
+                    summary['shield_error_detail'] = str(sh_exc)
+                    cycle_errors.append(f'Shield failed: {sh_exc}')
+                    print(f"[-] [alt] Shield activation error: {sh_exc}")
+                    _capture_error_screenshot_protected()
+
+            def _run_vs_step(vs_slot: Optional[dict]) -> bool:
+                """Run VSRecordsTask (or flush pending uploads). Return True if yielded / stopping."""
                 summary['vs_records_ran'] = True
-                summary['vs_records_slot'] = due_vs['slot_name'] if due_vs is not None else 'resume'
+                summary['vs_records_slot'] = vs_slot['slot_name'] if vs_slot is not None else 'resume'
                 summary['vs_records_chat_name'] = vs_cfg['chat_name']
-                if due_vs is not None:
-                    summary['vs_records_target_weekday'] = due_vs.get('target_weekday')
+                if vs_slot is not None:
+                    summary['vs_records_target_weekday'] = vs_slot.get('target_weekday')
                 try:
                     vs_notify = (
                         (lambda msg: report_fn(msg))
@@ -4522,7 +4944,7 @@ def run_cycle(
                         state_path=paths['vs_state_path'],
                         matcher=tm,
                         ocr_engine=ocr,
-                        stop_event=stop_event,
+                        stop_event=stop_ev,
                     )
                     try:
                         retry_num = int(os.environ.get('BOT_ALT_RETRY_NUM', '0') or 0)
@@ -4538,15 +4960,45 @@ def run_cycle(
                             user_id=uid,
                             notify_fn=vs_notify,
                             will_retry_on_error=will_retry,
+                            supervisor_stop_fn=supervisor_stop_ev.is_set,
+                            phase_cb=_vs_phase_cb,
                             **vs_kwargs,
                         )
                     except TypeError:
-                        vs_task = vs_task_cls(**vs_kwargs)
-                    vs_res = (
-                        vs_task.run(due_vs)
-                        if due_vs is not None
-                        else vs_task.flush_pending_uploads()
-                    )
+                        try:
+                            vs_task = vs_task_cls(
+                                now_fn=now_fn,
+                                user_id=uid,
+                                notify_fn=vs_notify,
+                                will_retry_on_error=will_retry,
+                                **vs_kwargs,
+                            )
+                        except TypeError:
+                            try:
+                                vs_task = vs_task_cls(
+                                    supervisor_stop_fn=supervisor_stop_ev.is_set,
+                                    phase_cb=_vs_phase_cb,
+                                    **vs_kwargs,
+                                )
+                            except TypeError:
+                                vs_task = vs_task_cls(**vs_kwargs)
+
+                    with phase_lock:
+                        phase_state['vs_active'] = True
+                        phase_state['busy_phase'] = None
+                        _sync_busy_and_stop_locked()
+                    try:
+                        vs_res = (
+                            vs_task.run(vs_slot)
+                            if vs_slot is not None
+                            else vs_task.flush_pending_uploads()
+                        )
+                    finally:
+                        with phase_lock:
+                            phase_state['vs_active'] = False
+                            phase_state['busy_phase'] = None
+                            _sync_busy_and_stop_locked()
+
                     if isinstance(vs_res, dict):
                         summary['vs_records_slot'] = vs_res.get('slot_name') or summary['vs_records_slot']
                         summary['vs_records_status'] = str(vs_res.get('status') or 'completed')
@@ -4557,7 +5009,7 @@ def run_cycle(
                         if vs_res.get('target_weekday') is not None:
                             summary['vs_records_target_weekday'] = vs_res.get('target_weekday')
                         if vs_res.get('chat_name'):
-                            summary['vs_records_chat_name'] = str(vs_res['chat_name'])
+                            summary['vs_records_chat_name'] = str(vs_res.get('chat_name'))
                         summary['vs_records_is_test'] = bool(vs_res.get('is_test', vs_test))
                         if 'daily_all_reached' in vs_res:
                             summary['vs_records_daily_all_reached'] = bool(vs_res.get('daily_all_reached'))
@@ -4567,31 +5019,151 @@ def run_cycle(
                                 int(raw_below) if raw_below is not None else None
                             )
                         if vs_res.get('threshold_label'):
-                            summary['vs_records_threshold_label'] = str(vs_res['threshold_label'])
+                            summary['vs_records_threshold_label'] = str(vs_res.get('threshold_label'))
+                        if vs_res.get('yielded'):
+                            summary['vs_records_yielded'] = True
+                            stop_ev.set()
+                            return True
+                    if supervisor_stop_ev.is_set() or stop_ev.is_set():
+                        stop_ev.set()
+                        return True
                 except TaskKilled:
                     raise
                 except (VSBaseRelocatedError, VSRecordsError, Exception) as vs_exc:
                     summary['vs_records_status'] = 'failed'
                     cycle_errors.append(f'VS Records failed: {vs_exc}')
                     print(f"[-] [alt] VS Records error: {vs_exc}")
-                    if error_screenshot is None and driver is not None:
-                        try:
-                            error_screenshot = driver.screenshot()
-                        except Exception:
-                            pass
+                    _capture_error_screenshot_protected()
                     if driver is not None:
                         try:
                             _return_to_world_map(
                                 driver=driver,
                                 assets_dir=assets_dir,
                                 matcher=tm,
-                                stop_event=stop_event,
+                                stop_event=stop_ev,
                                 stuck_task_cls=stuck_task_cls,
                             )
                         except TaskKilled:
                             raise
                         except Exception:
                             pass
+                return False
+
+            # Step 1.2 & 1.5: Base Shield & VS Records (with pre-wait vs sat_weekly VS coordination).
+            shield_now_jst = to_jst(now_fn() if now_fn else None)
+            due_shield = resolve_due_shield_slot(
+                shield_now_jst,
+                shield_cfg,
+                state_store=shield_state_store,
+                forced=False,
+                allow_pre_wait=True,
+            )
+            if due_shield is None and force_activate_shield:
+                due_shield = resolve_due_shield_slot(
+                    shield_now_jst,
+                    shield_cfg,
+                    state_store=shield_state_store,
+                    forced=True,
+                    allow_pre_wait=True,
+                )
+
+            vs_now_jst = to_jst(now_fn() if now_fn else None)
+            due_vs = resolve_due_vs_slot(
+                vs_now_jst,
+                vs_cfg,
+                state_store=vs_state_store,
+                forced_slot=forced_vs_slot,
+                target_day_override=forced_vs_target_day,
+                is_test=bool(vs_test),
+            )
+            has_pending_vs = vs_state_store.has_pending_uploads()
+            shield_in_pre_wait = (
+                due_shield is not None
+                and float(due_shield.get('wait_seconds', 0.0) or 0.0) > 0.0
+            )
+            vs_due_now = (
+                (due_vs is not None and float(due_vs.get('wait_seconds', 0.0) or 0.0) <= 0.0)
+                or has_pending_vs
+            )
+            run_vs_before_shield = shield_in_pre_wait and vs_due_now
+
+            if run_vs_before_shield:
+                if _run_vs_step(due_vs if due_vs is not None else None):
+                    if cycle_errors:
+                        summary['outcome'] = 'error'
+                        summary['error_msg'] = '; '.join(cycle_errors)
+                        cycle_ok = False
+                    else:
+                        summary['outcome'] = 'success'
+                        cycle_ok = True
+                    break
+                now_after_vs = to_jst(now_fn() if now_fn else None)
+                if due_shield.get('start_dt') is not None:
+                    rem_sh_wait = max(0.0, (due_shield['start_dt'] - now_after_vs).total_seconds())
+                else:
+                    rem_sh_wait = max(0.0, float(due_shield.get('wait_seconds', 0.0) or 0.0))
+                if rem_sh_wait > 0.0:
+                    print(f"[*] [alt] Pre-wait {rem_sh_wait:.1f}s remaining before Shield slot...")
+                    if _interruptible_sleep(rem_sh_wait, stop_ev):
+                        raise TaskKilled('alt cycle stopped during Shield pre-wait')
+                _run_shield_step(due_shield)
+            else:
+                if due_shield is not None:
+                    sh_wait_s = float(due_shield.get('wait_seconds', 0.0) or 0.0)
+                    if sh_wait_s > 0.0:
+                        print(f"[*] [alt] Pre-wait {sh_wait_s:.1f}s before Shield slot...")
+                        if _interruptible_sleep(sh_wait_s, stop_ev):
+                            raise TaskKilled('alt cycle stopped during Shield pre-wait')
+                    _run_shield_step(due_shield)
+
+                if stop_ev.is_set() or supervisor_stop_ev.is_set():
+                    stop_ev.set()
+                    if cycle_errors:
+                        summary['outcome'] = 'error'
+                        summary['error_msg'] = '; '.join(cycle_errors)
+                        cycle_ok = False
+                    else:
+                        summary['outcome'] = 'success'
+                        cycle_ok = True
+                    break
+
+                vs_now_jst = to_jst(now_fn() if now_fn else None)
+                due_vs = resolve_due_vs_slot(
+                    vs_now_jst,
+                    vs_cfg,
+                    state_store=vs_state_store,
+                    forced_slot=forced_vs_slot,
+                    target_day_override=forced_vs_target_day,
+                    is_test=bool(vs_test),
+                )
+                if due_vs is not None and due_vs.get('wait_seconds', 0.0) > 0:
+                    wait_s = float(due_vs['wait_seconds'])
+                    print(
+                        f"[*] [alt] Pre-wait {wait_s:.1f}s before VS slot {due_vs['slot_name']}..."
+                    )
+                    if _interruptible_sleep(wait_s, stop_ev):
+                        raise TaskKilled('alt cycle stopped during VS pre-wait')
+                if due_vs is not None or vs_state_store.has_pending_uploads():
+                    if _run_vs_step(due_vs):
+                        if cycle_errors:
+                            summary['outcome'] = 'error'
+                            summary['error_msg'] = '; '.join(cycle_errors)
+                            cycle_ok = False
+                        else:
+                            summary['outcome'] = 'success'
+                            cycle_ok = True
+                        break
+
+            if stop_ev.is_set() or supervisor_stop_ev.is_set():
+                stop_ev.set()
+                if cycle_errors:
+                    summary['outcome'] = 'error'
+                    summary['error_msg'] = '; '.join(cycle_errors)
+                    cycle_ok = False
+                else:
+                    summary['outcome'] = 'success'
+                    cycle_ok = True
+                break
 
             # Step 2: Run existing gather functionality for all idle configured squads.
             gp = acc.get('gather_preference') or {}
@@ -4634,11 +5206,8 @@ def run_cycle(
                         cb_img = cb_res.get('error_screenshot')
                         if cb_img is not None:
                             error_screenshot = cb_img
-                        elif driver is not None:
-                            try:
-                                error_screenshot = driver.screenshot()
-                            except Exception:
-                                pass
+                        else:
+                            _capture_error_screenshot_protected()
 
             def _maybe_run_crystal_boss_when_gather_skipped(cb_screen=None) -> None:
                 entry_path = os.path.join(assets_dir, CRYSTAL_BOSS_ENTRY_TEMPLATE)
@@ -4649,7 +5218,7 @@ def run_cycle(
                         driver=driver,
                         assets_dir=assets_dir,
                         matcher=tm,
-                        stop_event=stop_event,
+                        stop_event=stop_ev,
                         stuck_task_cls=stuck_task_cls,
                     )
                 if cb_screen is None:
@@ -4688,7 +5257,7 @@ def run_cycle(
                         assets_dir=assets_dir,
                         matcher=tm,
                         ocr_engine=ocr,
-                        stop_event=stop_event,
+                        stop_event=stop_ev,
                         stuck_task_cls=stuck_task_cls,
                         pre_screen=cb_screen,
                     )
@@ -4699,9 +5268,28 @@ def run_cycle(
                 print('[*] [alt] No gather squads configured — skipping GatherGoldTask.')
                 summary['gather_status'] = 'no squads configured'
             elif pause_sat and _is_saturday_gather_pause(now_fn() if now_fn else None):
+                sat_now_dt = now_fn() if now_fn else None
+                recalled_squads: List[int] = []
+                if _is_saturday_gather_recall_window(sat_now_dt):
+                    recalled_squads = _recall_gathering_squads_on_world_map(
+                        driver=driver,
+                        acc=acc,
+                        assets_dir=assets_dir,
+                        alt_log_dir=alt_log_dir,
+                        matcher=tm,
+                        ocr_engine=ocr,
+                        stop_event=stop_ev,
+                        stuck_task_cls=stuck_task_cls,
+                    )
+                    if recalled_squads:
+                        summary['gather_recalled'] = recalled_squads
                 _maybe_run_crystal_boss_when_gather_skipped()
                 print('[*] [alt] Saturday gather pause active — skipping GatherGoldTask.')
-                summary['gather_status'] = 'Saturday pause'
+                if recalled_squads:
+                    recalled_s = ', '.join(f'sq{s}' for s in recalled_squads)
+                    summary['gather_status'] = f'Saturday pause (recalled {recalled_s})'
+                else:
+                    summary['gather_status'] = 'Saturday pause'
             elif (
                 guard_vs := is_in_vs_gather_guard(
                     to_jst(now_fn() if now_fn else None),
@@ -4724,7 +5312,7 @@ def run_cycle(
                     driver=driver,
                     assets_dir=assets_dir,
                     matcher=tm,
-                    stop_event=stop_event,
+                    stop_event=stop_ev,
                     stuck_task_cls=stuck_task_cls,
                 )
                 if (
@@ -4759,7 +5347,7 @@ def run_cycle(
                             assets_dir=assets_dir,
                             matcher=tm,
                             ocr_engine=ocr,
-                            stop_event=stop_event,
+                            stop_event=stop_ev,
                             stuck_task_cls=stuck_task_cls,
                             pre_screen=pre_screen,
                         )
@@ -4780,7 +5368,7 @@ def run_cycle(
                             gather_squads=list(remaining_squads),
                             gather_levels=gather_levels,
                             on_avatar_learned=_on_avatar,
-                            kill_event=stop_event,
+                            kill_event=stop_ev,
                         )
                     except TypeError:
                         gather_task = gather_task_cls(
@@ -4802,7 +5390,7 @@ def run_cycle(
                         supports_available = False
 
                     for _ in range(len(gather_squads)):
-                        if not remaining_squads or (stop_event is not None and stop_event.is_set()):
+                        if not remaining_squads or stop_ev.is_set():
                             break
                         if hasattr(gather_task, 'gather_squads'):
                             gather_task.gather_squads = list(remaining_squads)
@@ -4825,11 +5413,7 @@ def run_cycle(
                             )
                             if gather_failure_reason in GATHER_ERROR_REASONS:
                                 cycle_errors.append(f"Gather failed ({gather_failure_reason})")
-                                if error_screenshot is None and driver is not None:
-                                    try:
-                                        error_screenshot = driver.screenshot()
-                                    except Exception:
-                                        pass
+                                _capture_error_screenshot_protected()
                             break
 
                         dispatched = getattr(gather_task, 'dispatched_squad', None)
@@ -4849,7 +5433,7 @@ def run_cycle(
                             activity_logger.log_gather(info)
 
                         if remaining_squads and dispatch_settle_delay > 0:
-                            if _interruptible_sleep(dispatch_settle_delay, stop_event):
+                            if _interruptible_sleep(dispatch_settle_delay, stop_ev):
                                 raise TaskKilled('alt cycle stopped between gather dispatches')
 
                     if dispatched_squads:
@@ -4865,7 +5449,7 @@ def run_cycle(
                                 f"[*] [alt] Waiting {post_gather_wait:.0f}s before scanning "
                                 'World Map squad gather timers...'
                             )
-                            if _interruptible_sleep(post_gather_wait, stop_event):
+                            if _interruptible_sleep(post_gather_wait, stop_ev):
                                 raise TaskKilled('alt cycle stopped during post-gather wait')
                     else:
                         if gather_failure_reason in GATHER_ERROR_REASONS:
@@ -4945,7 +5529,7 @@ def run_cycle(
                     acc=acc,
                     assets_dir=assets_dir,
                     matcher=tm,
-                    stop_event=stop_event,
+                    stop_event=stop_ev,
                     stuck_task_cls=stuck_task_cls,
                 )
             )
@@ -4956,7 +5540,7 @@ def run_cycle(
                 assets_dir=assets_dir,
                 matcher=tm,
                 ocr_engine=ocr,
-                stop_event=stop_event,
+                stop_event=stop_ev,
             )
             summary['alliance_tech_found'] = bool(alliance_res.get('tech_found', False))
             summary['alliance_tech_donated'] = int(alliance_res.get('tech_donated', 0) or 0)
@@ -4977,7 +5561,7 @@ def run_cycle(
                     driver=driver,
                     assets_dir=assets_dir,
                     matcher=tm,
-                    stop_event=stop_event,
+                    stop_event=stop_ev,
                 )
             if not alliance_res.get('entered') or alliance_res.get('tech_found'):
                 summary['help_btn_tapped'] = bool(
@@ -4985,7 +5569,7 @@ def run_cycle(
                         driver=driver,
                         assets_dir=assets_dir,
                         matcher=tm,
-                        stop_event=stop_event,
+                        stop_event=stop_ev,
                     )
                 )
 
@@ -5009,11 +5593,15 @@ def run_cycle(
         print(traceback.format_exc())
         cycle_ok = False
     finally:
-        if summary.get('outcome') == 'error' and error_screenshot is None and driver is not None:
+        cycle_done_ev.set()
+        if stop_watcher_thread is not None:
             try:
-                error_screenshot = driver.screenshot()
-            except Exception as e:
-                print(f"[-] [alt] Failed to capture error screenshot before closing app: {e}")
+                stop_watcher_thread.join(timeout=1.0)
+            except Exception:
+                pass
+        if summary.get('outcome') == 'error' and error_screenshot is None and driver is not None:
+            _capture_error_screenshot_protected()
+        _write_supervisor_busy(resolved_busy_path, None)
         if driver is not None and hasattr(driver, 'close_app') and game_package:
             try:
                 closed = driver.close_app(game_package)
@@ -5054,6 +5642,11 @@ def run_cycle(
         vs_cfg,
         state_store=vs_state_store,
     )
+    shield_entries = compute_next_shield_entries(
+        datetime.fromtimestamp(end_ep, tz=JST),
+        shield_cfg,
+        state_store=shield_state_store,
+    )
     if summary.get('maintenance'):
         maint_delay = max(
             0.0,
@@ -5062,6 +5655,7 @@ def run_cycle(
         maint_ts = end_ep + maint_delay
         existing_entries = [e for e in existing_entries if float(e['ts']) >= maint_ts]
         vs_entries = [e for e in vs_entries if float(e['ts']) >= maint_ts]
+        shield_entries = [e for e in shield_entries if float(e['ts']) >= maint_ts]
         new_gather_entries = [{
             'ts': maint_ts,
             'reason': 'Maintenance',
@@ -5088,7 +5682,7 @@ def run_cycle(
         has_slot_within_interval = bool(genuine_gather_entries)
         if not has_slot_within_interval and config_interval_s > 0.0:
             interval_cutoff = end_ep + config_interval_s + 1e-6
-            for entry in list(vs_entries) + list(existing_entries):
+            for entry in list(vs_entries) + list(shield_entries) + list(existing_entries):
                 if end_ep < float(entry['ts']) <= interval_cutoff:
                     has_slot_within_interval = True
                     break
@@ -5102,7 +5696,7 @@ def run_cycle(
             })
     upcoming_entries = merge_scheduled_entries(
         existing_entries,
-        new_gather_entries + vs_entries,
+        new_gather_entries + vs_entries + shield_entries,
         now_epoch=end_ep,
         merge_gap_seconds=1.0,
     )
@@ -5138,6 +5732,41 @@ def run_cycle(
                 send_telegram_report(report_text, cfg=cfg, user_id=uid)
         except Exception as e:
             print(f"[-] [alt] Cycle report delivery failed: {e}")
+
+        # Dedicated Telegram alert/notice for shield diamond purchase, insufficient diamonds, or no usable shield
+        shield_alert_msg = None
+        if summary.get('shield_ran'):
+            sh_dur = summary.get('shield_duration_hours') or 24
+            sh_err = str(summary.get('shield_error_detail') or '').strip()
+            if summary.get('shield_insufficient_diamonds'):
+                shield_alert_msg = (
+                    f"🚨 [AltBot: {uid}] Shield Alert: insufficient diamonds to buy {sh_dur}h shield"
+                    f"{f' ({sh_err})' if sh_err else ''}"
+                )
+            elif summary.get('shield_no_usable'):
+                shield_alert_msg = (
+                    f"⚠️ [AltBot: {uid}] Shield Alert: no usable shield available"
+                    f"{f' ({sh_err})' if sh_err else ''}"
+                )
+            elif (
+                summary.get('shield_status') == 'activated'
+                and summary.get('shield_bought_with_diamonds')
+            ):
+                cost = summary.get('shield_diamond_cost')
+                cost_str = f", cost: {cost}" if cost is not None else ''
+                ow_str = ', overwrote existing' if summary.get('shield_overwrote') else ''
+                shield_alert_msg = (
+                    f"💎🛡️ [AltBot: {uid}] Shield purchased with diamonds and activated "
+                    f"({sh_dur}h{cost_str}{ow_str})."
+                )
+        if shield_alert_msg:
+            try:
+                if report_fn is not None:
+                    report_fn(shield_alert_msg)
+                else:
+                    send_telegram_report(shield_alert_msg, cfg=cfg, user_id=uid)
+            except Exception as e:
+                print(f"[-] [alt] Shield alert delivery failed: {e}")
         if summary.get('outcome') == 'error' and error_screenshot is not None:
             err_detail = str(summary.get('error_msg') or 'Unknown error').strip()
             photo_caption = f"[AltBot: {uid}] Error screenshot: {err_detail}"
@@ -5169,6 +5798,7 @@ def run_loop(
     clock_fn: Callable[[], float] = time.monotonic,
     force_share_first_cycle: bool = False,
     join_alliance_first_cycle: str = '',
+    force_activate_shield_first_cycle: bool = False,
     run_vs_records_first_cycle: str = '',
     vs_target_day_first_cycle: Optional[str] = None,
     vs_test_first_cycle: bool = False,
@@ -5211,6 +5841,10 @@ def run_loop(
             'join_alliance' in csig.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
         )
+        accepts_force_shield = (
+            'force_activate_shield' in csig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
+        )
         accepts_schedule_out = (
             'schedule_out' in csig.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
@@ -5227,24 +5861,40 @@ def run_loop(
             'vs_test' in csig.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
         )
+        accepts_supervisor_stop_path = (
+            'supervisor_stop_path' in csig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
+        )
+        accepts_supervisor_busy_path = (
+            'supervisor_busy_path' in csig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
+        )
     except (TypeError, ValueError):
         accepts_force_share = False
         accepts_join_alliance = False
+        accepts_force_shield = False
         accepts_schedule_out = False
         accepts_vs_slot = False
         accepts_vs_target_day = False
         accepts_vs_test = False
+        accepts_supervisor_stop_path = False
+        accepts_supervisor_busy_path = False
 
     next_due = [0.0 for _ in entries]
     shared_once = [False for _ in entries]
     joined_once = [False for _ in entries]
+    shield_once = [False for _ in entries]
     vs_slot_once = [False for _ in entries]
     cycles = 0
     virtual_elapsed = 0.0
     last_cleanup_epoch = float(now_epoch_fn())
 
     try:
+        sup_stop_path = paths.get('supervisor_stop_path')
         while not stop_ev.is_set():
+            if sleep_fn is None and sup_stop_path and os.path.isfile(sup_stop_path):
+                stop_ev.set()
+                break
             if not is_supervised:
                 cur_ep = float(now_epoch_fn())
                 if cur_ep - last_cleanup_epoch >= 86400.0:
@@ -5272,6 +5922,10 @@ def run_loop(
                     else ''
                 )
                 joined_once[idx] = True
+                should_force_shield = bool(
+                    force_activate_shield_first_cycle and not shield_once[idx]
+                )
+                shield_once[idx] = True
                 target_vs_slot = (
                     str(run_vs_records_first_cycle or '').strip()
                     if not vs_slot_once[idx]
@@ -5289,12 +5943,18 @@ def run_loop(
                     extra_kwargs['force_share_location'] = should_force_share
                 if accepts_join_alliance and target_alliance:
                     extra_kwargs['join_alliance'] = target_alliance
+                if accepts_force_shield and should_force_shield:
+                    extra_kwargs['force_activate_shield'] = True
                 if accepts_vs_slot and target_vs_slot:
                     extra_kwargs['run_vs_records_slot'] = target_vs_slot
                 if accepts_vs_target_day and target_vs_day:
                     extra_kwargs['vs_target_day'] = target_vs_day
                 if accepts_vs_test and target_vs_test:
                     extra_kwargs['vs_test'] = True
+                if accepts_supervisor_stop_path and paths.get('supervisor_stop_path'):
+                    extra_kwargs['supervisor_stop_path'] = paths['supervisor_stop_path']
+                if accepts_supervisor_busy_path and paths.get('supervisor_busy_path'):
+                    extra_kwargs['supervisor_busy_path'] = paths['supervisor_busy_path']
                 cycle_schedule = {}
                 if accepts_schedule_out:
                     extra_kwargs['schedule_out'] = cycle_schedule
@@ -5355,6 +6015,14 @@ def run_loop(
                             datetime.fromtimestamp(now_ep, tz=JST),
                             acc.get('vs_records'),
                             state_store=vs_state_st,
+                        )
+                    )
+                    shield_state_st = ShieldStateStore(paths['shield_state_path'])
+                    cycle_new_entries.extend(
+                        compute_next_shield_entries(
+                            datetime.fromtimestamp(now_ep, tz=JST),
+                            acc.get('auto_shield'),
+                            state_store=shield_state_st,
                         )
                     )
                 cycle_scanned_flags.append(
@@ -5430,7 +6098,34 @@ def run_loop(
                     f"[*] [alt] Sleeping {wait_seconds / 3600.0:g}h ({wait_seconds:.0f}s) "
                     'until next cycle...'
                 )
-            if _interruptible_sleep(wait_seconds, stop_ev, sleep_fn=sleep_fn):
+            sleep_done_ev = threading.Event()
+            sleep_watch_thread = None
+            if sleep_fn is None and sup_stop_path and wait_seconds > 0:
+                def _watch_sleep_sup_stop():
+                    while not sleep_done_ev.is_set() and not stop_ev.is_set():
+                        try:
+                            if os.path.isfile(sup_stop_path):
+                                stop_ev.set()
+                                break
+                        except Exception:
+                            pass
+                        sleep_done_ev.wait(0.2)
+                sleep_watch_thread = threading.Thread(
+                    target=_watch_sleep_sup_stop,
+                    name='alt_sleep_sup_stop',
+                    daemon=True,
+                )
+                sleep_watch_thread.start()
+            try:
+                interrupted = _interruptible_sleep(wait_seconds, stop_ev, sleep_fn=sleep_fn)
+            finally:
+                sleep_done_ev.set()
+                if sleep_watch_thread is not None:
+                    try:
+                        sleep_watch_thread.join(timeout=1.0)
+                    except Exception:
+                        pass
+            if interrupted:
                 break
             if sleep_fn is not None and clock_fn is time.monotonic:
                 virtual_elapsed += wait_seconds
@@ -5517,6 +6212,17 @@ def _cleanup_alt_storage(
     except Exception as e:
         print(f"[-] [alt] VS state prune error: {e}")
 
+    shield_state_path = paths.get('shield_state_path')
+    try:
+        if shield_state_path:
+            now_jst = datetime.fromtimestamp(float(now), tz=JST) if now is not None else None
+            ShieldStateStore(shield_state_path).prune_old_slots(
+                max_age_days=max_age_days,
+                now_jst=now_jst,
+            )
+    except Exception as e:
+        print(f"[-] [alt] Shield state prune error: {e}")
+
 
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='Last War: Survival Alt Bot Loop')
@@ -5529,6 +6235,12 @@ def parse_args(argv=None) -> argparse.Namespace:
         '--join-alliance',
         default='',
         help='Open alliance menu and apply to the specified alliance (e.g. DGET) on the first cycle.',
+    )
+    parser.add_argument(
+        '--activate-shield',
+        action='store_true',
+        default=False,
+        help='Force activating the configured 24h base shield on the first cycle.',
     )
     parser.add_argument(
         '--run-vs-records',
@@ -5634,6 +6346,7 @@ def main(
             max_cycles=max_cycles,
             force_share_first_cycle=bool(args.share_location),
             join_alliance_first_cycle=str(args.join_alliance or '').strip(),
+            force_activate_shield_first_cycle=bool(getattr(args, 'activate_shield', False)),
             run_vs_records_first_cycle=str(getattr(args, 'run_vs_records', '') or '').strip(),
             vs_target_day_first_cycle=getattr(args, 'vs_target_day', None),
             vs_test_first_cycle=bool(getattr(args, 'vs_test', False)),

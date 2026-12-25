@@ -2322,5 +2322,219 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             self.assertEqual(load_count[0], 1)
 
 
+class TestVSSafeYieldAndPhaseProtection(unittest.TestCase):
+    def _make_upload_env(self, tmp):
+        out_dir = os.path.join(tmp, 'vs_records')
+        os.makedirs(out_dir, exist_ok=True)
+        screens = {
+            name: np.full((1600, 900, 3), idx, dtype=np.uint8)
+            for idx, name in enumerate([
+                'world', 'chat_list', 'chat_room', 'chat_drawer', 'album_grid', 'album_confirm',
+            ], start=1)
+        }
+
+        def on_tap(drv, pt):
+            if drv.state == 'world' and pt == (400, 1500):
+                drv.state = 'chat_list'
+            elif drv.state == 'chat_list' and pt == (550, 720):
+                drv.state = 'chat_room'
+            elif drv.state == 'chat_room' and pt == (795, 1290):
+                drv.state = 'chat_drawer'
+            elif drv.state == 'chat_drawer' and pt == (140, 1440):
+                drv.state = 'album_grid'
+            elif drv.state == 'album_grid' and pt in ((110, 1143), (337, 1143), (564, 1143)):
+                drv.state = 'album_confirm'
+            elif drv.state == 'album_confirm' and pt == (600, 890):
+                drv.state = 'chat_room'
+            elif drv.state == 'chat_room' and pt == (60, 1500):
+                drv.state = 'world'
+
+        def match_fn(screen, tpl, scan_area):
+            code = int(screen[0, 0, 0])
+            if code == 1 and tpl == 'base_btn.png':
+                return (830, 1520)
+            if code == 3 and tpl == 'chat_plus_btn.png':
+                return (795, 1290)
+            if code == 3 and tpl == 'chat_input_box.png':
+                return (280, 1290)
+            if code == 3 and tpl == 'send_msg_btn.png':
+                return (810, 1290)
+            if code == 3 and tpl == 'go_back_btn.png':
+                return (60, 1500)
+            if code == 4 and tpl == 'chat_album_btn.png':
+                return (140, 1440)
+            if code == 6 and tpl == 'chat_album_send_btn.png':
+                return (600, 890)
+            return None
+
+        def boxes_fn(cropped):
+            code = int(cropped[0, 0, 0])
+            if code == 2:
+                if cropped.shape[0] > 200:
+                    return [_box(350, 470, 550, 530)], ['VS Records']
+                return [_box(620, 40, 740, 80)], ['私聊']
+            if code == 3:
+                return [_box(350, 20, 550, 60)], ['VS Records']
+            return [], []
+
+        return out_dir, screens, on_tap, match_fn, boxes_fn
+
+    def test_vs_run_ignores_supervisor_stop_during_capture_and_yields_before_upload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir, screens, on_tap, match_fn, boxes_fn = self._make_upload_env(tmp)
+            state_path = os.path.join(tmp, 'vs_state.json')
+            cfg = normalize_vs_config({'enabled': True})
+            drv = _DummyVSDriver(screens, on_tap=on_tap)
+
+            sup_stop = [False]
+            phases = []
+            captured_stages = []
+
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: datetime(2026, 12, 27, 10, 51, tzinfo=JST),
+                supervisor_stop_fn=lambda: sup_stop[0],
+                phase_cb=phases.append,
+            )
+
+            def fake_stage(stage_name, root_state, slot_state, cutoff_dt):
+                # Trigger supervisor stop during the VERY FIRST capture stage!
+                if stage_name == 'daily':
+                    sup_stop[0] = True
+                captured_stages.append((stage_name, phases[-1] if phases else None))
+                p = os.path.join(out_dir, f'{stage_name}_01.png')
+                cv2.imwrite(p, np.zeros((20, 20, 3), dtype=np.uint8))
+                slot_state['stages'][stage_name] = {
+                    'status': 'done',
+                    'count': 1,
+                    'captured_at': '2026-12-27T10:52:00+09:00',
+                }
+                slot_state['images'].append({
+                    'stage': stage_name,
+                    'path': p,
+                    'sent': False,
+                })
+                task._persist_slot(root_state, slot_state)
+
+            sun_slot = resolve_due_vs_slot(datetime(2026, 12, 27, 10, 51, tzinfo=JST), cfg)
+            with (
+                mock.patch.object(task, '_capture_daily_stage', side_effect=lambda r, s, c: fake_stage('daily', r, s, c)),
+                mock.patch.object(task, '_capture_weekly_stage', side_effect=lambda r, s, c: fake_stage('weekly', r, s, c)),
+                mock.patch.object(task, '_capture_contribute_stage', side_effect=lambda r, s, c: fake_stage('contribute', r, s, c)),
+                mock.patch.object(task, '_return_to_world_map', side_effect=lambda **_kw: captured_stages.append(('world_map', phases[-1] if phases else None))) as mock_wmap,
+            ):
+                res = task.run(sun_slot)
+
+            # All 3 capture stages completed under phase='vs_capture', followed by phase=None before Gate A
+            self.assertEqual(
+                [st for st in captured_stages if st[0] != 'world_map'],
+                [
+                    ('daily', 'vs_capture'),
+                    ('weekly', 'vs_capture'),
+                    ('contribute', 'vs_capture'),
+                ],
+            )
+            self.assertEqual(phases, ['vs_capture', None])
+            self.assertGreaterEqual(mock_wmap.call_count, 1)
+            self.assertEqual(res['status'], 'yielded_before_upload')
+            self.assertTrue(res['yielded'])
+            self.assertEqual(res['images_captured'], 3)
+            self.assertEqual(res['images_sent'], 0)
+            self.assertEqual(drv.pushed, [])  # Never pushed or uploaded to album!
+
+            store = VSRecordsStateStore(state_path)
+            saved = store.load()
+            self.assertIsNotNone(saved['active_slot'])
+            self.assertEqual(saved['completed_slots'], {})
+            self.assertTrue(store.has_pending_uploads())
+            self.assertEqual(len(saved['active_slot']['images']), 3)
+            self.assertTrue(all(not img['sent'] for img in saved['active_slot']['images']))
+
+    def test_vs_run_and_flush_yield_mid_upload_preserving_remaining_pending_uploads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir, screens, on_tap, match_fn, boxes_fn = self._make_upload_env(tmp)
+            state_path = os.path.join(tmp, 'vs_state.json')
+            cfg = normalize_vs_config({'enabled': True})
+            drv = _DummyVSDriver(screens, on_tap=on_tap)
+
+            sup_stop = [False]
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: datetime(2026, 12, 22, 12, 1, tzinfo=JST),
+                supervisor_stop_fn=lambda: sup_stop[0],
+            )
+
+            # Flip supervisor_stop after the 1st image's chat_album_send_btn tap inside upload
+            orig_on_tap = drv.on_tap
+            send_count = [0]
+
+            def flip_after_first_send(d, pt):
+                orig_on_tap(d, pt)
+                if pt == (600, 890):
+                    send_count[0] += 1
+                    if send_count[0] == 1:
+                        sup_stop[0] = True
+
+            drv.on_tap = flip_after_first_send
+
+            def fake_daily_2imgs(root_state, slot_state, cutoff_dt):
+                for idx in (1, 2):
+                    p = os.path.join(out_dir, f'daily_{idx:02d}.png')
+                    cv2.imwrite(p, np.zeros((20, 20, 3), dtype=np.uint8))
+                    slot_state['images'].append({'stage': 'daily', 'path': p, 'sent': False})
+                slot_state['stages']['daily'] = {
+                    'status': 'done',
+                    'count': 2,
+                    'captured_at': '2026-12-22T12:01:00+09:00',
+                }
+                task._persist_slot(root_state, slot_state)
+
+            daily_slot = resolve_due_vs_slot(datetime(2026, 12, 22, 12, 1, tzinfo=JST), cfg)
+            with mock.patch.object(task, '_capture_daily_stage', side_effect=fake_daily_2imgs):
+                res1 = task.run(daily_slot)
+
+            self.assertEqual(res1['status'], 'yielded_during_upload')
+            self.assertTrue(res1['yielded'])
+            self.assertEqual(res1['images_captured'], 2)
+            self.assertEqual(res1['images_sent'], 1)
+
+            store = VSRecordsStateStore(state_path)
+            saved1 = store.load()
+            self.assertIsNotNone(saved1['active_slot'])
+            self.assertEqual(saved1['completed_slots'], {})
+            self.assertEqual([img['sent'] for img in saved1['active_slot']['images']], [True, False])
+            self.assertTrue(store.has_pending_uploads())
+
+            # Next cycle calls flush_pending_uploads with stop still signaled BEFORE upload -> yields immediately
+            res_flush_yield = task.flush_pending_uploads(supervisor_stop_fn=lambda: True)
+            self.assertEqual(res_flush_yield['status'], 'yielded_during_upload')
+            self.assertTrue(res_flush_yield['yielded'])
+            self.assertEqual(res_flush_yield['images_sent'], 0)
+            self.assertTrue(store.has_pending_uploads())
+
+            # Next cycle with stop cleared finishes remaining upload and completes slot
+            res_flush_done = task.flush_pending_uploads(supervisor_stop_fn=lambda: False)
+            self.assertEqual(res_flush_done['status'], 'uploaded_resume')
+            self.assertEqual(res_flush_done['images_sent'], 1)
+            saved2 = store.load()
+            self.assertIsNone(saved2['active_slot'])
+            self.assertIn(daily_slot['slot_key'], saved2['completed_slots'])
+            self.assertFalse(store.has_pending_uploads())
+
+
 if __name__ == '__main__':
     unittest.main()

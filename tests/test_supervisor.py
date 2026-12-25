@@ -2909,5 +2909,329 @@ class TestSupervisor(unittest.TestCase):
                 supervisor._LOG_ENSURED_DIRS.discard(log_dir)
 
 
+class TestSupervisorShieldAndGracefulStop(unittest.TestCase):
+    def _make_isolated_repo(self, tmp: str, shield_cfg_py: str) -> str:
+        repo = os.path.join(tmp, 'repo')
+        os.makedirs(repo, exist_ok=True)
+        for name in ('main.py', 'alt_main.py'):
+            with open(os.path.join(repo, name), 'w', encoding='utf-8') as f:
+                f.write('# stub\n')
+        with open(os.path.join(repo, 'config.py'), 'w', encoding='utf-8') as f:
+            f.write(shield_cfg_py)
+        return repo
+
+    def test_immediate_shield_launch_on_open_ended_saturday_and_pre_wait_overriding_cooldown(self):
+        jst = timezone(timedelta(hours=9))
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_isolated_repo(
+                tmp,
+                "ACCOUNTS = [{'user_id': 'alt1', 'mode': 'alt', 'interval_hours': 2, "
+                "'auto_shield': {'enabled': True, 'weekdays': [6], 'time': '11:04', 'pre_wait_minutes': 5}}]\n",
+            )
+            shield_state_path = os.path.join(tmp, 'shield_state.json')
+            next_run_path = os.path.join(tmp, '.next_run')
+
+            # 1. Pure-stdlib _has_due_alt_shield: pre-wait 10:59 JST & open-ended Sat 14:00 JST -> True; Sun 11:00 -> False
+            sat_1059 = datetime(2026, 12, 26, 10, 59, 0, tzinfo=jst).timestamp()
+            sat_1400 = datetime(2026, 12, 26, 14, 0, 0, tzinfo=jst).timestamp()
+            sun_1100 = datetime(2026, 12, 27, 11, 0, 0, tzinfo=jst).timestamp()
+            cfg_path = os.path.join(repo, 'config.py')
+            self.assertTrue(supervisor._has_due_alt_shield(cfg_path, shield_state_path, sat_1059))
+            self.assertFalse(supervisor._has_due_alt_shield(cfg_path, shield_state_path, sat_1059, allow_pre_wait=False))
+            self.assertTrue(supervisor._has_due_alt_shield(cfg_path, shield_state_path, sat_1400, allow_pre_wait=False))
+            self.assertFalse(supervisor._has_due_alt_shield(cfg_path, shield_state_path, sun_1100, allow_pre_wait=False))
+
+            # 2. At Sat 14:00 JST with 600s alt_reboot_delay & uncompleted shield_state -> launches --activate-shield immediately at t=0!
+            mono = [0.0]
+            now_ep = [sat_1400]
+            spawns = []
+
+            def fake_sleep(dt):
+                mono[0] += dt
+                now_ep[0] += dt
+
+            def linked_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                args_tail = list(cmd[2:])
+                spawns.append((mono[0], script, args_tail))
+                if script == 'main.py':
+                    return _FakeProc('main.py', mono[0] + 20.0, 0, lambda: mono[0])
+                if len([s for s in spawns if s[1] == 'alt_main.py']) == 1:
+                    with open(shield_state_path, 'w', encoding='utf-8') as f:
+                        json.dump({'version': 1, 'completed_slots': {'shield:2026-12-26': {'status': 'activated'}}}, f)
+                    return _FakeProc('alt_main.py', mono[0] + 2.0, 0, lambda: mono[0])
+                return _FakeProc('alt_main.py', mono[0] + 1.0, 0, lambda: mono[0])
+
+            rc = supervisor._run_supervisor_inner(
+                supervisor.parse_args(['-s']),
+                spawn_child=linked_spawn,
+                is_mocked_spawn=True,
+                repo_root=repo,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: mono[0],
+                now_epoch_fn=lambda: now_ep[0],
+                alt_reboot_delay=600.0,
+                alt_next_run_path=next_run_path,
+                alt_shield_state_path=shield_state_path,
+                poll_interval=1.0,
+            )
+            self.assertEqual(rc, 0)
+            alt_spawns = [s for s in spawns if s[1] == 'alt_main.py']
+            self.assertEqual(len(alt_spawns), 1)
+            self.assertEqual(alt_spawns[0][0], 0.0)  # Promoted immediately at t=0 over 600s delay!
+            self.assertEqual(alt_spawns[0][2], ['--activate-shield'])
+
+            # 3. Blocking Maintenance/Logout defer in .next_run suppresses immediate shield promotion
+            with open(shield_state_path, 'w', encoding='utf-8') as f:
+                json.dump({'version': 1, 'completed_slots': {}}, f)
+            supervisor._write_schedule_queue(
+                next_run_path,
+                [{'ts': sat_1400 + 1800.0, 'reason': 'Maintenance', 'pin': True}],
+                sat_1400,
+            )
+            self.assertTrue(supervisor._has_blocking_alt_defer(next_run_path, sat_1400))
+
+    def test_sticky_pending_shield_request_across_retry_and_main_reboot_and_exhausted_cooldown(self):
+        jst = timezone(timedelta(hours=9))
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_isolated_repo(
+                tmp,
+                "ACCOUNTS = [{'user_id': 'alt1', 'mode': 'alt', 'interval_hours': 2, 'auto_shield': {'enabled': False}}]\n",
+            )
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            shield_state_path = os.path.join(tmp, 'shield_state.json')
+
+            # Case A: .reboot_alt ('activate_shield') -> error retry (45) preserves --activate-shield -> clean 44 clears it
+            mono = [0.0]
+            now_ep = [datetime(2026, 12, 22, 14, 0, 0, tzinfo=jst).timestamp()]
+            alt_spawns = []
+
+            def retry_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                args_tail = list(cmd[2:])
+                if script == 'alt_main.py':
+                    alt_spawns.append((mono[0], args_tail))
+                    n = len(alt_spawns)
+                    if n == 1:
+                        # Write .reboot_alt trigger while alt run 1 finishes with code 44 -> triggers run 2 with --activate-shield
+                        with open(flag_path, 'w', encoding='utf-8') as f:
+                            f.write('activate_shield\n')
+                        return _FakeProc('alt_main.py', mono[0] + 2.0, supervisor.EXIT_ALT_RESCHEDULE, lambda: mono[0])
+                    if n == 2:
+                        # Run 2 exits with 45 (error retry) -> Run 3 must STILL keep --activate-shield
+                        return _FakeProc('alt_main.py', mono[0] + 2.0, supervisor.EXIT_ALT_ERROR_RETRY, lambda: mono[0])
+                    if n == 3:
+                        # Run 3 exits 44 (success) -> clears pending_shield_request; Run 4 must NOT have --activate-shield
+                        supervisor._write_schedule_queue(
+                            next_run_path,
+                            [{'ts': now_ep[0] + 10.0, 'reason': 'Gather', 'pin': False}],
+                            now_ep[0],
+                        )
+                        return _FakeProc('alt_main.py', mono[0] + 2.0, supervisor.EXIT_ALT_RESCHEDULE, lambda: mono[0])
+                    return _FakeProc('alt_main.py', mono[0] + 1.0, 0, lambda: mono[0])
+                return _FakeProc('main.py', mono[0] + 1.0, 0, lambda: mono[0])
+
+            def fake_sleep(dt):
+                mono[0] += dt
+                now_ep[0] += dt
+
+            rc = supervisor._run_supervisor_inner(
+                supervisor.parse_args(['--alt-only']),
+                spawn_child=retry_spawn,
+                is_mocked_spawn=True,
+                repo_root=repo,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: mono[0],
+                now_epoch_fn=lambda: now_ep[0],
+                alt_reboot_flag_path=flag_path,
+                alt_next_run_path=next_run_path,
+                alt_shield_state_path=shield_state_path,
+                alt_error_retry_delay=5.0,
+                poll_interval=1.0,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual([args for _, args in alt_spawns], [[], ['--activate-shield'], ['--activate-shield'], []])
+
+            # Case B: Exhausted retries clear pending_shield_request and apply >= 300s cooldown (shield_retry_not_before)
+            mono[0] = 0.0
+            now_ep[0] = datetime(2026, 12, 22, 14, 0, 0, tzinfo=jst).timestamp()
+            exhaust_spawns = []
+
+            def exhaust_spawn(cmd, cwd, env):
+                args_tail = list(cmd[2:])
+                exhaust_spawns.append((mono[0], args_tail))
+                n = len(exhaust_spawns)
+                if n == 1:
+                    with open(flag_path, 'w', encoding='utf-8') as f:
+                        f.write('activate_shield\n')
+                    return _FakeProc('alt_main.py', mono[0] + 2.0, supervisor.EXIT_ALT_RESCHEDULE, lambda: mono[0])
+                if n in (2, 3):
+                    return _FakeProc('alt_main.py', mono[0] + 2.0, supervisor.EXIT_ALT_ERROR_RETRY, lambda: mono[0])
+                return _FakeProc('alt_main.py', mono[0] + 1.0, 0, lambda: mono[0])
+
+            rc_ex = supervisor._run_supervisor_inner(
+                supervisor.parse_args(['--alt-only']),
+                spawn_child=exhaust_spawn,
+                is_mocked_spawn=True,
+                repo_root=repo,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: mono[0],
+                now_epoch_fn=lambda: now_ep[0],
+                alt_reboot_flag_path=flag_path,
+                alt_next_run_path=next_run_path,
+                alt_shield_state_path=shield_state_path,
+                alt_error_retry_delay=5.0,
+                poll_interval=1.0,
+            )
+            self.assertEqual(rc_ex, 0)
+            self.assertEqual(len(exhaust_spawns), 4)
+            self.assertEqual(exhaust_spawns[0][1], [])
+            self.assertEqual(exhaust_spawns[1][1], ['--activate-shield'])
+            self.assertEqual(exhaust_spawns[2][1], ['--activate-shield'])
+            self.assertEqual(exhaust_spawns[3][1], [])  # Cleared after retry exhaustion
+            self.assertGreaterEqual(exhaust_spawns[3][0] - exhaust_spawns[2][0], 7200.0)
+
+            # Case C: Linked main EXIT_REBOOT (42) preserves pending_shield_request
+            mono[0] = 0.0
+            now_ep[0] = datetime(2026, 12, 22, 14, 0, 0, tzinfo=jst).timestamp()
+            linked_spawns = []
+            main_count = [0]
+
+            def linked_reboot_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                args_tail = list(cmd[2:])
+                linked_spawns.append((mono[0], script, args_tail))
+                if script == 'main.py':
+                    main_count[0] += 1
+                    if main_count[0] == 1:
+                        with open(flag_path, 'w', encoding='utf-8') as f:
+                            f.write('activate_shield\n')
+                        return _FakeProc('main.py', mono[0] + 1.0, supervisor.EXIT_REBOOT, lambda: mono[0])
+                    return _FakeProc('main.py', mono[0] + 10.0, 0, lambda: mono[0])
+                return _FakeProc('alt_main.py', mono[0] + 1.0, 0, lambda: mono[0])
+
+            rc_ln = supervisor._run_supervisor_inner(
+                supervisor.parse_args(['-s']),
+                spawn_child=linked_reboot_spawn,
+                is_mocked_spawn=True,
+                repo_root=repo,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: mono[0],
+                now_epoch_fn=lambda: now_ep[0],
+                alt_reboot_delay=600.0,
+                alt_reboot_flag_path=flag_path,
+                alt_next_run_path=next_run_path,
+                alt_shield_state_path=shield_state_path,
+                poll_interval=0.5,
+            )
+            self.assertEqual(rc_ln, 0)
+            alt_ln = [s for s in linked_spawns if s[1] == 'alt_main.py']
+            self.assertTrue(alt_ln)
+            self.assertEqual(alt_ln[-1][2], ['--activate-shield'])
+
+    def test_graceful_supervisor_stop_nonblocking_mid_loop_and_busy_phase_extension(self):
+        jst = timezone(timedelta(hours=9))
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_isolated_repo(
+                tmp,
+                "ACCOUNTS = [{'user_id': 'alt1', 'mode': 'alt', 'interval_hours': 2, 'auto_shield': {'enabled': False}}]\n",
+            )
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            shield_state_path = os.path.join(tmp, 'shield_state.json')
+            alt_stop_path = os.path.join(tmp, 'alt.supervisor_stop')
+            alt_busy_path = os.path.join(tmp, 'alt.supervisor_busy')
+            main_stop_path = os.path.join(tmp, 'main.supervisor_stop')
+            main_busy_path = os.path.join(tmp, 'main.supervisor_busy')
+
+            mono = [0.0]
+            now_ep = [datetime(2026, 12, 22, 14, 0, 0, tzinfo=jst).timestamp()]
+            procs = []
+            spawns = []
+            main_ticks_while_alt_stopping = []
+
+            def busy_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                args_tail = list(cmd[2:])
+                spawns.append((mono[0], script, args_tail))
+                if script == 'main.py':
+                    p = _FakeProc('main.py', 90.0, 0, lambda: mono[0])
+                    procs.append(p)
+                    return p
+                if len([s for s in spawns if s[1] == 'alt_main.py']) == 1:
+                    with open(alt_busy_path, 'w', encoding='utf-8') as f:
+                        json.dump({'phase': 'vs_capture'}, f)
+                    p = _FakeProc('alt_main.py', 60.0, supervisor.EXIT_ALT_RESCHEDULE, lambda: mono[0])
+                    procs.append(p)
+                    return p
+                p = _FakeProc('alt_main.py', mono[0] + 2.0, 0, lambda: mono[0])
+                procs.append(p)
+                return p
+
+            def fake_sleep(dt):
+                mono[0] += dt
+                now_ep[0] += dt
+                if 1.9 <= mono[0] <= 2.1 and len([s for s in spawns if s[1] == 'alt_main.py']) == 1:
+                    if not os.path.exists(flag_path):
+                        with open(flag_path, 'w', encoding='utf-8') as f:
+                            f.write('activate_shield\n')
+                if 35.0 <= mono[0] <= 55.0:
+                    main_ticks_while_alt_stopping.append(mono[0])
+                if mono[0] >= 59.5 and os.path.exists(alt_busy_path):
+                    os.remove(alt_busy_path)
+
+            rc = supervisor._run_supervisor_inner(
+                supervisor.parse_args(['-s']),
+                spawn_child=busy_spawn,
+                is_mocked_spawn=True,
+                repo_root=repo,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: mono[0],
+                now_epoch_fn=lambda: now_ep[0],
+                alt_reboot_delay=0.0,
+                alt_reboot_flag_path=flag_path,
+                alt_next_run_path=next_run_path,
+                alt_shield_state_path=shield_state_path,
+                alt_stop_flag_path=alt_stop_path,
+                alt_busy_flag_path=alt_busy_path,
+                main_stop_flag_path=main_stop_path,
+                main_busy_flag_path=main_busy_path,
+                poll_interval=1.0,
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(main_ticks_while_alt_stopping)
+            self.assertFalse(any(p.terminated or p.killed for p in procs))
+            alt_spawns = [s for s in spawns if s[1] == 'alt_main.py']
+            self.assertEqual(len(alt_spawns), 2)
+            self.assertGreaterEqual(alt_spawns[1][0], 60.0)
+            self.assertEqual(alt_spawns[1][2], ['--activate-shield'])
+            self.assertFalse(os.path.exists(alt_stop_path))
+            self.assertFalse(os.path.exists(alt_busy_path))
+
+            # Synchronous _stop_child extends past 30s for 'dig' and escalates only at 480s timeout
+            mono_s = [0.0]
+            with open(main_busy_path, 'w', encoding='utf-8') as f:
+                json.dump({'phase': 'dig'}, f)
+            stuck_proc = _FakeProc('main.py', None, None, lambda: mono_s[0])
+            child = supervisor._ChildState(
+                'main',
+                os.path.join(repo, 'main.py'),
+                True,
+                True,
+                5.0,
+                stop_flag_path=main_stop_path,
+                busy_flag_path=main_busy_path,
+            )
+            child.proc = stuck_proc
+            supervisor._stop_child(
+                child,
+                clock_fn=lambda: mono_s[0],
+                sleep_fn=lambda dt: mono_s.__setitem__(0, mono_s[0] + dt),
+            )
+            self.assertGreaterEqual(mono_s[0], supervisor.SUPERVISOR_PROTECTED_STOP_TIMEOUT)
+            self.assertTrue(stuck_proc.terminated)
+
+
 if __name__ == '__main__':
     unittest.main()
