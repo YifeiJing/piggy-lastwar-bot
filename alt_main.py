@@ -256,8 +256,14 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
     else:
         acc.setdefault('gold_mine_pos', None)
     acc.setdefault('purple_mine_pos', None)
+    tasks_cfg = acc.get('tasks')
+    tasks_gather = tasks_cfg.get('gather') if (isinstance(tasks_cfg, dict) and isinstance(tasks_cfg.get('gather'), dict)) else None
     gp = acc.get('gather_preference')
-    if not isinstance(gp, dict):
+    if tasks_gather is not None:
+        merged_gp = dict(gp) if isinstance(gp, dict) else {}
+        merged_gp.update(tasks_gather)
+        acc['gather_preference'] = merged_gp
+    elif not isinstance(gp, dict):
         acc['gather_preference'] = {
             'squads': [2, 3],
             'levels': [10, 9, 8, 7],

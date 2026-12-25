@@ -6,6 +6,7 @@ import math
 import os
 import queue
 import re
+import tempfile
 import threading
 import time
 import traceback
@@ -65,8 +66,275 @@ TASK_MAP = {
 # 'launch' and 'learn_squads' are not included — 'launch' runs automatically,
 # and 'learn_squads' is manual/on-demand only.
 CYCLE_TASKS = frozenset({'help', 'dig', 'lucky_gift', 'rally', 'congratulations', 'gather'})
+SIMPLE_CYCLE_TASKS = ('help', 'dig', 'lucky_gift', 'congratulations')
 RALLY_SUBTASKS = ('de', 'ds', 'dw', 'zb')
 _DEFAULT_RALLY_LEVELS = {'DE': [30, 30], 'DS': [30, 30], 'DW': [210, 220], 'ZB': 70}
+DEFAULT_DAILY_DE_TARGET = 40
+DEFAULT_DAILY_DS_TARGET = 0
+
+
+def _normalize_rally_tasks_value(raw_rally) -> list:
+    """Convert unified tasks['rally'] (dict or list) into canonical rally_preference list."""
+    if isinstance(raw_rally, dict):
+        force_off = raw_rally.get('enabled') is False
+        if force_off:
+            print("[!] tasks.rally['enabled']=False disables all rally sub-tasks; prefer per-subtask 'enabled'.")
+        prefs = []
+        for raw_key, raw_val in raw_rally.items():
+            cname = str(raw_key).strip().upper()
+            if not cname or cname == 'ENABLED':
+                continue
+            if isinstance(raw_val, dict):
+                entry = {'name': cname}
+                entry.update(copy.deepcopy(raw_val))
+                entry['name'] = cname
+                if force_off:
+                    entry['enabled'] = False
+                prefs.append(entry)
+            elif isinstance(raw_val, bool):
+                entry = {'name': cname, 'enabled': False if force_off else raw_val}
+                if cname in _DEFAULT_RALLY_LEVELS:
+                    entry['level'] = copy.deepcopy(_DEFAULT_RALLY_LEVELS[cname])
+                if cname in DEFAULT_RALLY_SQUADS:
+                    entry['squads'] = list(DEFAULT_RALLY_SQUADS[cname])
+                entry['whitelist'] = []
+                prefs.append(entry)
+        return prefs
+    if isinstance(raw_rally, list):
+        prefs = []
+        for item in raw_rally:
+            if isinstance(item, dict) and item.get('name'):
+                entry = copy.deepcopy(item)
+                entry['name'] = str(entry['name']).strip().upper()
+                prefs.append(entry)
+        return prefs
+    if raw_rally is False:
+        return []
+    return []
+
+
+def normalize_account_tasks_config(acc: Optional[dict]) -> dict:
+    """Normalize account task settings from unified ``tasks`` dict or legacy top-level keys.
+
+    Supports both:
+      - Unified schema: ``acc['tasks'] = {'help': {'enabled': True}, 'dig': {...}, ...}``
+      - Legacy schema: ``enabled_tasks``, ``dig_strategy``, ``gather_preference``,
+        ``rally_preference``, ``daily_alliance_donate``, ``daily_alliance_donate_count``,
+        and legacy top-level ``gather_*`` / ``daily_*`` keys.
+
+    When both are present, explicit entries inside ``acc['tasks']`` take precedence.
+    """
+    acc = acc if isinstance(acc, dict) else {}
+    tasks_cfg = acc.get('tasks') if isinstance(acc.get('tasks'), dict) else None
+    has_tasks_dict = tasks_cfg is not None
+
+    raw_legacy_enabled = acc.get('enabled_tasks')
+    legacy_enabled_set = (
+        set(raw_legacy_enabled)
+        if isinstance(raw_legacy_enabled, (list, tuple, set, frozenset))
+        else None
+    )
+
+    # ---- Rally sub-task preferences ----
+    if has_tasks_dict and 'rally' in tasks_cfg:
+        raw_rally = tasks_cfg['rally']
+        if isinstance(raw_rally, (dict, list)) or raw_rally is False:
+            rally_preference = _normalize_rally_tasks_value(raw_rally)
+        else:
+            rally_preference = copy.deepcopy(acc.get('rally_preference', [])) if isinstance(acc.get('rally_preference'), list) else []
+    else:
+        rally_preference = copy.deepcopy(acc.get('rally_preference', [])) if isinstance(acc.get('rally_preference'), list) else []
+
+    # ---- Dig strategy ----
+    dig_cfg = tasks_cfg.get('dig') if (has_tasks_dict and isinstance(tasks_cfg.get('dig'), dict)) else {}
+    dig_strategy = (
+        dig_cfg.get('strategy')
+        if dig_cfg.get('strategy') is not None
+        else (
+            dig_cfg.get('dig_strategy')
+            if dig_cfg.get('dig_strategy') is not None
+            else acc.get('dig_strategy', 'check_and_tap')
+        )
+    )
+
+    # ---- Gather sub-settings ----
+    tasks_gather = tasks_cfg.get('gather') if (has_tasks_dict and isinstance(tasks_cfg.get('gather'), dict)) else {}
+    legacy_gp = acc.get('gather_preference') if isinstance(acc.get('gather_preference'), dict) else {}
+
+    if 'monday_gather' in tasks_gather:
+        monday_gather = bool(tasks_gather['monday_gather'])
+    elif 'monday_gather' in legacy_gp:
+        monday_gather = bool(legacy_gp['monday_gather'])
+    elif 'monday_gather' in acc:
+        monday_gather = bool(acc['monday_gather'])
+    else:
+        monday_gather = False
+
+    if 'pause_sat' in tasks_gather:
+        pause_gather_sat = bool(tasks_gather['pause_sat'])
+    elif 'pause_sat' in legacy_gp:
+        pause_gather_sat = bool(legacy_gp['pause_sat'])
+    elif 'pause_gather_sat' in acc:
+        pause_gather_sat = bool(acc['pause_gather_sat'])
+    else:
+        pause_gather_sat = True
+
+    if 'daily_recall' in tasks_gather:
+        daily_gather_recall = bool(tasks_gather['daily_recall'])
+    elif 'daily_recall' in legacy_gp:
+        daily_gather_recall = bool(legacy_gp['daily_recall'])
+    elif 'daily_gather_recall' in acc:
+        daily_gather_recall = bool(acc['daily_gather_recall'])
+    else:
+        daily_gather_recall = True
+
+    raw_gather_squads = (
+        tasks_gather.get('squads')
+        if tasks_gather.get('squads') is not None
+        else (
+            legacy_gp.get('squads')
+            if legacy_gp.get('squads') is not None
+            else acc.get('gather_squads', [2, 3])
+        )
+    )
+    gather_squads = list(raw_gather_squads) if raw_gather_squads else [2, 3]
+
+    raw_gather_levels = (
+        tasks_gather.get('levels')
+        if tasks_gather.get('levels') is not None
+        else (
+            legacy_gp.get('levels')
+            if legacy_gp.get('levels') is not None
+            else acc.get('gather_levels', [10, 9, 8, 7])
+        )
+    )
+    gather_levels = list(raw_gather_levels) if raw_gather_levels else [10, 9, 8, 7]
+
+    # ---- Daily DW / DE / DS automation settings ----
+    dw_cfg = next(
+        (p for p in rally_preference if isinstance(p, dict) and str(p.get('name', '')).strip().upper() == 'DW'),
+        None,
+    )
+    if dw_cfg is not None and 'daily_auto' in dw_cfg:
+        daily_dw_enabled = bool(dw_cfg['daily_auto'])
+    elif dw_cfg is not None and 'daily_dw' in dw_cfg:
+        daily_dw_enabled = bool(dw_cfg['daily_dw'])
+    elif 'daily_dw' in acc:
+        daily_dw_enabled = bool(acc['daily_dw'])
+    else:
+        daily_dw_enabled = True
+
+    de_cfg = next(
+        (p for p in rally_preference if isinstance(p, dict) and str(p.get('name', '')).strip().upper() == 'DE'),
+        None,
+    )
+    if de_cfg is not None and 'daily_auto' in de_cfg:
+        daily_de_enabled = bool(de_cfg['daily_auto'])
+    elif de_cfg is not None and 'daily_de' in de_cfg:
+        daily_de_enabled = bool(de_cfg['daily_de'])
+    elif 'daily_de' in acc:
+        daily_de_enabled = bool(acc['daily_de'])
+    else:
+        daily_de_enabled = True
+
+    raw_de_target = (
+        de_cfg.get('daily_target')
+        if (de_cfg is not None and de_cfg.get('daily_target') is not None)
+        else acc.get('daily_de_target')
+    )
+    if isinstance(raw_de_target, int) and not isinstance(raw_de_target, bool) and raw_de_target >= 1:
+        daily_de_target = int(raw_de_target)
+    else:
+        daily_de_target = DEFAULT_DAILY_DE_TARGET
+
+    ds_cfg = next(
+        (p for p in rally_preference if isinstance(p, dict) and str(p.get('name', '')).strip().upper() == 'DS'),
+        None,
+    )
+    raw_ds_target = (
+        ds_cfg.get('daily_target')
+        if (ds_cfg is not None and ds_cfg.get('daily_target') is not None)
+        else (
+            ds_cfg.get('daily_limit')
+            if (ds_cfg is not None and ds_cfg.get('daily_limit') is not None)
+            else acc.get('daily_ds_target')
+        )
+    )
+    if isinstance(raw_ds_target, int) and not isinstance(raw_ds_target, bool) and raw_ds_target >= 0:
+        daily_ds_target = int(raw_ds_target)
+    else:
+        daily_ds_target = DEFAULT_DAILY_DS_TARGET
+
+    # ---- Daily alliance donate ----
+    raw_donate = tasks_cfg.get('donate') if has_tasks_dict else None
+    if isinstance(raw_donate, bool):
+        daily_alliance_donate = raw_donate
+    elif isinstance(raw_donate, dict) and 'enabled' in raw_donate:
+        daily_alliance_donate = bool(raw_donate['enabled'])
+    elif 'daily_alliance_donate' in acc:
+        daily_alliance_donate = bool(acc['daily_alliance_donate'])
+    else:
+        daily_alliance_donate = True
+
+    raw_donate_count = None
+    if isinstance(raw_donate, dict) and raw_donate.get('daily_count') is not None:
+        raw_donate_count = raw_donate.get('daily_count')
+    elif isinstance(raw_donate, dict) and raw_donate.get('daily_alliance_donate_count') is not None:
+        raw_donate_count = raw_donate.get('daily_alliance_donate_count')
+    else:
+        raw_donate_count = acc.get('daily_alliance_donate_count')
+    if isinstance(raw_donate_count, int) and not isinstance(raw_donate_count, bool) and raw_donate_count > 0:
+        daily_alliance_donate_count = int(raw_donate_count)
+    else:
+        daily_alliance_donate_count = None
+
+    # ---- Enabled cycle tasks ----
+    def _is_cycle_task_enabled(name: str, default: bool = True) -> bool:
+        if has_tasks_dict and name in tasks_cfg:
+            val = tasks_cfg[name]
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, dict):
+                if 'enabled' in val:
+                    return bool(val['enabled'])
+                if legacy_enabled_set is not None:
+                    return name in legacy_enabled_set
+                return True
+        if legacy_enabled_set is not None:
+            return name in legacy_enabled_set
+        return default
+
+    enabled_set = set()
+    for tname in SIMPLE_CYCLE_TASKS + ('gather',):
+        if _is_cycle_task_enabled(tname, True):
+            enabled_set.add(tname)
+
+    if has_tasks_dict:
+        if any(isinstance(p, dict) and bool(p.get('enabled', False)) for p in rally_preference):
+            enabled_set.add('rally')
+    elif legacy_enabled_set is not None:
+        if 'rally' in legacy_enabled_set:
+            enabled_set.add('rally')
+    else:
+        enabled_set.add('rally')
+
+    return {
+        'uses_unified_tasks': has_tasks_dict,
+        'enabled_tasks': enabled_set,
+        'rally_preference': rally_preference,
+        'dig_strategy': dig_strategy,
+        'gather_squads': gather_squads,
+        'gather_levels': gather_levels,
+        'monday_gather': monday_gather,
+        'pause_gather_sat': pause_gather_sat,
+        'daily_gather_recall': daily_gather_recall,
+        'daily_dw_enabled': daily_dw_enabled,
+        'daily_de_enabled': daily_de_enabled,
+        'daily_de_target': daily_de_target,
+        'daily_ds_target': daily_ds_target,
+        'daily_alliance_donate': daily_alliance_donate,
+        'daily_alliance_donate_count': daily_alliance_donate_count,
+    }
 
 # Priority-ordered trigger detection for the automatic cycle: task name →
 # notification template + match threshold (mirrors what each task uses).
@@ -387,8 +655,9 @@ class BotEngine:
     DAILY_DE_START_MINUTE = 0
     DAILY_DE_END_HOUR = 12
     DAILY_DE_END_MINUTE = 30
-    DAILY_DE_DEFAULT_TARGET = 40
-    DAILY_DS_DEFAULT_TARGET = 0
+    DAILY_DE_DEFAULT_TARGET = DEFAULT_DAILY_DE_TARGET
+    DAILY_DS_DEFAULT_TARGET = DEFAULT_DAILY_DS_TARGET
+    SETTINGS_VERSION = 3
     DAILY_DONATE_HOUR = 5
     DAILY_DONATE_MINUTE = 0
     DAILY_DONATE_RETRY_COOLDOWN = 300.0
@@ -517,142 +786,65 @@ class BotEngine:
             if user_id == acc.get('user_id'):
                 matched_acc = acc
                 break
-        self._rally_preference = copy.deepcopy(matched_acc.get('rally_preference', [])) if matched_acc else []
-        self._dig_strategy = matched_acc.get('dig_strategy', 'check_and_tap') if matched_acc else 'check_and_tap'
+        norm_cfg = normalize_account_tasks_config(matched_acc)
+        self._uses_unified_tasks_config = norm_cfg['uses_unified_tasks']
+        if enabled_tasks is None:
+            self.enabled_tasks = set(norm_cfg['enabled_tasks'])
+        self._rally_preference = norm_cfg['rally_preference']
+        self._dig_strategy = norm_cfg['dig_strategy']
+        self._monday_gather_enabled = norm_cfg['monday_gather']
 
-        gp = matched_acc.get('gather_preference') if matched_acc else None
-        if not isinstance(gp, dict):
-            gp = {}
-
-        if 'monday_gather' in gp:
-            self._monday_gather_enabled = bool(gp['monday_gather'])
-        elif matched_acc and 'monday_gather' in matched_acc:
-            self._monday_gather_enabled = bool(matched_acc['monday_gather'])
-        else:
-            self._monday_gather_enabled = False
-
-        if pause_gather_sat is not None:
-            self._pause_gather_sat = bool(pause_gather_sat)
-        elif 'pause_sat' in gp:
-            self._pause_gather_sat = bool(gp['pause_sat'])
-        elif matched_acc and 'pause_gather_sat' in matched_acc:
-            self._pause_gather_sat = bool(matched_acc['pause_gather_sat'])
-        else:
-            self._pause_gather_sat = True
-
-        if daily_gather_recall is not None:
-            self._daily_gather_recall = bool(daily_gather_recall)
-        elif 'daily_recall' in gp:
-            self._daily_gather_recall = bool(gp['daily_recall'])
-        elif matched_acc and 'daily_gather_recall' in matched_acc:
-            self._daily_gather_recall = bool(matched_acc['daily_gather_recall'])
-        else:
-            self._daily_gather_recall = True
-
-        dw_cfg = next(
-            (p for p in self._rally_preference if str(p.get('name', '')).strip().upper() == 'DW'),
-            None,
+        self._pause_gather_sat = (
+            bool(pause_gather_sat) if pause_gather_sat is not None else norm_cfg['pause_gather_sat']
         )
-        if daily_dw_enabled is not None:
-            self._daily_dw_enabled = bool(daily_dw_enabled)
-        elif dw_cfg is not None and 'daily_auto' in dw_cfg:
-            self._daily_dw_enabled = bool(dw_cfg['daily_auto'])
-        elif dw_cfg is not None and 'daily_dw' in dw_cfg:
-            self._daily_dw_enabled = bool(dw_cfg['daily_dw'])
-        elif matched_acc and 'daily_dw' in matched_acc:
-            self._daily_dw_enabled = bool(matched_acc['daily_dw'])
+        self._daily_gather_recall = (
+            bool(daily_gather_recall) if daily_gather_recall is not None else norm_cfg['daily_gather_recall']
+        )
+        self._daily_dw_enabled = (
+            bool(daily_dw_enabled) if daily_dw_enabled is not None else norm_cfg['daily_dw_enabled']
+        )
+        self._daily_de_enabled = (
+            bool(daily_de_enabled) if daily_de_enabled is not None else norm_cfg['daily_de_enabled']
+        )
+
+        if daily_de_target is not None:
+            if isinstance(daily_de_target, int) and not isinstance(daily_de_target, bool) and daily_de_target >= 1:
+                self._daily_de_target = int(daily_de_target)
+            else:
+                self._daily_de_target = self.DAILY_DE_DEFAULT_TARGET
         else:
-            self._daily_dw_enabled = True
+            self._daily_de_target = norm_cfg['daily_de_target']
 
-        de_cfg = next(
-            (p for p in self._rally_preference if str(p.get('name', '')).strip().upper() == 'DE'),
-            None,
-        )
-        if daily_de_enabled is not None:
-            self._daily_de_enabled = bool(daily_de_enabled)
-        elif de_cfg is not None and 'daily_auto' in de_cfg:
-            self._daily_de_enabled = bool(de_cfg['daily_auto'])
-        elif de_cfg is not None and 'daily_de' in de_cfg:
-            self._daily_de_enabled = bool(de_cfg['daily_de'])
-        elif matched_acc and 'daily_de' in matched_acc:
-            self._daily_de_enabled = bool(matched_acc['daily_de'])
+        if daily_ds_target is not None:
+            if isinstance(daily_ds_target, int) and not isinstance(daily_ds_target, bool) and daily_ds_target >= 0:
+                self._daily_ds_target = int(daily_ds_target)
+            else:
+                self._daily_ds_target = self.DAILY_DS_DEFAULT_TARGET
         else:
-            self._daily_de_enabled = True
+            self._daily_ds_target = norm_cfg['daily_ds_target']
 
-        raw_de_target = (
-            daily_de_target
-            if daily_de_target is not None
-            else (
-                de_cfg.get('daily_target')
-                if (de_cfg is not None and de_cfg.get('daily_target') is not None)
-                else (matched_acc.get('daily_de_target') if matched_acc else None)
-            )
+        self._daily_alliance_donate = (
+            bool(daily_alliance_donate) if daily_alliance_donate is not None else norm_cfg['daily_alliance_donate']
         )
-        if isinstance(raw_de_target, int) and not isinstance(raw_de_target, bool) and raw_de_target >= 1:
-            self._daily_de_target = int(raw_de_target)
+
+        if daily_alliance_donate_count is not None:
+            if (
+                isinstance(daily_alliance_donate_count, int)
+                and not isinstance(daily_alliance_donate_count, bool)
+                and daily_alliance_donate_count > 0
+            ):
+                self._daily_alliance_donate_count = int(daily_alliance_donate_count)
+            else:
+                self._daily_alliance_donate_count = None
         else:
-            self._daily_de_target = self.DAILY_DE_DEFAULT_TARGET
+            self._daily_alliance_donate_count = norm_cfg['daily_alliance_donate_count']
 
-        ds_cfg = next(
-            (p for p in self._rally_preference if str(p.get('name', '')).strip().upper() == 'DS'),
-            None,
+        self._gather_squads = (
+            list(gather_squads) if gather_squads else list(norm_cfg['gather_squads'])
         )
-        raw_ds_target = (
-            daily_ds_target
-            if daily_ds_target is not None
-            else (
-                ds_cfg.get('daily_target')
-                if (ds_cfg is not None and ds_cfg.get('daily_target') is not None)
-                else (
-                    ds_cfg.get('daily_limit')
-                    if (ds_cfg is not None and ds_cfg.get('daily_limit') is not None)
-                    else (matched_acc.get('daily_ds_target') if matched_acc else None)
-                )
-            )
+        self._gather_levels = (
+            list(gather_levels) if gather_levels else list(norm_cfg['gather_levels'])
         )
-        if isinstance(raw_ds_target, int) and not isinstance(raw_ds_target, bool) and raw_ds_target >= 0:
-            self._daily_ds_target = int(raw_ds_target)
-        else:
-            self._daily_ds_target = self.DAILY_DS_DEFAULT_TARGET
-
-        if daily_alliance_donate is not None:
-            self._daily_alliance_donate = bool(daily_alliance_donate)
-        elif matched_acc and 'daily_alliance_donate' in matched_acc:
-            self._daily_alliance_donate = bool(matched_acc['daily_alliance_donate'])
-        else:
-            self._daily_alliance_donate = True
-
-        raw_donate_count = (
-            daily_alliance_donate_count
-            if daily_alliance_donate_count is not None
-            else (matched_acc.get('daily_alliance_donate_count') if matched_acc else None)
-        )
-        if isinstance(raw_donate_count, int) and not isinstance(raw_donate_count, bool) and raw_donate_count > 0:
-            self._daily_alliance_donate_count = int(raw_donate_count)
-        else:
-            self._daily_alliance_donate_count = None
-
-        raw_gather_squads = (
-            gather_squads
-            if gather_squads is not None
-            else (
-                gp.get('squads')
-                if gp.get('squads') is not None
-                else (matched_acc.get('gather_squads', [2, 3]) if matched_acc else [2, 3])
-            )
-        )
-        self._gather_squads = list(raw_gather_squads) if raw_gather_squads else [2, 3]
-
-        raw_gather_levels = (
-            gather_levels
-            if gather_levels is not None
-            else (
-                gp.get('levels')
-                if gp.get('levels') is not None
-                else (matched_acc.get('gather_levels', [10, 9, 8, 7]) if matched_acc else [10, 9, 8, 7])
-            )
-        )
-        self._gather_levels = list(raw_gather_levels) if raw_gather_levels else [10, 9, 8, 7]
 
         raw_mode = recover_mode if recover_mode is not None else (
             matched_acc.get('recover', 'safe') if matched_acc else 'safe'
@@ -674,7 +866,7 @@ class BotEngine:
                 json.dumps(self._settings_fields_snapshot_locked(), ensure_ascii=False)
             )
 
-        self._load_saved_settings()
+        needs_settings_save = self._load_saved_settings()
 
         # Reconcile rally/gather mutual exclusion at startup (after persisted
         # settings load so runtime preferences take precedence).
@@ -685,6 +877,9 @@ class BotEngine:
             else:
                 self.enabled_tasks.discard('rally')
                 print("[*] Startup task reconciliation: no rally sub-task enabled — disabled 'rally'.")
+
+        if needs_settings_save:
+            self._save_settings()
 
         self._load_initial_squad_templates()
 
@@ -722,7 +917,7 @@ class BotEngine:
 
     def _settings_snapshot(self) -> dict:
         with self._config_lock:
-            snap = {'version': 2}
+            snap = {'version': self.SETTINGS_VERSION}
             snap.update(self._settings_fields_snapshot_locked())
             snap['config_baseline'] = copy.deepcopy(self._config_baseline)
             return snap
@@ -732,18 +927,27 @@ class BotEngine:
         path = self._settings_path
         if not path:
             return
-        tmp_path = path + '.tmp'
         with self._settings_save_lock:
             data = self._settings_snapshot()
+            tmp_path = None
             try:
-                parent = os.path.dirname(path)
+                parent = os.path.dirname(os.path.abspath(path))
                 if parent:
                     os.makedirs(parent, exist_ok=True)
-                with open(tmp_path, 'w', encoding='utf-8') as f:
+                fd, tmp_path = tempfile.mkstemp(prefix='.settings_', suffix='.tmp', dir=parent or None)
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
                     json.dump(data, f, ensure_ascii=False, indent=2)
+                    f.flush()
                 os.replace(tmp_path, path)
+                tmp_path = None
             except Exception as e:
                 print(f"[-] Failed to save settings to {path}: {e}")
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
     @staticmethod
     def _clean_int_list(values, allowed) -> list:
@@ -897,31 +1101,67 @@ class BotEngine:
 
         return merged, overridden
 
-    def _load_saved_settings(self):
+    @staticmethod
+    def _rally_subtask_enable_transitions(current_cfg: list, saved_base) -> Tuple[bool, bool]:
+        """Return (any_enabled_by_config, any_disabled_by_config) relative to saved_base."""
+        if not isinstance(saved_base, list):
+            return False, False
+        base_by_name = {}
+        for p in saved_base:
+            if isinstance(p, dict) and p.get('name'):
+                cname = str(p['name']).strip().upper()
+                if cname:
+                    base_by_name[cname] = p
+        cfg_by_name = {}
+        for p in current_cfg:
+            if isinstance(p, dict) and p.get('name'):
+                cname = str(p['name']).strip().upper()
+                if cname:
+                    cfg_by_name[cname] = p
+
+        any_enabled = False
+        any_disabled = False
+        for cname, cfg_p in cfg_by_name.items():
+            cfg_on = bool(cfg_p.get('enabled', False))
+            base_p = base_by_name.get(cname)
+            base_on = bool(base_p.get('enabled', False)) if base_p is not None else False
+            if cfg_on and not base_on:
+                any_enabled = True
+            elif not cfg_on and base_on:
+                any_disabled = True
+        for cname, base_p in base_by_name.items():
+            if cname not in cfg_by_name and bool(base_p.get('enabled', False)):
+                any_disabled = True
+        return any_enabled, any_disabled
+
+    def _load_saved_settings(self) -> bool:
         """Override config.py defaults with settings saved by a previous run.
 
         If a field in config.py changed compared to the saved `config_baseline`,
         the new config.py value wins over the cached runtime override and the
-        saved baseline is refreshed on disk. For `rally_preference`, the diff is
-        applied per rally sub-task and per field (with 3-way dict merge for nested
-        maps like ZB `any_squad_lead_levels`) so editing one sub-field in config.py
-        never resets unrelated runtime overrides such as `/enable zb`.
+        saved baseline is refreshed on disk. Both `enabled_tasks` (per task) and
+        `rally_preference` (per sub-task & field, with 3-way dict merge for maps
+        like ZB `any_squad_lead_levels`) merge at fine granularity so editing one
+        task or sub-field in config.py never resets unrelated runtime overrides.
+        Returns True when the settings file should be re-saved (after startup
+        reconciliation) to refresh the baseline or migrate v1/v2 -> v3.
         """
         path = self._settings_path
         if not path or not os.path.exists(path):
-            return
+            return False
         try:
             with open(path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
         except Exception as e:
             print(f"[-] Ignoring unreadable saved settings {path}: {e}")
-            return
+            return False
         if not isinstance(data, dict):
             print(f"[-] Ignoring malformed saved settings {path}")
-            return
+            return False
 
         saved_baseline = data.get('config_baseline')
         has_baseline = isinstance(saved_baseline, dict)
+        version_upgraded = data.get('version') != self.SETTINGS_VERSION
 
         def _config_changed(field: str) -> bool:
             return (
@@ -935,17 +1175,15 @@ class BotEngine:
         config_overridden = []
         baseline_changed = False
 
-        if _config_changed('enabled_tasks'):
-            config_overridden.append('enabled_tasks')
-        else:
-            tasks = data.get('enabled_tasks')
-            if isinstance(tasks, list):
-                self.enabled_tasks = {t for t in tasks if isinstance(t, str) and t in CYCLE_TASKS}
-                applied.append('enabled_tasks')
+        saved_rally_base = saved_baseline.get('rally_preference') if has_baseline else None
+        rally_subtask_enabled_by_config, rally_subtask_disabled_by_config = (
+            self._rally_subtask_enable_transitions(
+                self._config_baseline['rally_preference'], saved_rally_base
+            )
+        )
 
         rally = data.get('rally_preference')
         if isinstance(rally, list) and all(isinstance(p, dict) and p.get('name') for p in rally):
-            saved_rally_base = saved_baseline.get('rally_preference') if has_baseline else None
             merged_rally, rally_overridden = self._merge_rally_preference(
                 self._config_baseline['rally_preference'],
                 saved_rally_base,
@@ -959,6 +1197,73 @@ class BotEngine:
             applied.append('rally_preference')
         elif _config_changed('rally_preference'):
             config_overridden.append('rally_preference')
+
+        saved_tasks_raw = data.get('enabled_tasks')
+        saved_base_tasks_raw = saved_baseline.get('enabled_tasks') if has_baseline else None
+        current_cfg_tasks = set(self._config_baseline['enabled_tasks'])
+        if isinstance(saved_tasks_raw, list):
+            merged_tasks = {t for t in saved_tasks_raw if isinstance(t, str) and t in CYCLE_TASKS}
+            applied.append('enabled_tasks')
+            if isinstance(saved_base_tasks_raw, list):
+                saved_base_tasks = {
+                    t for t in saved_base_tasks_raw if isinstance(t, str) and t in CYCLE_TASKS
+                }
+                gather_enabled_by_config = False
+                for tname in SIMPLE_CYCLE_TASKS + ('gather',):
+                    in_cfg = tname in current_cfg_tasks
+                    in_base = tname in saved_base_tasks
+                    if in_cfg != in_base:
+                        config_overridden.append(f'tasks.{tname}.enabled')
+                        if in_cfg:
+                            merged_tasks.add(tname)
+                            if tname == 'gather':
+                                gather_enabled_by_config = True
+                        else:
+                            merged_tasks.discard(tname)
+
+                rally_master_added_by_config = (
+                    'rally' in current_cfg_tasks and 'rally' not in saved_base_tasks
+                )
+                rally_master_disabled_by_config = (
+                    not self._uses_unified_tasks_config
+                    and 'rally' not in current_cfg_tasks
+                    and 'rally' in saved_base_tasks
+                )
+                if current_cfg_tasks != saved_base_tasks:
+                    baseline_changed = True
+
+                any_rally_on = any(bool(p.get('enabled', False)) for p in self._rally_preference)
+                rally_activated_by_config = (
+                    rally_subtask_enabled_by_config
+                    or (rally_master_added_by_config and any_rally_on)
+                )
+
+                if rally_activated_by_config and not gather_enabled_by_config:
+                    merged_tasks.add('rally')
+                    merged_tasks.discard('gather')
+                elif gather_enabled_by_config and not rally_activated_by_config:
+                    merged_tasks.add('gather')
+                    merged_tasks.discard('rally')
+                    for p in self._rally_preference:
+                        p['enabled'] = False
+                elif rally_activated_by_config and gather_enabled_by_config:
+                    merged_tasks.add('rally')
+                    merged_tasks.discard('gather')
+                    print(
+                        "[*] Startup task reconciliation: both 'gather' and rally sub-task "
+                        "enabled in config — keeping 'rally' and disabling 'gather'."
+                    )
+                else:
+                    if rally_master_disabled_by_config:
+                        merged_tasks.discard('rally')
+                        for p in self._rally_preference:
+                            p['enabled'] = False
+                        config_overridden.append('tasks.rally.enabled')
+                    elif rally_subtask_disabled_by_config and not any_rally_on:
+                        merged_tasks.discard('rally')
+            self.enabled_tasks = merged_tasks
+        elif _config_changed('enabled_tasks'):
+            config_overridden.append('enabled_tasks')
 
         if _config_changed('dig_strategy'):
             config_overridden.append('dig_strategy')
@@ -1077,8 +1382,7 @@ class BotEngine:
             not has_baseline
             or any(k not in saved_baseline for k in self._config_baseline)
         )
-        if config_overridden or baseline_incomplete or baseline_changed:
-            self._save_settings()
+        return bool(config_overridden or baseline_incomplete or baseline_changed or version_upgraded)
 
     def _squad_template_path(self, squad_id: int) -> str:
         uid_slug = (self.user_id or 'default').replace('/', '_').replace('\\', '_')

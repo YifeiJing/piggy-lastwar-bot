@@ -407,6 +407,22 @@ class TestAltCycleAndFinally(unittest.TestCase):
                 any('No gold_mine_pos configured' in str(c) for c in print_mock.call_args_list)
             )
 
+    def test_resolve_alt_account_supports_unified_tasks_gather(self):
+        acc = alt_main.resolve_alt_account({
+            'user_id': 'alt_unified',
+            'mode': 'alt',
+            'tasks': {
+                'gather': {
+                    'squads': [1, 2, 3, 4],
+                    'levels': [10, 9, 8],
+                    'pause_sat': True,
+                },
+            },
+        })
+        self.assertEqual(acc['gather_preference']['squads'], [1, 2, 3, 4])
+        self.assertEqual(acc['gather_preference']['levels'], [10, 9, 8])
+        self.assertTrue(acc['gather_preference']['pause_sat'])
+
     def test_cycle_uses_default_7s_base_and_3s_mine_wait_timings(self):
         call_log = []
 

@@ -13,73 +13,84 @@ ACCOUNTS = [
         'driver': 'mumu',  # 'adb' or 'mumu'
         # 'device_id': '172.29.160.1:5555',
         'simulator_index': 0,  # either use device_id or mumu ipc based simulator_index, not both
-        # Omit 'enabled_tasks' to run all cycle tasks:
-        #   help, dig, lucky_gift, rally, congratulations, gather.
-        # Note: 'rally' and 'gather' are mutually exclusive; at startup BotEngine
-        # reconciles them automatically (keeps 'rally' if any rally_preference
-        # sub-task is enabled, otherwise keeps 'gather').
-        # 'launch' always runs and cannot be disabled.
-        # List only the tasks you want active for this account:
-        # 'enabled_tasks': ['help', 'dig'],
         # 'cycle_interval': 3.0,
-        # Dig collection strategy: 'check_and_tap' (default) or 'pre_tap'
-        'dig_strategy': 'check_and_tap',
         # Recovery mode: 'off', 'safe' (press_back/reconnect only), or 'full' (also restarts app)
         'recover': 'safe',
-        # Daily 05:00 Alliance Tech normal donation (default True; toggle via /enable donate or /disable donate)
-        'daily_alliance_donate': True,
-        # Optional max normal donations for daily 05:00 auto-donate (None or 0 = donate all remaining; manual /run donate is unaffected)
-        # 'daily_alliance_donate_count': 10,
         'game_package': 'com.fun.lastwar.gp',
-        'gather_preference': {
-            'squads': [2, 3],
-            'levels': [10, 9, 8, 7],
-            'monday_gather': False,  # Weekly: Sun 23:00-Mon 11:00 prep | Tue 10:50-10:59 recall
-            'pause_sat': True,       # Auto-pause gather Sat 11:00 -> Sun 11:00 (Kill Event)
-            'daily_recall': True,    # Daily 10:55 recall all gathering squads (resume 11:30 or /enable gather; Mon with monday_gather recalls after 11:00)
+        # Unified per-task configuration (each task has its own 'enabled' flag).
+        # - 'launch' always runs and cannot be disabled.
+        # - 'gather' and 'rally' sub-tasks (DE/DS/DW/ZB) are mutually exclusive:
+        #   'rally' is automatically derived from whether any sub-task is enabled.
+        #   If both are enabled on initial start, 'rally' wins and 'gather' is disabled;
+        #   afterwards, whichever side is newly flipped to True in config.py wins.
+        # - Legacy top-level keys (enabled_tasks, dig_strategy, gather_preference,
+        #   rally_preference, daily_alliance_donate, daily_alliance_donate_count)
+        #   remain supported for backward compatibility.
+        'tasks': {
+            'help': {'enabled': True},
+            'dig': {
+                'enabled': True,
+                'strategy': 'check_and_tap',  # 'check_and_tap' (default) or 'pre_tap'
+            },
+            'lucky_gift': {'enabled': True},
+            'congratulations': {'enabled': True},
+            'donate': {
+                'enabled': True,      # Daily 05:00 Alliance Tech normal donation (/enable donate | /disable donate)
+                'daily_count': None,  # Optional max normal donations (None or 0 = donate all remaining; manual /run donate unaffected)
+            },
+            'gather': {
+                'enabled': True,
+                'squads': [2, 3],
+                'levels': [10, 9, 8, 7],
+                'monday_gather': False,  # Weekly: Sun 23:00-Mon 11:00 prep | Tue 10:50-10:59 recall
+                'pause_sat': True,       # Auto-pause gather Sat 11:00 -> Sun 11:00 (Kill Event)
+                'daily_recall': True,    # Daily 10:55 recall all gathering squads (resume 11:30 or /enable gather; Mon with monday_gather recalls after 11:00)
+            },
+            'rally': {
+                'DE': {  # Doom Elite
+                    'enabled': False,
+                    'level': [30, 30],  # [min_level, max_level]
+                    'squads': [2, 3],   # Squad IDs (1..4) allowed to join DE rallies
+                    'daily_auto': True, # Auto-enable DE after daily DW (or 11:00 if daily DW off) until daily_target joins or 12:30, then resume gather
+                    'daily_target': 40, # Target DE joins before closing DE and resuming gather
+                    'whitelist': [],
+                },
+                'DS': {  # 鐵血戰車 (name configured via RALLY_DS_NAME)
+                    'enabled': False,
+                    'level': [30, 30],  # [min_level, max_level]
+                    'squads': [2, 3],   # Squad IDs (1..4) allowed to join DS rallies (same as DE, lower priority than DE)
+                    'daily_target': 0,  # Optional daily DS join limit (0 = unlimited, 11:00-10:59)
+                    'whitelist': [],
+                },
+                'DW': {  # Doom Walker
+                    'enabled': False,
+                    'level': [210, 220],  # [min_level, max_level]
+                    'squads': [1],        # Squad IDs (1..4) allowed to join DW rallies (IDLE only)
+                    'daily_auto': True,   # Auto-enable DW at 11:00 (Mon with monday_gather waits for post-11:00 recall & all squads IDLE); ends after 1 DW join or at 11:30
+                    'whitelist': [],
+                },
+                'ZB': {  # Zombie Boss
+                    'enabled': False,
+                    'level': 70,
+                    'squads': [1],               # Configured squads (strictly enforced for ZB > any_squad_max_level)
+                    'any_squad_max_level': 65,   # ZB <= this level allows any IDLE/RETURNING squad (0 = off)
+                    'any_squad_lead_levels': {}, # Optional {lead_name: max_level} overriding any_squad_max_level per rally lead
+                    'whitelist': [],
+                },
+            },
         },
-        # 'rally_preference' : [
-        #     {
-        #         'name': 'DE', # Doom Elite
-        #         'enabled': False,
-        #         'level': [30, 30],  # [min_level, max_level]
-        #         'squads': [2, 3],   # Squad IDs (1..4) allowed to join DE rallies
-        #         'daily_auto': True, # Auto-enable DE after daily DW (or 11:00 if daily DW off) until daily_target joins or 12:30, then resume gather
-        #         'daily_target': 40, # Target DE joins before closing DE and resuming gather
-        #         'whitelist': []
-        #     },
-        #     {
-        #         'name': 'DS', # 鐵血戰車 (name configured via RALLY_DS_NAME)
-        #         'enabled': False,
-        #         'level': [30, 30],  # [min_level, max_level]
-        #         'squads': [2, 3],   # Squad IDs (1..4) allowed to join DS rallies (same as DE, lower priority than DE)
-        #         'daily_target': 0,  # Optional daily DS join limit (0 = unlimited, 11:00-10:59)
-        #         'whitelist': []
-        #     },
-        #     {
-        #         'name': 'DW', # Doom Walker
-        #         'enabled': False,
-        #         'level': [210, 220],  # [min_level, max_level]
-        #         'squads': [1],      # Squad IDs (1..4) allowed to join DW rallies (IDLE only)
-        #         'daily_auto': True, # Auto-enable DW at 11:00 (Mon with monday_gather waits for post-11:00 recall & all squads IDLE); ends after 1 DW join or at 11:30
-        #         'whitelist': []
-        #     },
-        #     {
-        #         'name': 'ZB', # Zombie Boss
-        #         'enabled': True,
-        #         'level': 70,
-        #         'squads': [1],               # Configured squads (strictly enforced for ZB > any_squad_max_level)
-        #         'any_squad_max_level': 65,   # ZB <= this level allows any IDLE/RETURNING squad (0 = off)
-        #         'any_squad_lead_levels': {}, # Optional {lead_name: max_level} overriding any_squad_max_level per rally lead
-        #         'whitelist': []
-        #     }
-        # ]
     },
     # {
     #     'user_id': 'player2',
     #     'driver': 'mumu',
     #     'simulator_index': 1,
-    #     'enabled_tasks': ['help', 'lucky_gift'],
+    #     'tasks': {
+    #         'help': {'enabled': True},
+    #         'dig': {'enabled': False},
+    #         'lucky_gift': {'enabled': True},
+    #         'congratulations': {'enabled': False},
+    #         'gather': {'enabled': False},
+    #     },
     # },
     # ---- Optional ALT account entry (handled by alt_main.py; ignored by main.py) ----
     # Default 'mode' when omitted is 'main'. Entries with 'mode': 'alt' run as a

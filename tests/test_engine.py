@@ -1800,7 +1800,7 @@ class TestSquadTrackingAndGatherScheduling(EngineTestCase):
         self.assertEqual(e1._gather_levels, [8, 7])
         with open(path, encoding='utf-8') as f:
             migrated = json.load(f)
-        self.assertEqual(migrated['version'], 2)
+        self.assertEqual(migrated['version'], 3)
         self.assertEqual(migrated['config_baseline']['recover_mode'], 'safe')
         self.assertEqual(migrated['config_baseline']['gather_levels'], [10, 9])
 
@@ -5922,6 +5922,476 @@ class TestDailyRecallAndAutoDW(EngineTestCase):
         e._update_squad_state(frame)
         self.assertEqual(e.squad_states[1], TeamState.IDLE)
         self.assertEqual(e._squad_miss_counts[1], 0)
+
+
+class TestUnifiedTasksConfigSchema(EngineTestCase):
+    """Wave 7: Unified per-task `tasks` schema, v3 3-way merge, and gather/rally arbitration."""
+
+    def test_normalize_unified_tasks_schema_and_shorthands(self):
+        acc = {
+            'user_id': 'u_unified',
+            'tasks': {
+                'help': {'enabled': True},
+                'dig': {'enabled': False, 'strategy': 'pre_tap'},
+                'lucky_gift': False,
+                'congratulations': True,
+                'donate': {'enabled': False, 'daily_count': 12},
+                'gather': {
+                    'enabled': False,
+                    'squads': [2, 3, 4],
+                    'levels': [10, 9],
+                    'monday_gather': True,
+                    'pause_sat': False,
+                    'daily_recall': False,
+                },
+                'rally': {
+                    'de': {'enabled': False, 'level': [25, 30], 'squads': [2, 3], 'daily_auto': False, 'daily_target': 35, 'whitelist': []},
+                    'ds': {'enabled': False, 'level': [30, 30], 'squads': [2, 3], 'daily_target': 50, 'whitelist': []},
+                    'dw': {'enabled': False, 'level': [210, 220], 'squads': [1], 'daily_auto': False, 'whitelist': ['Lead']},
+                    'zb': {
+                        'enabled': True,
+                        'level': 80,
+                        'squads': [1],
+                        'any_squad_max_level': 65,
+                        'any_squad_lead_levels': {'Alice': 85},
+                        'whitelist': ['VIP'],
+                    },
+                },
+            },
+        }
+        norm = engine_mod.normalize_account_tasks_config(acc)
+        self.assertTrue(norm['uses_unified_tasks'])
+        self.assertEqual(norm['enabled_tasks'], {'help', 'congratulations', 'rally'})
+        self.assertEqual(norm['dig_strategy'], 'pre_tap')
+        self.assertFalse(norm['daily_alliance_donate'])
+        self.assertEqual(norm['daily_alliance_donate_count'], 12)
+        self.assertEqual(norm['gather_squads'], [2, 3, 4])
+        self.assertEqual(norm['gather_levels'], [10, 9])
+        self.assertTrue(norm['monday_gather'])
+        self.assertFalse(norm['pause_gather_sat'])
+        self.assertFalse(norm['daily_gather_recall'])
+        self.assertFalse(norm['daily_de_enabled'])
+        self.assertEqual(norm['daily_de_target'], 35)
+        self.assertEqual(norm['daily_ds_target'], 50)
+        self.assertFalse(norm['daily_dw_enabled'])
+        by_name = {p['name']: p for p in norm['rally_preference']}
+        self.assertEqual(set(by_name.keys()), {'DE', 'DS', 'DW', 'ZB'})
+        self.assertTrue(by_name['ZB']['enabled'])
+        self.assertEqual(by_name['ZB']['any_squad_lead_levels'], {'Alice': 85})
+
+    def test_normalize_rally_bool_shorthand_and_enabled_false_guard(self):
+        norm_bool = engine_mod.normalize_account_tasks_config({
+            'tasks': {
+                'gather': {'enabled': False},
+                'rally': {'zb': True, 'de': False},
+            },
+        })
+        by_name = {p['name']: p for p in norm_bool['rally_preference']}
+        self.assertIn('ZB', by_name)
+        self.assertTrue(by_name['ZB']['enabled'])
+        self.assertEqual(by_name['ZB']['level'], 70)
+        self.assertEqual(by_name['ZB']['squads'], [1])
+        self.assertIn('rally', norm_bool['enabled_tasks'])
+
+        # Accidental top-level 'enabled': False inside tasks['rally'] must not create an 'ENABLED' monster
+        norm_guard = engine_mod.normalize_account_tasks_config({
+            'tasks': {
+                'gather': {'enabled': False},
+                'rally': {'enabled': False, 'ZB': {'enabled': True, 'level': 80}},
+            },
+        })
+        names = [p['name'] for p in norm_guard['rally_preference']]
+        self.assertNotIn('ENABLED', names)
+        self.assertFalse(norm_guard['rally_preference'][0]['enabled'])
+        self.assertNotIn('rally', norm_guard['enabled_tasks'])
+
+    def test_normalize_mixed_config_prefers_unified_tasks_over_legacy(self):
+        acc = {
+            'user_id': 'u_mixed',
+            'enabled_tasks': ['help', 'gather'],
+            'dig_strategy': 'check_and_tap',
+            'daily_alliance_donate': True,
+            'daily_alliance_donate_count': 5,
+            'gather_preference': {'squads': [2], 'levels': [10], 'pause_sat': True},
+            'tasks': {
+                'help': {'enabled': False},
+                'dig': {'enabled': True, 'strategy': 'pre_tap'},
+                'donate': {'enabled': False, 'daily_count': 15},
+                'gather': {'enabled': False, 'squads': [2, 3, 4], 'pause_sat': False},
+                'rally': {'ZB': {'enabled': True, 'level': 75, 'squads': [1], 'whitelist': []}},
+            },
+        }
+        norm = engine_mod.normalize_account_tasks_config(acc)
+        self.assertNotIn('help', norm['enabled_tasks'])
+        self.assertIn('dig', norm['enabled_tasks'])
+        self.assertIn('rally', norm['enabled_tasks'])
+        self.assertNotIn('gather', norm['enabled_tasks'])
+        self.assertEqual(norm['dig_strategy'], 'pre_tap')
+        self.assertFalse(norm['daily_alliance_donate'])
+        self.assertEqual(norm['daily_alliance_donate_count'], 15)
+        self.assertEqual(norm['gather_squads'], [2, 3, 4])
+        self.assertFalse(norm['pause_gather_sat'])
+
+    def test_engine_startup_with_unified_tasks_and_initial_reconciliation(self):
+        from unittest import mock
+
+        # 1. Both gather and ZB enabled on fresh start -> rally wins, gather disabled
+        cfg_both = [{
+            'user_id': 'u_both',
+            'tasks': {
+                'help': {'enabled': True},
+                'dig': {'enabled': True, 'strategy': 'pre_tap'},
+                'lucky_gift': {'enabled': False},
+                'congratulations': {'enabled': True},
+                'donate': {'enabled': True, 'daily_count': 9},
+                'gather': {'enabled': True, 'squads': [2, 3, 4], 'levels': [10, 9]},
+                'rally': {'ZB': {'enabled': True, 'level': 80, 'squads': [1], 'whitelist': []}},
+            },
+        }]
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_both):
+            e_both = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='u_both')
+        self.assertEqual(e_both.enabled_tasks, {'help', 'dig', 'congratulations', 'rally'})
+        self.assertEqual(e_both._dig_strategy, 'pre_tap')
+        self.assertEqual(e_both._daily_alliance_donate_count, 9)
+
+        # 2. Both gather and rally disabled -> both remain off
+        cfg_none = [{
+            'user_id': 'u_none',
+            'tasks': {
+                'help': {'enabled': True},
+                'dig': {'enabled': False},
+                'lucky_gift': {'enabled': False},
+                'congratulations': {'enabled': False},
+                'gather': {'enabled': False},
+                'rally': {'ZB': {'enabled': False, 'level': 80, 'squads': [1], 'whitelist': []}},
+            },
+        }]
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_none):
+            e_none = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='u_none')
+        self.assertEqual(e_none.enabled_tasks, {'help'})
+
+    def test_v3_per_task_three_way_merge_and_gather_rally_arbitration(self):
+        import copy
+        import json
+        from unittest import mock
+
+        path = os.path.join(self._tmp.name, 'settings_v3_merge.json')
+        cfg_v1 = [{
+            'user_id': 'u_v3',
+            'tasks': {
+                'help': {'enabled': True},
+                'dig': {'enabled': True, 'strategy': 'pre_tap'},
+                'lucky_gift': {'enabled': True},
+                'congratulations': {'enabled': True},
+                'donate': {'enabled': True, 'daily_count': 10},
+                'gather': {'enabled': False, 'squads': [2, 3, 4], 'levels': [10, 9, 8, 7]},
+                'rally': {
+                    'DE': {'enabled': False, 'level': [30, 30], 'squads': [2, 3], 'whitelist': []},
+                    'ZB': {'enabled': True, 'level': 80, 'squads': [1], 'whitelist': [], 'any_squad_max_level': 65},
+                },
+            },
+        }]
+
+        # 1. Start with cfg_v1, then at runtime: /disable help and /enable gather
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v1):
+            e1 = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='u_v3', settings_path=path)
+            e1.set_notifier(lambda _m: None)
+            e1.disable_task('help')
+            e1.enable_task('gather')
+
+        with open(path, encoding='utf-8') as f:
+            saved1 = json.load(f)
+        self.assertEqual(saved1['version'], 3)
+
+        # 2. Edit config.py: disable ONLY dig (and change donate.daily_count 10 -> 15).
+        #    Runtime /disable help and /enable gather MUST stay intact!
+        cfg_v2 = copy.deepcopy(cfg_v1)
+        cfg_v2[0]['tasks']['dig']['enabled'] = False
+        cfg_v2[0]['tasks']['donate']['daily_count'] = 15
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v2):
+            e2 = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='u_v3', settings_path=path)
+            e2.set_notifier(lambda _m: None)
+        self.assertNotIn('dig', e2.enabled_tasks)
+        self.assertNotIn('help', e2.enabled_tasks)
+        self.assertIn('gather', e2.enabled_tasks)
+        self.assertNotIn('rally', e2.enabled_tasks)
+        self.assertEqual(e2._daily_alliance_donate_count, 15)
+
+        # 3. Edit config.py: flip ONLY rally.DE.enabled False -> True (leaving gather.enabled=False).
+        #    Rally wins arbitration: activates rally, disables runtime gather!
+        cfg_v3 = copy.deepcopy(cfg_v2)
+        cfg_v3[0]['tasks']['rally']['DE']['enabled'] = True
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v3):
+            e3 = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='u_v3', settings_path=path)
+            e3.set_notifier(lambda _m: None)
+        self.assertIn('rally', e3.enabled_tasks)
+        self.assertNotIn('gather', e3.enabled_tasks)
+        by_name3 = {p['name']: p for p in e3._rally_preference}
+        self.assertTrue(by_name3['DE']['enabled'])
+        self.assertFalse(by_name3['ZB']['enabled'])  # runtime gather had turned ZB off; ZB.enabled unchanged in config
+
+        # 4. Edit config.py: flip ONLY gather.enabled False -> True (forgetting to turn DE off).
+        #    Gather wins arbitration: activates gather, turns off rally & all rally sub-tasks!
+        cfg_v4 = copy.deepcopy(cfg_v3)
+        cfg_v4[0]['tasks']['gather']['enabled'] = True
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v4):
+            e4 = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='u_v3', settings_path=path)
+            e4.set_notifier(lambda _m: None)
+        self.assertIn('gather', e4.enabled_tasks)
+        self.assertNotIn('rally', e4.enabled_tasks)
+        self.assertTrue(all(not p['enabled'] for p in e4._rally_preference))
+
+        # 5. Edit config.py: flip rally.ZB.enabled True -> False (no sub-task enabled), then flip BOTH
+        #    gather.enabled (False -> True) and rally.DE.enabled (False -> True) simultaneously -> rally wins tie!
+        cfg_v5 = copy.deepcopy(cfg_v4)
+        cfg_v5[0]['tasks']['gather']['enabled'] = False
+        cfg_v5[0]['tasks']['rally']['DE']['enabled'] = False
+        cfg_v5[0]['tasks']['rally']['ZB']['enabled'] = False
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v5):
+            e5 = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='u_v3', settings_path=path)
+        self.assertNotIn('gather', e5.enabled_tasks)
+        self.assertNotIn('rally', e5.enabled_tasks)
+
+        cfg_v6 = copy.deepcopy(cfg_v5)
+        cfg_v6[0]['tasks']['gather']['enabled'] = True
+        cfg_v6[0]['tasks']['rally']['DE']['enabled'] = True
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v6):
+            e6 = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='u_v3', settings_path=path)
+        self.assertIn('rally', e6.enabled_tasks)
+        self.assertNotIn('gather', e6.enabled_tasks)
+        by_name6 = {p['name']: p for p in e6._rally_preference}
+        self.assertTrue(by_name6['DE']['enabled'])
+
+    def test_v3_disabling_one_rally_subtask_in_config_preserves_other_runtime_subtask(self):
+        import copy
+        from unittest import mock
+
+        path = os.path.join(self._tmp.name, 'settings_v3_partial_rally.json')
+        cfg_v1 = [{
+            'user_id': 'u_part',
+            'tasks': {
+                'gather': {'enabled': False},
+                'rally': {
+                    'DE': {'enabled': False, 'level': [30, 30], 'squads': [2, 3], 'whitelist': []},
+                    'ZB': {'enabled': True, 'level': 80, 'squads': [1], 'whitelist': []},
+                },
+            },
+        }]
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v1):
+            e1 = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='u_part', settings_path=path)
+            e1.set_notifier(lambda _m: None)
+            e1.enable_task('de')  # runtime now has both DE=True and ZB=True
+
+        # Disable ONLY ZB in config.py -> runtime DE must remain enabled AND 'rally' stays active
+        cfg_v2 = copy.deepcopy(cfg_v1)
+        cfg_v2[0]['tasks']['rally']['ZB']['enabled'] = False
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v2):
+            e2 = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='u_part', settings_path=path)
+            e2.set_notifier(lambda _m: None)
+        by_name2 = {p['name']: p for p in e2._rally_preference}
+        self.assertFalse(by_name2['ZB']['enabled'])
+        self.assertTrue(by_name2['DE']['enabled'])
+        self.assertIn('rally', e2.enabled_tasks)
+
+        # Now if runtime only has ZB=True and config disables ZB -> 'rally' is discarded cleanly
+        e2.disable_task('de')
+        e2.enable_task('zb')
+        cfg_v3 = copy.deepcopy(cfg_v1)
+        cfg_v3[0]['tasks']['rally']['ZB']['enabled'] = True
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v3):
+            BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='u_part', settings_path=path)
+        cfg_v4 = copy.deepcopy(cfg_v3)
+        cfg_v4[0]['tasks']['rally']['ZB']['enabled'] = False
+        with mock.patch.object(engine_mod, 'ACCOUNTS', cfg_v4):
+            e4 = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='u_part', settings_path=path)
+        self.assertNotIn('rally', e4.enabled_tasks)
+        self.assertTrue(all(not p['enabled'] for p in e4._rally_preference))
+
+    def test_v2_to_v3_lossless_migration_when_config_switches_to_unified_tasks(self):
+        import json
+        from unittest import mock
+
+        path = os.path.join(self._tmp.name, 'settings_v2_to_v3.json')
+        legacy_cfg = [{
+            'user_id': 'u_mig',
+            'cycle_interval': 3.0,
+            'enabled_tasks': ['help', 'dig', 'lucky_gift', 'rally', 'congratulations'],
+            'dig_strategy': 'pre_tap',
+            'recover': 'full',
+            'daily_alliance_donate_count': 10,
+            'gather_preference': {
+                'squads': [2, 3, 4],
+                'levels': [10, 9, 8, 7],
+                'monday_gather': True,
+                'pause_sat': True,
+                'daily_recall': True,
+            },
+            'rally_preference': [
+                {'name': 'DE', 'enabled': False, 'level': [30, 30], 'squads': [2, 3], 'daily_auto': True, 'daily_target': 40, 'whitelist': []},
+                {'name': 'DS', 'enabled': False, 'level': [30, 30], 'squads': [2, 3], 'whitelist': []},
+                {'name': 'ZB', 'enabled': True, 'level': 80, 'squads': [1], 'whitelist': ['VIP'], 'any_squad_max_level': 65, 'any_squad_lead_levels': {'Alice': 85}},
+            ],
+        }]
+
+        # Simulate pre-existing v2 settings file with runtime /enable de, /enable ds, daily_de_target=25, daily_ds_target=150
+        v2_baseline = {
+            'enabled_tasks': ['congratulations', 'dig', 'help', 'lucky_gift', 'rally'],
+            'rally_preference': legacy_cfg[0]['rally_preference'],
+            'dig_strategy': 'pre_tap',
+            'recover_mode': 'full',
+            'cycle_interval': 3.0,
+            'gather_squads': [2, 3, 4],
+            'gather_levels': [10, 9, 8, 7],
+            'monday_gather': True,
+            'pause_gather_sat': True,
+            'daily_gather_recall': True,
+            'daily_dw_enabled': True,
+            'daily_de_enabled': True,
+            'daily_de_target': 40,
+            'daily_ds_target': 0,
+            'daily_alliance_donate': True,
+        }
+        v2_runtime = dict(v2_baseline)
+        v2_runtime['version'] = 2
+        v2_runtime['daily_de_target'] = 25
+        v2_runtime['daily_ds_target'] = 150
+        v2_runtime['rally_preference'] = [
+            {'name': 'DE', 'enabled': True, 'level': [30, 30], 'squads': [2, 3], 'daily_auto': True, 'daily_target': 40, 'whitelist': []},
+            {'name': 'DS', 'enabled': True, 'level': [30, 30], 'squads': [2, 3], 'whitelist': []},
+            {'name': 'ZB', 'enabled': True, 'level': 80, 'squads': [1], 'whitelist': ['VIP'], 'any_squad_max_level': 65, 'any_squad_lead_levels': {'Alice': 85}},
+        ]
+        v2_runtime['config_baseline'] = v2_baseline
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(v2_runtime, f, ensure_ascii=False, indent=2)
+
+        # Now user migrates config.py to logically identical unified 'tasks' schema
+        unified_cfg = [{
+            'user_id': 'u_mig',
+            'cycle_interval': 3.0,
+            'recover': 'full',
+            'tasks': {
+                'help': {'enabled': True},
+                'dig': {'enabled': True, 'strategy': 'pre_tap'},
+                'lucky_gift': {'enabled': True},
+                'congratulations': {'enabled': True},
+                'donate': {'enabled': True, 'daily_count': 10},
+                'gather': {
+                    'enabled': False,
+                    'squads': [2, 3, 4],
+                    'levels': [10, 9, 8, 7],
+                    'monday_gather': True,
+                    'pause_sat': True,
+                    'daily_recall': True,
+                },
+                'rally': {
+                    'DE': {'enabled': False, 'level': [30, 30], 'squads': [2, 3], 'daily_auto': True, 'daily_target': 40, 'whitelist': []},
+                    'DS': {'enabled': False, 'level': [30, 30], 'squads': [2, 3], 'whitelist': []},
+                    'ZB': {'enabled': True, 'level': 80, 'squads': [1], 'whitelist': ['VIP'], 'any_squad_max_level': 65, 'any_squad_lead_levels': {'Alice': 85}},
+                },
+            },
+        }]
+        with mock.patch.object(engine_mod, 'ACCOUNTS', unified_cfg):
+            e = BotEngine(RecoverDriver(), cycle_interval=3.0, logger=self.logger, user_id='u_mig', settings_path=path)
+
+        # Zero false overrides: all runtime Telegram settings preserved & file migrated to v3
+        by_name = {p['name']: p for p in e._rally_preference}
+        self.assertTrue(by_name['DE']['enabled'])
+        self.assertTrue(by_name['DS']['enabled'])
+        self.assertTrue(by_name['ZB']['enabled'])
+        self.assertEqual(e._daily_de_target, 25)
+        self.assertEqual(e._daily_ds_target, 150)
+        self.assertEqual(e._daily_alliance_donate_count, 10)
+        self.assertIn('rally', e.enabled_tasks)
+        self.assertNotIn('gather', e.enabled_tasks)
+
+        with open(path, encoding='utf-8') as f:
+            upgraded = json.load(f)
+        self.assertEqual(upgraded['version'], 3)
+
+    def test_config_example_and_main_wiring_with_unified_tasks(self):
+        import importlib.util
+        from unittest import mock
+        import main as main_mod
+
+        example_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            'config.example.py',
+        )
+        spec = importlib.util.spec_from_file_location('_cfg_example_wave7', example_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        main_acc = mod.ACCOUNTS[0]
+        self.assertIn('tasks', main_acc)
+        norm = engine_mod.normalize_account_tasks_config(main_acc)
+        self.assertTrue(norm['uses_unified_tasks'])
+        self.assertIn('gather', norm['enabled_tasks'])
+        self.assertNotIn('rally', norm['enabled_tasks'])
+        self.assertEqual(norm['dig_strategy'], 'check_and_tap')
+        self.assertTrue(norm['daily_alliance_donate'])
+        self.assertIsNone(norm['daily_alliance_donate_count'])
+
+        # main.py must pass enabled_tasks=None when acc defines 'tasks' (even if legacy 'enabled_tasks' lingers)
+        seen_kwargs = []
+
+        class DummyEngine:
+            def __init__(self, drv, **kwargs):
+                seen_kwargs.append(kwargs)
+                self.ocr_engine = type('O', (), {'_engine': lambda self: None})()
+                self._thread = None
+
+            def set_notifier(self, fn):
+                pass
+
+            def set_photo_notifier(self, fn):
+                pass
+
+            def set_image_notifier(self, fn):
+                pass
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+        class DummyController:
+            def __init__(self, engines, drivers, auto_start=False):
+                pass
+
+            def run(self):
+                return 0
+
+        accounts = [
+            {
+                'user_id': 'u_new',
+                'driver': 'mumu',
+                'simulator_index': 0,
+                'enabled_tasks': ['help'],  # lingering legacy key
+                'tasks': {'help': {'enabled': False}, 'dig': {'enabled': True}},
+            },
+            {
+                'user_id': 'u_old',
+                'driver': 'mumu',
+                'simulator_index': 1,
+                'enabled_tasks': ['help', 'dig'],
+            },
+        ]
+        with (
+            mock.patch.object(main_mod, 'setup_file_logging'),
+            mock.patch.object(main_mod, 'cleanup_old_files', return_value=0),
+            mock.patch.object(main_mod, 'prune_activity_db', return_value=0),
+            mock.patch.object(main_mod, 'ACCOUNTS', accounts),
+            mock.patch.object(main_mod, 'build_driver', return_value=RecoverDriver()),
+            mock.patch.object(main_mod, 'BotEngine', DummyEngine),
+            mock.patch.object(main_mod, 'TELEGRAM_BOT_TOKEN', 'dummy-token'),
+            mock.patch.object(main_mod, 'TelegramController', DummyController),
+            mock.patch.object(main_mod, '_shutdown'),
+        ):
+            rc = main_mod.main([])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen_kwargs), 2)
+        self.assertIsNone(seen_kwargs[0]['enabled_tasks'])
+        self.assertEqual(seen_kwargs[1]['enabled_tasks'], ['help', 'dig'])
 
 
 if __name__ == '__main__':

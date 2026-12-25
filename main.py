@@ -140,8 +140,9 @@ def main(argv=None) -> int:
         try:
             drv = build_driver(acc)
             print(f"[*] {uid}: using {type(drv).__name__} driver")
+            enabled_tasks_arg = None if isinstance(acc.get('tasks'), dict) else acc.get('enabled_tasks')
             eng = BotEngine(drv, cycle_interval=acc.get('cycle_interval', 3.0), user_id=uid,
-                            enabled_tasks=acc.get('enabled_tasks'),
+                            enabled_tasks=enabled_tasks_arg,
                             settings_path=settings_path_for(uid))
             if not ocr_warmed:
                 eng.ocr_engine._engine()
