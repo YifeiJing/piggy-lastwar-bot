@@ -1097,7 +1097,7 @@ class TestDigTaskRegressions(unittest.TestCase):
     def test_pre_tap_burst_taps_with_human_cadence_and_stops_on_kill(self):
         from unittest import mock
 
-        # 1. MuMu-like driver accepting hold_time: verifies 35-45ms hold_time + 25-55ms gaps
+        # 1. MuMu-like driver accepting hold_time: verifies 35-42ms hold_time + 18-28ms gaps at (449, 701) jitter=4
         now = [500.0]
         tap_calls = []
         burst_sleeps = []
@@ -1122,14 +1122,21 @@ class TestDigTaskRegressions(unittest.TestCase):
             ok = task.wait_and_collect_gift(timeout=30.0, pre_tap_lead=2.0, pre_tap_duration=4.0)
 
         self.assertTrue(ok)
-        self.assertGreaterEqual(len(tap_calls), 35)
+        self.assertGreaterEqual(len(tap_calls), 55)
         self.assertTrue(
-            all((x, y, j, st) == (445, 730, 8, 0) and 0.035 <= ht <= 0.045 for x, y, j, st, ht in tap_calls),
+            all(
+                (x, y, j, st) == (dt_mod.DIG_PRE_TAP_DEFAULT_POS[0], dt_mod.DIG_PRE_TAP_DEFAULT_POS[1], dt_mod.DIG_PRE_TAP_JITTER, 0)
+                and dt_mod.DIG_PRE_TAP_HOLD_RANGE[0] <= ht <= dt_mod.DIG_PRE_TAP_HOLD_RANGE[1]
+                for x, y, j, st, ht in tap_calls
+            ),
             tap_calls[:5],
         )
-        self.assertTrue(all(0.0 < s <= 0.055 for s in burst_sleeps), burst_sleeps)
-        # All sleeps before the last one come strictly from random.uniform(0.025, 0.055)
-        self.assertTrue(all(0.025 <= s <= 0.055 for s in burst_sleeps[:-1]), burst_sleeps)
+        self.assertTrue(all(0.0 < s <= dt_mod.DIG_PRE_TAP_GAP_RANGE[1] for s in burst_sleeps), burst_sleeps)
+        # All sleeps before the last one come strictly from random.uniform(*DIG_PRE_TAP_GAP_RANGE)
+        self.assertTrue(
+            all(dt_mod.DIG_PRE_TAP_GAP_RANGE[0] <= s <= dt_mod.DIG_PRE_TAP_GAP_RANGE[1] for s in burst_sleeps[:-1]),
+            burst_sleeps,
+        )
         self.assertGreater(len(set(round(s, 5) for s in burst_sleeps[:-1])), 1)
         # Total burst duration covered >= 4.0s
         self.assertGreaterEqual(now[0] - 500.0, 4.0)
@@ -1143,8 +1150,8 @@ class TestDigTaskRegressions(unittest.TestCase):
                 return True
 
         task_adb = self._make_dig(driver=AdbLikeDriver(), strategy='pre_tap')
-        self.assertTrue(task_adb._fast_tap(445, 730, jitter=8))
-        self.assertEqual(adb_calls, [(445, 730, 8, 0)])
+        self.assertTrue(task_adb._fast_tap(449, 701, jitter=4))
+        self.assertEqual(adb_calls, [(449, 701, 4, 0)])
 
         # 3. Mid-burst kill aborts immediately via _raise_if_killed()
         now2 = [600.0]
@@ -1224,9 +1231,9 @@ class TestDigTaskRegressions(unittest.TestCase):
 
         task._sleep = fake_sleep
 
-        # Pin random.uniform: hold_time=0.040, gap=0.040
+        # Pin random.uniform: hold_time=0.038, gap=0.025
         def fake_uniform(a, b):
-            return 0.040 if (a, b) == (0.035, 0.045) else 0.040
+            return 0.038 if (a, b) == dt_mod.DIG_PRE_TAP_HOLD_RANGE else 0.025
 
         with (
             mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]),
@@ -1235,6 +1242,7 @@ class TestDigTaskRegressions(unittest.TestCase):
             ok = task.wait_and_collect_gift(timeout=30.0, pre_tap_lead=2.0, pre_tap_duration=4.0)
 
         self.assertTrue(ok)
+        self.assertIs(task._pre_tap_result_img, frame)
         tap_start = 1002.0  # after 2.0s pre-wait polling
         check_after = tap_start + 1.5  # 1003.5
         # 1. Zero result-popup screenshots taken during the burst before check_result_after
@@ -1244,14 +1252,87 @@ class TestDigTaskRegressions(unittest.TestCase):
         # 2. Every result check during the burst used the tight DIG_RESULT_SCAN_AREA ROI
         result_checked_areas = [a for a in checked_areas if a == dt_mod.DIG_RESULT_SCAN_AREA]
         self.assertGreaterEqual(len(result_checked_areas), 3)
-        # 3. Check latency (0.012s) was subtracted from gap (0.040s) -> sleep after non-matching checks is ~0.028s
+        # 3. Check latency (0.012s) was subtracted from gap (0.025s) -> sleep after non-matching checks is ~0.013s
         post_check_sleeps = [sec for t_before, sec in sleep_records if t_before >= check_after]
         self.assertEqual(len(post_check_sleeps), 2)
         for s in post_check_sleeps:
-            self.assertAlmostEqual(s, 0.028, places=5)
+            self.assertAlmostEqual(s, 0.013, places=5)
         # 4. Burst stopped immediately on 3rd check — well before tap_start + 4.0s, with zero taps after popup
         self.assertLess(now[0], tap_start + 2.5)
         self.assertLess(tap_times[-1], burst_shots[-1])
+
+    def test_pre_tap_auto_locks_gift_available_and_reuses_early_stop_frame_in_determine_result(self):
+        from unittest import mock
+
+        now = [3000.0]
+        tap_coords = []
+        popup_frame = np.full((1600, 900, 3), 77, dtype=np.uint8)
+        clean_frame = np.full((1600, 900, 3), 11, dtype=np.uint8)
+
+        class LockDriver(FakeDriver):
+            def __init__(self):
+                super().__init__()
+                self.post_burst_shots = 0
+
+            def tap(self, x, y, jitter=3, hold_time=0.05, sleep_time=0.5):
+                tap_coords.append((x, y))
+                now[0] += hold_time
+                return True
+
+            def screenshot(self):
+                self.screenshots += 1
+                if self.screenshots == 1:
+                    return clean_frame  # check 1: gift_available appears at (452, 698)
+                if self.screenshots == 2:
+                    return popup_frame  # check 2: dig_result_normal appears -> early stop!
+                self.post_burst_shots += 1
+                return clean_frame      # determine_result overlay unwind
+
+        class GiftThenPopupMatcher:
+            def __init__(self):
+                self.checks = 0
+
+            def find_template(self, img, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'gift_available.png' and img is clean_frame and self.checks == 1:
+                    return (452, 698)
+                if name == 'dig_result_normal.png':
+                    self.checks += 1
+                    if img is popup_frame:
+                        return (448, 491)
+                return None
+
+        drv = LockDriver()
+        task = self._make_dig(driver=drv, strategy='pre_tap')
+        task.matcher = GiftThenPopupMatcher()
+        task._last_counter_snap_ts = None
+        task.get_counter_seconds = lambda max_wait=60.0: 0  # immediate check_result_after=tap_start
+        task._sleep = lambda sec: now.__setitem__(0, now[0] + sec)
+
+        # Ensure OCR fallback is NEVER invoked when cached early-stop frame is reused
+        class ForbidOCR:
+            def extract_texts(self, *a, **kw):
+                raise AssertionError('OCR fallback must not run when pre_tap cached result frame is reused')
+
+        task.ocr_engine = ForbidOCR()
+
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now[0]):
+            self.assertTrue(task.wait_and_collect_gift(timeout=10.0, pre_tap_lead=1.5, pre_tap_duration=4.0))
+
+        # Tap 1 used default (449, 701); after gift_available spotted at (452, 698), Tap 2 locked to (452, 698)
+        self.assertEqual(tap_coords[0], dt_mod.DIG_PRE_TAP_DEFAULT_POS)
+        self.assertEqual(tap_coords[1], (452, 698))
+        self.assertIs(task._pre_tap_result_img, popup_frame)
+
+        saved_imgs = []
+        with mock.patch.object(dt_mod, 'save_capture', side_effect=lambda im, *a, **kw: saved_imgs.append(im) or 'cap-ok'):
+            self.assertTrue(task.determine_result())
+
+        # determine_result saved the exact popup_frame from early_stop, cleared cache, and ran overlay cleanup
+        self.assertEqual(len(saved_imgs), 1)
+        self.assertIs(saved_imgs[0], popup_frame)
+        self.assertIsNone(task._pre_tap_result_img)
+        self.assertEqual(drv.post_burst_shots, 1)
 
     def test_pre_tap_mocked_get_counter_seconds_falls_back_to_zero_elapsed(self):
         from unittest import mock
