@@ -386,7 +386,10 @@ DIG_RESULT_SCAN_AREA = (140, 380, 760, 600)
 DIG_PRE_TAP_DEFAULT_POS = (449, 701)
 DIG_PRE_TAP_JITTER = 4
 DIG_PRE_TAP_HOLD_RANGE = (0.035, 0.042)
-DIG_PRE_TAP_GAP_RANGE = (0.018, 0.028)
+DIG_PRE_TAP_GAP_RANGE = (0.025, 0.040)
+DIG_GIFT_MATCH_THRESHOLD = 0.78
+DIG_CHECK_POLL_INTERVAL = 0.045
+DIG_CHECK_HOLD_RANGE = (0.048, 0.058)
 DIG_SHARE_FRAME_TEMPLATES = ('dig_excavator_share_frame.png', 'dig_drone_share_frame.png')
 DIG_SELECT_TITLE_SCAN_AREA = (300, 500, 600, 1050)
 DIG_SELECT_ICON_SCAN_AREA = (170, 550, 300, 1150)
@@ -527,6 +530,7 @@ class DigTask(BaseTask):
         self.capture_dump_dir = DUMP_DIR
         self.dig_site_present = False
         self._pre_tap_result_img = None
+        self._last_gift_pos = None
         self._last_counter_snap_ts = None
         self.dig_detector = GameObjectDetector(os.path.join(MODEL_DIR, 'dig_model.onnx'))
 
@@ -707,8 +711,41 @@ class DigTask(BaseTask):
 
             self.driver.tap(dig_btn_pos[0], dig_btn_pos[1])
 
-            # Send the squad out; if no squad is available, stay at the dig site to collect treasure
-            if not self.wait_and_click(os.path.join(ASSETS_DIR, 'send_out_btn.png'), timeout=7):
+            # Send the squad out; if the first dig_btn/fix_btn tap was swallowed
+            # (button still visible), re-tap once in-place without re-entering
+            # the outer YOLO loop. If no squad is available, stay at the dig site.
+            send_out_path = os.path.join(ASSETS_DIR, 'send_out_btn.png')
+            first_wait = min(1.5, max(0.0, deadline - time.monotonic()))
+            sent_out = self.wait_and_click(send_out_path, timeout=first_wait)
+            if not sent_out:
+                rem_after_first = max(0.0, deadline - time.monotonic())
+                if rem_after_first > 0:
+                    retry_screen = self.driver.screenshot()
+                    retry_btn_pos = (
+                        self.matcher.find_template(
+                            retry_screen, btn_template, threshold=0.85, scan_area=(200, 800, 700, 1500)
+                        )
+                        if retry_screen is not None
+                        else None
+                    )
+                    gift_already_up = (
+                        retry_btn_pos is None
+                        and retry_screen is not None
+                        and self.matcher.find_template(
+                            retry_screen,
+                            os.path.join(ASSETS_DIR, 'gift_available.png'),
+                            threshold=DIG_GIFT_MATCH_THRESHOLD,
+                            scan_area=(370, 600, 510, 770),
+                        ) is not None
+                    )
+                    if retry_btn_pos is not None:
+                        print('[Dig Task] dig/fix button still visible after tap — retrying once in-place')
+                        self.driver.tap(retry_btn_pos[0], retry_btn_pos[1])
+                    if not gift_already_up:
+                        sent_out = self.wait_and_click(
+                            send_out_path, timeout=min(5.5, max(0.0, deadline - time.monotonic()))
+                        )
+            if not sent_out:
                 screen = self.driver.screenshot()
                 if screen is not None:
                     self._image_notify('Failed screen: ', screen)
@@ -751,6 +788,18 @@ class DigTask(BaseTask):
                 continue
             self._last_counter_snap_ts = time.monotonic()
 
+            # Check gift_available (~0.36ms) BEFORE OCR (~450-700ms) so an already-ready
+            # crate skips OCR entirely and preserves the exact target coordinates.
+            gift_pos = self.matcher.find_template(
+                current_frame,
+                gift_path,
+                threshold=DIG_GIFT_MATCH_THRESHOLD,
+                scan_area=gift_scan_area,
+            )
+            if gift_pos is not None:
+                self._last_gift_pos = gift_pos
+                return 0
+
             # Filter white timer text from overlapping player names (crop ROI first)
             frame_shape = getattr(current_frame, 'shape', None)
             if frame_shape is not None and len(frame_shape) >= 2:
@@ -773,11 +822,6 @@ class DigTask(BaseTask):
             if len(txts) > 0 and seconds != -1:
                 return seconds
 
-            if self.matcher.find_template(
-                current_frame, gift_path, scan_area=gift_scan_area
-            ) is not None:
-                return 0
-
             if self.determine_dig_type(current_frame) == DigType.UN:
                 self._notify('[Dig Task] Cannot find the target')
                 self._image_notify('Failed screen', current_frame)
@@ -796,13 +840,19 @@ class DigTask(BaseTask):
         gift_scan_area = (370, 600, 510, 770)
         gift_path = os.path.join(ASSETS_DIR, 'gift_available.png')
         if img is not None:
-            pos = self.matcher.find_template(img, gift_path, scan_area=gift_scan_area)
+            pos = self.matcher.find_template(
+                img, gift_path, threshold=DIG_GIFT_MATCH_THRESHOLD, scan_area=gift_scan_area
+            )
             if pos is not None:
                 self.driver.tap(pos[0], pos[1], jitter=4, sleep_time=0.2)
                 self._sleep(0.5)
                 return True
         if timeout > 0 and self.wait_and_click(
-            gift_path, timeout=timeout, interval=0.1, scan_area=gift_scan_area
+            gift_path,
+            timeout=timeout,
+            interval=0.1,
+            scan_area=gift_scan_area,
+            threshold=DIG_GIFT_MATCH_THRESHOLD,
         ):
             self._sleep(0.5)
             return True
@@ -963,11 +1013,12 @@ class DigTask(BaseTask):
         _do_tap(tap_x, tap_y)
         return True
 
-    def _fast_tap(self, x: int, y: int, jitter: int = DIG_PRE_TAP_JITTER):
+    def _fast_tap(self, x: int, y: int, jitter: int = DIG_PRE_TAP_JITTER, hold_range=None):
+        rng = hold_range if hold_range is not None else DIG_PRE_TAP_HOLD_RANGE
         try:
             return self.driver.tap(
                 x, y, jitter=jitter, sleep_time=0,
-                hold_time=random.uniform(*DIG_PRE_TAP_HOLD_RANGE),
+                hold_time=random.uniform(*rng),
             )
         except TypeError:
             return self.driver.tap(x, y, jitter=jitter, sleep_time=0)
@@ -975,11 +1026,12 @@ class DigTask(BaseTask):
     def wait_and_collect_gift(
         self,
         timeout: float = 300.0,
-        pre_tap_lead: float = 1.5,
-        pre_tap_duration: float = 4.0,
+        pre_tap_lead: float = 0.7,
+        pre_tap_duration: float = 3.5,
     ) -> bool:
         self._raise_if_killed()
         self._pre_tap_result_img = None
+        self._last_gift_pos = None
         self._notify("[Dig Task] Waiting for gift to be available")
         gift_scan_area = (370, 600, 510, 770)
         gift_path = os.path.join(ASSETS_DIR, 'gift_available.png')
@@ -988,6 +1040,7 @@ class DigTask(BaseTask):
         if self.dig_strategy == 'pre_tap':
             prev_seconds = None
             prev_snap_ts = None
+            pending_early_gift_pos = None
             while True:
                 self._raise_if_killed()
                 remaining = deadline - time.monotonic()
@@ -997,15 +1050,23 @@ class DigTask(BaseTask):
                     self._notify('[Dig Task] Timed out waiting for gift (pre_tap)')
                     return False
 
-                self._last_counter_snap_ts = None
-                seconds = self.get_counter_seconds(max_wait=min(60.0, remaining))
-                if seconds == -1:
-                    if self._try_rescue_gift(timeout=1.0):
-                        return True
-                    return False
+                if pending_early_gift_pos is not None:
+                    seconds = 0
+                    snap_ts = time.monotonic()
+                    now_read = snap_ts
+                    self._last_gift_pos = pending_early_gift_pos
+                    pending_early_gift_pos = None
+                else:
+                    self._last_counter_snap_ts = None
+                    self._last_gift_pos = None
+                    seconds = self.get_counter_seconds(max_wait=min(60.0, remaining))
+                    if seconds == -1:
+                        if self._try_rescue_gift(timeout=1.0):
+                            return True
+                        return False
 
-                snap_ts = getattr(self, '_last_counter_snap_ts', None)
-                now_read = snap_ts if snap_ts is not None else time.monotonic()
+                    snap_ts = getattr(self, '_last_counter_snap_ts', None)
+                    now_read = snap_ts if snap_ts is not None else time.monotonic()
 
                 # Guard against single-frame OCR misreads (e.g. '18' read as '1' after '22')
                 if (
@@ -1022,6 +1083,7 @@ class DigTask(BaseTask):
                         confirm_remaining = deadline - time.monotonic()
                         if confirm_remaining > 0:
                             self._last_counter_snap_ts = None
+                            self._last_gift_pos = None
                             confirm = self.get_counter_seconds(
                                 max_wait=min(3.0, confirm_remaining)
                             )
@@ -1033,7 +1095,10 @@ class DigTask(BaseTask):
                 if seconds <= 5:
                     elapsed = max(0.0, time.monotonic() - snap_ts) if snap_ts is not None else 0.0
                     wait_before_tap = max(0.0, (seconds - pre_tap_lead) - elapsed)
-                    gift_early_pos = None
+                    gift_early_pos = getattr(self, '_last_gift_pos', None) if seconds == 0 else None
+                    self._last_gift_pos = None
+                    if gift_early_pos is not None:
+                        wait_before_tap = 0.0
                     wait_start = time.monotonic()
                     if wait_before_tap > 0:
                         wait_end = wait_start + wait_before_tap
@@ -1047,7 +1112,10 @@ class DigTask(BaseTask):
                             poll_img = self.driver.screenshot()
                             if poll_img is not None:
                                 pos = self.matcher.find_template(
-                                    poll_img, gift_path, scan_area=gift_scan_area
+                                    poll_img,
+                                    gift_path,
+                                    threshold=DIG_GIFT_MATCH_THRESHOLD,
+                                    scan_area=gift_scan_area,
                                 )
                                 if pos is not None:
                                     gift_early_pos = pos
@@ -1056,7 +1124,7 @@ class DigTask(BaseTask):
                                         f"at {pos} ({rem_wait:.2f}s ahead)"
                                     )
                                     break
-                            poll_sleep = min(0.05, rem_wait) - (time.monotonic() - t_poll)
+                            poll_sleep = min(DIG_CHECK_POLL_INTERVAL, rem_wait) - (time.monotonic() - t_poll)
                             if poll_sleep > 0:
                                 self._sleep(poll_sleep)
                     actual_waited = max(0.0, time.monotonic() - wait_start)
@@ -1098,7 +1166,10 @@ class DigTask(BaseTask):
                                 break
                             if gift_seen_pos is None and chk_img is not None:
                                 gpos = self.matcher.find_template(
-                                    chk_img, gift_path, scan_area=gift_scan_area
+                                    chk_img,
+                                    gift_path,
+                                    threshold=DIG_GIFT_MATCH_THRESHOLD,
+                                    scan_area=gift_scan_area,
                                 )
                                 if gpos is not None:
                                     gift_seen_pos = gpos
@@ -1128,46 +1199,159 @@ class DigTask(BaseTask):
                 prev_snap_ts = now_read
                 elapsed = max(0.0, time.monotonic() - snap_ts) if snap_ts is not None else 0.0
                 effective_seconds = max(0.0, seconds - elapsed)
-                wait_step = min(4.0, max(0.5, effective_seconds - 5.0), remaining)
-                self._sleep(wait_step)
+                if seconds <= 12:
+                    # Near the end (6-12s), allies joining can accelerate the timer to 0;
+                    # poll gift_available at 100ms instead of blind-sleeping so we burst immediately.
+                    wait_step = min(1.5, max(0.5, effective_seconds - 5.0), remaining)
+                    mid_end = time.monotonic() + wait_step
+                    while True:
+                        self._raise_if_killed()
+                        now_mid = time.monotonic()
+                        rem_mid = mid_end - now_mid
+                        if rem_mid <= 0:
+                            break
+                        t_mid = now_mid
+                        mid_img = self.driver.screenshot()
+                        if mid_img is not None:
+                            mid_pos = self.matcher.find_template(
+                                mid_img,
+                                gift_path,
+                                threshold=DIG_GIFT_MATCH_THRESHOLD,
+                                scan_area=gift_scan_area,
+                            )
+                            if mid_pos is not None:
+                                pending_early_gift_pos = mid_pos
+                                print(
+                                    f"[Dig Task] gift_available appeared early while countdown was "
+                                    f"{seconds}s at {mid_pos} — starting burst immediately"
+                                )
+                                break
+                        mid_sleep = min(0.10, rem_mid) - (time.monotonic() - t_mid)
+                        if mid_sleep > 0:
+                            self._sleep(mid_sleep)
+                else:
+                    wait_step = min(4.0, max(0.5, effective_seconds - 5.0), remaining)
+                    self._sleep(wait_step)
         else:
-            cnt = 0
+            share_btn_path = os.path.join(ASSETS_DIR, 'share_btn.png')
+            poll_start = time.monotonic()
+            last_share_check_ts = poll_start
+            # First YOLO deadlock check at +5s (fast wrong-screen exit), then every 30s.
+            next_yolo_check_ts = poll_start + 5.0
+            yolo_un_first_ts = None
+
             while True:
                 self._raise_if_killed()
-                remaining = deadline - time.monotonic()
+                now = time.monotonic()
+                remaining = deadline - now
                 if remaining <= 0:
                     self._notify('[Dig Task] Timed out waiting for gift (check_and_tap)')
                     return False
 
-                if self.wait_and_click(
-                    os.path.join(ASSETS_DIR, 'gift_available.png'),
-                    timeout=min(5.0, remaining),
-                    interval=0.07,
-                    scan_area=gift_scan_area,
-                ):
-                    self._sleep(0.3)
+                t_iter = now
+                img = self.driver.screenshot()
+                if img is None:
+                    rem_after = deadline - time.monotonic()
+                    if rem_after <= 0:
+                        self._notify('[Dig Task] Timed out waiting for gift (check_and_tap)')
+                        return False
+                    self._sleep(min(DIG_CHECK_POLL_INTERVAL, rem_after))
+                    continue
+
+                pos = self.matcher.find_template(
+                    img, gift_path, threshold=DIG_GIFT_MATCH_THRESHOLD, scan_area=gift_scan_area
+                )
+                if pos is not None:
+                    yolo_un_first_ts = None
+                    print(
+                        f"[Dig Task] check_and_tap spotted gift_available at {pos} "
+                        f"(+{max(0.0, time.monotonic() - poll_start):.2f}s)"
+                    )
+                    tapped = self._fast_tap(
+                        pos[0], pos[1], jitter=DIG_PRE_TAP_JITTER, hold_range=DIG_CHECK_HOLD_RANGE
+                    )
+                    if tapped is False:
+                        print("[Dig Task] check_and_tap tap returned False — retrying")
+                        rem_after = deadline - time.monotonic()
+                        if rem_after > 0:
+                            self._sleep(min(DIG_CHECK_POLL_INTERVAL, rem_after))
+                        continue
+
+                    self._sleep(0.28)
                     post_img = self.driver.screenshot()
                     if self._handle_target_select_popup(post_img, allow_ocr_fallback=True):
                         self._sleep(0.3)
-                    else:
+                        return True
+                    if post_img is not None and (
+                        self._has_dig_result(post_img, scan_area=DIG_RESULT_SCAN_AREA)
+                        or self.matcher.find_template(
+                            post_img, share_btn_path, scan_area=gift_scan_area
+                        ) is not None
+                    ):
                         self._sleep(0.2)
+                        return True
+                    if post_img is not None:
+                        still_pos = self.matcher.find_template(
+                            post_img,
+                            gift_path,
+                            threshold=DIG_GIFT_MATCH_THRESHOLD,
+                            scan_area=gift_scan_area,
+                        )
+                        if still_pos is not None:
+                            print(
+                                f"[Dig Task] check_and_tap gift_available still visible at {still_pos} "
+                                f"— sending backup tap"
+                            )
+                            self._fast_tap(
+                                still_pos[0],
+                                still_pos[1],
+                                jitter=DIG_PRE_TAP_JITTER,
+                                hold_range=DIG_CHECK_HOLD_RANGE,
+                            )
+                            self._sleep(0.25)
+                            return True
+                    self._sleep(0.2)
                     return True
 
-                # Periodically check if others already collected the gift so we don't deadlock
-                if cnt % 10 == 0:
-                    img = self.driver.screenshot()
-                    if img is not None and (
-                        self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'share_btn.png'), scan_area=gift_scan_area) is not None
-                        or self.determine_dig_type(img) == DigType.UN
-                    ):
-                        if self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'gift_available.png'), scan_area=gift_scan_area) is not None:
-                            cnt += 1
-                            continue
+                # Split deadlock checks reusing `img` from the same poll iteration:
+                # 1) Cheap share_btn.png (~0.36ms) every 5s
+                now_chk = time.monotonic()
+                if now_chk - last_share_check_ts >= 5.0:
+                    last_share_check_ts = now_chk
+                    if self.matcher.find_template(img, share_btn_path, scan_area=gift_scan_area) is not None:
                         self._notify('[Dig Task] gift collected before able to collect')
                         save_capture(img, 'dig_capture', self.capture_dump_dir)
                         self._image_notify('current frame', img)
                         return False
-                cnt += 1
+
+                # 2) Heavy YOLO check at +5s then every 30s; require 2 consecutive
+                #    DigType.UN detections >= 1.5s apart so a crate transition animation
+                #    never falsely aborts an active dig.
+                yolo_due = (
+                    (yolo_un_first_ts is not None and now_chk - yolo_un_first_ts >= 1.5)
+                    or (yolo_un_first_ts is None and now_chk >= next_yolo_check_ts)
+                )
+                if yolo_due:
+                    if self.determine_dig_type(img) == DigType.UN:
+                        if yolo_un_first_ts is None:
+                            yolo_un_first_ts = now_chk
+                        else:
+                            self._notify('[Dig Task] gift collected before able to collect')
+                            save_capture(img, 'dig_capture', self.capture_dump_dir)
+                            self._image_notify('current frame', img)
+                            return False
+                    else:
+                        yolo_un_first_ts = None
+                        next_yolo_check_ts = now_chk + 30.0
+
+                iter_elapsed = time.monotonic() - t_iter
+                rem_after = deadline - time.monotonic()
+                if rem_after <= 0:
+                    self._notify('[Dig Task] Timed out waiting for gift (check_and_tap)')
+                    return False
+                sleep_dur = min(DIG_CHECK_POLL_INTERVAL, rem_after) - iter_elapsed
+                if sleep_dur > 0:
+                    self._sleep(sleep_dur)
 
     def determine_result(self) -> bool:
         self._raise_if_killed()
@@ -1267,6 +1451,8 @@ class DigTask(BaseTask):
     def run_new(self, trigger_pos=None):
         self._raise_if_killed()
         self.dig_site_present = False
+        self._pre_tap_result_img = None
+        self._last_gift_pos = None
         icon_dig = os.path.join(ASSETS_DIR, 'extravacator_notification.png')
         pos = trigger_pos if trigger_pos is not None else self.check_exists(icon_dig, threshold=0.8)
         if pos is None:
@@ -1297,6 +1483,8 @@ class DigTask(BaseTask):
             succeeded = True
             return True
         finally:
+            self._pre_tap_result_img = None
+            self._last_gift_pos = None
             if navigated and not succeeded:
                 self.return_to_home()
 
