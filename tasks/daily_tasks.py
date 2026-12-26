@@ -385,8 +385,8 @@ class GameLaunchTask(BaseTask):
 DIG_RESULT_SCAN_AREA = (140, 380, 760, 600)
 DIG_PRE_TAP_DEFAULT_POS = (449, 701)
 DIG_PRE_TAP_JITTER = 4
-DIG_PRE_TAP_HOLD_RANGE = (0.035, 0.042)
-DIG_PRE_TAP_GAP_RANGE = (0.025, 0.040)
+DIG_PRE_TAP_HOLD_RANGE = (0.035, 0.045)
+DIG_PRE_TAP_GAP_RANGE = (0.025, 0.055)
 DIG_GIFT_MATCH_THRESHOLD = 0.78
 DIG_CHECK_POLL_INTERVAL = 0.045
 DIG_CHECK_HOLD_RANGE = (0.048, 0.058)
@@ -1026,8 +1026,8 @@ class DigTask(BaseTask):
     def wait_and_collect_gift(
         self,
         timeout: float = 300.0,
-        pre_tap_lead: float = 0.7,
-        pre_tap_duration: float = 3.5,
+        pre_tap_lead: float = 1.5,
+        pre_tap_duration: float = 4.0,
     ) -> bool:
         self._raise_if_killed()
         self._pre_tap_result_img = None
@@ -1040,7 +1040,6 @@ class DigTask(BaseTask):
         if self.dig_strategy == 'pre_tap':
             prev_seconds = None
             prev_snap_ts = None
-            pending_early_gift_pos = None
             while True:
                 self._raise_if_killed()
                 remaining = deadline - time.monotonic()
@@ -1050,23 +1049,16 @@ class DigTask(BaseTask):
                     self._notify('[Dig Task] Timed out waiting for gift (pre_tap)')
                     return False
 
-                if pending_early_gift_pos is not None:
-                    seconds = 0
-                    snap_ts = time.monotonic()
-                    now_read = snap_ts
-                    self._last_gift_pos = pending_early_gift_pos
-                    pending_early_gift_pos = None
-                else:
-                    self._last_counter_snap_ts = None
-                    self._last_gift_pos = None
-                    seconds = self.get_counter_seconds(max_wait=min(60.0, remaining))
-                    if seconds == -1:
-                        if self._try_rescue_gift(timeout=1.0):
-                            return True
-                        return False
+                self._last_counter_snap_ts = None
+                self._last_gift_pos = None
+                seconds = self.get_counter_seconds(max_wait=min(60.0, remaining))
+                if seconds == -1:
+                    if self._try_rescue_gift(timeout=1.0):
+                        return True
+                    return False
 
-                    snap_ts = getattr(self, '_last_counter_snap_ts', None)
-                    now_read = snap_ts if snap_ts is not None else time.monotonic()
+                snap_ts = getattr(self, '_last_counter_snap_ts', None)
+                now_read = snap_ts if snap_ts is not None else time.monotonic()
 
                 # Guard against single-frame OCR misreads (e.g. '18' read as '1' after '22')
                 if (
@@ -1124,7 +1116,7 @@ class DigTask(BaseTask):
                                         f"at {pos} ({rem_wait:.2f}s ahead)"
                                     )
                                     break
-                            poll_sleep = min(DIG_CHECK_POLL_INTERVAL, rem_wait) - (time.monotonic() - t_poll)
+                            poll_sleep = min(0.05, rem_wait) - (time.monotonic() - t_poll)
                             if poll_sleep > 0:
                                 self._sleep(poll_sleep)
                     actual_waited = max(0.0, time.monotonic() - wait_start)
@@ -1138,8 +1130,6 @@ class DigTask(BaseTask):
                         f"(lead {pre_tap_lead:.1f}s before gift is ready)."
                     )
                     tap_x, tap_y = gift_early_pos if gift_early_pos is not None else DIG_PRE_TAP_DEFAULT_POS
-                    gift_seen_pos = gift_early_pos
-                    gift_seen_offset = 0.0 if gift_early_pos is not None else None
                     tap_start = time.monotonic()
                     tap_end = tap_start + pre_tap_duration
                     check_result_after = tap_start + max(0.0, time_to_zero - 0.5)
@@ -1164,34 +1154,16 @@ class DigTask(BaseTask):
                                 early_stop = True
                                 print("[Dig Task] Reward popup detected during pre-tap — stopping burst early")
                                 break
-                            if gift_seen_pos is None and chk_img is not None:
-                                gpos = self.matcher.find_template(
-                                    chk_img,
-                                    gift_path,
-                                    threshold=DIG_GIFT_MATCH_THRESHOLD,
-                                    scan_area=gift_scan_area,
-                                )
-                                if gpos is not None:
-                                    gift_seen_pos = gpos
-                                    gift_seen_offset = max(0.0, time.monotonic() - tap_start)
-                                    tap_x, tap_y = gpos
-                                    print(
-                                        f"[Dig Task] gift_available spotted during pre-tap "
-                                        f"at {gpos} (+{gift_seen_offset:.2f}s into burst)"
-                                    )
+                            self._handle_target_select_popup(
+                                chk_img, allow_ocr_fallback=False, fast_tap=True
+                            )
                             gap = max(0.0, gap - (time.monotonic() - t_chk))
                         if gap > 0:
                             self._sleep(gap)
-                    burst_dur = time.monotonic() - tap_start
-                    gift_diag = (
-                        f", gift_at={gift_seen_pos}@{gift_seen_offset:.2f}s"
-                        if gift_seen_pos is not None and gift_seen_offset is not None
-                        else ""
-                    )
                     print(
                         f"[Dig Task] pre_tap burst finished: taps={tap_count}, "
-                        f"checks={check_count}, duration={burst_dur:.2f}s, "
-                        f"early_stop={early_stop}{gift_diag}"
+                        f"checks={check_count}, duration={time.monotonic() - tap_start:.2f}s, "
+                        f"early_stop={early_stop}"
                     )
                     return True
 
@@ -1199,39 +1171,8 @@ class DigTask(BaseTask):
                 prev_snap_ts = now_read
                 elapsed = max(0.0, time.monotonic() - snap_ts) if snap_ts is not None else 0.0
                 effective_seconds = max(0.0, seconds - elapsed)
-                if seconds <= 12:
-                    # Near the end (6-12s), allies joining can accelerate the timer to 0;
-                    # poll gift_available at 100ms instead of blind-sleeping so we burst immediately.
-                    wait_step = min(1.5, max(0.5, effective_seconds - 5.0), remaining)
-                    mid_end = time.monotonic() + wait_step
-                    while True:
-                        self._raise_if_killed()
-                        now_mid = time.monotonic()
-                        rem_mid = mid_end - now_mid
-                        if rem_mid <= 0:
-                            break
-                        t_mid = now_mid
-                        mid_img = self.driver.screenshot()
-                        if mid_img is not None:
-                            mid_pos = self.matcher.find_template(
-                                mid_img,
-                                gift_path,
-                                threshold=DIG_GIFT_MATCH_THRESHOLD,
-                                scan_area=gift_scan_area,
-                            )
-                            if mid_pos is not None:
-                                pending_early_gift_pos = mid_pos
-                                print(
-                                    f"[Dig Task] gift_available appeared early while countdown was "
-                                    f"{seconds}s at {mid_pos} — starting burst immediately"
-                                )
-                                break
-                        mid_sleep = min(0.10, rem_mid) - (time.monotonic() - t_mid)
-                        if mid_sleep > 0:
-                            self._sleep(mid_sleep)
-                else:
-                    wait_step = min(4.0, max(0.5, effective_seconds - 5.0), remaining)
-                    self._sleep(wait_step)
+                wait_step = min(4.0, max(0.5, effective_seconds - 5.0), remaining)
+                self._sleep(wait_step)
         else:
             share_btn_path = os.path.join(ASSETS_DIR, 'share_btn.png')
             poll_start = time.monotonic()
