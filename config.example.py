@@ -10,8 +10,14 @@ RALLY_DS_NAME = '鐵血戰車'
 ACCOUNTS = [
     {
         'user_id': 'player1',
-        'driver': 'mumu',  # 'adb' or 'mumu'
-        # 'device_id': '172.29.160.1:5555',
+        'driver': 'mumu',  # 'adb', 'mumu', or 'scrcpy'
+        # 'device_id': '172.29.160.1:5555',  # Required for 'adb' or 'scrcpy' (e.g. Redroid VM IP:5555)
+        # Optional scrcpy overrides (when driver == 'scrcpy'):
+        # 'server_jar': '/usr/local/share/scrcpy/scrcpy-server',
+        # 'server_version': '2.7',
+        # 'max_fps': 30,
+        # 'bit_rate': 8_000_000,
+        # 'video_codec': 'h264',
         'simulator_index': 0,  # either use device_id or mumu ipc based simulator_index, not both
         # Omit 'enabled_tasks' to run all cycle tasks:
         #   help, dig, lucky_gift, rally, congratulations, gather.

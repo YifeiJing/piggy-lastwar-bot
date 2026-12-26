@@ -277,7 +277,7 @@ def get_alt_accounts(cfg=config) -> List[dict]:
 
 
 def build_alt_driver(acc: dict, cfg=config):
-    """Instantiate the configured driver ('mumu' or 'adb') for an alt account."""
+    """Instantiate the configured driver ('mumu', 'adb', or 'scrcpy') for an alt account."""
     kind = str(acc.get('driver', DEFAULT_ALT_DRIVER)).strip().lower()
     if kind == 'mumu':
         from core.mumu_driver import MuMu12IPC
@@ -289,8 +289,27 @@ def build_alt_driver(acc: dict, cfg=config):
         if not device_id:
             raise ValueError("Alt account 'device_id' is required when driver == 'adb'.")
         return AdbDriver(device_id=device_id)
+    if kind == 'scrcpy':
+        from core.scrcpy_driver import ScrcpyDriver
+        device_id = acc.get('device_id', '')
+        if not device_id:
+            raise ValueError("Alt account 'device_id' is required when driver == 'scrcpy'.")
+        scrcpy_opts = {}
+        for opt_key in (
+            'server_jar',
+            'server_version',
+            'max_size',
+            'max_fps',
+            'bit_rate',
+            'video_codec',
+            'video_encoder',
+            'adb_path',
+        ):
+            if opt_key in acc and acc[opt_key] is not None:
+                scrcpy_opts[opt_key] = acc[opt_key]
+        return ScrcpyDriver(device_id=device_id, **scrcpy_opts)
     raise ValueError(
-        f"Unknown driver {kind!r} for alt account {acc.get('user_id')!r} — expected 'adb' or 'mumu'."
+        f"Unknown driver {kind!r} for alt account {acc.get('user_id')!r} — expected 'adb', 'mumu', or 'scrcpy'."
     )
 
 
