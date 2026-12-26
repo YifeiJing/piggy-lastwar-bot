@@ -602,7 +602,7 @@ class TestAltMainShieldIntegration(unittest.TestCase):
                 with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}):
                     m3 = _DummyMsg()
                     asyncio.run(ctrl._dispatch('/shield_alt', [], m3, 100))
-                    self.assertIn('24h base shield', m3.replies[0])
+                    self.assertIn('base shield', m3.replies[0])
                     with open(trig, 'r', encoding='utf-8') as f:
                         self.assertEqual(f.read().strip(), 'activate_shield')
 
@@ -1328,6 +1328,9 @@ class TestUnifiedShieldConfigAndBehavior(unittest.TestCase):
                 ({'status': 'failed', 'insufficient_diamonds': True, 'duration_hours': 24, 'error_detail': 'balance=100'}, '🚨 [AltBot: alt_alert] Shield Alert: insufficient diamonds'),
                 ({'status': 'activated', 'bought_with_diamonds': True, 'diamond_cost': 2500, 'duration_hours': 12}, '💎🛡️ [AltBot: alt_alert] Shield purchased with diamonds'),
             ):
+                if os.path.exists(cfg.ALT_SHIELD_STATE_PATH):
+                    os.remove(cfg.ALT_SHIELD_STATE_PATH)
+
                 class _StubShield:
                     def __init__(self, **kw): pass
                     def run(self, slot, _p=payload): return dict(_p)
@@ -1347,6 +1350,12 @@ class TestUnifiedShieldConfigAndBehavior(unittest.TestCase):
                     )
                 self.assertGreaterEqual(len(reps), 2)
                 self.assertIn(expected_substr, reps[-1])
+                if payload.get('no_usable_shield') or payload.get('insufficient_diamonds'):
+                    self.assertTrue(
+                        ShieldStateStore(cfg.ALT_SHIELD_STATE_PATH).is_slot_suppressed(
+                            'shield:2026-12-26', now_jst=sat_1104
+                        )
+                    )
 
     def test_saturday_pause_recall_after_11_04_runs_strictly_after_shield(self):
         # Window boundary checks
@@ -1440,6 +1449,294 @@ class TestUnifiedShieldConfigAndBehavior(unittest.TestCase):
                     report_fn=reps.append,
                 )
             self.assertNotIn('recall', order)
+
+    def test_wave45_clipped_72h_card_scrolls_to_read_full_price(self):
+        from tasks.shield_task import SHIELD_DIAMOND_BALANCE_AREA
+
+        def _priced_card(title, y_top, price):
+            return _card_items(title, y_top, '购买并使用', owned=0) + [
+                _rel_item(str(price), 710, y_top + 100, 790, y_top + 132, SHIELD_LIST_SCAN_AREA)
+            ]
+
+        # Scroll 0: 72h card button is clipped at bottom (cy=1273 > 1250), no price visible yet
+        clipped_72 = [
+            _rel_item('3天防护罩', 188, 1208, 385, 1245),
+            _rel_item('购买并使用', 665, 1255, 797, 1291),
+        ]
+        # Scroll 1: full 72h card with price=5000
+        full_72 = _priced_card('3天防护罩', 900, 5000)
+
+        drv = _ScriptedDriver()
+        matcher = _SequenceMatcher({
+            'general_close_btn.png': [None, (831, 287), None],
+            'base_btn.png': [None],
+            'world_btn.png': [(806, 1529), (806, 1529)],
+            'shield_entry.png': [(580, 660)],
+        })
+        ocr = _ScriptedOCR([
+            [_rel_item('增益效果', 343, 252, 556, 318, SHIELD_PANEL_HEADER_AREA)],
+            clipped_72,  # tab verify
+            clipped_72,  # scroll 0 -> clipped, must swipe!
+            full_72,     # scroll 1 -> complete card with price=5000!
+            [_rel_item('20,342', 763, 48, 899, 105, SHIELD_DIAMOND_BALANCE_AREA)],
+            [],          # no modal
+            full_72,     # after tap
+        ])
+        task = ActivateShieldTask(
+            driver=drv,
+            shield_cfg={'enabled': True, 'priority': [72], 'allow_diamond_buy': True},
+            assets_dir=self.assets_dir,
+            state_path=self.state_path,
+            matcher=matcher,
+            ocr_engine=ocr,
+            post_base_delay=0.0,
+        )
+        with mock.patch('tasks.shield_task.time.sleep', lambda _s: None):
+            res = task.run({'slot_key': 'forced:72h', 'priority': [72], 'forced': True})
+        self.assertEqual(res['status'], 'activated')
+        self.assertEqual(res['duration_hours'], 72)
+        self.assertTrue(res['bought_with_diamonds'])
+        self.assertEqual(res['diamond_cost'], 5000)
+        self.assertTrue(drv.swipes)
+
+    def test_wave45_diamond_purchase_confirm_modal_not_misclassified_as_overwrite(self):
+        from tasks.shield_task import SHIELD_CONFIRM_MODAL_AREA, SHIELD_DIAMOND_BALANCE_AREA
+
+        card_24 = _card_items('24小时防护罩', 460, '购买并使用', owned=0) + [
+            _rel_item('5000', 710, 560, 790, 592, SHIELD_LIST_SCAN_AREA)
+        ]
+        purchase_modal = [
+            _rel_item('消耗5000钻石购买并使用', 220, 760, 680, 810, SHIELD_CONFIRM_MODAL_AREA),
+            _rel_item('取消', 240, 1020, 360, 1080, SHIELD_CONFIRM_MODAL_AREA),
+            _rel_item('确定', 560, 1020, 680, 1080, SHIELD_CONFIRM_MODAL_AREA),
+        ]
+        drv = _ScriptedDriver()
+        matcher = _SequenceMatcher({
+            'general_close_btn.png': [None, (831, 287), None],
+            'base_btn.png': [None],
+            'world_btn.png': [(806, 1529), (806, 1529)],
+            'shield_entry.png': [(580, 660)],
+        })
+        ocr = _ScriptedOCR([
+            [_rel_item('增益效果', 343, 252, 556, 318, SHIELD_PANEL_HEADER_AREA)],
+            card_24,
+            card_24,
+            [_rel_item('20,000', 763, 48, 899, 105, SHIELD_DIAMOND_BALANCE_AREA)],
+            purchase_modal,  # round 1: purchase confirm (NOT overwrite!)
+            [],              # round 2: no overwrite modal after confirming purchase
+            card_24,
+        ])
+        task = ActivateShieldTask(
+            driver=drv,
+            shield_cfg={
+                'enabled': True,
+                'priority': [24],
+                'allow_diamond_buy': True,
+                'overwrite_active': False,
+            },
+            assets_dir=self.assets_dir,
+            state_path=self.state_path,
+            matcher=matcher,
+            ocr_engine=ocr,
+            post_base_delay=0.0,
+        )
+        with mock.patch('tasks.shield_task.time.sleep', lambda _s: None):
+            res = task.run({'slot_key': 'forced:buy', 'priority': [24], 'forced': True})
+        self.assertEqual(res['status'], 'activated')
+        self.assertTrue(res['bought_with_diamonds'])
+        self.assertFalse(res['overwrote_existing'])
+        self.assertFalse(res['kept_existing'])
+        self.assertIn((620, 1050), drv.taps)
+
+    def test_wave45_war_fever_and_unchanged_owned_count_fail_cleanly(self):
+        from tasks.shield_task import SHIELD_CONFIRM_MODAL_AREA
+
+        # Part A: War Fever modal fails activation
+        drv1 = _ScriptedDriver()
+        matcher1 = _SequenceMatcher({
+            'general_close_btn.png': [None, (831, 287), None],
+            'base_btn.png': [None],
+            'world_btn.png': [(806, 1529), (806, 1529)],
+            'shield_entry.png': [(580, 660)],
+        })
+        war_fever_modal = [
+            _rel_item('战争狂热状态无法开启防护罩', 210, 760, 690, 810, SHIELD_CONFIRM_MODAL_AREA),
+            _rel_item('确定', 410, 1020, 510, 1080, SHIELD_CONFIRM_MODAL_AREA),
+        ]
+        ocr1 = _ScriptedOCR([
+            [_rel_item('增益效果', 343, 252, 556, 318, SHIELD_PANEL_HEADER_AREA)],
+            _card_items('24小时防护罩', 460, '使用', owned=3),
+            _card_items('24小时防护罩', 460, '使用', owned=3),
+            war_fever_modal,
+        ])
+        task1 = ActivateShieldTask(
+            driver=drv1,
+            shield_cfg={'enabled': True, 'priority': [24]},
+            assets_dir=self.assets_dir,
+            state_path=self.state_path,
+            matcher=matcher1,
+            ocr_engine=ocr1,
+            post_base_delay=0.0,
+        )
+        with mock.patch('tasks.shield_task.time.sleep', lambda _s: None):
+            res1 = task1.run({'slot_key': 'shield:2026-12-26', 'priority': [24], 'forced': False})
+        self.assertEqual(res1['status'], 'failed')
+        self.assertIn('War Fever', res1['error_detail'])
+        self.assertFalse(ShieldStateStore(self.state_path).is_slot_completed('shield:2026-12-26'))
+
+        # Part B: Inventory 使用 with owned_after == owned_before fails activation
+        drv2 = _ScriptedDriver()
+        matcher2 = _SequenceMatcher({
+            'general_close_btn.png': [None, (831, 287), None],
+            'base_btn.png': [None],
+            'world_btn.png': [(806, 1529), (806, 1529)],
+            'shield_entry.png': [(580, 660)],
+        })
+        ocr2 = _ScriptedOCR([
+            [_rel_item('增益效果', 343, 252, 556, 318, SHIELD_PANEL_HEADER_AREA)],
+            _card_items('24小时防护罩', 460, '使用', owned=3),
+            _card_items('24小时防护罩', 460, '使用', owned=3),
+            [],
+            _card_items('24小时防护罩', 460, '使用', owned=3),  # unchanged!
+        ])
+        task2 = ActivateShieldTask(
+            driver=drv2,
+            shield_cfg={'enabled': True, 'priority': [24]},
+            assets_dir=self.assets_dir,
+            state_path=self.state_path,
+            matcher=matcher2,
+            ocr_engine=ocr2,
+            post_base_delay=0.0,
+        )
+        with mock.patch('tasks.shield_task.time.sleep', lambda _s: None):
+            res2 = task2.run({'slot_key': 'shield:2026-12-26', 'priority': [24], 'forced': False})
+        self.assertEqual(res2['status'], 'failed')
+        self.assertIn('inventory did not decrease', res2['error_detail'])
+        self.assertFalse(ShieldStateStore(self.state_path).is_slot_completed('shield:2026-12-26'))
+
+    def test_wave45_layer2_insufficient_diamonds_falls_back_to_lower_priority(self):
+        from tasks.shield_task import SHIELD_CONFIRM_MODAL_AREA
+
+        list_both = (
+            _card_items('24小时防护罩', 460, '购买并使用', owned=0)
+            + _card_items('12小时防护罩', 705, '购买并使用', owned=0)
+        )
+        insuff_modal = [
+            _rel_item('钻石不足，请前往充值', 210, 760, 690, 810, SHIELD_CONFIRM_MODAL_AREA),
+            _rel_item('取消', 240, 1020, 360, 1080, SHIELD_CONFIRM_MODAL_AREA),
+        ]
+        drv = _ScriptedDriver()
+        matcher = _SequenceMatcher({
+            'general_close_btn.png': [None, (831, 287), None],
+            'base_btn.png': [None],
+            'world_btn.png': [(806, 1529), (806, 1529)],
+            'shield_entry.png': [(580, 660)],
+        })
+        ocr = _ScriptedOCR([
+            [_rel_item('增益效果', 343, 252, 556, 318, SHIELD_PANEL_HEADER_AREA)],
+            list_both,
+            list_both,
+            insuff_modal,  # 24h buy hits Layer 2 insufficient diamonds -> dismiss & try 12h
+            [],            # 12h buy has no modal -> succeeds!
+            list_both,
+        ])
+        task = ActivateShieldTask(
+            driver=drv,
+            shield_cfg={'enabled': True, 'priority': [24, 12], 'allow_diamond_buy': True},
+            assets_dir=self.assets_dir,
+            state_path=self.state_path,
+            matcher=matcher,
+            ocr_engine=ocr,
+            post_base_delay=0.0,
+        )
+        with mock.patch('tasks.shield_task.time.sleep', lambda _s: None):
+            res = task.run({'slot_key': 'forced:l2fallback', 'priority': [24, 12], 'forced': True})
+        self.assertEqual(res['status'], 'activated')
+        self.assertEqual(res['duration_hours'], 12)
+        self.assertTrue(res['bought_with_diamonds'])
+        self.assertIn((731, 543), drv.taps)  # tried 24h
+        self.assertIn((731, 788), drv.taps)  # fell back to 12h
+
+    def test_wave45_task_killed_skips_cleanup_panel_and_normalizes_bad_time(self):
+        import threading
+        from core.cancel import TaskKilled
+
+        # 1. Invalid time / valid_until in normalize_shield_config falls back cleanly
+        cfg = normalize_shield_config({'enabled': True, 'time': '99:99', 'valid_until': 'bad-time'})
+        self.assertEqual(cfg['time'], '11:04')
+        self.assertIsNone(cfg['valid_until'])
+
+        # 2. Out-of-window Mon-Fri skips ShieldStateStore.load() completely
+        store = ShieldStateStore(self.state_path)
+        tue_1400 = datetime(2026, 12, 22, 14, 0, 0, tzinfo=JST)
+        with mock.patch.object(store, 'load', side_effect=AssertionError('must not read disk outside window')):
+            self.assertIsNone(resolve_due_shield_slot(tue_1400, {'enabled': True, 'weekdays': [6]}, state_store=store))
+
+        # 3. _read_diamond_balance picks rightmost token ignoring gem-icon '1' noise
+        from tasks.shield_task import _read_diamond_balance
+        ocr_noise = _ScriptedOCR([[
+            ('1', (25, 11, 56, 54)),
+            ('4,627', (55, 11, 146, 54)),
+        ]])
+        self.assertEqual(_read_diamond_balance(ocr_noise, np.zeros((1600, 900, 3), dtype=np.uint8)), 4627)
+
+        # 4. TaskKilled mid-run skips _cleanup_panel()
+        stop_ev = threading.Event()
+        stop_ev.set()
+        drv = _ScriptedDriver()
+        task_kill = ActivateShieldTask(
+            driver=drv,
+            shield_cfg={'enabled': True},
+            assets_dir=self.assets_dir,
+            state_path=self.state_path,
+            matcher=_SequenceMatcher({'general_close_btn.png': [(831, 287)]}),
+            ocr_engine=_ScriptedOCR([]),
+            stop_event=stop_ev,
+            post_base_delay=0.0,
+        )
+        with mock.patch.object(task_kill, '_cleanup_panel', side_effect=AssertionError('must not cleanup on kill')):
+            with self.assertRaises(TaskKilled):
+                task_kill.run({'slot_key': 'forced:kill', 'priority': [24], 'forced': True})
+
+    def test_wave45_terminal_failure_suppresses_scheduled_slot(self):
+        sat_1400 = datetime(2026, 12, 26, 14, 0, 0, tzinfo=JST)
+        drv = _ScriptedDriver()
+        matcher = _SequenceMatcher({
+            'general_close_btn.png': [None, (831, 287), None],
+            'base_btn.png': [None],
+            'world_btn.png': [(806, 1529), (806, 1529)],
+            'shield_entry.png': [(580, 660)],
+        })
+        out_of_stock = _card_items('24小时防护罩', 460, '购买并使用', owned=0)
+        ocr = _ScriptedOCR([
+            [_rel_item('增益效果', 343, 252, 556, 318, SHIELD_PANEL_HEADER_AREA)],
+            out_of_stock,
+            out_of_stock,
+        ])
+        task = ActivateShieldTask(
+            driver=drv,
+            shield_cfg={'enabled': True, 'priority': [24, 12], 'allow_diamond_buy': False},
+            assets_dir=self.assets_dir,
+            state_path=self.state_path,
+            matcher=matcher,
+            ocr_engine=ocr,
+            post_base_delay=0.0,
+            now_fn=lambda: sat_1400,
+        )
+        with mock.patch('tasks.shield_task.time.sleep', lambda _s: None):
+            res = task.run({'slot_key': 'shield:2026-12-26', 'priority': [24, 12], 'forced': False})
+        self.assertEqual(res['status'], 'failed')
+        self.assertTrue(res['no_usable_shield'])
+        self.assertIn('24h/12h', res['error_detail'])
+        store = ShieldStateStore(self.state_path)
+        self.assertTrue(store.is_slot_suppressed('shield:2026-12-26', now_jst=sat_1400))
+        self.assertIsNone(
+            resolve_due_shield_slot(sat_1400, {'enabled': True, 'weekdays': [6]}, state_store=store)
+        )
+        # Manual forced trigger still works despite suppression
+        forced = resolve_due_shield_slot(sat_1400, {'enabled': True, 'weekdays': [6]}, state_store=store, forced=True)
+        self.assertIsNotNone(forced)
+        self.assertTrue(forced['forced'])
 
 
 if __name__ == '__main__':

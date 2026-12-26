@@ -7105,7 +7105,7 @@ class TestAltUnifiedShieldIntegration(unittest.TestCase):
         self.assertIn('Shield: Activated (24h, overwrote existing, bought with diamonds, left: 0)', overwrite_report)
         self.assertIn('Active Shield: Detected — existing shield was overwritten', overwrite_report)
 
-    def test_force_activate_shield_honors_pre_wait_and_marks_scheduled_slot_completed(self):
+    def test_scheduled_shield_honors_pre_wait_and_marks_scheduled_slot_completed(self):
         from tasks.shield_task import JST, ShieldStateStore
 
         f_world = np.full((1600, 900, 3), 1, dtype=np.uint8)
@@ -7172,7 +7172,7 @@ class TestAltUnifiedShieldIntegration(unittest.TestCase):
                     ocr_engine=types.SimpleNamespace(extract_texts=lambda *a, **kw: []),
                     launch_task_cls=FakeLaunchTask,
                     shield_task_cls=RecordingShieldTask,
-                    force_activate_shield=True,
+                    force_activate_shield=False,
                     now_fn=lambda: clock['now'],
                     report_fn=lambda _: None,
                 )
@@ -7424,6 +7424,103 @@ class TestAltUnifiedShieldIntegration(unittest.TestCase):
             )
             self.assertFalse(ok3)
             self.assertTrue(stop_ev3.is_set())
+
+    def test_wave45_forced_shield_during_sat_pre_wait_runs_immediately_and_protects_stop(self):
+        from datetime import datetime, timedelta, timezone
+
+        jst = timezone(timedelta(hours=9))
+        sat_1100 = datetime(2026, 12, 26, 11, 0, 0, tzinfo=jst)  # inside pre_wait_minutes=5 for 11:04
+        f_world = np.zeros((1600, 900, 3), dtype=np.uint8)
+
+        class FakeLaunchTask:
+            def __init__(self, driver, **kwargs):
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+        events = []
+        observed = {'busy_during_shield': None, 'stop_during_shield': None}
+        sleeps = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stop_flag_path = os.path.join(tmp, '.supervisor_stop')
+            busy_flag_path = os.path.join(tmp, '.supervisor_busy')
+            cfg = types.SimpleNamespace(
+                BASE_DIR=tmp,
+                ASSETS_DIR=tmp,
+                ALT_LOG_DIR=os.path.join(tmp, 'logs_alt'),
+                ALT_DUMP_DIR=os.path.join(tmp, 'dumps_alt'),
+                ALT_VS_OUTPUT_DIR=os.path.join(tmp, 'vs_records'),
+                ACCOUNTS=[{
+                    'user_id': 'alt_w45',
+                    'mode': 'alt',
+                    'pause_gather_sat': True,
+                    'auto_shield': {'enabled': True, 'weekdays': [6], 'time': '11:04', 'pre_wait_minutes': 5},
+                    'vs_records': {'enabled': True, 'chat_name': 'VSChat', 'sat_weekly_time': '11:00'},
+                }],
+                TELEGRAM_BOT_TOKEN='',
+                TELEGRAM_ALLOWED_USERS=[],
+            )
+
+            stop_ev = threading.Event()
+            sup_stop_ev = threading.Event()
+
+            class OrderShieldTask:
+                def __init__(self, **kwargs):
+                    self.stop_event = kwargs.get('stop_event')
+
+                def run(self, slot):
+                    events.append(('shield', slot.get('forced'), slot.get('wait_seconds')))
+                    if os.path.isfile(busy_flag_path):
+                        with open(busy_flag_path, 'r', encoding='utf-8') as f:
+                            observed['busy_during_shield'] = json.load(f)
+                    # Trigger supervisor stop mid-shield: must be deferred until shield returns!
+                    with open(stop_flag_path, 'w', encoding='utf-8') as f:
+                        f.write('stop\n')
+                    sup_stop_ev.set()
+                    observed['stop_during_shield'] = bool(self.stop_event and self.stop_event.is_set())
+                    return {'status': 'activated', 'duration_hours': 24}
+
+            class OrderVSTask:
+                def __init__(self, **kwargs):
+                    pass
+
+                def run(self, slot):
+                    events.append(('vs', slot.get('slot_name')))
+                    return {'status': 'completed'}
+
+            reports = []
+            with mock.patch.object(
+                alt_main,
+                '_interruptible_sleep',
+                side_effect=lambda sec, *a, **kw: (sleeps.append(sec), False)[1],
+            ):
+                ok = alt_main.run_cycle(
+                    driver=_FakeDriver([], [f_world]),
+                    cfg=cfg,
+                    matcher=_FakeMatcher({'base_btn.png': (806, 1529)}),
+                    ocr_engine=types.SimpleNamespace(extract_texts=lambda *a, **kw: []),
+                    launch_task_cls=FakeLaunchTask,
+                    shield_task_cls=OrderShieldTask,
+                    vs_task_cls=OrderVSTask,
+                    force_activate_shield=True,
+                    stop_event=stop_ev,
+                    supervisor_stop_event=sup_stop_ev,
+                    supervisor_stop_path=stop_flag_path,
+                    supervisor_busy_path=busy_flag_path,
+                    now_fn=lambda: sat_1100,
+                    report_fn=reports.append,
+                )
+
+            self.assertTrue(ok)
+            # Shield ran FIRST with forced=True and wait_seconds=0.0 (NO 240s pre-wait sleep, NO VS first!)
+            self.assertEqual(events, [('shield', True, 0.0)])
+            self.assertFalse(any(s >= 60.0 for s in sleeps), sleeps)
+            self.assertEqual((observed['busy_during_shield'] or {}).get('phase'), 'shield')
+            self.assertFalse(observed['stop_during_shield'])
+            self.assertTrue(stop_ev.is_set())
+            self.assertFalse(os.path.exists(busy_flag_path))
 
 
 if __name__ == '__main__':

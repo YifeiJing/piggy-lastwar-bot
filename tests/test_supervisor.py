@@ -2979,7 +2979,7 @@ class TestSupervisorShieldAndGracefulStop(unittest.TestCase):
             alt_spawns = [s for s in spawns if s[1] == 'alt_main.py']
             self.assertEqual(len(alt_spawns), 1)
             self.assertEqual(alt_spawns[0][0], 0.0)  # Promoted immediately at t=0 over 600s delay!
-            self.assertEqual(alt_spawns[0][2], ['--activate-shield'])
+            self.assertEqual(alt_spawns[0][2], [])  # Scheduled promotion does NOT pass --activate-shield!
 
             # 3. Blocking Maintenance/Logout defer in .next_run suppresses immediate shield promotion
             with open(shield_state_path, 'w', encoding='utf-8') as f:
@@ -3231,6 +3231,136 @@ class TestSupervisorShieldAndGracefulStop(unittest.TestCase):
             )
             self.assertGreaterEqual(mono_s[0], supervisor.SUPERVISOR_PROTECTED_STOP_TIMEOUT)
             self.assertTrue(stuck_proc.terminated)
+
+    def test_wave45_shield_config_parity_suppression_and_graceful_stop_rc0(self):
+        jst = timezone(timedelta(hours=9))
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Top-level AUTO_SHIELD is ignored; bool shorthand on acc['shield'] works
+            repo_bool = self._make_isolated_repo(
+                tmp,
+                "AUTO_SHIELD = {'enabled': True}\n"
+                "ACCOUNTS = [{'user_id': 'alt1', 'mode': 'alt', 'shield': False}]\n",
+            )
+            cfg_path = os.path.join(repo_bool, 'config.py')
+            cfg_res = supervisor._load_alt_shield_config(cfg_path)
+            self.assertFalse(cfg_res['enabled'])
+
+            with open(cfg_path, 'w', encoding='utf-8') as f:
+                f.write(
+                    "ACCOUNTS = [{'user_id': 'alt1', 'mode': 'alt', 'shield': True}]\n"
+                )
+            supervisor._CONFIG_CACHE.clear()
+            cfg_res2 = supervisor._load_alt_shield_config(cfg_path)
+            self.assertTrue(cfg_res2['enabled'])
+
+            # 2. Out-of-window Mon-Fri does NOT call _load_shield_state
+            shield_state_path = os.path.join(tmp, 'shield_state.json')
+            tue_1400 = datetime(2026, 12, 22, 14, 0, 0, tzinfo=jst).timestamp()
+            with unittest.mock.patch.object(
+                supervisor,
+                '_load_shield_state',
+                side_effect=AssertionError('must not read shield_state outside window'),
+            ):
+                self.assertFalse(
+                    supervisor._has_due_alt_shield(cfg_path, shield_state_path, tue_1400, allow_pre_wait=False)
+                )
+
+            # 3. Suppressed slot in shield_state.json prevents due promotion (permanent & future next_retry_at)
+            sat_1400_dt = datetime(2026, 12, 26, 14, 0, 0, tzinfo=jst)
+            with open(shield_state_path, 'w', encoding='utf-8') as f:
+                json.dump({
+                    'version': 1,
+                    'completed_slots': {},
+                    'suppressed_slots': {
+                        'shield:2026-12-26': {'reason': 'no_usable_shield', 'next_retry_at': None},
+                    },
+                }, f)
+            self.assertFalse(
+                supervisor._has_due_alt_shield(
+                    cfg_path, shield_state_path, sat_1400_dt.timestamp(), allow_pre_wait=False
+                )
+            )
+
+            with open(shield_state_path, 'w', encoding='utf-8') as f:
+                json.dump({
+                    'version': 1,
+                    'completed_slots': {},
+                    'suppressed_slots': {
+                        'shield:2026-12-26': {
+                            'reason': 'transient_failure',
+                            'next_retry_at': (sat_1400_dt + timedelta(minutes=10)).isoformat(),
+                        },
+                    },
+                }, f)
+            self.assertFalse(
+                supervisor._has_due_alt_shield(
+                    cfg_path, shield_state_path, sat_1400_dt.timestamp(), allow_pre_wait=False
+                )
+            )
+            self.assertTrue(
+                supervisor._has_due_alt_shield(
+                    cfg_path,
+                    shield_state_path,
+                    (sat_1400_dt + timedelta(minutes=11)).timestamp(),
+                    allow_pre_wait=False,
+                )
+            )
+
+            # 4. Graceful stop rc=0 on running --activate-shield preserves pending_shield_request
+            with open(cfg_path, 'w', encoding='utf-8') as f:
+                f.write("ACCOUNTS = [{'user_id': 'alt1', 'mode': 'alt', 'auto_shield': {'enabled': False}}]\n")
+            supervisor._CONFIG_CACHE.clear()
+            flag_path = os.path.join(tmp, '.reboot_alt')
+            next_run_path = os.path.join(tmp, '.next_run')
+            alt_stop_path = os.path.join(tmp, '.supervisor_stop')
+            mono = [0.0]
+            now_ep = [tue_1400]
+            alt_spawns = []
+
+            def rc0_spawn(cmd, cwd, env):
+                script = os.path.basename(cmd[1])
+                args_tail = list(cmd[2:])
+                if script == 'alt_main.py':
+                    alt_spawns.append(args_tail)
+                    n = len(alt_spawns)
+                    if n == 1:
+                        # Trigger manual activate_shield while alt #1 is running
+                        with open(flag_path, 'w', encoding='utf-8') as f:
+                            f.write('activate_shield\n')
+                        return _FakeProc('alt_main.py', mono[0] + 2.0, 0, lambda: mono[0])
+                    if n == 2:
+                        # Alt #2 starts with --activate-shield, then gets graceful-stopped by another reboot trigger
+                        # and exits rc=0 (interrupted before completing) -> must STILL preserve pending_shield_request!
+                        with open(flag_path, 'w', encoding='utf-8') as f:
+                            f.write('reboot\n')
+                        return _FakeProc('alt_main.py', mono[0] + 2.0, 0, lambda: mono[0])
+                    if n == 3:
+                        return _FakeProc('alt_main.py', mono[0] + 1.0, supervisor.EXIT_ALT_RESCHEDULE, lambda: mono[0])
+                    return _FakeProc('alt_main.py', mono[0] + 1.0, 0, lambda: mono[0])
+                return _FakeProc('main.py', mono[0] + 1.0, 0, lambda: mono[0])
+
+            def fake_sleep(dt):
+                mono[0] += dt
+                now_ep[0] += dt
+
+            rc = supervisor._run_supervisor_inner(
+                supervisor.parse_args(['--alt-only']),
+                spawn_child=rc0_spawn,
+                is_mocked_spawn=True,
+                repo_root=repo_bool,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: mono[0],
+                now_epoch_fn=lambda: now_ep[0],
+                alt_reboot_flag_path=flag_path,
+                alt_next_run_path=next_run_path,
+                alt_shield_state_path=shield_state_path,
+                alt_stop_flag_path=alt_stop_path,
+                poll_interval=1.0,
+            )
+            self.assertEqual(rc, 0)
+            # Spawn 2 had --activate-shield, got interrupted with rc=0 by reboot trigger -> Spawn 3 STILL carries --activate-shield!
+            self.assertEqual(alt_spawns[:2], [[], ['--activate-shield']])
+            self.assertIn('--activate-shield', alt_spawns[2])
 
 
 if __name__ == '__main__':

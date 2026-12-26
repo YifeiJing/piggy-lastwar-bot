@@ -66,7 +66,7 @@ KILL_TIMEOUT = 2.0
 SUPERVISOR_STOP_GRACE_SECONDS = 30.0
 SUPERVISOR_PROTECTED_STOP_TIMEOUT = 480.0
 DEFAULT_SHIELD_PRE_WAIT_MINUTES = 5
-_PROTECTED_BUSY_PHASES = frozenset({'dig', 'screenshot', 'vs_capture'})
+_PROTECTED_BUSY_PHASES = frozenset({'dig', 'screenshot', 'vs_capture', 'shield'})
 SUPERVISOR_LOG_MAX_BYTES = 5 * 1024 * 1024
 SUPERVISOR_LOG_BACKUP_COUNT = 5
 SUPERVISOR_LOG_RETENTION_DAYS = 30
@@ -76,7 +76,6 @@ SUPERVISOR_LOG_CLEANUP_INTERVAL_SECONDS = 86400.0
 _LOG_FILE_PATH = None
 _LOG_ENSURED_DIRS = set()
 _CONFIG_CACHE = {}
-_CONFIG_AUTO_SHIELD_CACHE = {}
 _UNSET = object()
 
 
@@ -278,6 +277,7 @@ class _ChildState:
         self.pending_restart_args = None
         self.pending_shield_request = False
         self.shield_retry_not_before = 0.0
+        self.shield_backoff_attempts = 0
 
     def build_cmd(self):
         cmd = [sys.executable, self.script_path]
@@ -311,13 +311,11 @@ def _load_config_accounts(config_path: str, log_error: bool = False):
         st = os.stat(abs_path)
     except OSError as exc:
         _CONFIG_CACHE.pop(abs_path, None)
-        _CONFIG_AUTO_SHIELD_CACHE.pop(abs_path, None)
         if log_error:
             _log(f"[alt] Could not inspect config.py ({exc}) — skipping alt supervision.")
         return None
     if not os.path.isfile(abs_path):
         _CONFIG_CACHE.pop(abs_path, None)
-        _CONFIG_AUTO_SHIELD_CACHE.pop(abs_path, None)
         return None
     sig = (st.st_mtime_ns, st.st_size)
     cached = _CONFIG_CACHE.get(abs_path)
@@ -332,15 +330,10 @@ def _load_config_accounts(config_path: str, log_error: bool = False):
         accounts = getattr(mod, 'ACCOUNTS', None)
         if not isinstance(accounts, (list, tuple)):
             accounts = None
-        top_auto_shield = getattr(mod, 'AUTO_SHIELD', None)
-        if not isinstance(top_auto_shield, dict):
-            top_auto_shield = None
         _CONFIG_CACHE[abs_path] = (sig, accounts)
-        _CONFIG_AUTO_SHIELD_CACHE[abs_path] = (sig, top_auto_shield)
         return accounts
     except Exception as exc:
         _CONFIG_CACHE.pop(abs_path, None)
-        _CONFIG_AUTO_SHIELD_CACHE.pop(abs_path, None)
         if log_error:
             _log(f"[alt] Could not inspect config.py ({exc}) — skipping alt supervision.")
         return None
@@ -767,9 +760,6 @@ def _load_alt_shield_config(config_path: str) -> dict:
     if not config_path:
         return defaults
     accounts = _load_config_accounts(config_path, log_error=False)
-    abs_path = os.path.abspath(config_path)
-    top_cached = _CONFIG_AUTO_SHIELD_CACHE.get(abs_path)
-    top_auto_shield = top_cached[1] if top_cached is not None else None
 
     alt_acc = None
     if accounts:
@@ -779,12 +769,12 @@ def _load_alt_shield_config(config_path: str) -> dict:
                 break
 
     merged = {}
-    if isinstance(top_auto_shield, dict):
-        merged.update(top_auto_shield)
     if alt_acc is not None:
         for top_key in ('shield', 'auto_shield'):
             val = alt_acc.get(top_key)
-            if isinstance(val, dict):
+            if isinstance(val, bool):
+                merged['enabled'] = val
+            elif isinstance(val, dict):
                 merged.update(val)
         tasks_cfg = alt_acc.get('tasks')
         if isinstance(tasks_cfg, dict):
@@ -850,21 +840,41 @@ def _load_alt_shield_config(config_path: str) -> dict:
 
 
 def _load_shield_state(shield_state_path: str) -> dict:
+    empty = {'completed_slots': {}, 'suppressed_slots': {}}
     if not shield_state_path:
-        return {'completed_slots': {}}
+        return empty
     try:
         if not os.path.isfile(shield_state_path):
-            return {'completed_slots': {}}
+            return empty
         with open(shield_state_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
         if not isinstance(data, dict):
-            return {'completed_slots': {}}
+            return empty
         completed = data.get('completed_slots')
         if not isinstance(completed, dict):
             completed = {}
-        return {'completed_slots': completed}
+        suppressed = data.get('suppressed_slots')
+        if not isinstance(suppressed, dict):
+            suppressed = {}
+        return {'completed_slots': completed, 'suppressed_slots': suppressed}
     except Exception:
-        return {'completed_slots': {}}
+        return empty
+
+
+def _is_shield_slot_suppressed(suppressed_slots: dict, slot_key: str, now_jst: datetime) -> bool:
+    entry = suppressed_slots.get(slot_key)
+    if not isinstance(entry, dict):
+        return False
+    next_retry_str = entry.get('next_retry_at')
+    if not next_retry_str:
+        return True
+    try:
+        retry_dt = datetime.fromisoformat(str(next_retry_str))
+        if retry_dt.tzinfo is None:
+            retry_dt = retry_dt.replace(tzinfo=JST)
+        return now_jst < retry_dt.astimezone(JST)
+    except Exception:
+        return True
 
 
 def _has_due_alt_shield(
@@ -878,7 +888,6 @@ def _has_due_alt_shield(
     if not cfg.get('enabled'):
         return False
 
-    completed = _load_shield_state(shield_state_path).get('completed_slots', {})
     jst = datetime.fromtimestamp(float(now_epoch), JST)
     base_date = jst.date()
 
@@ -917,11 +926,22 @@ def _has_due_alt_shield(
             if instances[idx]['end_dt'] > nxt_start:
                 instances[idx]['end_dt'] = nxt_start
 
-    for inst in instances:
-        if inst['slot_key'] in completed:
+    active_instances = [
+        inst for inst in instances if inst['early_dt'] <= jst < inst['end_dt']
+    ]
+    if not active_instances:
+        return False
+
+    state = _load_shield_state(shield_state_path)
+    completed = state.get('completed_slots', {})
+    suppressed = state.get('suppressed_slots', {})
+    for inst in active_instances:
+        slot_key = inst['slot_key']
+        if slot_key in completed:
             continue
-        if inst['early_dt'] <= jst < inst['end_dt']:
-            return True
+        if _is_shield_slot_suppressed(suppressed, slot_key, jst):
+            continue
+        return True
     return False
 
 
@@ -1880,6 +1900,7 @@ def _run_supervisor_inner(
                     if '--activate-shield' in launch_args:
                         alt_child.pending_shield_request = True
                         alt_child.shield_retry_not_before = 0.0
+                        alt_child.shield_backoff_attempts = 0
                     _begin_graceful_stop(
                         alt_child,
                         launch_args,
@@ -1943,11 +1964,12 @@ def _run_supervisor_inner(
                     _clear_child_stop_and_busy_flags(child)
                     if (
                         (not child.handles_reboot_codes)
-                        and int(rc) in (0, EXIT_ALT_RESCHEDULE)
+                        and int(rc) == EXIT_ALT_RESCHEDULE
                         and '--activate-shield' in (child.last_launch_args or [])
                     ):
                         child.pending_shield_request = False
                         child.shield_retry_not_before = 0.0
+                        child.shield_backoff_attempts = 0
                     restart_args = list(child.pending_restart_args or [])
                     child.stopping_started_at = None
                     child.stopping_until = None
@@ -1974,13 +1996,20 @@ def _run_supervisor_inner(
                     )
                     if not skip_shield_promo:
                         if alt_child.proc is None:
-                            if '--activate-shield' not in alt_child.next_launch_args:
-                                alt_child.next_launch_args = list(alt_child.next_launch_args) + ['--activate-shield']
-                            if alt_child.wait_remaining > 0.0 or alt_child.scheduled_run_at is not None:
-                                _log(
-                                    '[alt] Shield due/requested and alt not yet shielded — '
-                                    'launching alt_main.py --activate-shield immediately.'
-                                )
+                            if alt_child.pending_shield_request:
+                                if '--activate-shield' not in alt_child.next_launch_args:
+                                    alt_child.next_launch_args = list(alt_child.next_launch_args) + ['--activate-shield']
+                                if alt_child.wait_remaining > 0.0 or alt_child.scheduled_run_at is not None:
+                                    _log(
+                                        '[alt] Manual shield requested — '
+                                        'launching alt_main.py --activate-shield immediately.'
+                                    )
+                            else:
+                                if alt_child.wait_remaining > 0.0 or alt_child.scheduled_run_at is not None:
+                                    _log(
+                                        '[alt] Scheduled shield slot due and alt not yet shielded — '
+                                        'launching alt_main.py immediately.'
+                                    )
                             alt_child.wait_remaining = 0.0
                             alt_child.scheduled_run_at = None
                         elif (
@@ -2151,9 +2180,10 @@ def _run_supervisor_inner(
 
                 if (not child.handles_reboot_codes) and rc == EXIT_ALT_RESCHEDULE:
                     child.error_retry_count = 0
+                    child.shield_backoff_attempts = 0
+                    child.shield_retry_not_before = 0.0
                     if '--activate-shield' in (child.last_launch_args or []):
                         child.pending_shield_request = False
-                        child.shield_retry_not_before = 0.0
                     scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
                         next_run_path,
                         now_epoch_fn=now_epoch_fn,
@@ -2186,9 +2216,21 @@ def _run_supervisor_inner(
                         _prepare_alt_retry_args(child, now_epoch_fn=now_epoch_fn)
                     else:
                         child.error_retry_count = 0
-                        if child.pending_shield_request or ('--activate-shield' in (child.last_launch_args or [])):
+                        shield_involved = (
+                            child.pending_shield_request
+                            or ('--activate-shield' in (child.last_launch_args or []))
+                            or (
+                                bool(shield_state_path)
+                                and _has_due_alt_shield(
+                                    config_path, shield_state_path, now_epoch_fn(), allow_pre_wait=False
+                                )
+                            )
+                        )
+                        if shield_involved:
                             child.pending_shield_request = False
-                            child.shield_retry_not_before = clock_fn() + max(error_retry_delay, 300.0)
+                            child.shield_backoff_attempts += 1
+                            backoff_s = (300.0, 900.0, 3600.0)[min(child.shield_backoff_attempts - 1, 2)]
+                            child.shield_retry_not_before = clock_fn() + max(error_retry_delay, backoff_s)
                         scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
                             next_run_path,
                             now_epoch_fn=now_epoch_fn,
@@ -2236,9 +2278,21 @@ def _run_supervisor_inner(
                         _prepare_alt_retry_args(child, now_epoch_fn=now_epoch_fn)
                     else:
                         child.error_retry_count = 0
-                        if child.pending_shield_request or ('--activate-shield' in (child.last_launch_args or [])):
+                        shield_involved = (
+                            child.pending_shield_request
+                            or ('--activate-shield' in (child.last_launch_args or []))
+                            or (
+                                bool(shield_state_path)
+                                and _has_due_alt_shield(
+                                    config_path, shield_state_path, now_epoch_fn(), allow_pre_wait=False
+                                )
+                            )
+                        )
+                        if shield_involved:
                             child.pending_shield_request = False
-                            child.shield_retry_not_before = clock_fn() + max(error_retry_delay, 300.0)
+                            child.shield_backoff_attempts += 1
+                            backoff_s = (300.0, 900.0, 3600.0)[min(child.shield_backoff_attempts - 1, 2)]
+                            child.shield_retry_not_before = clock_fn() + max(error_retry_delay, backoff_s)
                         scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
                             next_run_path,
                             now_epoch_fn=now_epoch_fn,

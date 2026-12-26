@@ -86,7 +86,7 @@ _ADMIN_BOT_COMMANDS = (
     ('logs', 'Last N lines from bot log (/logs [n])'),
     ('skip_alt_cycle', 'Skip next non-VS alt cycle'),
     ('join_dget', 'Run alt bot to apply to DGET'),
-    ('shield_alt', 'Activate 24h shield on alt bot'),
+    ('shield_alt', 'Activate base shield on alt bot'),
     ('record_vs_daily', 'Run VS daily capture/upload on alt bot'),
     ('record_vs_weekly', 'Run VS weekly capture/upload on alt bot'),
 )
@@ -727,7 +727,7 @@ class TelegramController:
             '/reboot alt — restart alt_main.py without stopping main.py (admin, supervised)\n'
             '/skip_alt_cycle — skip next non-VS alt cycle, keeping VS slots (admin, supervised)\n'
             '/join_DGET — run alt_main.py to apply to DGET, then resume cycle (admin, supervised)\n'
-            '/shield_alt — activate 24h base shield on alt_main.py now (admin, supervised)\n'
+            '/shield_alt — activate base shield on alt_main.py now (admin, supervised)\n'
             '/record_vs_daily [today] [test] — VS daily capture/upload on alt_main.py (admin, supervised; today=current day, test=test key)\n'
             '/record_vs_weekly [test] — VS weekly ranking + contribution capture/upload on alt_main.py (admin, supervised)\n'
             '\n'
@@ -1485,7 +1485,7 @@ class TelegramController:
                 msg,
                 chat_id,
                 '/shield_alt',
-                '🛡️ Launching alt_main.py to activate 24h base shield (then continuing normal cycle).',
+                '🛡️ Launching alt_main.py to activate base shield (then continuing normal cycle).',
             )
         elif cmd == '/skip_alt_cycle':
             if self._get_accessible_users(chat_id) is not None:

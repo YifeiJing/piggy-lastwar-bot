@@ -2693,11 +2693,17 @@ def _write_supervisor_busy(busy_path: Optional[str], phase: Optional[str]) -> No
         return
     abs_path = os.path.abspath(busy_path)
     if not phase:
-        try:
-            if os.path.exists(abs_path):
-                os.remove(abs_path)
-        except OSError:
-            pass
+        for attempt in range(8):
+            try:
+                if os.path.exists(abs_path):
+                    os.remove(abs_path)
+                return
+            except PermissionError:
+                if attempt == 7:
+                    return
+                time.sleep(0.02)
+            except OSError:
+                return
         return
     parent = os.path.dirname(abs_path)
     try:
@@ -2706,8 +2712,15 @@ def _write_supervisor_busy(busy_path: Optional[str], phase: Optional[str]) -> No
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 json.dump({'phase': str(phase), 'ts': time.time()}, f)
-            os.replace(tmp_path, abs_path)
-            tmp_path = None
+            for attempt in range(8):
+                try:
+                    os.replace(tmp_path, abs_path)
+                    tmp_path = None
+                    break
+                except PermissionError:
+                    if attempt == 7:
+                        raise
+                    time.sleep(0.02)
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 try:
@@ -4518,6 +4531,10 @@ def run_cycle(
         'shield_overwrote': False,
         'shield_kept_existing': False,
         'shield_bought_with_diamonds': False,
+        'shield_no_usable': False,
+        'shield_insufficient_diamonds': False,
+        'shield_diamond_cost': None,
+        'shield_diamond_balance': None,
         'shield_owned_before': None,
         'shield_owned_after': None,
         'shield_error_detail': '',
@@ -4582,11 +4599,18 @@ def run_cycle(
         else paths.get('supervisor_busy_path')
     )
     phase_lock = threading.Lock()
-    phase_state = {'vs_active': False, 'screenshot_active': False, 'busy_phase': None}
+    phase_state = {
+        'vs_active': False,
+        'shield_active': False,
+        'screenshot_active': False,
+        'busy_phase': None,
+    }
 
     def _sync_busy_and_stop_locked() -> None:
         if phase_state['screenshot_active']:
             desired_phase = 'screenshot'
+        elif phase_state['shield_active']:
+            desired_phase = 'shield'
         elif phase_state['vs_active']:
             desired_phase = phase_state['busy_phase']
         else:
@@ -4594,6 +4618,7 @@ def run_cycle(
         _write_supervisor_busy(resolved_busy_path, desired_phase)
         if (
             not phase_state['vs_active']
+            and not phase_state['shield_active']
             and not phase_state['screenshot_active']
             and supervisor_stop_ev.is_set()
         ):
@@ -4850,7 +4875,82 @@ def run_cycle(
                         shield_task = shield_task_cls(now_fn=now_fn, **shield_kwargs)
                     except TypeError:
                         shield_task = shield_task_cls(**shield_kwargs)
-                    sh_res = shield_task.run(shield_slot)
+                    with phase_lock:
+                        phase_state['shield_active'] = True
+                        _sync_busy_and_stop_locked()
+                    try:
+                        sh_res = shield_task.run(shield_slot)
+                    finally:
+                        with phase_lock:
+                            phase_state['shield_active'] = False
+                            _sync_busy_and_stop_locked()
+                    is_scheduled_slot = bool(
+                        not shield_slot.get('forced', False)
+                        and shield_slot.get('slot_key')
+                    )
+
+                    def _record_scheduled_shield_failure(terminal_reason: Optional[str] = None) -> None:
+                        if not is_scheduled_slot:
+                            return
+                        s_key = str(shield_slot.get('slot_key') or '').strip()
+                        if not s_key or not hasattr(shield_state_store, 'mark_slot_suppressed'):
+                            return
+                        now_sh = to_jst(now_fn() if now_fn else None)
+                        if terminal_reason:
+                            try:
+                                shield_state_store.mark_slot_suppressed(
+                                    s_key,
+                                    reason=terminal_reason,
+                                    attempts=1,
+                                    now_jst=now_sh,
+                                )
+                            except Exception:
+                                pass
+                            return
+                        try:
+                            retry_num = int(os.environ.get('BOT_ALT_RETRY_NUM', '0') or 0)
+                        except (TypeError, ValueError):
+                            retry_num = 0
+                        will_retry = (
+                            os.environ.get('BOT_SUPERVISED') == '1'
+                            and retry_num < 1
+                        )
+                        if will_retry:
+                            return
+                        prev_attempts = 0
+                        try:
+                            st_data = shield_state_store.load()
+                            prev_entry = (st_data.get('suppressed_slots') or {}).get(s_key)
+                            if isinstance(prev_entry, dict):
+                                prev_attempts = int(prev_entry.get('attempts', 0) or 0)
+                        except Exception:
+                            prev_attempts = 0
+                        attempts = prev_attempts + 1
+                        if attempts >= 3:
+                            next_retry_at = None
+                            reason = 'max_attempts_exceeded'
+                            pause_note = ' (scheduled retries paused after 3 attempts; use /shield alt to retry manually)'
+                            if pause_note not in summary['shield_error_detail']:
+                                summary['shield_error_detail'] = (
+                                    f"{summary['shield_error_detail']}{pause_note}"
+                                    if summary['shield_error_detail']
+                                    else pause_note.strip()
+                                )
+                        else:
+                            backoff_s = (300, 900, 3600)[min(attempts - 1, 2)]
+                            next_retry_at = now_sh + timedelta(seconds=backoff_s)
+                            reason = 'transient_failure'
+                        try:
+                            shield_state_store.mark_slot_suppressed(
+                                s_key,
+                                reason=reason,
+                                attempts=attempts,
+                                now_jst=now_sh,
+                                next_retry_at=next_retry_at,
+                            )
+                        except Exception:
+                            pass
+
                     if isinstance(sh_res, dict):
                         sh_status = str(sh_res.get('status') or 'failed').strip().lower()
                         summary['shield_status'] = sh_status
@@ -4894,6 +4994,12 @@ def run_cycle(
                                     info_parts.append(f"left={summary['shield_owned_after']}")
                                 activity_logger.log_shield(', '.join(info_parts))
                         else:
+                            if summary['shield_insufficient_diamonds']:
+                                _record_scheduled_shield_failure('insufficient_diamonds')
+                            elif summary['shield_no_usable']:
+                                _record_scheduled_shield_failure('no_usable_shield')
+                            else:
+                                _record_scheduled_shield_failure(None)
                             detail = summary['shield_error_detail']
                             cycle_errors.append(
                                 f"Shield failed ({detail})" if detail else 'Shield failed'
@@ -4913,12 +5019,44 @@ def run_cycle(
                                     f"{summary['shield_duration_hours']}h, activated"
                                 )
                         else:
+                            _record_scheduled_shield_failure(None)
                             cycle_errors.append('Shield failed')
                 except TaskKilled:
                     raise
                 except Exception as sh_exc:
                     summary['shield_status'] = 'failed'
                     summary['shield_error_detail'] = str(sh_exc)
+                    if not shield_slot.get('forced', False) and shield_slot.get('slot_key'):
+                        try:
+                            s_key = str(shield_slot.get('slot_key') or '').strip()
+                            now_sh = to_jst(now_fn() if now_fn else None)
+                            try:
+                                retry_num = int(os.environ.get('BOT_ALT_RETRY_NUM', '0') or 0)
+                            except (TypeError, ValueError):
+                                retry_num = 0
+                            if not (os.environ.get('BOT_SUPERVISED') == '1' and retry_num < 1):
+                                st_data = shield_state_store.load()
+                                prev_entry = (st_data.get('suppressed_slots') or {}).get(s_key)
+                                prev_attempts = (
+                                    int(prev_entry.get('attempts', 0) or 0)
+                                    if isinstance(prev_entry, dict)
+                                    else 0
+                                )
+                                attempts = prev_attempts + 1
+                                next_retry_at = (
+                                    None
+                                    if attempts >= 3
+                                    else (now_sh + timedelta(seconds=(300, 900, 3600)[min(attempts - 1, 2)]))
+                                )
+                                shield_state_store.mark_slot_suppressed(
+                                    s_key,
+                                    reason='max_attempts_exceeded' if attempts >= 3 else 'transient_failure',
+                                    attempts=attempts,
+                                    now_jst=now_sh,
+                                    next_retry_at=next_retry_at,
+                                )
+                        except Exception:
+                            pass
                     cycle_errors.append(f'Shield failed: {sh_exc}')
                     print(f"[-] [alt] Shield activation error: {sh_exc}")
                     _capture_error_screenshot_protected()
@@ -5051,19 +5189,28 @@ def run_cycle(
 
             # Step 1.2 & 1.5: Base Shield & VS Records (with pre-wait vs sat_weekly VS coordination).
             shield_now_jst = to_jst(now_fn() if now_fn else None)
-            due_shield = resolve_due_shield_slot(
-                shield_now_jst,
-                shield_cfg,
-                state_store=shield_state_store,
-                forced=False,
-                allow_pre_wait=True,
-            )
-            if due_shield is None and force_activate_shield:
+            if force_activate_shield:
                 due_shield = resolve_due_shield_slot(
                     shield_now_jst,
                     shield_cfg,
                     state_store=shield_state_store,
-                    forced=True,
+                    forced=False,
+                    allow_pre_wait=False,
+                )
+                if due_shield is None:
+                    due_shield = resolve_due_shield_slot(
+                        shield_now_jst,
+                        shield_cfg,
+                        state_store=shield_state_store,
+                        forced=True,
+                        allow_pre_wait=False,
+                    )
+            else:
+                due_shield = resolve_due_shield_slot(
+                    shield_now_jst,
+                    shield_cfg,
+                    state_store=shield_state_store,
+                    forced=False,
                     allow_pre_wait=True,
                 )
 
@@ -6240,7 +6387,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         '--activate-shield',
         action='store_true',
         default=False,
-        help='Force activating the configured 24h base shield on the first cycle.',
+        help='Force activating the configured base shield on the first cycle.',
     )
     parser.add_argument(
         '--run-vs-records',

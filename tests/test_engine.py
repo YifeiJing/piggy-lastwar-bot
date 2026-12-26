@@ -7118,6 +7118,114 @@ class TestMainShieldIntegration(EngineTestCase):
         self.assertTrue(eng2.logger.closed)
         self.assertTrue(drv.closed)
 
+    def test_wave45_shield_backoff_suppression_world_nav_format_tasks_and_prune(self):
+        from datetime import datetime
+        from tasks.shield_task import JST, ShieldStateStore
+
+        results = []
+
+        class ScriptedShieldTask:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def set_notifier(self, fn):
+                pass
+
+            def set_photo_notifier(self, fn):
+                pass
+
+            def set_image_notifier(self, fn):
+                pass
+
+            def set_kill_event(self, ev):
+                pass
+
+            def run(self, slot=None):
+                return results.pop(0)
+
+        orig_shield_cls = engine_mod.TASK_MAP['shield']
+        engine_mod.TASK_MAP['shield'] = ScriptedShieldTask
+        try:
+            sat_1400 = datetime(2026, 12, 26, 14, 0, 0, tzinfo=JST)
+            state_path = os.path.join(self._tmp.name, 'sh_w45.json')
+            e = BotEngine(
+                FakeDriver(),
+                cycle_interval=0.1,
+                logger=self.logger,
+                user_id='main_w45',
+                enabled_tasks={'help'},
+                shield_config={'enabled': True, 'weekdays': [6], 'time': '11:04', 'priority': [24, 12]},
+                shield_state_path=state_path,
+                settings_path=os.path.join(self._tmp.name, 'settings_w45.json'),
+            )
+            e._now_fn = lambda: sat_1400
+            msgs = []
+            e.set_notifier(msgs.append)
+
+            # 1. 'shield' is NOT eagerly instantiated in _task_instances; format_tasks shows shield line
+            self.assertNotIn('shield', e._task_instances)
+            ft = e.format_tasks()
+            self.assertIn('✅ shield (Sat 11:04, 24h/12h): ON', ft)
+
+            # 2. Scheduled transient failures: sets _pending_world_nav=True, exponential backoff, caps at 3 attempts
+            e._pending_world_nav = False
+            results.extend([
+                {'status': 'failed', 'duration_hours': 24, 'error_detail': 'ui timeout 1'},
+                {'status': 'failed', 'duration_hours': 24, 'error_detail': 'ui timeout 2'},
+                {'status': 'failed', 'duration_hours': 24, 'error_detail': 'ui timeout 3'},
+            ])
+            fake_mono = [1000.0]
+            with unittest.mock.patch.object(engine_mod.time, 'monotonic', side_effect=lambda: fake_mono[0]):
+                self.assertTrue(e._run_scheduled_shield_check())
+                self.assertTrue(e._pending_world_nav)
+                self.assertAlmostEqual(e._shield_cooldown_until, 1300.0, delta=0.1)  # 5m
+                # Within 5m cooldown -> does not run
+                fake_mono[0] = 1200.0
+                self.assertFalse(e._run_scheduled_shield_check())
+                # After 5m -> attempt 2 -> 15m backoff
+                fake_mono[0] = 1301.0
+                self.assertTrue(e._run_scheduled_shield_check())
+                self.assertAlmostEqual(e._shield_cooldown_until, 2201.0, delta=0.1)  # +15m
+                # After 15m -> attempt 3 -> suppressed in state store!
+                fake_mono[0] = 2202.0
+                self.assertTrue(e._run_scheduled_shield_check())
+                self.assertTrue(
+                    e._shield_state_store.is_slot_suppressed('shield:2026-12-26', now_jst=sat_1400)
+                )
+                self.assertTrue(any('paused after 3 attempts' in m for m in msgs), msgs)
+                # Even after 2 hours, suppressed slot does not re-trigger
+                fake_mono[0] = 10000.0
+                self.assertFalse(e._run_scheduled_shield_check())
+
+            # 3. Terminal failure (no_usable_shield) suppresses immediately on attempt 1
+            state_path2 = os.path.join(self._tmp.name, 'sh_w45_term.json')
+            e._shield_state_store = ShieldStateStore(state_path2)
+            e._shield_cooldown_until = 0.0
+            e._shield_fail_slot_key = ''
+            e._shield_fail_attempts = 0
+            e._pending_world_nav = False
+            results.append({
+                'status': 'failed',
+                'duration_hours': 24,
+                'no_usable_shield': True,
+                'error_detail': 'out of stock',
+            })
+            self.assertTrue(e._run_scheduled_shield_check())
+            self.assertTrue(e._pending_world_nav)
+            self.assertTrue(
+                e._shield_state_store.is_slot_suppressed('shield:2026-12-26', now_jst=sat_1400)
+            )
+            self.assertFalse(e._run_scheduled_shield_check())
+
+            # 4. _maybe_cleanup_old_captures invokes shield_state_store.prune_old_slots()
+            e._last_capture_cleanup_ts = 0.0
+            with unittest.mock.patch.object(engine_mod, 'cleanup_old_files'), \
+                 unittest.mock.patch.object(e._shield_state_store, 'prune_old_slots') as mock_prune:
+                e._maybe_cleanup_old_captures()
+                mock_prune.assert_called_once()
+        finally:
+            engine_mod.TASK_MAP['shield'] = orig_shield_cls
+
 
 if __name__ == '__main__':
     unittest.main()

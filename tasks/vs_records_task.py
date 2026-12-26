@@ -2807,6 +2807,8 @@ class VSRecordsTask:
             active_stage = None
             captured_any_stage = False
             try:
+                if has_pending_capture:
+                    self._emit_phase('vs_capture', phase_cb=phase_cb)
                 if (
                     has_pending_capture
                     and not txt_flags.get('capture_start_sent', False)
@@ -2818,9 +2820,6 @@ class VSRecordsTask:
                     txt_flags['capture_start_sent'] = True
                     self._persist_slot(root_state, slot_state)
                     self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
-
-                if has_pending_capture:
-                    self._emit_phase('vs_capture', phase_cb=phase_cb)
                 try:
                     try:
                         for st_name, st_fn in capture_plan:

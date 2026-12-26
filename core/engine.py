@@ -882,6 +882,8 @@ class BotEngine:
         self._shield_state_path = resolved_shield_state_path
         self._shield_state_store = ShieldStateStore(self._shield_state_path)
         self._shield_cooldown_until = 0.0
+        self._shield_fail_slot_key = ''
+        self._shield_fail_attempts = 0
 
         raw_mode = recover_mode if recover_mode is not None else (
             matched_acc.get('recover', 'safe') if matched_acc else 'safe'
@@ -923,6 +925,8 @@ class BotEngine:
         # create all task instances here
         self._task_instances = {}
         for name in TASK_MAP:
+            if name == 'shield':
+                continue
             self._task_instances[name] = self._build_task_instance(name)
         if 'rally' in self._task_instances:
             self._task_instances['rally']._rally_preference = self._rally_preference
@@ -1522,6 +1526,7 @@ class BotEngine:
                     stop_event=self.kill_event,
                     post_base_delay=shield_cfg.get('post_base_delay', 7.0),
                     now_fn=self._now_jst,
+                    log_prefix=f'[{self.user_id}]',
                 )
             except TypeError:
                 return cls(self.driver)
@@ -2822,6 +2827,7 @@ class BotEngine:
             daily_donate = self._daily_alliance_donate
             daily_donate_count = self._daily_alliance_donate_count
             daily_donate_done = self._daily_donate_done_date
+            shield_cfg = dict(self._shield_cfg)
         daily_de_joined = self._get_today_de_count()
         daily_ds_joined = self._get_today_ds_count()
 
@@ -2929,11 +2935,33 @@ class BotEngine:
         donate_limit = f", max {daily_donate_count}" if daily_donate_count is not None else ''
         donate_suffix = ' [done today]' if daily_donate_done == today_fmt else ''
         donate_line = f"{donate_icon} daily_donate (05:00{donate_limit}): {'ON' if daily_donate else 'OFF'}{donate_suffix}"
+        shield_enabled = bool(shield_cfg.get('enabled', False))
+        shield_icon = '✅' if shield_enabled else '❌'
+        wd_names = {1: 'Mon', 2: 'Tue', 3: 'Wed', 4: 'Thu', 5: 'Fri', 6: 'Sat', 7: 'Sun'}
+        sh_wds = '/'.join(
+            wd_names.get(int(w), str(w))
+            for w in (shield_cfg.get('weekdays') or [6])
+        )
+        sh_time = str(shield_cfg.get('time') or '11:04')
+        sh_prio = '/'.join(
+            f"{int(d)}h"
+            for d in (shield_cfg.get('priority') or [int(shield_cfg.get('duration_hours', 24))])
+        )
+        shield_line = f"{shield_icon} shield ({sh_wds} {sh_time}, {sh_prio}): {'ON' if shield_enabled else 'OFF'}"
         recover_icon = '✅' if mode != 'off' else '❌'
         recover_line = f"{recover_icon} recover: {mode}"
         if recent > 0:
             recover_line += f" ({recent}/{self.MAX_RESTARTS_PER_HOUR} restarts/hr)"
-        return 'Cycle tasks:\n' + '\n'.join(lines) + '\n' + donate_line + '\n' + recover_line
+        return (
+            'Cycle tasks:\n'
+            + '\n'.join(lines)
+            + '\n'
+            + donate_line
+            + '\n'
+            + shield_line
+            + '\n'
+            + recover_line
+        )
 
     def format_settings(self) -> str:
         lines = [
@@ -2966,6 +2994,8 @@ class BotEngine:
         self._daily_recall_cooldown_until = 0.0
         self._daily_donate_cooldown_until = 0.0
         self._shield_cooldown_until = 0.0
+        self._shield_fail_slot_key = ''
+        self._shield_fail_attempts = 0
         self.stop_event.clear()
         self.pause_event.clear()
         self.is_fresh_start = True
@@ -4979,7 +5009,7 @@ class BotEngine:
             return datetime.now(JST)
         return to_jst(self._now_fn())
 
-    def _handle_shield_result(self, res, scheduled: bool = False) -> bool:
+    def _handle_shield_result(self, res, scheduled: bool = False, slot_key: Optional[str] = None) -> bool:
         with self._config_lock:
             default_dur = int(self._shield_cfg.get('duration_hours', 24))
         if isinstance(res, dict):
@@ -4994,6 +5024,8 @@ class BotEngine:
             owned_after = res.get('owned_after')
             error_detail = str(res.get('error_detail') or '').strip()
             error_screenshot = res.get('error_screenshot')
+            if not slot_key and res.get('slot_key'):
+                slot_key = str(res.get('slot_key'))
             ok = status in ('activated', 'kept_existing')
         else:
             ok = bool(res)
@@ -5011,6 +5043,9 @@ class BotEngine:
 
         if ok:
             self._consecutive_stuck = 0
+            self._shield_cooldown_until = 0.0
+            self._shield_fail_slot_key = ''
+            self._shield_fail_attempts = 0
             info_parts = [f"{dur}h", status]
             if overwrote:
                 info_parts.append('overwrote_existing')
@@ -5048,15 +5083,53 @@ class BotEngine:
                 self._notify(f"{icon} Base shield activated ({dur}h{extra_str}).")
             return True
 
+        self._pending_world_nav = True
+        paused_note = ''
         if scheduled:
-            self._shield_cooldown_until = time.monotonic() + 300.0
+            eff_key = str(slot_key or '').strip()
+            if insufficient_diamonds or no_usable_shield:
+                self._shield_fail_slot_key = ''
+                self._shield_fail_attempts = 0
+                self._shield_cooldown_until = 0.0
+                if eff_key and hasattr(self._shield_state_store, 'mark_slot_suppressed'):
+                    try:
+                        self._shield_state_store.mark_slot_suppressed(
+                            eff_key,
+                            reason='insufficient_diamonds' if insufficient_diamonds else 'no_usable_shield',
+                            attempts=1,
+                            now_jst=self._now_jst(),
+                        )
+                    except Exception:
+                        pass
+            else:
+                if eff_key != self._shield_fail_slot_key:
+                    self._shield_fail_slot_key = eff_key
+                    self._shield_fail_attempts = 1
+                else:
+                    self._shield_fail_attempts += 1
+                if self._shield_fail_attempts >= 3:
+                    self._shield_cooldown_until = time.monotonic() + 3600.0
+                    if eff_key and hasattr(self._shield_state_store, 'mark_slot_suppressed'):
+                        try:
+                            self._shield_state_store.mark_slot_suppressed(
+                                eff_key,
+                                reason='max_attempts_exceeded',
+                                attempts=self._shield_fail_attempts,
+                                now_jst=self._now_jst(),
+                            )
+                        except Exception:
+                            pass
+                    paused_note = ' (scheduled retries paused after 3 attempts; use /shield to retry manually)'
+                else:
+                    backoff_s = (300.0, 900.0, 3600.0)[min(self._shield_fail_attempts - 1, 2)]
+                    self._shield_cooldown_until = time.monotonic() + backoff_s
         err_msg = error_detail or 'unknown error'
         if insufficient_diamonds:
             self._notify(f"🚨 Shield Alert: insufficient diamonds to buy {dur}h shield ({err_msg})")
         elif no_usable_shield:
             self._notify(f"⚠️ Shield Alert: no usable shield available ({err_msg})")
         else:
-            self._notify(f"❌ Base shield activation failed: {err_msg}")
+            self._notify(f"❌ Base shield activation failed: {err_msg}{paused_note}")
         if error_screenshot is not None:
             self._image_notify('shield_failed', error_screenshot)
         return False
@@ -5088,7 +5161,7 @@ class BotEngine:
                 res = task.run(slot=due)
             except TypeError:
                 res = task.run()
-            self._handle_shield_result(res, scheduled=True)
+            self._handle_shield_result(res, scheduled=True, slot_key=due.get('slot_key'))
         except TaskKilled:
             raise
         except Exception as e:
@@ -5099,6 +5172,7 @@ class BotEngine:
                     'error_detail': str(e),
                 },
                 scheduled=True,
+                slot_key=due.get('slot_key'),
             )
         finally:
             self.current_task = prev_task
@@ -5119,6 +5193,11 @@ class BotEngine:
                 self.logger.prune_old_records()
         except Exception as e:
             print(f"[-] Periodic activity.db cleanup error: {e}")
+        try:
+            if hasattr(self._shield_state_store, 'prune_old_slots'):
+                self._shield_state_store.prune_old_slots()
+        except Exception as e:
+            print(f"[-] Periodic shield_state cleanup error: {e}")
 
     def _cycle_tasks(self):
         """One detection pass on a SINGLE screenshot (~0.7s each, so screenshots

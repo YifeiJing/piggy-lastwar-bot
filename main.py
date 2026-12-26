@@ -102,8 +102,15 @@ def _write_supervisor_busy_flag(busy_path: str, phase: str) -> None:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump({'phase': phase}, f)
             f.flush()
-        os.replace(tmp_path, busy_path)
-        tmp_path = None
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, busy_path)
+                tmp_path = None
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.02)
     finally:
         if tmp_path and os.path.exists(tmp_path):
             try:
@@ -115,11 +122,17 @@ def _write_supervisor_busy_flag(busy_path: str, phase: str) -> None:
 def _clear_flag_file(path: str) -> None:
     if not path:
         return
-    try:
-        if os.path.exists(path):
-            os.remove(path)
-    except OSError:
-        pass
+    for attempt in range(8):
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+            return
+        except PermissionError:
+            if attempt == 7:
+                return
+            time.sleep(0.02)
+        except OSError:
+            return
 
 
 def _sync_supervisor_busy_flag(busy_path: str, engines, controller=None, state: dict = None) -> str:

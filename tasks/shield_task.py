@@ -39,7 +39,8 @@ SHIELD_PANEL_TAB_AREA = (60, 330, 360, 430)
 SHIELD_PANEL_CLOSE_AREA = (750, 220, 895, 355)
 SHIELD_LIST_SCAN_AREA = (80, 410, 865, 1340)
 SHIELD_CONFIRM_MODAL_AREA = (100, 620, 820, 1280)
-SHIELD_DIAMOND_BALANCE_AREA = (750, 40, 895, 105)
+SHIELD_DIAMOND_BALANCE_AREA = (745, 45, 900, 112)
+SHIELD_CLIPPED_BOTTOM_Y = 1250
 SHIELD_LIST_SCROLL_SWIPE = (450, 1120, 450, 680, 380)
 SHIELD_LIST_SCROLL_UP_SWIPE = (450, 680, 450, 1120, 380)
 
@@ -98,6 +99,13 @@ SHIELD_INSUFFICIENT_DIAMOND_KEYWORDS = (
     'not enough diamond',
     'insufficient gem',
     'not enough gem',
+)
+SHIELD_WAR_FEVER_KEYWORDS = (
+    '战争狂热',
+    '戰爭狂熱',
+    '狂热状态',
+    '狂熱狀態',
+    'war fever',
 )
 
 
@@ -223,12 +231,23 @@ def normalize_shield_config(raw_cfg: Optional[dict]) -> dict:
             post_base_delay = DEFAULT_SHIELD_POST_BASE_DELAY
 
     time_str = str(cfg.get('time', DEFAULT_SHIELD_TIME) or DEFAULT_SHIELD_TIME).strip()
+    try:
+        _parse_hhmmss(time_str)
+    except ValueError:
+        time_str = DEFAULT_SHIELD_TIME
     raw_vu = cfg.get('valid_until', DEFAULT_SHIELD_VALID_UNTIL)
     if raw_vu is None:
         valid_until_str = None
     else:
         vu_cleaned = str(raw_vu).strip()
-        valid_until_str = vu_cleaned if vu_cleaned else None
+        if vu_cleaned:
+            try:
+                _parse_hhmmss(vu_cleaned)
+                valid_until_str = vu_cleaned
+            except ValueError:
+                valid_until_str = None
+        else:
+            valid_until_str = None
 
     return {
         'enabled': bool(cfg.get('enabled', False)),
@@ -291,7 +310,7 @@ class ShieldStateStore:
     def load(self) -> dict:
         with _get_state_lock(self.state_path):
             if not os.path.exists(self.state_path):
-                return {'version': 1, 'completed_slots': {}}
+                return {'version': 1, 'completed_slots': {}, 'suppressed_slots': {}}
             try:
                 data = None
                 for attempt in range(15):
@@ -308,9 +327,11 @@ class ShieldStateStore:
                 data.setdefault('version', 1)
                 if not isinstance(data.get('completed_slots'), dict):
                     data['completed_slots'] = {}
+                if not isinstance(data.get('suppressed_slots'), dict):
+                    data['suppressed_slots'] = {}
                 return data
             except Exception:
-                return {'version': 1, 'completed_slots': {}}
+                return {'version': 1, 'completed_slots': {}, 'suppressed_slots': {}}
 
     def save(self, state: dict) -> None:
         with _get_state_lock(self.state_path):
@@ -351,11 +372,67 @@ class ShieldStateStore:
             entry = dict(info) if isinstance(info, dict) else {}
             entry.setdefault('completed_at', datetime.now(JST).isoformat())
             completed[str(slot_key)] = entry
+            suppressed = data.get('suppressed_slots')
+            if isinstance(suppressed, dict):
+                suppressed.pop(str(slot_key), None)
+            self.save(data)
+
+    def mark_slot_suppressed(
+        self,
+        slot_key: str,
+        reason: str = '',
+        retry_after_seconds: Optional[float] = None,
+        attempts: int = 1,
+        now_jst: Optional[datetime] = None,
+    ) -> None:
+        """Record a terminal or backed-off failure so scheduled polling won't spam retries."""
+        if not slot_key:
+            return
+        with _get_state_lock(self.state_path):
+            data = self.load()
+            suppressed = data.setdefault('suppressed_slots', {})
+            ref_jst = to_jst(now_jst)
+            next_retry_at = (
+                (ref_jst + timedelta(seconds=max(0.0, float(retry_after_seconds)))).isoformat()
+                if retry_after_seconds is not None
+                else None
+            )
+            suppressed[str(slot_key)] = {
+                'suppressed_at': ref_jst.isoformat(),
+                'reason': str(reason or ''),
+                'attempts': int(attempts),
+                'next_retry_at': next_retry_at,
+            }
             self.save(data)
 
     @staticmethod
+    def is_slot_suppressed_in_data(
+        data: dict, slot_key: str, now_jst: Optional[datetime] = None
+    ) -> bool:
+        suppressed = data.get('suppressed_slots') if isinstance(data, dict) else None
+        if not isinstance(suppressed, dict):
+            return False
+        entry = suppressed.get(str(slot_key))
+        if not isinstance(entry, dict):
+            return False
+        next_retry_raw = entry.get('next_retry_at')
+        if not next_retry_raw:
+            return True  # terminal suppression for rest of window
+        try:
+            retry_dt = to_jst(datetime.fromisoformat(str(next_retry_raw)))
+        except Exception:
+            return True
+        return to_jst(now_jst) < retry_dt
+
+    def is_slot_suppressed(self, slot_key: str, now_jst: Optional[datetime] = None) -> bool:
+        with _get_state_lock(self.state_path):
+            return self.is_slot_suppressed_in_data(self.load(), slot_key, now_jst=now_jst)
+
+    @staticmethod
     def _parse_slot_dt(slot_key: str, entry: dict) -> Optional[datetime]:
-        raw = entry.get('completed_at') if isinstance(entry, dict) else None
+        raw = None
+        if isinstance(entry, dict):
+            raw = entry.get('completed_at') or entry.get('suppressed_at')
         if raw:
             try:
                 return to_jst(datetime.fromisoformat(str(raw)))
@@ -381,19 +458,20 @@ class ShieldStateStore:
             ref_jst = to_jst(now_jst)
             cutoff_dt = ref_jst - timedelta(days=float(max_age_days))
             data = self.load()
-            completed = data.get('completed_slots')
-            if not isinstance(completed, dict):
-                return 0
-            kept = {}
             pruned = 0
-            for key, entry in completed.items():
-                slot_dt = self._parse_slot_dt(key, entry)
-                if slot_dt is not None and slot_dt < cutoff_dt:
-                    pruned += 1
-                else:
-                    kept[key] = entry
+            for field in ('completed_slots', 'suppressed_slots'):
+                bucket = data.get(field)
+                if not isinstance(bucket, dict):
+                    continue
+                kept = {}
+                for key, entry in bucket.items():
+                    slot_dt = self._parse_slot_dt(key, entry)
+                    if slot_dt is not None and slot_dt < cutoff_dt:
+                        pruned += 1
+                    else:
+                        kept[key] = entry
+                data[field] = kept
             if pruned > 0:
-                data['completed_slots'] = kept
                 self.save(data)
             return pruned
 
@@ -469,23 +547,34 @@ def resolve_due_shield_slot(
     if not cfg.get('enabled'):
         return None
 
-    completed = state_store.load().get('completed_slots', {}) if state_store else {}
     instances = build_shield_instances_around(jst, cfg)
+    active_now = [inst for inst in instances if inst['start_dt'] <= jst < inst['end_dt']]
+    pre_wait_now = (
+        [inst for inst in instances if inst['early_dt'] <= jst < inst['start_dt']]
+        if allow_pre_wait
+        else []
+    )
+    if not active_now and not pre_wait_now:
+        return None
 
-    for inst in instances:
+    state_data = state_store.load() if state_store else {}
+    completed = state_data.get('completed_slots', {}) if isinstance(state_data, dict) else {}
+
+    for inst in active_now:
         if inst['slot_key'] in completed:
             continue
-        if inst['start_dt'] <= jst < inst['end_dt']:
-            inst['wait_seconds'] = 0.0
-            return inst
+        if ShieldStateStore.is_slot_suppressed_in_data(state_data, inst['slot_key'], now_jst=jst):
+            continue
+        inst['wait_seconds'] = 0.0
+        return inst
 
-    if allow_pre_wait:
-        for inst in instances:
-            if inst['slot_key'] in completed:
-                continue
-            if inst['early_dt'] <= jst < inst['start_dt']:
-                inst['wait_seconds'] = max(0.0, (inst['start_dt'] - jst).total_seconds())
-                return inst
+    for inst in pre_wait_now:
+        if inst['slot_key'] in completed:
+            continue
+        if ShieldStateStore.is_slot_suppressed_in_data(state_data, inst['slot_key'], now_jst=jst):
+            continue
+        inst['wait_seconds'] = max(0.0, (inst['start_dt'] - jst).total_seconds())
+        return inst
 
     return None
 
@@ -501,18 +590,27 @@ def compute_next_shield_entries(
     cfg = normalize_shield_config(shield_cfg)
     if not cfg.get('enabled'):
         return []
-    completed = state_store.load().get('completed_slots', {}) if state_store else {}
     horizon_end = jst + timedelta(hours=max(1.0, float(horizon_hours)))
+    upcoming = [
+        inst
+        for inst in build_shield_instances_around(jst, cfg)
+        if jst < inst['start_dt'] <= horizon_end
+    ]
+    if not upcoming:
+        return []
+    state_data = state_store.load() if state_store else {}
+    completed = state_data.get('completed_slots', {}) if isinstance(state_data, dict) else {}
     entries: List[dict] = []
-    for inst in build_shield_instances_around(jst, cfg):
+    for inst in upcoming:
         if inst['slot_key'] in completed:
             continue
-        if jst < inst['start_dt'] <= horizon_end:
-            entries.append({
-                'ts': inst['start_dt'].timestamp(),
-                'reason': 'Shield',
-                'pin': True,
-            })
+        if ShieldStateStore.is_slot_suppressed_in_data(state_data, inst['slot_key'], now_jst=jst):
+            continue
+        entries.append({
+            'ts': inst['start_dt'].timestamp(),
+            'reason': 'Shield',
+            'pin': True,
+        })
     return entries
 
 
@@ -580,13 +678,39 @@ def _parse_diamond_amount(text: str) -> Optional[int]:
 
 
 def _read_diamond_balance(ocr_engine, screen) -> Optional[int]:
-    """Read current diamond balance from the top-right HUD ROI (750, 40, 895, 105)."""
+    """Read current diamond balance from the top-right HUD ROI, preferring rightmost token."""
     items = _extract_ocr_items(ocr_engine, screen, SHIELD_DIAMOND_BALANCE_AREA)
-    for text, _ in items:
+    candidates: List[Tuple[int, int]] = []
+    for text, xyxy in items:
         parsed = _parse_diamond_amount(text)
         if parsed is not None:
-            return parsed
-    return None
+            candidates.append((int(xyxy[2]), parsed))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates[-1][1]
+
+
+def _has_war_fever_prompt(
+    items: List[Tuple[str, Tuple[int, int, int, int]]],
+) -> bool:
+    """Return True if OCR items indicate War Fever blocks shield activation."""
+    for text, _ in items:
+        low = str(text or '').strip().lower()
+        if low and any(kw in low for kw in SHIELD_WAR_FEVER_KEYWORDS):
+            return True
+    return False
+
+
+def _is_card_button_complete(info: dict) -> bool:
+    """Return True if a sighted card has a non-clipped actionable button (not cut off at bottom)."""
+    use_pos = info.get('use_pos')
+    if use_pos is not None:
+        return int(use_pos[1]) <= SHIELD_CLIPPED_BOTTOM_Y
+    buy_pos = info.get('buy_pos')
+    if buy_pos is not None:
+        return int(buy_pos[1]) <= SHIELD_CLIPPED_BOTTOM_Y
+    return False
 
 
 def _has_insufficient_diamond_prompt(
@@ -776,6 +900,7 @@ class ActivateShieldTask:
         post_base_delay: Optional[float] = None,
         stuck_task_cls=ExitStuckStateTask,
         now_fn: Optional[Callable[[], datetime]] = None,
+        log_prefix: str = '[alt]',
     ):
         self.driver = driver
         self.cfg = normalize_shield_config(shield_cfg)
@@ -790,24 +915,25 @@ class ActivateShieldTask:
             self.post_base_delay = max(0.0, float(post_base_delay))
         self.stuck_task_cls = stuck_task_cls
         self._now_fn = now_fn if now_fn is not None else (lambda: datetime.now(JST))
+        self._log_prefix = str(log_prefix or '[shield]').strip()
 
     def set_kill_event(self, kill_event: Optional[threading.Event]) -> None:
         self.stop_event = kill_event
 
     def _sleep(self, seconds: float) -> None:
         if self.stop_event is not None and self.stop_event.is_set():
-            raise TaskKilled('alt shield task stopped')
+            raise TaskKilled(f'{self._log_prefix} shield task stopped')
         if seconds <= 0:
             return
         if self.stop_event is not None:
             if self.stop_event.wait(seconds):
-                raise TaskKilled('alt shield task stopped')
+                raise TaskKilled(f'{self._log_prefix} shield task stopped')
         else:
             time.sleep(seconds)
 
     def _check_killed(self) -> None:
         if self.stop_event is not None and self.stop_event.is_set():
-            raise TaskKilled('alt shield task stopped')
+            raise TaskKilled(f'{self._log_prefix} shield task stopped')
 
     def _ensure_base_view(self) -> bool:
         """Ensure game is on Base view (world_btn.png visible, modals dismissed)."""
@@ -826,7 +952,7 @@ class ActivateShieldTask:
             if has_close_tpl:
                 close_pos = self.matcher.find_template(screen, close_btn_path, threshold=0.80)
                 if close_pos is not None:
-                    print(f"[*] [alt] Shield: dismissing modal via general_close_btn at {close_pos}...")
+                    print(f"[*] {self._log_prefix} Shield: dismissing modal via general_close_btn at {close_pos}...")
                     self.driver.tap(close_pos[0], close_pos[1])
                     self._sleep(0.6)
                     continue
@@ -835,7 +961,7 @@ class ActivateShieldTask:
             world_pos = self.matcher.find_template(screen, world_btn_path, threshold=0.82)
 
             if base_pos is not None:
-                print(f"[*] [alt] Shield: switching to Base view via base_btn at {base_pos}...")
+                print(f"[*] {self._log_prefix} Shield: switching to Base view via base_btn at {base_pos}...")
                 self.driver.tap(base_pos[0], base_pos[1])
                 if self.post_base_delay > 0:
                     self._sleep(self.post_base_delay)
@@ -847,7 +973,7 @@ class ActivateShieldTask:
                 continue
 
             if world_pos is not None:
-                print('[*] [alt] Shield: already in Base view (world_btn visible).')
+                print(f'[*] {self._log_prefix} Shield: already in Base view (world_btn visible).')
                 return True
 
             back_pos = self.matcher.find_template(screen, go_back_path, threshold=0.80)
@@ -917,7 +1043,7 @@ class ActivateShieldTask:
         entry_pos = None
         for attempt in range(2):
             self._check_killed()
-            print(f"[*] [alt] Shield: tapping pink base heart at ({hx}, {hy}) (attempt {attempt + 1}/2)...")
+            print(f"[*] {self._log_prefix} Shield: tapping pink base heart at ({hx}, {hy}) (attempt {attempt + 1}/2)...")
             self.driver.tap(hx, hy, jitter=2, sleep_time=0.5)
             entry_pos = self._poll_template(
                 shield_entry_path, timeout=3.5, threshold=0.80, interval=0.35
@@ -928,7 +1054,7 @@ class ActivateShieldTask:
         if entry_pos is None:
             raise ShieldActivationError('shield_entry.png not found after tapping base heart')
 
-        print(f"[*] [alt] Shield: tapping shield_entry at {entry_pos}...")
+        print(f"[*] {self._log_prefix} Shield: tapping shield_entry at {entry_pos}...")
         self.driver.tap(entry_pos[0], entry_pos[1], jitter=2, sleep_time=0.5)
 
         # Wait for 增益效果 / 保护罩 panel
@@ -961,18 +1087,23 @@ class ActivateShieldTask:
             if any(kw in txt for kw in SHIELD_TAB_KEYWORDS):
                 cx = (xyxy[0] + xyxy[2]) // 2
                 cy = (xyxy[1] + xyxy[3]) // 2
-                print(f"[*] [alt] Shield: switching to 保护罩 tab at ({cx}, {cy})...")
+                print(f"[*] {self._log_prefix} Shield: switching to 保护罩 tab at ({cx}, {cy})...")
                 self.driver.tap(cx, cy, jitter=2, sleep_time=0.5)
                 refreshed = self.driver.screenshot()
                 return refreshed if refreshed is not None else screen
         return screen
 
     def _cleanup_panel(self) -> None:
-        """Best-effort close 增益效果 popup and switch to World Map so later Base steps reset camera."""
+        """Best-effort close 增益效果/modal popups and switch to World Map."""
+        if self.stop_event is not None and self.stop_event.is_set():
+            return
         close_btn_path = os.path.join(self.assets_dir, TEMPLATE_GENERAL_CLOSE_BTN)
         world_btn_path = os.path.join(self.assets_dir, TEMPLATE_WORLD_BTN)
+        base_btn_path = os.path.join(self.assets_dir, TEMPLATE_BASE_BTN)
         try:
             for _ in range(2):
+                if self.stop_event is not None and self.stop_event.is_set():
+                    return
                 screen = self.driver.screenshot()
                 if screen is None:
                     return
@@ -991,14 +1122,37 @@ class ActivateShieldTask:
 
             # Return to World Map so subsequent Gather/Crystal Boss starts on World Map
             # and _tap_base_and_gold_mine() re-enters Base view with an un-panned camera.
-            screen = self.driver.screenshot()
-            if screen is not None and os.path.isfile(world_btn_path):
-                world_pos = self.matcher.find_template(screen, world_btn_path, threshold=0.82)
-                if world_pos is not None:
-                    self.driver.tap(world_pos[0], world_pos[1])
-                    time.sleep(1.0)
+            for _ in range(2):
+                if self.stop_event is not None and self.stop_event.is_set():
+                    return
+                screen = self.driver.screenshot()
+                if screen is None:
+                    return
+                if os.path.isfile(world_btn_path):
+                    world_pos = self.matcher.find_template(screen, world_btn_path, threshold=0.82)
+                    if world_pos is not None:
+                        self.driver.tap(world_pos[0], world_pos[1])
+                        time.sleep(1.0)
+                        return
+                if os.path.isfile(base_btn_path) and self.matcher.find_template(
+                    screen, base_btn_path, threshold=0.82
+                ) is not None:
+                    return  # Already on World Map
+                # Dismiss centered confirmation/top-up modal if blocking Base/World buttons
+                dismissed = False
+                if os.path.isfile(close_btn_path):
+                    modal_close = self.matcher.find_template(screen, close_btn_path, threshold=0.80)
+                    if modal_close is not None:
+                        self.driver.tap(modal_close[0], modal_close[1])
+                        time.sleep(0.4)
+                        dismissed = True
+                if not dismissed and hasattr(self.driver, 'press_back'):
+                    self.driver.press_back()
+                    time.sleep(0.4)
+                elif not dismissed:
+                    break
         except Exception as exc:
-            print(f"[-] [alt] Shield cleanup warning: {exc}")
+            print(f"[-] {self._log_prefix} Shield cleanup warning: {exc}")
 
     def _mark_active_scheduled_slot_on_forced_success(
         self, now_jst: datetime, status: str, duration_hours: int, result: dict
@@ -1067,6 +1221,7 @@ class ActivateShieldTask:
             'error_screenshot': None,
         }
 
+        killed = False
         try:
             if not self._ensure_base_view():
                 raise ShieldActivationError('Could not enter Base view before opening shield')
@@ -1090,7 +1245,11 @@ class ActivateShieldTask:
 
                 list_items = _extract_ocr_items(self.ocr_engine, panel_screen, SHIELD_LIST_SCAN_AREA)
                 for dur in priority_list:
-                    if dur in sighted and sighted[dur][1].get('use_pos') is not None:
+                    if (
+                        dur in sighted
+                        and sighted[dur][1].get('use_pos') is not None
+                        and _is_card_button_complete(sighted[dur][1])
+                    ):
                         continue
                     info = _find_duration_card_and_button(list_items, dur)
                     if not info.get('found'):
@@ -1099,42 +1258,47 @@ class ActivateShieldTask:
                         sighted[dur] = (current_scroll_idx, info)
                     else:
                         prev_info = sighted[dur][1]
-                        if info.get('use_pos') is not None:
-                            sighted[dur] = (current_scroll_idx, info)
-                        elif (
-                            prev_info.get('use_pos') is None
-                            and prev_info.get('buy_pos') is None
-                            and info.get('buy_pos') is not None
+                        prev_complete = _is_card_button_complete(prev_info)
+                        cur_complete = _is_card_button_complete(info)
+                        if info.get('use_pos') is not None and (
+                            prev_info.get('use_pos') is None or (not prev_complete and cur_complete)
                         ):
                             sighted[dur] = (current_scroll_idx, info)
+                        elif prev_info.get('use_pos') is None and info.get('buy_pos') is not None:
+                            if (
+                                prev_info.get('buy_pos') is None
+                                or (not prev_complete and cur_complete)
+                                or (
+                                    prev_info.get('buy_price') is None
+                                    and info.get('buy_price') is not None
+                                    and cur_complete
+                                )
+                            ):
+                                sighted[dur] = (current_scroll_idx, info)
 
                 top_dur = priority_list[0]
-                top_has_use = top_dur in sighted and sighted[top_dur][1].get('use_pos') is not None
+                top_has_use = (
+                    top_dur in sighted
+                    and sighted[top_dur][1].get('use_pos') is not None
+                    and _is_card_button_complete(sighted[top_dur][1])
+                )
                 all_have_button = all(
-                    d in sighted
-                    and (
-                        sighted[d][1].get('use_pos') is not None
-                        or sighted[d][1].get('buy_pos') is not None
-                    )
+                    d in sighted and _is_card_button_complete(sighted[d][1])
                     for d in priority_list
                 )
                 if top_has_use or all_have_button:
                     break
 
             # Pass 1 (Inventory): strictly prefer any configured inventory shield before diamond buy
-            selected_dur: Optional[int] = None
-            target_scroll_idx = 0
-            card_info: dict = {'found': False}
-            bought_with_diamonds = False
-
+            selected_candidates: List[Tuple[int, int, dict, bool]] = []
             for dur in priority_list:
                 if dur in sighted and sighted[dur][1].get('use_pos') is not None:
-                    selected_dur = dur
-                    target_scroll_idx, card_info = sighted[dur]
+                    sc_idx, c_info = sighted[dur]
+                    selected_candidates = [(dur, sc_idx, c_info, False)]
                     break
 
             # Pass 2 (Diamond fallback): only if Pass 1 found no inventory shield
-            if selected_dur is None:
+            if not selected_candidates:
                 buy_candidates = [
                     dur
                     for dur in priority_list
@@ -1147,14 +1311,20 @@ class ActivateShieldTask:
                         raise ShieldActivationError(
                             f'Neither 使用 nor 购买并使用 button found for {found_no_btn}h shield'
                         )
+                    checked_label = '/'.join(f'{d}h' for d in priority_list)
                     raise ShieldActivationError(
-                        f'{priority_list[0]}h shield card not found in shield list'
+                        f'{checked_label} shield card not found in shield list'
                     )
 
                 if not self.cfg.get('allow_diamond_buy', False):
                     result['no_usable_shield'] = True
+                    if slot_key and not is_forced:
+                        self.state_store.mark_slot_suppressed(
+                            slot_key, reason='no_usable_shield', now_jst=self._now_fn()
+                        )
+                    checked_label = '/'.join(f'{d}h' for d in priority_list)
                     raise ShieldActivationError(
-                        f'{priority_list[0]}h shield out of stock (diamond buy disabled)'
+                        f'{checked_label} shield out of stock (diamond buy disabled)'
                     )
 
                 # Layer 1 pre-tap diamond balance check (only when at least one candidate has parsed price)
@@ -1168,164 +1338,224 @@ class ActivateShieldTask:
                 )
                 result['diamond_balance'] = diamond_balance
 
-                affordable_dur: Optional[int] = None
                 first_unaffordable: Optional[Tuple[int, int]] = None
                 for dur in buy_candidates:
-                    price = sighted[dur][1].get('buy_price')
+                    sc_idx, c_info = sighted[dur]
+                    price = c_info.get('buy_price')
                     if diamond_balance is not None and price is not None and diamond_balance < price:
                         if first_unaffordable is None:
                             first_unaffordable = (dur, price)
                         print(
-                            f"[*] [alt] Shield: skipping {dur}h diamond buy "
+                            f"[*] {self._log_prefix} Shield: skipping {dur}h diamond buy "
                             f"(balance={diamond_balance} < price={price})..."
                         )
                         continue
-                    affordable_dur = dur
-                    break
+                    selected_candidates.append((dur, sc_idx, c_info, True))
 
-                if affordable_dur is None:
+                if not selected_candidates:
                     unaff_dur, unaff_price = first_unaffordable or (buy_candidates[0], None)
                     result['insufficient_diamonds'] = True
                     result['diamond_cost'] = unaff_price
                     result['duration_hours'] = int(unaff_dur)
+                    if slot_key and not is_forced:
+                        self.state_store.mark_slot_suppressed(
+                            slot_key, reason='insufficient_diamonds', now_jst=self._now_fn()
+                        )
                     raise ShieldActivationError(
                         f'Insufficient diamonds to buy {unaff_dur}h shield '
                         f'(balance={diamond_balance}, need={unaff_price})'
                     )
 
-                selected_dur = affordable_dur
-                target_scroll_idx, card_info = sighted[selected_dur]
-                result['diamond_cost'] = card_info.get('buy_price')
-                bought_with_diamonds = True
-
-            # Scroll back up step-by-step if selected card was sighted earlier
-            if target_scroll_idx < current_scroll_idx:
-                needed_key = 'buy_pos' if bought_with_diamonds else 'use_pos'
-                max_up_swipes = (current_scroll_idx - target_scroll_idx) + 1
-                relocated: Optional[dict] = None
-                for _ in range(max_up_swipes):
+            def _relocate_card(sel_dur: int, tgt_scroll: int, cur_scroll: int, c_info: dict, is_buy: bool):
+                needed_key = 'buy_pos' if is_buy else 'use_pos'
+                if tgt_scroll == cur_scroll:
+                    return cur_scroll, c_info
+                swipe_args = SHIELD_LIST_SCROLL_UP_SWIPE if tgt_scroll < cur_scroll else SHIELD_LIST_SCROLL_SWIPE
+                step_dir = -1 if tgt_scroll < cur_scroll else 1
+                max_swipes = abs(cur_scroll - tgt_scroll) + 1
+                for _ in range(max_swipes):
                     self._check_killed()
                     if hasattr(self.driver, 'swipe'):
-                        self.driver.swipe(*SHIELD_LIST_SCROLL_UP_SWIPE)
+                        self.driver.swipe(*swipe_args)
                         self._sleep(0.6)
-                    up_screen = self.driver.screenshot()
-                    if up_screen is None:
+                        cur_scroll += step_dir
+                    mv_screen = self.driver.screenshot()
+                    if mv_screen is None:
                         continue
-                    up_items = _extract_ocr_items(self.ocr_engine, up_screen, SHIELD_LIST_SCAN_AREA)
-                    up_card = _find_duration_card_and_button(up_items, selected_dur)
-                    if up_card.get('found') and up_card.get(needed_key) is not None:
-                        relocated = up_card
-                        break
-                if relocated is None:
-                    raise ShieldActivationError(
-                        f'{selected_dur}h shield card lost after scrolling back up'
-                    )
-                card_info = relocated
-
-            duration_hours = int(selected_dur)
-            result['duration_hours'] = duration_hours
-            result['owned_before'] = card_info.get('owned_count')
-            use_pos = card_info.get('use_pos')
-            buy_pos = card_info.get('buy_pos')
-
-            if not bought_with_diamonds and use_pos is not None:
-                print(
-                    f"[*] [alt] Shield: tapping 使用 for {duration_hours}h shield at {use_pos} "
-                    f"(owned={result['owned_before']})..."
-                )
-                self.driver.tap(use_pos[0], use_pos[1], jitter=3, sleep_time=0.5)
-            elif bought_with_diamonds and buy_pos is not None:
-                print(
-                    f"[*] [alt] Shield: tapping 购买并使用 for {duration_hours}h shield at {buy_pos}..."
-                )
-                self.driver.tap(buy_pos[0], buy_pos[1], jitter=3, sleep_time=0.5)
-                result['bought_with_diamonds'] = True
-            else:
+                    mv_items = _extract_ocr_items(self.ocr_engine, mv_screen, SHIELD_LIST_SCAN_AREA)
+                    mv_card = _find_duration_card_and_button(mv_items, sel_dur)
+                    if mv_card.get('found') and mv_card.get(needed_key) is not None:
+                        return cur_scroll, mv_card
                 raise ShieldActivationError(
-                    f'Neither 使用 nor 购买并使用 button found for {duration_hours}h shield'
+                    f'{sel_dur}h shield card lost after scrolling back up'
+                    if step_dir < 0
+                    else f'{sel_dur}h shield card lost after scrolling'
                 )
 
-            self._sleep(1.0)
+            last_insuff_dur: Optional[int] = None
+            after_use = None
+            bought_with_diamonds = False
 
-            # Handle insufficient-diamond popup (Layer 2) or overwrite confirmation dialog
-            after_use = self.driver.screenshot()
-            if after_use is not None:
-                modal_items = _extract_ocr_items(
-                    self.ocr_engine, after_use, SHIELD_CONFIRM_MODAL_AREA
+            for cand_idx, (selected_dur, target_scroll_idx, card_info, is_buy) in enumerate(selected_candidates):
+                current_scroll_idx, card_info = _relocate_card(
+                    selected_dur, target_scroll_idx, current_scroll_idx, card_info, is_buy
                 )
-                confirm_pos = _find_confirm_dialog_button(modal_items)
-                cancel_pos = _find_cancel_dialog_button(modal_items)
+                duration_hours = int(selected_dur)
+                bought_with_diamonds = bool(is_buy)
+                result['duration_hours'] = duration_hours
+                result['owned_before'] = card_info.get('owned_count')
+                result['diamond_cost'] = card_info.get('buy_price') if bought_with_diamonds else None
+                use_pos = card_info.get('use_pos')
+                buy_pos = card_info.get('buy_pos')
 
-                if bought_with_diamonds and _has_insufficient_diamond_prompt(modal_items):
+                if not bought_with_diamonds and use_pos is not None:
                     print(
-                        f"[!] [alt] Shield: insufficient diamonds modal detected when buying {duration_hours}h shield."
+                        f"[*] {self._log_prefix} Shield: tapping 使用 for {duration_hours}h shield at {use_pos} "
+                        f"(owned={result['owned_before']})..."
                     )
-                    if cancel_pos is not None:
-                        self.driver.tap(cancel_pos[0], cancel_pos[1], jitter=3, sleep_time=0.4)
-                    elif hasattr(self.driver, 'press_back'):
-                        self.driver.press_back()
-                    result['bought_with_diamonds'] = False
-                    result['insufficient_diamonds'] = True
+                    self.driver.tap(use_pos[0], use_pos[1], jitter=3, sleep_time=0.5)
+                elif bought_with_diamonds and buy_pos is not None:
+                    print(
+                        f"[*] {self._log_prefix} Shield: tapping 购买并使用 for {duration_hours}h shield at {buy_pos}..."
+                    )
+                    self.driver.tap(buy_pos[0], buy_pos[1], jitter=3, sleep_time=0.5)
+                    result['bought_with_diamonds'] = True
+                else:
                     raise ShieldActivationError(
-                        f'Insufficient diamonds to buy {duration_hours}h shield'
+                        f'Neither 使用 nor 购买并使用 button found for {duration_hours}h shield'
                     )
 
-                has_overwrite_text = any(
-                    any(kw in str(txt).lower() for kw in SHIELD_OVERWRITE_TEXT_KEYWORDS)
-                    for txt, _ in modal_items
-                )
-                overwrite_prompt_detected = (confirm_pos is not None) or (
-                    cancel_pos is not None and has_overwrite_text
-                )
+                self._sleep(1.0)
 
-                if overwrite_prompt_detected:
-                    result['active_shield_detected'] = True
-                    if self.cfg.get('overwrite_active', True):
-                        if confirm_pos is None:
-                            raise ShieldActivationError(
-                                'Active shield overwrite modal detected, but confirm button not found'
-                            )
+                # Handle insufficient-diamond popup (Layer 2), War Fever, purchase confirm,
+                # or overwrite confirmation dialog (up to 2 rounds if buy-confirm leads to a 2nd modal).
+                insuff_fallback = False
+                after_use = self.driver.screenshot()
+                for _modal_round in range(2):
+                    if after_use is None:
+                        break
+                    modal_items = _extract_ocr_items(
+                        self.ocr_engine, after_use, SHIELD_CONFIRM_MODAL_AREA
+                    )
+                    confirm_pos = _find_confirm_dialog_button(modal_items)
+                    cancel_pos = _find_cancel_dialog_button(modal_items)
+
+                    if bought_with_diamonds and _has_insufficient_diamond_prompt(modal_items):
                         print(
-                            f"[*] [alt] Shield: overwrite confirmation detected — tapping confirm at {confirm_pos}..."
-                        )
-                        self.driver.tap(confirm_pos[0], confirm_pos[1], jitter=3, sleep_time=0.5)
-                        result['overwrote_existing'] = True
-                        result['kept_existing'] = False
-                        self._sleep(1.0)
-                        after_use = self.driver.screenshot()
-                    else:
-                        print(
-                            "[*] [alt] Shield: active shield detected and overwrite_active=False — cancelling without overwriting..."
+                            f"[!] {self._log_prefix} Shield: insufficient diamonds modal detected when buying {duration_hours}h shield."
                         )
                         if cancel_pos is not None:
-                            self.driver.tap(cancel_pos[0], cancel_pos[1], jitter=3, sleep_time=0.5)
+                            self.driver.tap(cancel_pos[0], cancel_pos[1], jitter=3, sleep_time=0.4)
                         elif hasattr(self.driver, 'press_back'):
                             self.driver.press_back()
-                        self._sleep(0.6)
-                        result['overwrote_existing'] = False
-                        result['kept_existing'] = True
                         result['bought_with_diamonds'] = False
-                        result['status'] = 'kept_existing'
-                        now_jst = to_jst(self._now_fn())
+                        last_insuff_dur = duration_hours
+                        if cand_idx + 1 < len(selected_candidates):
+                            self._sleep(0.5)
+                            insuff_fallback = True
+                            break
+                        result['insufficient_diamonds'] = True
                         if slot_key and not is_forced:
-                            self.state_store.mark_slot_completed(
-                                slot_key,
-                                {
-                                    'completed_at': now_jst.isoformat(),
-                                    'duration_hours': duration_hours,
-                                    'active_shield_detected': True,
-                                    'overwrote_existing': False,
-                                    'kept_existing': True,
-                                    'owned_before': result['owned_before'],
-                                    'owned_after': result['owned_after'],
-                                    'status': 'kept_existing',
-                                },
+                            self.state_store.mark_slot_suppressed(
+                                slot_key, reason='insufficient_diamonds', now_jst=self._now_fn()
                             )
-                        elif is_forced:
-                            self._mark_active_scheduled_slot_on_forced_success(
-                                now_jst, 'kept_existing', duration_hours, result
+                        raise ShieldActivationError(
+                            f'Insufficient diamonds to buy {duration_hours}h shield'
+                        )
+
+                    if _has_war_fever_prompt(modal_items):
+                        if cancel_pos is not None:
+                            self.driver.tap(cancel_pos[0], cancel_pos[1], jitter=3, sleep_time=0.4)
+                        elif hasattr(self.driver, 'press_back'):
+                            self.driver.press_back()
+                        result['bought_with_diamonds'] = False
+                        raise ShieldActivationError(
+                            'Cannot activate shield during War Fever (战争狂热)'
+                        )
+
+                    has_overwrite_text = any(
+                        any(kw in str(txt).lower() for kw in SHIELD_OVERWRITE_TEXT_KEYWORDS)
+                        for txt, _ in modal_items
+                    )
+
+                    # Distinguish non-overwrite purchase confirmation modal (confirm without overwrite text)
+                    if bought_with_diamonds and confirm_pos is not None and not has_overwrite_text:
+                        print(
+                            f"[*] {self._log_prefix} Shield: purchase confirmation modal detected — tapping confirm at {confirm_pos}..."
+                        )
+                        self.driver.tap(confirm_pos[0], confirm_pos[1], jitter=3, sleep_time=0.5)
+                        self._sleep(1.0)
+                        after_use = self.driver.screenshot()
+                        continue
+
+                    overwrite_prompt_detected = has_overwrite_text and (
+                        confirm_pos is not None or cancel_pos is not None
+                    )
+
+                    if overwrite_prompt_detected:
+                        result['active_shield_detected'] = True
+                        if self.cfg.get('overwrite_active', True):
+                            if confirm_pos is None:
+                                raise ShieldActivationError(
+                                    'Active shield overwrite modal detected, but confirm button not found'
+                                )
+                            print(
+                                f"[*] {self._log_prefix} Shield: overwrite confirmation detected — tapping confirm at {confirm_pos}..."
                             )
-                        return result
+                            self.driver.tap(confirm_pos[0], confirm_pos[1], jitter=3, sleep_time=0.5)
+                            result['overwrote_existing'] = True
+                            result['kept_existing'] = False
+                            self._sleep(1.0)
+                            after_use = self.driver.screenshot()
+                            break
+                        else:
+                            print(
+                                f"[*] {self._log_prefix} Shield: active shield detected and overwrite_active=False — cancelling without overwriting..."
+                            )
+                            if cancel_pos is not None:
+                                self.driver.tap(cancel_pos[0], cancel_pos[1], jitter=3, sleep_time=0.5)
+                            elif hasattr(self.driver, 'press_back'):
+                                self.driver.press_back()
+                            self._sleep(0.6)
+                            result['overwrote_existing'] = False
+                            result['kept_existing'] = True
+                            result['bought_with_diamonds'] = False
+                            result['status'] = 'kept_existing'
+                            now_jst = to_jst(self._now_fn())
+                            if slot_key and not is_forced:
+                                self.state_store.mark_slot_completed(
+                                    slot_key,
+                                    {
+                                        'completed_at': now_jst.isoformat(),
+                                        'duration_hours': duration_hours,
+                                        'active_shield_detected': True,
+                                        'overwrote_existing': False,
+                                        'kept_existing': True,
+                                        'owned_before': result['owned_before'],
+                                        'owned_after': result['owned_after'],
+                                        'status': 'kept_existing',
+                                    },
+                                )
+                            elif is_forced:
+                                self._mark_active_scheduled_slot_on_forced_success(
+                                    now_jst, 'kept_existing', duration_hours, result
+                                )
+                            return result
+                    break
+
+                if insuff_fallback:
+                    continue
+                break
+            else:
+                if last_insuff_dur is not None:
+                    result['insufficient_diamonds'] = True
+                    if slot_key and not is_forced:
+                        self.state_store.mark_slot_suppressed(
+                            slot_key, reason='insufficient_diamonds', now_jst=self._now_fn()
+                        )
+                    raise ShieldActivationError(
+                        f'Insufficient diamonds to buy {last_insuff_dur}h shield'
+                    )
 
             # Read updated inventory count if shield panel is still open (best-effort)
             if after_use is not None:
@@ -1333,6 +1563,17 @@ class ActivateShieldTask:
                 after_card = _find_duration_card_and_button(after_items, duration_hours)
                 if after_card.get('found'):
                     result['owned_after'] = after_card.get('owned_count')
+
+            if (
+                not bought_with_diamonds
+                and result['owned_before'] is not None
+                and result['owned_after'] is not None
+                and result['owned_after'] >= result['owned_before']
+            ):
+                raise ShieldActivationError(
+                    f"{duration_hours}h shield inventory did not decrease after tapping 使用 "
+                    f"(before={result['owned_before']}, after={result['owned_after']})"
+                )
 
             result['status'] = 'activated'
             now_jst = to_jst(self._now_fn())
@@ -1355,20 +1596,22 @@ class ActivateShieldTask:
                     now_jst, 'activated', duration_hours, result
                 )
             print(
-                f"[+] [alt] Shield activated ({duration_hours}h"
+                f"[+] {self._log_prefix} Shield activated ({duration_hours}h"
                 f"{', overwrote existing' if result['overwrote_existing'] else ''})."
             )
             return result
         except TaskKilled:
+            killed = True
             raise
         except Exception as exc:
             result['status'] = 'failed'
             result['error_detail'] = str(exc)
-            print(f"[-] [alt] Shield activation failed: {exc}")
+            print(f"[-] {self._log_prefix} Shield activation failed: {exc}")
             try:
                 result['error_screenshot'] = self.driver.screenshot()
             except Exception:
                 pass
             return result
         finally:
-            self._cleanup_panel()
+            if not killed:
+                self._cleanup_panel()

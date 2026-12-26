@@ -2513,7 +2513,7 @@ class TestUnifiedShieldCommand(unittest.TestCase):
                 os.remove(trig)
                 m_compat = FakeMessage()
                 self._run(ctrl._dispatch('/shield_alt', [], m_compat, 100))
-                self.assertIn('24h base shield', m_compat.replies[0])
+                self.assertIn('base shield', m_compat.replies[0])
                 with open(trig, 'r', encoding='utf-8') as f:
                     self.assertEqual(f.read().strip(), 'activate_shield')
 
