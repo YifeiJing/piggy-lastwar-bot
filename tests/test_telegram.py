@@ -66,12 +66,12 @@ class TestHistoryCommands(unittest.TestCase):
         self.bot = FakeBot()
         # Replace the real bot with the fake — no network calls
         self.controller.application.bot = self.bot
-        # Isolate the capture dir so tests never touch the real dig_captures/
-        self._orig_capture_dir = tg_mod.DIG_CAPTURE_DIR
-        tg_mod.DIG_CAPTURE_DIR = self._tmp.name
+        # Isolate the capture dir so tests never touch the real captures/
+        self._orig_capture_dir = tg_mod.CAPTURE_DIR
+        tg_mod.CAPTURE_DIR = self._tmp.name
 
     def tearDown(self):
-        tg_mod.DIG_CAPTURE_DIR = self._orig_capture_dir
+        tg_mod.CAPTURE_DIR = self._orig_capture_dir
         self.logger.close()
         self._tmp.cleanup()
 
@@ -681,10 +681,11 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self.assertIn(200, unscoped)
         self.assertNotIn(300, unscoped)
 
-        # C7 & C1 help_text wording
+        # C7 & C1 help_text wording (Wave 5b: /setzbwhitelist merged into /setzb whitelist)
         help_txt = ctrl.help_text(100)
         self.assertIn('/report — stats + settings (text)', help_txt)
-        self.assertIn('/setzbwhitelist <on|off|add|remove>', help_txt)
+        self.assertIn('whitelist <on|off|add|remove>', help_txt)
+        self.assertNotIn('/setzbwhitelist', help_txt)
 
     def test_recover_status_valid_and_invalid_modes(self):
         ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
@@ -2290,9 +2291,9 @@ class TestStatsAltCommand(unittest.TestCase):
             f.write(b'not-a-jpeg')
         self.assertEqual(tg_mod._load_capture_jpeg(bad_path), ('unreadable', None))
 
-        # End-to-end /record and _send_capture_photo with non-ASCII DIG_CAPTURE_DIR
-        orig_dir = tg_mod.DIG_CAPTURE_DIR
-        tg_mod.DIG_CAPTURE_DIR = unicode_dir
+        # End-to-end /record and _send_capture_photo with non-ASCII CAPTURE_DIR
+        orig_dir = tg_mod.CAPTURE_DIR
+        tg_mod.CAPTURE_DIR = unicode_dir
         try:
             ctrl = TelegramController({'a': self.eng}, {'a': FakeDriver()})
             fake_bot = FakeBot()
@@ -2308,7 +2309,7 @@ class TestStatsAltCommand(unittest.TestCase):
             self.assertEqual(len(fake_bot.photos), 2)
             self.assertEqual(fake_bot.photos[1][1], 'unicode cap')
         finally:
-            tg_mod.DIG_CAPTURE_DIR = orig_dir
+            tg_mod.CAPTURE_DIR = orig_dir
 
     def test_send_image_checks_route_targets_before_jpeg_encoding(self):
         from unittest import mock
@@ -2529,27 +2530,45 @@ class TestUnifiedShieldCommand(unittest.TestCase):
 
         for scope_names in (default_names, admin_names, single_names, multi_names):
             self.assertIn('shield', scope_names)
+            # Wave 5b: /shield_alt and /setzbwhitelist removed from autocomplete menu
+            self.assertNotIn('shield_alt', scope_names)
+            self.assertNotIn('setzbwhitelist', scope_names)
 
-        self.assertIn('shield_alt', admin_names)
-        self.assertNotIn('shield_alt', default_names)
-        self.assertNotIn('shield_alt', single_names)
-        self.assertNotIn('shield_alt', multi_names)
-        self.assertIn('/shield <main|alt|user_id>', ctrl.help_text())
+        help_txt = ctrl.help_text()
+        self.assertIn('/shield <main|alt|user_id>', help_txt)
+        self.assertIn('/shield alt', help_txt)
+        self.assertNotIn('/shield_alt', help_txt)
+        self.assertIn('captures/', help_txt)
+        self.assertNotIn('dig_captures/', help_txt)
+
+    def test_wave5_setzb_whitelist_subcommand_and_hidden_alias(self):
+        ctrl = TelegramController({'a': self.eng_a}, {'a': FakeDriver()})
+        msg = FakeMessage()
+        self._run(ctrl._dispatch('/setzb', ['whitelist', 'add', 'Leader', 'One'], msg, 100))
+        self.assertEqual(self.eng_a.whitelist_calls[-1], (True, 'Leader One'))
+
+        msg2 = FakeMessage()
+        self._run(ctrl._dispatch('/setzb', ['wl', 'remove', 'Leader', 'One'], msg2, 100))
+        self.assertEqual(self.eng_a.whitelist_calls[-1], (False, 'Leader One'))
+
+        msg_bad = FakeMessage()
+        self._run(ctrl._dispatch('/setzb', ['whitelist', 'invalid', 'Alice'], msg_bad, 100))
+        self.assertTrue(any('Invalid action' in r for r in msg_bad.replies))
 
 
 class TestTelegramScreenshotGuardAndStop(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.logger = ActivityLogger(os.path.join(self._tmp.name, 'activity.db'))
-        self._orig_capture_dir = tg_mod.DIG_CAPTURE_DIR
-        tg_mod.DIG_CAPTURE_DIR = self._tmp.name
+        self._orig_capture_dir = tg_mod.CAPTURE_DIR
+        tg_mod.CAPTURE_DIR = self._tmp.name
         self._orig_access = tg_mod.TELEGRAM_CHAT_ACCESS
         self._orig_allowed = tg_mod.TELEGRAM_ALLOWED_CHATS
         tg_mod.TELEGRAM_ALLOWED_CHATS = []
         tg_mod.TELEGRAM_CHAT_ACCESS = {100: 'admin'}
 
     def tearDown(self):
-        tg_mod.DIG_CAPTURE_DIR = self._orig_capture_dir
+        tg_mod.CAPTURE_DIR = self._orig_capture_dir
         tg_mod.TELEGRAM_CHAT_ACCESS = self._orig_access
         tg_mod.TELEGRAM_ALLOWED_CHATS = self._orig_allowed
         self.logger.close()

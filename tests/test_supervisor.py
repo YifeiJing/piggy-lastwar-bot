@@ -60,22 +60,67 @@ class _FakeProc:
 
 class TestSupervisor(unittest.TestCase):
     def test_stdlib_only_no_heavy_imports(self):
-        src_path = os.path.abspath(supervisor.__file__)
-        with open(src_path, 'r', encoding='utf-8') as f:
-            tree = ast.parse(f.read(), filename=src_path)
+        repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
+        allowed_stdlib = {
+            'argparse', 'copy', 'datetime', 'importlib', 'json', 'os',
+            're', 'subprocess', 'sys', 'tempfile', 'threading', 'time',
+            'traceback', 'typing',
+        }
+        allowed_core_submodules = {
+            'core.atomic_io',
+            'core.alt_schedule',
+            'core.shield_schedule',
+            'core.telegram_iam',
+        }
+        forbidden_heavy = {
+            'cv2', 'numpy', 'rapidocr', 'telegram', 'main', 'alt_main',
+            'telegram_controller', 'core.adb_driver', 'core.mumu_driver',
+        }
 
-        imported = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    imported.add(alias.name.split('.')[0])
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.add(node.module.split('.')[0])
+        def _collect_imports(py_path: str):
+            with open(py_path, 'r', encoding='utf-8') as f:
+                tree = ast.parse(f.read(), filename=py_path)
+            mods = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        mods.add(alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    # Skip lazy/runtime config fallback inside pure helpers if guarded
+                    mods.add(node.module)
+            return mods
 
-        allowed_stdlib = {'argparse', 'datetime', 'importlib', 'json', 'os', 'subprocess', 'sys', 'time', 'traceback'}
-        forbidden_heavy = {'cv2', 'numpy', 'rapidocr', 'telegram', 'main', 'alt_main', 'telegram_controller'}
-        self.assertTrue(imported.issubset(allowed_stdlib), f'Unexpected imports: {imported - allowed_stdlib}')
-        self.assertTrue(imported.isdisjoint(forbidden_heavy), f'Heavy imports found: {imported & forbidden_heavy}')
+        checked_files = [os.path.abspath(supervisor.__file__)]
+        visited = set()
+        while checked_files:
+            cur = checked_files.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            is_core_sub = os.path.dirname(cur) == os.path.join(repo_root, 'core')
+            for mod in _collect_imports(cur):
+                top = mod.split('.')[0]
+                self.assertNotIn(mod, forbidden_heavy, f'Heavy import {mod!r} in {cur}')
+                self.assertNotIn(top, forbidden_heavy, f'Heavy import {top!r} in {cur}')
+                if mod in allowed_core_submodules:
+                    sub_path = os.path.join(repo_root, *mod.split('.')) + '.py'
+                    checked_files.append(sub_path)
+                elif is_core_sub and top == 'config':
+                    # Pure helpers allow lazy `import config` only when cfg=None
+                    continue
+                else:
+                    self.assertIn(
+                        top,
+                        allowed_stdlib,
+                        f'Unexpected non-stdlib import {mod!r} in {cur}',
+                    )
+
+        # Also verify core/__init__.py uses PEP 562 lazy loading (no eager adb/mumu import)
+        core_init = os.path.join(repo_root, 'core', '__init__.py')
+        with open(core_init, 'r', encoding='utf-8') as f:
+            init_tree = ast.parse(f.read(), filename=core_init)
+        for node in init_tree.body:
+            self.assertNotIsInstance(node, (ast.Import, ast.ImportFrom))
 
     def test_parse_args_defaults_and_flags(self):
         self.assertEqual(supervisor.ALT_REBOOT_DELAY_SECONDS, 600.0)

@@ -9,6 +9,7 @@ venv/
 # Runtime data
 logs/
 logs_alt/
+captures/
 dig_captures/
 dumps/
 dumps_alt/

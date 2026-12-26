@@ -1738,11 +1738,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                 now_fn=lambda: datetime(2026, 12, 22, 12, 1, tzinfo=JST),
                 will_retry_on_error=True,
             )
-            with mock.patch.object(t5, '_capture_daily_stage', side_effect=VSBaseRelocatedError('relocated')), \
-                 mock.patch.object(t5, '_open_vs_chat', side_effect=RuntimeError('chat broke')) as open_mock:
-                # Note: allow pre-capture notice by calling run after capture_start_sent or patch _send_error_notice_to_chat's chat open
-                pass
-            # Re-test #5 cleanly with capture_start_sent=True so only the error notice calls _open_vs_chat
+            # Test #5 with capture_start_sent=True so only the error notice calls _open_vs_chat
             st5 = VSRecordsStateStore(os.path.join(tmp, 's5b.json'))
             t5b = VSRecordsTask(
                 driver=drv5, vs_cfg=cfg, assets_dir=tmp, vs_output_dir=out_dir,

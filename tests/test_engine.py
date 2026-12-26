@@ -7081,7 +7081,9 @@ class TestMainShieldIntegration(EngineTestCase):
         self.assertFalse(eng.kill_event.is_set())
         self.assertEqual(ctrl.stop_calls, 0)
         with open(busy_path, 'r', encoding='utf-8') as f:
-            self.assertEqual(json.load(f), {'phase': 'dig'})
+            busy_data = json.load(f)
+            self.assertEqual(busy_data.get('phase'), 'dig')
+            self.assertIn('ts', busy_data)
 
         # 2. Dig finishes, screenshot active -> busy flag switches to 'screenshot', still deferred
         eng.current_task = None
@@ -7092,7 +7094,9 @@ class TestMainShieldIntegration(EngineTestCase):
         self.assertFalse(done2)
         self.assertEqual(ctrl.stop_calls, 0)
         with open(busy_path, 'r', encoding='utf-8') as f:
-            self.assertEqual(json.load(f), {'phase': 'screenshot'})
+            busy_data2 = json.load(f)
+            self.assertEqual(busy_data2.get('phase'), 'screenshot')
+            self.assertIn('ts', busy_data2)
 
         # 3. Screenshot finishes -> busy flag removed, controller.request_stop() called once, returns True
         ctrl.capturing = False

@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from core.atomic_io import atomic_write_json
 from core.cancel import TaskKilled
 from vision.matcher import TemplateMatcher
 from vision.ocr import OCREngine, _box_to_xyxy, _crop_image
@@ -370,23 +371,16 @@ class VSRecordsStateStore:
             return {'version': 1, 'active_slot': None, 'completed_slots': {}}
 
     def save(self, state: dict) -> None:
-        parent = os.path.dirname(os.path.abspath(self.state_path))
-        os.makedirs(parent, exist_ok=True)
-        tmp_path = None
-        try:
-            fd, tmp_path = tempfile.mkstemp(prefix='.vs_state_', suffix='.tmp', dir=parent)
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, self.state_path)
-            tmp_path = None
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+        atomic_write_json(
+            self.state_path,
+            state,
+            indent=2,
+            ensure_ascii=False,
+            prefix='.vs_state_',
+            suffix='.tmp',
+            fsync=True,
+            retry_permission_error=True,
+        )
 
     def is_slot_completed(self, slot_key: str) -> bool:
         data = self.load()
@@ -1755,17 +1749,6 @@ class VSRecordsTask:
             int(self.cfg['contribute_top_rank']),
             cutoff_dt,
         )
-
-    def _album_thumb_pos(self, index_in_list: int) -> Tuple[int, int, int]:
-        """Return (page_swipes_needed, x, y) for thumbnail index_in_list."""
-        g = self.cfg['album_grid']
-        cols = max(1, int(g['cols']))
-        per_page = cols * max(1, int(g['rows_per_page']))
-        page = index_in_list // per_page
-        rem = index_in_list % per_page
-        row = rem // cols
-        col = rem % cols
-        return page, int(g['start_x']) + col * int(g['dx']), int(g['start_y']) + row * int(g['dy'])
 
     def _stage_chat_labels(self, slot_state: dict, stage_name: str) -> Tuple[str, str]:
         wd = self._stage_weekday_name(slot_state)

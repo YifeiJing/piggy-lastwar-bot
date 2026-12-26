@@ -142,7 +142,7 @@ def _make_merged_cfg(tmp_dir, accounts=None, **overrides):
         ASSETS_DIR=os.path.join(repo_root, 'assets'),
         LOG_DIR=os.path.join(tmp_dir, 'logs'),
         DUMP_DIR=os.path.join(tmp_dir, 'dumps'),
-        DIG_CAPTURE_DIR=os.path.join(tmp_dir, 'dig_captures'),
+        CAPTURE_DIR=os.path.join(tmp_dir, 'captures'),
     )
     for k, v in overrides.items():
         setattr(cfg, k, v)
@@ -187,7 +187,7 @@ class TestMergedConfigAndFiltering(unittest.TestCase):
         )
         self.assertNotEqual(os.path.abspath(paths['log_dir']), os.path.abspath(main_config.LOG_DIR))
         self.assertNotEqual(os.path.abspath(paths['dump_dir']), os.path.abspath(main_config.DUMP_DIR))
-        self.assertNotEqual(os.path.abspath(paths['capture_dir']), os.path.abspath(main_config.DIG_CAPTURE_DIR))
+        self.assertNotEqual(os.path.abspath(paths['capture_dir']), os.path.abspath(main_config.CAPTURE_DIR))
         self.assertTrue(paths['log_path'].endswith(os.path.join('logs_alt', 'alt_bot.log')))
         self.assertTrue(paths['log_db'].endswith(os.path.join('logs_alt', 'activity.db')))
 

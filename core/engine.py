@@ -19,8 +19,14 @@ import numpy as np
 
 from config import ASSETS_DIR, ACCOUNTS, LOG_DIR
 from core.adb_driver import AdbDriver
+from core.atomic_io import atomic_write_json
 from core.cancel import TaskKilled, create_kill_event
 from core.logger import ActivityLogger, cleanup_old_files
+from core.shield_schedule import (
+    format_shield_log_info,
+    format_shield_main_notification,
+    parse_shield_result,
+)
 from tasks.daily_tasks import (
     AllianceDonateTask,
     AllianceHelpTask,
@@ -970,25 +976,18 @@ class BotEngine:
             return
         with self._settings_save_lock:
             data = self._settings_snapshot()
-            tmp_path = None
             try:
-                parent = os.path.dirname(os.path.abspath(path))
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
-                fd, tmp_path = tempfile.mkstemp(prefix='.settings_', suffix='.tmp', dir=parent or None)
-                with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
-                    f.flush()
-                os.replace(tmp_path, path)
-                tmp_path = None
+                atomic_write_json(
+                    path,
+                    data,
+                    indent=2,
+                    ensure_ascii=False,
+                    prefix='.settings_',
+                    suffix='.tmp',
+                    retry_permission_error=True,
+                )
             except Exception as e:
                 print(f"[-] Failed to save settings to {path}: {e}")
-            finally:
-                if tmp_path and os.path.exists(tmp_path):
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
 
     @staticmethod
     def _clean_int_list(values, allowed) -> list:
@@ -2134,7 +2133,11 @@ class BotEngine:
             pref = self._find_rally_pref_locked('ZB')
             pref_copy = copy.deepcopy(pref) if pref is not None else None
         base_any = parse_zb_any_squad_max_level(pref_copy) if pref_copy is not None else ZB_ANY_SQUAD_MAX_LEVEL
-        lead_items = self._parse_zb_any_squad_lead_levels(pref_copy) if pref_copy is not None else []
+        lead_items = (
+            [(n, lv) for n, lv in parse_zb_any_squad_lead_levels(pref_copy).items() if lv > 0]
+            if pref_copy is not None
+            else []
+        )
         base_desc = f'<= {base_any}' if base_any > 0 else 'off (0)'
         lines = [f'ZB any-squad default: {base_desc}']
         if not lead_items:
@@ -2194,27 +2197,6 @@ class BotEngine:
             if 'dig' in self._task_instances:
                 self._task_instances['dig'].dig_strategy = strategy
         self._notify(f"✅ Dig strategy updated to: {strategy}")
-
-    @staticmethod
-    def _parse_zb_any_squad_lead_levels(pref) -> list:
-        """Return [(lead_name, max_level), ...] for valid positive ZB any_squad_lead_levels entries."""
-        if not isinstance(pref, dict):
-            return []
-        raw = pref.get('any_squad_lead_levels')
-        if not isinstance(raw, dict):
-            return []
-        items = []
-        for name, val in raw.items():
-            lead = str(name).strip() if name is not None else ''
-            if not lead or isinstance(val, bool):
-                continue
-            try:
-                lv = int(val)
-            except (TypeError, ValueError):
-                continue
-            if lv > 0:
-                items.append((lead, lv))
-        return items
 
     def format_squads(self, refresh: bool = False) -> str:
         if refresh:
@@ -2283,7 +2265,9 @@ class BotEngine:
             sq_str = 'sq' + '/'.join(str(s) for s in sq_tuple)
             if rname == 'ZB' and len(set(sq_tuple)) < len(self.SQUAD_IDS):
                 any_max = parse_zb_any_squad_max_level(pref)
-                lead_items = self._parse_zb_any_squad_lead_levels(pref)
+                lead_items = [
+                    (n, lv) for n, lv in parse_zb_any_squad_lead_levels(pref).items() if lv > 0
+                ]
                 lead_range = ''
                 if lead_items:
                     lvs = [lv for _, lv in lead_items]
@@ -5012,82 +4996,24 @@ class BotEngine:
     def _handle_shield_result(self, res, scheduled: bool = False, slot_key: Optional[str] = None) -> bool:
         with self._config_lock:
             default_dur = int(self._shield_cfg.get('duration_hours', 24))
-        if isinstance(res, dict):
-            status = str(res.get('status') or 'failed').strip().lower()
-            dur = int(res.get('duration_hours') or default_dur)
-            overwrote = bool(res.get('overwrote_existing', False))
-            kept_existing = bool(res.get('kept_existing', False)) or status == 'kept_existing'
-            bought_diamonds = bool(res.get('bought_with_diamonds', False))
-            no_usable_shield = bool(res.get('no_usable_shield', False))
-            insufficient_diamonds = bool(res.get('insufficient_diamonds', False))
-            diamond_cost = res.get('diamond_cost')
-            owned_after = res.get('owned_after')
-            error_detail = str(res.get('error_detail') or '').strip()
-            error_screenshot = res.get('error_screenshot')
-            if not slot_key and res.get('slot_key'):
-                slot_key = str(res.get('slot_key'))
-            ok = status in ('activated', 'kept_existing')
-        else:
-            ok = bool(res)
-            status = 'activated' if ok else 'failed'
-            dur = default_dur
-            overwrote = False
-            kept_existing = False
-            bought_diamonds = False
-            no_usable_shield = False
-            insufficient_diamonds = False
-            diamond_cost = None
-            owned_after = None
-            error_detail = ''
-            error_screenshot = None
+        parsed = parse_shield_result(res, default_duration=default_dur)
+        if not slot_key and parsed.get('slot_key'):
+            slot_key = str(parsed['slot_key'])
 
-        if ok:
+        if parsed['ok']:
             self._consecutive_stuck = 0
             self._shield_cooldown_until = 0.0
             self._shield_fail_slot_key = ''
             self._shield_fail_attempts = 0
-            info_parts = [f"{dur}h", status]
-            if overwrote:
-                info_parts.append('overwrote_existing')
-            elif kept_existing:
-                info_parts.append('kept_existing')
-            if bought_diamonds:
-                info_parts.append('bought_with_diamonds')
-            if owned_after is not None:
-                info_parts.append(f'left={owned_after}')
-            if scheduled:
-                info_parts.append('scheduled')
-            self.logger.log_shield(', '.join(info_parts))
-
-            extras = []
-            if bought_diamonds:
-                if diamond_cost is not None:
-                    extras.append(f'bought with diamonds: {diamond_cost}')
-                else:
-                    extras.append('bought with diamonds')
-            if owned_after is not None:
-                extras.append(f'left: {owned_after}')
-
-            icon = '💎🛡️' if bought_diamonds else '🛡️'
-            if overwrote:
-                extra_str = f" ({', '.join(extras)})" if extras else ''
-                self._notify(
-                    f"{icon} Active shield detected — existing shield overwritten with {dur}h shield{extra_str}."
-                )
-            elif kept_existing:
-                self._notify(
-                    "🛡️ Active shield already present — kept without overwriting (overwrite_active=False)."
-                )
-            else:
-                extra_str = f", {', '.join(extras)}" if extras else ''
-                self._notify(f"{icon} Base shield activated ({dur}h{extra_str}).")
+            self.logger.log_shield(format_shield_log_info(parsed, scheduled=scheduled))
+            self._notify(format_shield_main_notification(parsed))
             return True
 
         self._pending_world_nav = True
         paused_note = ''
         if scheduled:
             eff_key = str(slot_key or '').strip()
-            if insufficient_diamonds or no_usable_shield:
+            if parsed['insufficient_diamonds'] or parsed['no_usable_shield']:
                 self._shield_fail_slot_key = ''
                 self._shield_fail_attempts = 0
                 self._shield_cooldown_until = 0.0
@@ -5095,7 +5021,7 @@ class BotEngine:
                     try:
                         self._shield_state_store.mark_slot_suppressed(
                             eff_key,
-                            reason='insufficient_diamonds' if insufficient_diamonds else 'no_usable_shield',
+                            reason='insufficient_diamonds' if parsed['insufficient_diamonds'] else 'no_usable_shield',
                             attempts=1,
                             now_jst=self._now_jst(),
                         )
@@ -5123,15 +5049,9 @@ class BotEngine:
                 else:
                     backoff_s = (300.0, 900.0, 3600.0)[min(self._shield_fail_attempts - 1, 2)]
                     self._shield_cooldown_until = time.monotonic() + backoff_s
-        err_msg = error_detail or 'unknown error'
-        if insufficient_diamonds:
-            self._notify(f"🚨 Shield Alert: insufficient diamonds to buy {dur}h shield ({err_msg})")
-        elif no_usable_shield:
-            self._notify(f"⚠️ Shield Alert: no usable shield available ({err_msg})")
-        else:
-            self._notify(f"❌ Base shield activation failed: {err_msg}{paused_note}")
-        if error_screenshot is not None:
-            self._image_notify('shield_failed', error_screenshot)
+        self._notify(format_shield_main_notification(parsed, paused_note=paused_note))
+        if parsed['error_screenshot'] is not None:
+            self._image_notify('shield_failed', parsed['error_screenshot'])
         return False
 
     def _run_scheduled_shield_check(self) -> bool:

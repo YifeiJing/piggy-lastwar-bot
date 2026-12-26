@@ -193,12 +193,12 @@ ASSETS_DIR = os.path.join(BASE_DIR, 'assets')
 DUMP_DIR = os.path.join(BASE_DIR, 'dumps')
 LOG_DIR = os.path.join(BASE_DIR, 'logs')
 MODEL_DIR = os.path.join(BASE_DIR, 'models')
-DIG_CAPTURE_DIR = os.path.join(BASE_DIR, 'dig_captures')
+CAPTURE_DIR = os.path.join(BASE_DIR, 'captures')
 
 os.makedirs(ASSETS_DIR, exist_ok=True)
 os.makedirs(DUMP_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
-os.makedirs(DIG_CAPTURE_DIR, exist_ok=True)
+os.makedirs(CAPTURE_DIR, exist_ok=True)
 os.makedirs(MODEL_DIR, exist_ok=True)
 
 # ---- Telegram remote control ----

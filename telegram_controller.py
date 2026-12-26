@@ -15,11 +15,25 @@ import numpy as np
 from telegram import BotCommand, BotCommandScopeChat, Update
 from telegram.ext import Application, MessageHandler, filters
 
-from config import DIG_CAPTURE_DIR, TELEGRAM_ALLOWED_CHATS, TELEGRAM_BOT_TOKEN
+from config import TELEGRAM_ALLOWED_CHATS, TELEGRAM_BOT_TOKEN
+from core.alt_schedule import (
+    format_alt_stats_report_pure,
+    skip_next_alt_cycle_pure,
+)
+from core.atomic_io import atomic_write_json, atomic_write_text
 from core.engine import TASK_MAP
-from core.logger import read_recent_logs, save_capture
+from core.logger import CAPTURE_DIR, read_recent_logs, save_capture
+from core.telegram_iam import (
+    all_authorized_chat_ids as _iam_all_authorized_chat_ids,
+    can_access_user as _iam_can_access_user,
+    get_accessible_users as _iam_get_accessible_users,
+    is_chat_authorized as _iam_is_chat_authorized,
+)
 from tasks.daily_tasks import get_rally_ds_name
 from vision.annotate import annotate_coordinates
+
+# Backward-compatible module alias for callers predating Wave 5d rename.
+DIG_CAPTURE_DIR = CAPTURE_DIR
 
 try:
     from config import BASE_DIR
@@ -65,8 +79,7 @@ _BASE_BOT_COMMANDS = (
     ('setde', 'Configure Doom Elite rally & daily auto-DE'),
     ('setds', 'Configure DS rally & daily limit'),
     ('setdw', 'Configure Doom Walker rally & daily auto-DW'),
-    ('setzb', 'Configure Zombie Boss rally & lead levels'),
-    ('setzbwhitelist', 'Manage Zombie Boss rally whitelist'),
+    ('setzb', 'Configure Zombie Boss rally, leads & whitelist'),
     ('setgather', 'View or configure gold gathering options'),
     ('monday_gather', 'Toggle Monday Gather schedule'),
     ('setdig', 'Set dig strategy (check_and_tap / pre_tap)'),
@@ -74,7 +87,7 @@ _BASE_BOT_COMMANDS = (
     ('recover', 'View or set recovery mode (off/safe/full)'),
     # Manual & Screen
     ('screenshot', 'Current screen with coordinate grid'),
-    ('capture', 'Save current screen to dig_captures/'),
+    ('capture', 'Save current screen to captures/'),
     ('ocr', 'Recognize or check text on screen'),
     ('tap', 'Tap screen coordinates (/tap <x> <y>)'),
     ('swipe', 'Swipe screen (/swipe <x1> <y1> <x2> <y2> [ms])'),
@@ -86,7 +99,6 @@ _ADMIN_BOT_COMMANDS = (
     ('logs', 'Last N lines from bot log (/logs [n])'),
     ('skip_alt_cycle', 'Skip next non-VS alt cycle'),
     ('join_dget', 'Run alt bot to apply to DGET'),
-    ('shield_alt', 'Activate base shield on alt bot'),
     ('record_vs_daily', 'Run VS daily capture/upload on alt bot'),
     ('record_vs_weekly', 'Run VS weekly capture/upload on alt bot'),
 )
@@ -102,23 +114,12 @@ def _reboot_alt_trigger_path() -> str:
 
 
 def _write_reboot_alt_trigger(path: str, payload: str = 'reboot') -> None:
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = None
-    try:
-        fd, tmp_path = tempfile.mkstemp(prefix='.reboot_alt_', suffix='.tmp', dir=parent)
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            f.write(f'{payload}\n')
-            f.flush()
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    atomic_write_text(
+        path,
+        f'{payload}\n',
+        prefix='.reboot_alt_',
+        suffix='.tmp',
+    )
 
 
 def _run_vs_records_trigger_path() -> str:
@@ -139,28 +140,19 @@ def _write_run_vs_records_trigger(
     target_day: Optional[str] = None,
     is_test: bool = False,
 ) -> None:
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
     payload = {'slot': str(slot)}
     if target_day:
         payload['target_day'] = str(target_day)
     if is_test:
         payload['test'] = True
-    tmp_path = None
-    try:
-        fd, tmp_path = tempfile.mkstemp(prefix='.run_vs_', suffix='.tmp', dir=parent)
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(payload, f)
-            f.flush()
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    atomic_write_json(
+        path,
+        payload,
+        indent=None,
+        ensure_ascii=False,
+        prefix='.run_vs_',
+        suffix='.tmp',
+    )
 
 
 def _encode_jpeg(img, quality: int = 80):
@@ -173,23 +165,16 @@ def _encode_jpeg(img, quality: int = 80):
 
 
 def _load_capture_jpeg(path: str, quality: int = 80):
+    """Read a capture JPEG directly without OpenCV decode/re-encode overhead."""
     if not os.path.exists(path):
         return 'missing', None
     try:
-        raw = np.fromfile(path, dtype=np.uint8)
-    except (OSError, ValueError):
+        with open(path, 'rb') as f:
+            data = f.read()
+    except OSError:
         return 'unreadable', None
-    if raw.size == 0:
+    if len(data) < 4 or not data.startswith(b'\xff\xd8\xff'):
         return 'unreadable', None
-    try:
-        img = cv2.imdecode(raw, cv2.IMREAD_COLOR)
-    except cv2.error:
-        return 'unreadable', None
-    if img is None:
-        return 'unreadable', None
-    data = _encode_jpeg(img, quality=quality)
-    if data is None:
-        return 'encode_error', None
     return 'ok', data
 
 
@@ -320,23 +305,14 @@ class TelegramController:
     # ---- IAM helpers ----
 
     def _is_authorized(self, chat_id: int) -> bool:
-        return chat_id in TELEGRAM_CHAT_ACCESS or chat_id in TELEGRAM_ALLOWED_CHATS
+        return _iam_is_chat_authorized(chat_id, TELEGRAM_CHAT_ACCESS, TELEGRAM_ALLOWED_CHATS)
 
     def _get_accessible_users(self, chat_id: int):
         """Return None (admin — all users) or frozenset of permitted user_ids."""
-        access = TELEGRAM_CHAT_ACCESS.get(chat_id)
-        if access == 'admin':
-            return None
-        if isinstance(access, (list, tuple, set, frozenset)):
-            return frozenset(access)
-        # Legacy TELEGRAM_ALLOWED_CHATS entries are admins.
-        if chat_id in TELEGRAM_ALLOWED_CHATS:
-            return None
-        return frozenset()
+        return _iam_get_accessible_users(chat_id, TELEGRAM_CHAT_ACCESS, TELEGRAM_ALLOWED_CHATS)
 
     def _can_access_user(self, chat_id: int, user_id: str) -> bool:
-        accessible = self._get_accessible_users(chat_id)
-        return accessible is None or user_id in accessible
+        return _iam_can_access_user(chat_id, user_id, TELEGRAM_CHAT_ACCESS, TELEGRAM_ALLOWED_CHATS)
 
     def _accessible_engine_uids(self, chat_id: int) -> dict:
         """Return the subset of engines this chat may access: {uid: engine}."""
@@ -366,7 +342,7 @@ class TelegramController:
         return self.driver_map.get(uid) if uid else None
 
     def _all_authorized_chat_ids(self) -> set:
-        return set(TELEGRAM_CHAT_ACCESS.keys()) | set(TELEGRAM_ALLOWED_CHATS)
+        return _iam_all_authorized_chat_ids(TELEGRAM_CHAT_ACCESS, TELEGRAM_ALLOWED_CHATS)
 
     def _ensure_screenshot_state(self):
         lock = getattr(self, '_screenshot_lock', None)
@@ -615,7 +591,7 @@ class TelegramController:
 
     async def _send_capture_photo(self, chat_id: int, capture_name: str, caption: str, bot=None):
         bot = bot or self.application.bot
-        path = os.path.join(DIG_CAPTURE_DIR, os.path.basename(capture_name))
+        path = os.path.join(CAPTURE_DIR, os.path.basename(capture_name))
         status, data = await asyncio.to_thread(_load_capture_jpeg, path, 80)
         if status == 'missing':
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture file {capture_name} is missing.")
@@ -706,8 +682,7 @@ class TelegramController:
             '/setde <enabled> <min,max> | squads <2,3> | daily <on|off|count> — view or configure Doom Elite preference & daily auto-DE (default Squads 2/3, e.g. /setde yes 15,30, /setde daily 40)\n'
             f'/setds <enabled> <min,max> | squads <2,3> | daily <count|off> — view or configure DS ({get_rally_ds_name()}) preference & daily limit (default Squads 2/3, e.g. /setds yes 15,30, /setds daily 20)\n'
             '/setdw <enabled> <min,max> | squads <1> | daily <on|off> — view or configure Doom Walker preference & daily 11:00 auto-DW (e.g. /setdw yes 210,220)\n'
-            '/setzb <enabled> <level> | squads <1> | any <60> | lead [<name> <level>] — set Zombie Boss preference & per-lead any-squad levels\n'
-            '/setzbwhitelist <on|off|add|remove> <name> — join target member\'s ZB rally regardless of level\n'
+            '/setzb <enabled> <level> | squads <1> | any <60> | lead [<name> <level>] | whitelist <on|off|add|remove> <name> — configure Zombie Boss rally, per-lead any-squad levels & whitelist\n'
             '/setgather [monday|satpause|dailyrecall|squads|levels] ... — view or configure all gold gathering options\n'
             '/monday_gather [on|off] — shortcut for /setgather monday (Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall)\n'
             '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
@@ -716,7 +691,7 @@ class TelegramController:
             '\n'
             '📱 Manual & Screen (Main Bot):\n'
             '/screenshot — current screen + coordinate grid\n'
-            '/capture [prefix] — save current screen to dig_captures/\n'
+            '/capture [prefix] — save current screen to captures/\n'
             '/ocr [text] — recognize screen text / check if text is on screen\n'
             '/tap <x> <y> — tap the screen\n'
             '/swipe <x1> <y1> <x2> <y2> [ms] — swipe\n'
@@ -727,7 +702,7 @@ class TelegramController:
             '/reboot alt — restart alt_main.py without stopping main.py (admin, supervised)\n'
             '/skip_alt_cycle — skip next non-VS alt cycle, keeping VS slots (admin, supervised)\n'
             '/join_DGET — run alt_main.py to apply to DGET, then resume cycle (admin, supervised)\n'
-            '/shield_alt — activate base shield on alt_main.py now (admin, supervised)\n'
+            '/shield alt — activate base shield on alt_main.py now (admin, supervised)\n'
             '/record_vs_daily [today] [test] — VS daily capture/upload on alt_main.py (admin, supervised; today=current day, test=test key)\n'
             '/record_vs_weekly [test] — VS weekly ranking + contribution capture/upload on alt_main.py (admin, supervised)\n'
             '\n'
@@ -737,12 +712,10 @@ class TelegramController:
         )
 
     def _format_alt_stats(self) -> str:
-        import alt_main
-        return alt_main.format_alt_stats_report()
+        return format_alt_stats_report_pure()
 
     def _skip_alt_cycle(self) -> dict:
-        import alt_main
-        return alt_main.skip_next_alt_cycle()
+        return skip_next_alt_cycle_pure()
 
     def _get_alt_user_ids(self) -> set:
         try:
@@ -1207,8 +1180,23 @@ class TelegramController:
                     else:
                         await msg.reply_text(f"✅ Zombie Boss lead '{lead_name}' set to <= {lv} any-squad.")
                 return
+            if args and args[0].lower() in ('whitelist', 'wl'):
+                wl_usage = 'Usage: /setzb whitelist <on|off|add|remove> <name>'
+                if len(args) < 3:
+                    await msg.reply_text(wl_usage)
+                    return
+                enabled = _parse_bool_arg(args[1], extra_true=('add',), extra_false=('remove', 'del'))
+                if enabled is None:
+                    await msg.reply_text(f"❌ Invalid action '{args[1]}'.\n{wl_usage}")
+                    return
+                name = ' '.join(args[2:])
+                engine.set_ZB_whitelist(enabled, name)
+                if not getattr(engine, '_notifier', None):
+                    action = 'added' if enabled else 'removed'
+                    await msg.reply_text(f'✅ Zombie Boss whitelist {action}: {name}')
+                return
             zb_usage = (
-                'Usage: /setzb <enabled> <level> | squads <1> | any <60> | lead [<name> <level>]\n'
+                'Usage: /setzb <enabled> <level> | squads <1> | any <60> | lead [<name> <level>] | whitelist <on|off|add|remove> <name>\n'
                 'Example: /setzb yes 80'
             )
             if len(args) < 2:
@@ -1230,7 +1218,8 @@ class TelegramController:
             if res is not False and not getattr(engine, '_notifier', None):
                 await msg.reply_text(f'✅ Zombie Boss set to enabled={enabled}, level={level}')
         elif cmd == '/setzbwhitelist':
-            wl_usage = 'Usage: /setzbwhitelist <on|off|add|remove> <name>'
+            # Backward-compatible hidden alias delegating to `/setzb whitelist`
+            wl_usage = 'Usage: /setzb whitelist <on|off|add|remove> <name>'
             if len(args) < 2:
                 await msg.reply_text(wl_usage)
                 return
@@ -1639,15 +1628,15 @@ class TelegramController:
             return True
 
     async def _save_capture(self, chat_id: int, driver, prefix: str) -> bool:
-        """Save the current screen into dig_captures/ without sending it."""
+        """Save the current screen into captures/ without sending it."""
         with self._screenshot_guard():
             img = await asyncio.to_thread(driver.screenshot)
             file_name = await asyncio.to_thread(
-                save_capture, img, prefix=prefix, capture_dir=DIG_CAPTURE_DIR
+                save_capture, img, prefix=prefix, capture_dir=CAPTURE_DIR
             )
             if file_name:
                 await self.application.bot.send_message(
-                    chat_id=chat_id, text=f'💾 Saved {file_name} to dig_captures/.')
+                    chat_id=chat_id, text=f'💾 Saved {file_name} to captures/.')
                 return True
             await self.application.bot.send_message(
                 chat_id=chat_id, text='❌ Screenshot failed (device not reachable?)')
@@ -1724,9 +1713,7 @@ class TelegramController:
 
         if not record['capture']:
             return
-        path = os.path.join(DIG_CAPTURE_DIR, os.path.basename(record['capture']))
-        # Re-encode through OpenCV: JPEGs written by cv2.imwrite are
-        # rejected by Telegram (Image_process_failed); imencode output works.
+        path = os.path.join(CAPTURE_DIR, os.path.basename(record['capture']))
         status, data = await asyncio.to_thread(_load_capture_jpeg, path, 80)
         if status == 'missing':
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture file {record['capture']} is missing.")

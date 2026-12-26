@@ -4,14 +4,14 @@ import threading
 import time
 from typing import Optional, Tuple
 from config import ASSETS_DIR
-from core.adb_driver import AdbDriver
 from core.cancel import TaskKilled, kill_event
+from core.driver_factory import DriverProtocol
 from vision.matcher import TemplateMatcher
 from vision.ocr import OCREngine
 
 
 class BaseTask:
-    def __init__(self, driver: AdbDriver, kill_event: Optional[threading.Event] = None):
+    def __init__(self, driver: DriverProtocol, kill_event: Optional[threading.Event] = None):
         self.driver = driver
         self.matcher = TemplateMatcher()
         self.ocr_engine = OCREngine.shared()
@@ -115,6 +115,57 @@ class BaseTask:
             return False
         return False
 
+    def _asset(self, filename: str) -> str:
+        """Resolve an asset file path under ASSETS_DIR."""
+        return os.path.join(ASSETS_DIR, filename)
+
+    def _make_subtask(self, cls, *args, **kwargs):
+        """Instantiate a sub-task and propagate notifiers + kill_event safely."""
+        sub = cls(self.driver, *args, **kwargs)
+        if self._notifier and hasattr(sub, 'set_notifier'):
+            sub.set_notifier(self._notifier)
+        if self._photo_notifier and hasattr(sub, 'set_photo_notifier'):
+            sub.set_photo_notifier(self._photo_notifier)
+        if self._image_notifier and hasattr(sub, 'set_image_notifier'):
+            sub.set_image_notifier(self._image_notifier)
+        if hasattr(sub, 'set_kill_event'):
+            sub.set_kill_event(self._get_kill_event())
+        return sub
+
+    def poll_template(
+        self,
+        template_path: str,
+        timeout: float = 10.0,
+        interval: float = 0.5,
+        scan_area: Optional[Tuple[int, int, int, int]] = None,
+        threshold: float = 0.82,
+        *,
+        require_file: bool = False,
+        use_color: bool = False,
+    ) -> Optional[Tuple[int, int]]:
+        """Poll the screen for a template until matched or timeout expires."""
+        if require_file and not os.path.exists(template_path):
+            return None
+        match_fn = (
+            self.matcher.find_template_color
+            if use_color and hasattr(self.matcher, 'find_template_color')
+            else self.matcher.find_template
+        )
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            self._raise_if_killed()
+            screen = self.driver.screenshot()
+            if screen is not None:
+                pos = match_fn(
+                    screen, template_path, threshold=threshold, scan_area=scan_area
+                )
+                if pos is not None:
+                    return pos
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self._sleep(min(interval, remaining))
+
     def wait_and_click(
         self,
         template_path: str,
@@ -123,21 +174,17 @@ class BaseTask:
         scan_area: Optional[Tuple[int, int, int, int]] = None,
         threshold: float = 0.82,
     ) -> bool:
-        deadline = time.monotonic() + max(0.0, float(timeout))
-        while True:
-            self._raise_if_killed()
-            screen = self.driver.screenshot()
-            if screen is not None:
-                pos = self.matcher.find_template(
-                    screen, template_path, threshold=threshold, scan_area=scan_area
-                )
-                if pos:
-                    self.driver.tap(pos[0], pos[1])
-                    return True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            self._sleep(min(interval, remaining))
+        pos = self.poll_template(
+            template_path,
+            timeout=timeout,
+            interval=interval,
+            scan_area=scan_area,
+            threshold=threshold,
+        )
+        if pos:
+            self.driver.tap(pos[0], pos[1])
+            return True
+        return False
 
     def check_exists(self, template_path: str, threshold: float = 0.82, scan_area: Optional[Tuple[int, int, int, int]] = None) -> Optional[Tuple[int, int]]:
         self._raise_if_killed()

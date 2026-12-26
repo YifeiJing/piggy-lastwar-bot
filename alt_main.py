@@ -36,7 +36,29 @@ import numpy as np
 
 import config
 from core.adb_driver import AdbDriver
+from core.alt_schedule import (
+    collapse_merged_entries as _shared_collapse_merged_entries,
+    combine_schedule_reasons as _shared_combine_schedule_reasons,
+    format_alt_stats_report_pure as _shared_format_alt_stats_report,
+    is_finite_number as _shared_is_finite_number,
+    is_vs_schedule_entry as _shared_is_vs_schedule_entry,
+    load_scheduled_entries_and_gap as _shared_load_scheduled_entries_and_gap,
+    merge_scheduled_entries as _shared_merge_scheduled_entries,
+    normalize_schedule_entries as _shared_normalize_schedule_entries,
+    skip_next_alt_cycle_pure as _shared_skip_next_alt_cycle,
+    strip_reason_from_entries as _shared_strip_reason_from_entries,
+)
+from core.atomic_io import (
+    atomic_write_json as _atomic_write_json,
+    write_supervisor_busy as _shared_write_supervisor_busy,
+)
 from core.cancel import TaskKilled
+from core.driver_factory import build_driver as _factory_build_driver
+from core.shield_schedule import (
+    format_shield_log_info as _format_shield_log_info,
+    parse_shield_result as _parse_shield_result,
+)
+from core.telegram_iam import recipient_chat_ids_for_user as _shared_recipient_chat_ids
 from core.logger import (
     CAPTURE_RETENTION_DAYS,
     ActivityLogger,
@@ -307,19 +329,14 @@ def get_alt_accounts(cfg=config) -> List[dict]:
 
 def build_alt_driver(acc: dict, cfg=config):
     """Instantiate the configured driver ('mumu' or 'adb') for an alt account."""
-    kind = str(acc.get('driver', DEFAULT_ALT_DRIVER)).strip().lower()
-    if kind == 'mumu':
-        from core.mumu_driver import MuMu12IPC
-        idx = int(acc.get('simulator_index', DEFAULT_ALT_SIMULATOR_INDEX))
-        folder = getattr(cfg, 'MUMU_SIMULATOR_FOLDER', None)
-        return MuMu12IPC(simulator_index=idx, folder=folder)
-    if kind == 'adb':
-        device_id = acc.get('device_id', '')
-        if not device_id:
-            raise ValueError("Alt account 'device_id' is required when driver == 'adb'.")
-        return AdbDriver(device_id=device_id)
-    raise ValueError(
-        f"Unknown driver {kind!r} for alt account {acc.get('user_id')!r} — expected 'adb' or 'mumu'."
+    return _factory_build_driver(
+        acc,
+        default_driver=DEFAULT_ALT_DRIVER,
+        default_simulator_index=DEFAULT_ALT_SIMULATOR_INDEX,
+        cfg=cfg,
+        adb_cls=AdbDriver,
+        missing_device_id_exc=ValueError,
+        account_label='alt account',
     )
 
 
@@ -1239,22 +1256,6 @@ def _scan_alliance_list(
                 best_btn = (cx, cy)
 
     return best_btn, target_box, entries
-
-
-def _find_alliance_apply_pos(
-    ocr_engine,
-    screen,
-    target_alliance: str,
-    scan_area=ALLIANCE_LIST_AREA,
-) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int, int, int]]]:
-    """Locate target_alliance in the join-alliance list and its paired 申请/加入 button.
-
-    Returns (apply_center_or_None, target_box_xyxy_or_None) in full-screen coordinates.
-    """
-    best_btn, target_box, _entries = _scan_alliance_list(
-        ocr_engine, screen, target_alliance, scan_area=scan_area
-    )
-    return best_btn, target_box
 
 
 def _entries_indicate_join_list(entries) -> bool:
@@ -2507,49 +2508,10 @@ def _tap_help_btn_if_present(
 
 
 def _resolve_telegram_report_chats(cfg, user_id: str) -> List[int]:
-    """Return deduplicated Telegram chat IDs permitted to receive reports for user_id.
-
-    Mirrors telegram_controller.py IAM rules:
-      - TELEGRAM_CHAT_ACCESS[chat_id] == 'admin' -> all accounts
-      - user_id in TELEGRAM_CHAT_ACCESS[chat_id] -> granted account
-      - TELEGRAM_ALLOWED_CHATS entries not present in TELEGRAM_CHAT_ACCESS -> 'admin'
-    """
-    chats: List[int] = []
-    seen = set()
+    """Return deduplicated Telegram chat IDs permitted to receive reports for user_id."""
     chat_access = getattr(cfg, 'TELEGRAM_CHAT_ACCESS', None) or {}
     allowed_chats = getattr(cfg, 'TELEGRAM_ALLOWED_CHATS', None) or []
-
-    def _add_chat(raw_cid):
-        try:
-            cid = int(raw_cid)
-        except (TypeError, ValueError):
-            return
-        if cid not in seen:
-            seen.add(cid)
-            chats.append(cid)
-
-    for raw_cid, access in chat_access.items():
-        if access == 'admin' or (
-            isinstance(access, (list, tuple, set, frozenset)) and user_id in access
-        ):
-            _add_chat(raw_cid)
-
-    normalized_access_keys = set()
-    for raw_cid in chat_access:
-        try:
-            normalized_access_keys.add(int(raw_cid))
-        except (TypeError, ValueError):
-            normalized_access_keys.add(raw_cid)
-
-    for raw_cid in allowed_chats:
-        try:
-            cid_key = int(raw_cid)
-        except (TypeError, ValueError):
-            cid_key = raw_cid
-        if raw_cid not in chat_access and cid_key not in normalized_access_keys:
-            _add_chat(raw_cid)
-
-    return chats
+    return _shared_recipient_chat_ids(user_id, chat_access, allowed_chats)
 
 
 def send_telegram_report(
@@ -2688,45 +2650,9 @@ def send_telegram_photo(
 
 
 def _write_supervisor_busy(busy_path: Optional[str], phase: Optional[str]) -> None:
-    """Atomically write or clear logs_alt/.supervisor_busy with {'phase': phase}."""
-    if not busy_path:
-        return
-    abs_path = os.path.abspath(busy_path)
-    if not phase:
-        for attempt in range(8):
-            try:
-                if os.path.exists(abs_path):
-                    os.remove(abs_path)
-                return
-            except PermissionError:
-                if attempt == 7:
-                    return
-                time.sleep(0.02)
-            except OSError:
-                return
-        return
-    parent = os.path.dirname(abs_path)
+    """Atomically write or clear logs_alt/.supervisor_busy with {'phase': phase, 'ts': ...}."""
     try:
-        os.makedirs(parent, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(prefix='.sup_busy_', suffix='.tmp', dir=parent)
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                json.dump({'phase': str(phase), 'ts': time.time()}, f)
-            for attempt in range(8):
-                try:
-                    os.replace(tmp_path, abs_path)
-                    tmp_path = None
-                    break
-                except PermissionError:
-                    if attempt == 7:
-                        raise
-                    time.sleep(0.02)
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
+        _shared_write_supervisor_busy(busy_path, phase)
     except Exception:
         pass
 
@@ -3190,54 +3116,17 @@ def compute_next_schedule_delay(
 
 
 def _is_finite_number(val) -> bool:
-    if val is None or isinstance(val, bool):
-        return False
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return False
-    return f == f and f != float('inf') and f != float('-inf')
+    return _shared_is_finite_number(val)
 
 
 def _normalize_schedule_entries(items) -> List[dict]:
     """Normalize floats or entry dicts into sorted [{'ts', 'reason', 'pin'}, ...]."""
-    normalized: List[dict] = []
-    for item in items or []:
-        if isinstance(item, dict):
-            ts = item.get('ts')
-            if _is_finite_number(ts):
-                normalized.append({
-                    'ts': float(ts),
-                    'reason': str(item.get('reason') or ''),
-                    'pin': bool(item.get('pin', False)),
-                })
-        elif _is_finite_number(item):
-            normalized.append({
-                'ts': float(item),
-                'reason': '',
-                'pin': False,
-            })
-    normalized.sort(key=lambda e: (e['ts'], 0 if e['pin'] else 1))
-    return normalized
+    return _shared_normalize_schedule_entries(items)
 
 
 def _combine_schedule_reasons(*reasons) -> str:
     """Combine schedule reasons with ' + ', deduplicating case-insensitively in order."""
-    parts: List[str] = []
-    seen: set = set()
-    for raw in reasons:
-        text = str(raw or '').strip()
-        if not text:
-            continue
-        for token in text.split(' + '):
-            cleaned = token.strip()
-            if not cleaned:
-                continue
-            key = cleaned.lower()
-            if key not in seen:
-                seen.add(key)
-                parts.append(cleaned)
-    return ' + '.join(parts)
+    return _shared_combine_schedule_reasons(*reasons)
 
 
 def _has_reboot_reason(reason: str) -> bool:
@@ -3250,25 +3139,7 @@ def _has_reboot_reason(reason: str) -> bool:
 
 def _strip_reboot_entries(entries: Sequence) -> List[dict]:
     """Drop pure 'reboot' entries and strip 'reboot' from combined reasons."""
-    cleaned: List[dict] = []
-    for entry in _normalize_schedule_entries(entries):
-        raw_reason = str(entry.get('reason') or '').strip()
-        if not _has_reboot_reason(raw_reason):
-            cleaned.append(dict(entry))
-            continue
-        remaining = [
-            tok.strip()
-            for tok in raw_reason.split(' + ')
-            if tok.strip() and tok.strip().lower() != 'reboot'
-        ]
-        if not remaining:
-            continue
-        cleaned.append({
-            'ts': float(entry['ts']),
-            'reason': _combine_schedule_reasons(*remaining),
-            'pin': bool(entry.get('pin', False)),
-        })
-    return cleaned
+    return _shared_strip_reason_from_entries(entries, 'reboot')
 
 
 def _has_cycle_reason(reason: str) -> bool:
@@ -3281,87 +3152,17 @@ def _has_cycle_reason(reason: str) -> bool:
 
 def _strip_cycle_entries(entries: Sequence) -> List[dict]:
     """Drop pure 'Cycle' entries and strip 'Cycle' from combined reasons."""
-    cleaned: List[dict] = []
-    for entry in _normalize_schedule_entries(entries):
-        raw_reason = str(entry.get('reason') or '').strip()
-        if not _has_cycle_reason(raw_reason):
-            cleaned.append(dict(entry))
-            continue
-        remaining = [
-            tok.strip()
-            for tok in raw_reason.split(' + ')
-            if tok.strip() and tok.strip().lower() != 'cycle'
-        ]
-        if not remaining:
-            continue
-        cleaned.append({
-            'ts': float(entry['ts']),
-            'reason': _combine_schedule_reasons(*remaining),
-            'pin': bool(entry.get('pin', False)),
-        })
-    return cleaned
+    return _shared_strip_reason_from_entries(entries, 'cycle')
 
 
 def compute_merged_schedule_entries(
     runs_or_entries: Sequence,
     merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
 ) -> List[dict]:
-    """Group sorted schedule entries honoring pin / anti-skip / anti-forward-merge rules.
-
-    - Anchor at earliest remaining entry e0.
-    - If e0['pin'] is True: NEVER merge forward past e0['ts']; emit e0 (combining
-      any exact same-timestamp entries).
-    - Otherwise scan forward within [e0['ts'], e0['ts'] + merge_gap_seconds),
-      advancing `chosen` and stopping immediately if a `pin: True` entry is reached,
-      combining distinct reasons across all entries collapsed into the window.
-    """
-    valid = _normalize_schedule_entries(runs_or_entries)
-    if not valid:
-        return []
-    gap = max(0.0, float(merge_gap_seconds))
-    launches: List[dict] = []
-    idx = 0
-    n = len(valid)
-    while idx < n:
-        anchor = valid[idx]
-        if anchor['pin']:
-            group = [anchor]
-            idx += 1
-            while idx < n and valid[idx]['ts'] == anchor['ts']:
-                group.append(valid[idx])
-                idx += 1
-            launches.append({
-                'ts': float(anchor['ts']),
-                'reason': _combine_schedule_reasons(*(e['reason'] for e in group)),
-                'pin': True,
-            })
-            continue
-        group = [anchor]
-        chosen = dict(anchor)
-        idx += 1
-        while idx < n and (valid[idx]['ts'] - anchor['ts']) < gap:
-            chosen = dict(valid[idx])
-            group.append(chosen)
-            idx += 1
-            if chosen['pin']:
-                break
-        launches.append({
-            'ts': float(chosen['ts']),
-            'reason': _combine_schedule_reasons(*(e['reason'] for e in group)),
-            'pin': any(bool(e['pin']) for e in group),
-        })
-    return launches
-
-
-def compute_merged_schedule_timestamps(
-    runs: Sequence,
-    merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
-) -> List[float]:
-    """Group sorted timestamps/entries into anchor-based launch windows and return timestamps."""
-    return [
-        float(entry['ts'])
-        for entry in compute_merged_schedule_entries(runs, merge_gap_seconds=merge_gap_seconds)
-    ]
+    """Group sorted schedule entries honoring pin / anti-skip / anti-forward-merge rules."""
+    return _shared_collapse_merged_entries(
+        runs_or_entries, merge_gap_seconds=merge_gap_seconds, pin_tie_window=0.0
+    )
 
 
 def select_next_run_timestamp(
@@ -3380,33 +3181,9 @@ def merge_scheduled_entries(
     merge_gap_seconds: float = 1.0,
 ) -> List[dict]:
     """Combine existing and newly-computed future schedule entries in ascending order."""
-    now = float(now_epoch)
-    gap = max(0.0, float(merge_gap_seconds))
-    candidates: List[dict] = []
-    for entry in _normalize_schedule_entries(existing_entries):
-        if entry['ts'] > now:
-            candidates.append(entry)
-    for entry in _normalize_schedule_entries(new_entries):
-        if entry['ts'] >= now:
-            candidates.append(entry)
-
-    candidates.sort(key=lambda e: (e['ts'], 0 if e['pin'] else 1))
-    merged: List[dict] = []
-    for entry in candidates:
-        if merged and (entry['ts'] - merged[-1]['ts']) < gap:
-            prev = merged[-1]
-            keep_pin = bool(prev['pin'] or entry['pin'])
-            chosen_reason = _combine_schedule_reasons(prev['reason'], entry['reason'])
-            if entry['pin'] and not prev['pin']:
-                chosen_ts = entry['ts']
-            elif prev['pin'] and not entry['pin']:
-                chosen_ts = prev['ts']
-            else:
-                chosen_ts = entry['ts']
-            merged[-1] = {'ts': chosen_ts, 'reason': chosen_reason, 'pin': keep_pin}
-        else:
-            merged.append(dict(entry))
-    return merged
+    return _shared_merge_scheduled_entries(
+        existing_entries, new_entries, now_epoch=now_epoch, merge_gap_seconds=merge_gap_seconds
+    )
 
 
 def merge_scheduled_runs(
@@ -3432,29 +3209,9 @@ def _load_scheduled_entries_and_gap(
     default_gap: float = SCHEDULE_MERGE_GAP_SECONDS,
 ) -> Tuple[List[dict], float]:
     """Read logs_alt/.next_run once and return (normalized_entries, merge_gap_seconds)."""
-    gap = max(0.0, float(default_gap))
-    try:
-        if not path or not os.path.isfile(path):
-            return [], gap
-        with open(path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-    except Exception:
-        return [], gap
-    if not isinstance(data, dict):
-        return [], gap
-    raw_gap = data.get('merge_gap_seconds')
-    if _is_finite_number(raw_gap):
-        gap = max(0.0, float(raw_gap))
-    raw_entries = data.get('scheduled_entries')
-    if isinstance(raw_entries, list):
-        return _normalize_schedule_entries(raw_entries), gap
-    raw_list = data.get('scheduled_runs')
-    if isinstance(raw_list, list):
-        return _normalize_schedule_entries(raw_list), gap
-    run_at = data.get('run_at')
-    if _is_finite_number(run_at):
-        return _normalize_schedule_entries([float(run_at)]), gap
-    return [], gap
+    return _shared_load_scheduled_entries_and_gap(
+        path, default_gap=default_gap, include_run_at_fallback=True
+    )
 
 
 def load_scheduled_entries(path: str) -> List[dict]:
@@ -3462,25 +3219,15 @@ def load_scheduled_entries(path: str) -> List[dict]:
     return _load_scheduled_entries_and_gap(path)[0]
 
 
-def load_scheduled_runs(path: str) -> List[float]:
-    """Read persisted future run timestamps from logs_alt/.next_run, or [] on missing/error."""
-    return [float(e['ts']) for e in load_scheduled_entries(path)]
-
-
 def _write_next_run_payload(abs_path: str, payload: dict) -> None:
-    parent = os.path.dirname(abs_path)
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix='.next_run_', suffix='.tmp', dir=parent)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, indent=2)
-        os.replace(tmp_path, abs_path)
-    except Exception:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-        raise
+    _atomic_write_json(
+        abs_path,
+        payload,
+        indent=2,
+        ensure_ascii=False,
+        prefix='.next_run_',
+        suffix='.tmp',
+    )
 
 
 def prune_expired_schedule_file(
@@ -3645,42 +3392,9 @@ def update_schedule_file(
     return merged_runs
 
 
-def write_next_run_file(
-    path: str,
-    delay_seconds: float,
-    now_epoch_fn: Callable[[], float] = time.time,
-    scheduled_delays: Optional[List[float]] = None,
-    merge_gap_seconds: float = SCHEDULE_MERGE_GAP_SECONDS,
-    scheduled_entries: Optional[Sequence] = None,
-) -> str:
-    """Atomically write/merge supervisor next-run JSON handoff file."""
-    now = float(now_epoch_fn())
-    if scheduled_delays:
-        new_runs = [now + max(0.0, float(d)) for d in scheduled_delays]
-    else:
-        new_runs = [now + max(0.0, float(delay_seconds))]
-    update_schedule_file(
-        path,
-        new_runs,
-        now_epoch_fn=lambda: now,
-        merge_gap_seconds=merge_gap_seconds,
-        new_entries=scheduled_entries,
-    )
-    return os.path.abspath(path)
-
-
 def _is_vs_schedule_entry(entry: dict) -> bool:
     """Return True if a schedule entry is a VS slot or merged with a VS slot."""
-    if not isinstance(entry, dict):
-        return False
-    if bool(entry.get('pin', False)):
-        return True
-    reason = str(entry.get('reason') or '')
-    for part in reason.split(' + '):
-        low = part.strip().lower()
-        if low == 'vs' or low.startswith('vs ') or low.startswith('vs_'):
-            return True
-    return False
+    return _shared_is_vs_schedule_entry(entry)
 
 
 def skip_next_alt_cycle(
@@ -3688,133 +3402,21 @@ def skip_next_alt_cycle(
     now_epoch: Optional[float] = None,
     next_run_path: Optional[str] = None,
 ) -> dict:
-    """Skip the next non-VS cycle in logs_alt/.next_run without skipping VS slots.
-
-    If the next merged slot is a VS slot (or merged with VS), makes no changes and
-    returns status='blocked_vs' with an explanatory message.
-    """
+    """Skip the next non-VS cycle in logs_alt/.next_run without skipping VS slots."""
     effective_cfg = config if cfg is None else cfg
     paths = resolve_alt_paths(effective_cfg)
     resolved_next_run_path = next_run_path or paths['next_run_path']
-    now = time.time() if now_epoch is None else float(now_epoch)
-
-    raw_entries, merge_gap_s = _load_scheduled_entries_and_gap(resolved_next_run_path)
-    future_entries = [e for e in raw_entries if float(e['ts']) > now]
-
-    merged_entries = (
-        compute_merged_schedule_entries(future_entries, merge_gap_seconds=merge_gap_s)
-        if future_entries
-        else []
-    )
-    if not merged_entries:
-        return {
-            'status': 'empty',
-            'skipped': None,
-            'next_entry': None,
-            'remaining_count': 0,
-            'message': (
-                '⚠️ /skip_alt_cycle ignored — no upcoming scheduled alt cycle found in '
-                'logs_alt/.next_run (alt_main.py may be running now or unscheduled).'
-            ),
-        }
-
-    first = merged_entries[0]
-    first_ts = float(first['ts'])
-    first_dt = datetime.fromtimestamp(first_ts, tz=JST)
-    first_dur = format_duration_human(max(0.0, first_ts - now))
-    first_reason = str(first.get('reason') or '').strip() or 'Scheduled'
-
-    if _is_vs_schedule_entry(first):
-        is_vs_reason = any(
-            part.strip().lower() == 'vs'
-            or part.strip().lower().startswith('vs ')
-            or part.strip().lower().startswith('vs_')
-            for part in first_reason.split(' + ')
-        )
-        slot_kind_label = 'VS slot' if is_vs_reason else 'pinned slot'
-        return {
-            'status': 'blocked_vs',
-            'skipped': first,
-            'next_entry': first,
-            'remaining_count': len(merged_entries),
-            'message': (
-                f"⏭️ /skip_alt_cycle ignored — next slot is a {slot_kind_label} "
-                f"({first_dt.strftime('%Y-%m-%d %H:%M:%S')}, in {first_dur} — {first_reason}). "
-                f"Schedule unchanged."
-            ),
-        }
-
-    remaining = list(merged_entries[1:])
-    if not remaining:
-        alt_accounts = []
-        try:
-            alt_accounts = get_alt_accounts(effective_cfg)
-        except Exception:
-            alt_accounts = []
-        interval_vals = []
-        vs_entries = []
-        shield_entries = []
-        vs_state_store = VSRecordsStateStore(paths['vs_state_path'])
-        shield_state_store = ShieldStateStore(paths['shield_state_path'])
-        now_jst = datetime.fromtimestamp(now, tz=JST)
-        for acc in alt_accounts:
-            raw_iv = acc.get('interval_hours', DEFAULT_ALT_INTERVAL_HOURS)
-            if _is_finite_number(raw_iv) and float(raw_iv) > 0:
-                interval_vals.append(float(raw_iv) * 3600.0)
-            vs_entries.extend(
-                compute_next_vs_entries(now_jst, acc.get('vs_records'), state_store=vs_state_store)
-            )
-            shield_entries.extend(
-                compute_next_shield_entries(
-                    now_jst, acc.get('auto_shield'), state_store=shield_state_store
-                )
-            )
-        interval_s = min(interval_vals) if interval_vals else (DEFAULT_ALT_INTERVAL_HOURS * 3600.0)
-        fallback_entry = {
-            'ts': first_ts + interval_s,
-            'reason': 'Cycle',
-            'pin': False,
-        }
-        synthesized = merge_scheduled_entries(
-            [],
-            [fallback_entry] + vs_entries + shield_entries,
-            now_epoch=now,
-            merge_gap_seconds=1.0,
-        )
-        remaining = compute_merged_schedule_entries(
-            synthesized,
-            merge_gap_seconds=merge_gap_s,
-        )
-
-    remaining_runs = [float(e['ts']) for e in remaining]
-    next_entry = remaining[0]
-    next_ts = float(next_entry['ts'])
-    payload = {
-        'delay_seconds': max(0.0, next_ts - now),
-        'run_at': next_ts,
-        'merge_gap_seconds': merge_gap_s,
-        'scheduled_runs': remaining_runs,
-        'scheduled_entries': remaining,
-        'scheduled_runs_human': [
-            datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
-            for ts in remaining_runs
-        ],
-    }
-    _write_next_run_payload(os.path.abspath(resolved_next_run_path), payload)
-
-    next_dt = datetime.fromtimestamp(next_ts, tz=JST)
-    next_dur = format_duration_human(max(0.0, next_ts - now))
-    next_reason = str(next_entry.get('reason') or '').strip() or 'Scheduled'
-    return {
-        'status': 'skipped',
-        'skipped': first,
-        'next_entry': next_entry,
-        'remaining_count': len(remaining),
-        'message': (
-            f"⏭️ Skipped next alt cycle: {first_dt.strftime('%Y-%m-%d %H:%M:%S')} ({first_reason})\n"
-            f"📅 New next run: {next_dt.strftime('%Y-%m-%d %H:%M:%S')} (in {next_dur}) — {next_reason}"
+    return _shared_skip_next_alt_cycle(
+        cfg=effective_cfg,
+        now_epoch=now_epoch,
+        next_run_path=resolved_next_run_path,
+        vs_entries_fn=lambda now_jst, acc, p: compute_next_vs_entries(
+            now_jst, acc.get('vs_records'), state_store=VSRecordsStateStore(p['vs_state_path'])
         ),
-    }
+        shield_entries_fn=lambda now_jst, sh_cfg, store: compute_next_shield_entries(
+            now_jst, sh_cfg, state_store=store
+        ),
+    )
 
 
 def format_cycle_report(summary: dict) -> str:
@@ -4102,27 +3704,6 @@ def _alt_game_day_key(ts_epoch: Optional[float] = None) -> str:
     return dt.date().isoformat()
 
 
-def _format_alt_duration(seconds: float) -> str:
-    """Format a positive duration cleanly (e.g. '1h 25m', '12m', '< 1m')."""
-    secs = max(0.0, float(seconds))
-    if secs < 60.0:
-        return '< 1m'
-    total_mins = int(secs // 60)
-    days, rem_mins = divmod(total_mins, 1440)
-    hours, mins = divmod(rem_mins, 60)
-    if days > 0:
-        if mins > 0:
-            return f"{days}d {hours}h {mins}m"
-        if hours > 0:
-            return f"{days}d {hours}h"
-        return f"{days}d"
-    if hours > 0:
-        if mins > 0:
-            return f"{hours}h {mins}m"
-        return f"{hours}h"
-    return f"{mins}m"
-
-
 def _load_alt_stats_file(stats_path: str) -> Optional[dict]:
     try:
         if not stats_path or not os.path.isfile(stats_path):
@@ -4268,68 +3849,15 @@ def record_alt_cycle_stats(
         'last_shield': last_shield_state,
     }
 
-    parent = os.path.dirname(abs_path)
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix='alt_stats_', suffix='.tmp', dir=parent)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, indent=2)
-        os.replace(tmp_path, abs_path)
-    except Exception:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-        raise
+    _atomic_write_json(
+        abs_path,
+        payload,
+        indent=2,
+        ensure_ascii=False,
+        prefix='alt_stats_',
+        suffix='.tmp',
+    )
     return payload
-
-
-def _format_alt_stats_crystal_boss_line(cb: Optional[dict], current_day_key: str) -> str:
-    if not isinstance(cb, dict) or str(cb.get('day_key') or '') != current_day_key:
-        return 'Crystal Boss: none'
-    used = _safe_opt_int(cb.get('used'))
-    total = _safe_opt_int(cb.get('total'))
-    remaining = _safe_opt_int(cb.get('remaining'))
-    attacks = _safe_nonneg_int(cb.get('attacks', 0))
-    chest_tapped = bool(cb.get('chest_tapped', False))
-    status = str(cb.get('status') or '').strip()
-
-    extra_parts = []
-    if chest_tapped:
-        extra_parts.append('chest tapped')
-    if status and status not in ('completed', 'no_attacks_left'):
-        extra_parts.append(status)
-    suffix = f" ({', '.join(extra_parts)})" if extra_parts else ''
-
-    if used is not None and total is not None:
-        return f"Crystal Boss: {used}/{total}{suffix}"
-    if remaining is not None:
-        return f"Crystal Boss: {attacks} attacks, {remaining} remaining{suffix}"
-    if status:
-        chest_s = ' (chest tapped)' if chest_tapped else ''
-        return f"Crystal Boss: {status}{chest_s}"
-    return 'Crystal Boss: none'
-
-
-def _format_alt_stats_last_vs_line(last_vs: Optional[dict]) -> str:
-    if not isinstance(last_vs, dict):
-        return 'Last VS Record: none'
-    at_str = str(last_vs.get('at') or '').strip()
-    if not at_str:
-        return 'Last VS Record: none'
-    status = str(last_vs.get('status') or '').strip()
-    slot = str(last_vs.get('slot') or '').strip()
-    ok = bool(last_vs.get('ok', False))
-    if not ok:
-        outcome_s = 'FAILED'
-    elif status == 'cutoff_partial':
-        outcome_s = 'OK (partial)'
-    elif status in ('yielded_before_upload', 'yielded_during_upload'):
-        outcome_s = 'OK (yielded)'
-    else:
-        outcome_s = 'OK'
-    detail = f"{outcome_s} — {slot}" if slot else outcome_s
-    return f"Last VS Record: {at_str} ({detail})"
 
 
 def format_alt_stats_report(
@@ -4342,124 +3870,13 @@ def format_alt_stats_report(
     """Format AltBot cycle stats and upcoming schedule for Telegram `/stats alt`."""
     effective_cfg = config if cfg is None else cfg
     paths = resolve_alt_paths(effective_cfg)
-    resolved_stats_path = stats_path or paths['stats_path']
-    resolved_next_run_path = next_run_path or paths['next_run_path']
-
-    stats_data = _load_alt_stats_file(resolved_stats_path)
-
-    resolved_uid = str(user_id or '').strip()
-    if not resolved_uid:
-        try:
-            alt_accounts = get_alt_accounts(effective_cfg)
-            if alt_accounts:
-                resolved_uid = str(alt_accounts[0].get('user_id') or '').strip()
-        except Exception:
-            resolved_uid = ''
-    if not resolved_uid and stats_data:
-        resolved_uid = str(stats_data.get('user_id') or '').strip()
-    if not resolved_uid:
-        resolved_uid = 'alt'
-
-    now = time.time() if now_epoch is None else float(now_epoch)
-    current_day_key = _alt_game_day_key(now)
-
-    if stats_data is not None:
-        same_day = str(stats_data.get('today_key') or '') == current_day_key
-        total_cycles = _safe_nonneg_int(stats_data.get('total_cycles', 0))
-        today_cycles = _safe_nonneg_int(stats_data.get('today_cycles', 0)) if same_day else 0
-        total_tech_donated = _safe_nonneg_int(stats_data.get('total_tech_donated', 0))
-        today_tech_donated = (
-            _safe_nonneg_int(stats_data.get('today_tech_donated', 0)) if same_day else 0
-        )
-        total_tech_rmd = _safe_nonneg_int(stats_data.get('total_tech_rmd_donated', 0))
-        today_tech_rmd = (
-            _safe_nonneg_int(stats_data.get('today_tech_rmd_donated', 0)) if same_day else 0
-        )
-        last_cycle_at = str(stats_data.get('last_cycle_at') or '').strip()
-        last_outcome = str(stats_data.get('last_outcome') or '').strip()
-        if last_cycle_at:
-            last_cycle_line = f"Last Cycle: {last_cycle_at} ({last_outcome or 'OK'})"
-        else:
-            last_cycle_line = 'Last Cycle: none'
-        cb_line = _format_alt_stats_crystal_boss_line(
-            stats_data.get('crystal_boss'), current_day_key
-        )
-        vs_line = _format_alt_stats_last_vs_line(stats_data.get('last_vs'))
-        last_shield_data = stats_data.get('last_shield')
-        shield_line = None
-        if isinstance(last_shield_data, dict) and str(last_shield_data.get('at') or '').strip():
-            sh_at = str(last_shield_data.get('at')).strip()
-            sh_ok = bool(last_shield_data.get('ok', False))
-            sh_status = str(last_shield_data.get('status') or '').strip().lower()
-            sh_dur = _safe_opt_int(last_shield_data.get('duration_hours')) or 24
-            if not sh_ok:
-                sh_out = 'FAILED'
-            elif sh_status == 'kept_existing' or last_shield_data.get('kept_existing'):
-                sh_out = 'OK (active shield kept)'
-            else:
-                sh_out = f"OK ({sh_dur}h)"
-            shield_line = f"Last Shield: {sh_at} ({sh_out})"
-    else:
-        today_cycles = 0
-        total_cycles = 0
-        today_tech_donated = 0
-        total_tech_donated = 0
-        today_tech_rmd = 0
-        total_tech_rmd = 0
-        last_cycle_line = 'Last Cycle: none'
-        cb_line = 'Crystal Boss: none'
-        vs_line = 'Last VS Record: none'
-        shield_line = None
-
-    lines = [
-        f"📊 Alt Stats ({resolved_uid})",
-        f"Cycles (Today, 11:00–10:59): {today_cycles}",
-        f"Cycles (Total): {total_cycles}",
-        last_cycle_line,
-        (
-            f"Alliance Tech Donations: normal {today_tech_donated} (total {total_tech_donated})"
-            f" | rmd {today_tech_rmd} (total {total_tech_rmd})"
-        ),
-        cb_line,
-        vs_line,
-    ]
-    if shield_line:
-        lines.append(shield_line)
-    lines.extend([
-        '',
-        '📅 Next Schedule:',
-    ])
-
-    raw_entries, merge_gap_s = _load_scheduled_entries_and_gap(resolved_next_run_path)
-    future_entries = [e for e in raw_entries if float(e['ts']) > now]
-
-    merged_entries = (
-        compute_merged_schedule_entries(future_entries, merge_gap_seconds=merge_gap_s)
-        if future_entries
-        else []
+    return _shared_format_alt_stats_report(
+        cfg=effective_cfg,
+        now_epoch=now_epoch,
+        stats_path=stats_path or paths['stats_path'],
+        next_run_path=next_run_path or paths['next_run_path'],
+        user_id=user_id,
     )
-
-    if not merged_entries:
-        lines.append('• Next run: none scheduled')
-    else:
-        first = merged_entries[0]
-        first_dt = datetime.fromtimestamp(float(first['ts']), tz=JST)
-        first_dur = _format_alt_duration(float(first['ts']) - now)
-        first_reason = str(first.get('reason') or '').strip() or 'Scheduled'
-        lines.append(
-            f"• Next run: {first_dt.strftime('%Y-%m-%d %H:%M:%S')} (in {first_dur}) — {first_reason}"
-        )
-        remaining = merged_entries[1:]
-        if remaining:
-            lines.append(f"• Upcoming queue ({len(remaining)}):")
-            for idx, entry in enumerate(remaining[:5], start=1):
-                entry_dt = datetime.fromtimestamp(float(entry['ts']), tz=JST)
-                entry_reason = str(entry.get('reason') or '').strip() or 'Scheduled'
-                lines.append(f"  {idx}. {entry_dt.strftime('%m-%d %H:%M:%S')} — {entry_reason}")
-            if len(remaining) > 5:
-                lines.append(f"  ... and {len(remaining) - 5} more")
-
-    return '\n'.join(lines)
 
 
 def run_cycle(
@@ -4563,7 +3980,7 @@ def run_cycle(
         'gather_return_buffer': gather_return_buffer,
         'next_delay_seconds': default_delay_s,
         'base_gold_mine_tapped': False,
-        'gold_mine_pos': acc.get('gold_mine_pos') or acc.get('gold_mine_fallback_pos'),
+        'gold_mine_pos': acc.get('gold_mine_pos'),
         'purple_mine_pos': acc.get('purple_mine_pos'),
         'alliance_tech_found': False,
         'alliance_tech_donated': 0,
@@ -4951,76 +4368,42 @@ def run_cycle(
                         except Exception:
                             pass
 
-                    if isinstance(sh_res, dict):
-                        sh_status = str(sh_res.get('status') or 'failed').strip().lower()
-                        summary['shield_status'] = sh_status
-                        summary['shield_duration_hours'] = (
-                            sh_res.get('duration_hours') or summary['shield_duration_hours']
-                        )
-                        overwrote = bool(sh_res.get('overwrote_existing', False))
-                        kept_existing = (
-                            bool(sh_res.get('kept_existing', False))
-                            or sh_status == 'kept_existing'
-                        )
-                        summary['shield_active_detected'] = bool(
-                            sh_res.get('active_shield_detected', False)
-                            or overwrote
-                            or kept_existing
-                        )
-                        summary['shield_overwrote'] = overwrote
-                        summary['shield_kept_existing'] = kept_existing
-                        summary['shield_bought_with_diamonds'] = bool(
-                            sh_res.get('bought_with_diamonds', False)
-                        )
-                        summary['shield_no_usable'] = bool(sh_res.get('no_usable_shield', False))
-                        summary['shield_insufficient_diamonds'] = bool(
-                            sh_res.get('insufficient_diamonds', False)
-                        )
-                        summary['shield_diamond_cost'] = sh_res.get('diamond_cost')
-                        summary['shield_diamond_balance'] = sh_res.get('diamond_balance')
-                        summary['shield_owned_before'] = sh_res.get('owned_before')
-                        summary['shield_owned_after'] = sh_res.get('owned_after')
-                        summary['shield_error_detail'] = str(sh_res.get('error_detail') or '').strip()
-                        if sh_status in ('activated', 'kept_existing'):
-                            if activity_logger is not None and hasattr(activity_logger, 'log_shield'):
-                                info_parts = [f"{summary['shield_duration_hours']}h", sh_status]
-                                if overwrote:
-                                    info_parts.append('overwrote_existing')
-                                elif kept_existing:
-                                    info_parts.append('kept_existing')
-                                if summary['shield_bought_with_diamonds']:
-                                    info_parts.append('bought_with_diamonds')
-                                if summary['shield_owned_after'] is not None:
-                                    info_parts.append(f"left={summary['shield_owned_after']}")
-                                activity_logger.log_shield(', '.join(info_parts))
-                        else:
-                            if summary['shield_insufficient_diamonds']:
-                                _record_scheduled_shield_failure('insufficient_diamonds')
-                            elif summary['shield_no_usable']:
-                                _record_scheduled_shield_failure('no_usable_shield')
-                            else:
-                                _record_scheduled_shield_failure(None)
-                            detail = summary['shield_error_detail']
-                            cycle_errors.append(
-                                f"Shield failed ({detail})" if detail else 'Shield failed'
-                            )
-                            if error_screenshot is None:
-                                sh_img = sh_res.get('error_screenshot')
-                                if sh_img is not None:
-                                    error_screenshot = sh_img
-                                else:
-                                    _capture_error_screenshot_protected()
+                    parsed_sh = _parse_shield_result(
+                        sh_res, default_duration=summary['shield_duration_hours']
+                    )
+                    summary['shield_status'] = parsed_sh['status']
+                    summary['shield_duration_hours'] = parsed_sh['duration_hours']
+                    summary['shield_active_detected'] = parsed_sh['active_shield_detected']
+                    summary['shield_overwrote'] = parsed_sh['overwrote_existing']
+                    summary['shield_kept_existing'] = parsed_sh['kept_existing']
+                    summary['shield_bought_with_diamonds'] = parsed_sh['bought_with_diamonds']
+                    summary['shield_no_usable'] = parsed_sh['no_usable_shield']
+                    summary['shield_insufficient_diamonds'] = parsed_sh['insufficient_diamonds']
+                    summary['shield_diamond_cost'] = parsed_sh['diamond_cost']
+                    summary['shield_diamond_balance'] = parsed_sh['diamond_balance']
+                    summary['shield_owned_before'] = parsed_sh['owned_before']
+                    summary['shield_owned_after'] = parsed_sh['owned_after']
+                    summary['shield_error_detail'] = parsed_sh['error_detail']
+                    if parsed_sh['ok']:
+                        if activity_logger is not None and hasattr(activity_logger, 'log_shield'):
+                            activity_logger.log_shield(_format_shield_log_info(parsed_sh))
                     else:
-                        sh_ok = bool(sh_res)
-                        summary['shield_status'] = 'activated' if sh_ok else 'failed'
-                        if sh_ok:
-                            if activity_logger is not None and hasattr(activity_logger, 'log_shield'):
-                                activity_logger.log_shield(
-                                    f"{summary['shield_duration_hours']}h, activated"
-                                )
+                        if summary['shield_insufficient_diamonds']:
+                            _record_scheduled_shield_failure('insufficient_diamonds')
+                        elif summary['shield_no_usable']:
+                            _record_scheduled_shield_failure('no_usable_shield')
                         else:
                             _record_scheduled_shield_failure(None)
-                            cycle_errors.append('Shield failed')
+                        detail = summary['shield_error_detail']
+                        cycle_errors.append(
+                            f"Shield failed ({detail})" if detail else 'Shield failed'
+                        )
+                        if error_screenshot is None:
+                            sh_img = parsed_sh['error_screenshot']
+                            if sh_img is not None:
+                                error_screenshot = sh_img
+                            else:
+                                _capture_error_screenshot_protected()
                 except TaskKilled:
                     raise
                 except Exception as sh_exc:

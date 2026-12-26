@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Activity storage: SQLite records of help/dig completions plus dig gift
+"""Activity storage: SQLite records of help/dig completions plus reward/manual
 screen captures. Records live in logs/activity.db; captures are JPEGs in
-dig_captures/ referenced by file name from the dig record."""
+captures/ referenced by file name from the activity record."""
 import logging
 import logging.handlers
 import os
@@ -15,15 +15,34 @@ from typing import Optional
 import cv2
 
 try:
-    from config import DIG_CAPTURE_DIR, LOG_DIR
+    import config as _config_mod
+    LOG_DIR = getattr(
+        _config_mod,
+        'LOG_DIR',
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'logs'),
+    )
+    CAPTURE_DIR = getattr(
+        _config_mod,
+        'CAPTURE_DIR',
+        getattr(
+            _config_mod,
+            'DIG_CAPTURE_DIR',
+            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'captures'),
+        ),
+    )
+    DUMP_DIR = getattr(
+        _config_mod,
+        'DUMP_DIR',
+        os.path.join(os.path.dirname(CAPTURE_DIR), 'dumps'),
+    )
 except ImportError:
     _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     LOG_DIR = os.path.join(_BASE_DIR, 'logs')
-    DIG_CAPTURE_DIR = os.path.join(_BASE_DIR, 'dig_captures')
-try:
-    from config import DUMP_DIR
-except ImportError:
-    DUMP_DIR = os.path.join(os.path.dirname(DIG_CAPTURE_DIR), 'dumps')
+    CAPTURE_DIR = os.path.join(_BASE_DIR, 'captures')
+    DUMP_DIR = os.path.join(_BASE_DIR, 'dumps')
+
+# Backward-compatible module alias for callers predating Wave 5d rename.
+DIG_CAPTURE_DIR = CAPTURE_DIR
 
 LOG_DB = os.path.join(LOG_DIR, 'activity.db')
 BOT_LOG_PATH = os.path.join(LOG_DIR, 'bot.log')
@@ -276,23 +295,23 @@ class ActivityLogger:
             )
             self._conn.commit()
 
-    def log_help(self):
-        self._insert('help', None)
-        
-    def log_congratulations(self, capture: Optional[str] = None):
-        self._insert('congratulations', capture)
+    def log_help(self) -> int:
+        return self._insert('help', None)
 
-    def log_dig(self, capture: Optional[str] = None):
-        self._insert('dig', capture)
+    def log_congratulations(self, capture: Optional[str] = None) -> int:
+        return self._insert('congratulations', capture)
 
-    def log_lucky_gift(self, capture: Optional[str] = None):
-        self._insert('lucky_gift', capture)
+    def log_dig(self, capture: Optional[str] = None) -> int:
+        return self._insert('dig', capture)
 
-    def log_launch(self):
-        self._insert('launch', None)
+    def log_lucky_gift(self, capture: Optional[str] = None) -> int:
+        return self._insert('lucky_gift', capture)
 
-    def log_rally(self, info: Optional[str] = None):
-        self._insert('rally', None, info)
+    def log_launch(self) -> int:
+        return self._insert('launch', None)
+
+    def log_rally(self, info: Optional[str] = None) -> int:
+        return self._insert('rally', None, info)
 
     def log_gather(self, info: Optional[str] = None) -> int:
         return self._insert('gather', None, info)
@@ -374,13 +393,14 @@ class ActivityLogger:
                 self._closed = True
 
 
-def save_capture(img, prefix: str = 'dig', capture_dir: str = DIG_CAPTURE_DIR) -> Optional[str]:
-    """Save a reward screenshot into the capture dir.
+def save_capture(img, prefix: str = 'dig', capture_dir: Optional[str] = None) -> Optional[str]:
+    """Save a reward/manual screenshot into the capture dir.
 
     Returns the file name on success (used as the capture id in records),
     or None if the image is invalid or saving failed."""
     if img is None:
         return None
+    target_dir = CAPTURE_DIR if capture_dir is None else capture_dir
     try:
         # Re-encode through imencode: JPEGs written by cv2.imwrite are rejected
         # by Telegram's image processor when sent later via /history.
@@ -391,8 +411,8 @@ def save_capture(img, prefix: str = 'dig', capture_dir: str = DIG_CAPTURE_DIR) -
         # datetime.strftime supports %f on every platform; time.strftime does not
         # (glibc leaves it literal, producing names like dig_..._%f.jpg).
         file_name = datetime.now().strftime(f'{prefix}_%Y%m%d_%H%M%S_%f.jpg')
-        os.makedirs(capture_dir, exist_ok=True)
-        with open(os.path.join(capture_dir, file_name), 'wb') as f:
+        os.makedirs(target_dir, exist_ok=True)
+        with open(os.path.join(target_dir, file_name), 'wb') as f:
             f.write(buf.tobytes())
         return file_name
     except Exception as e:
@@ -401,7 +421,7 @@ def save_capture(img, prefix: str = 'dig', capture_dir: str = DIG_CAPTURE_DIR) -
 
 
 def cleanup_old_files(
-    directories=(DIG_CAPTURE_DIR, DUMP_DIR),
+    directories=None,
     max_age_days: float = CAPTURE_RETENTION_DAYS,
     now: Optional[float] = None,
 ) -> int:
@@ -410,6 +430,8 @@ def cleanup_old_files(
     Subdirectories, dotfiles (e.g. .gitkeep), symlinks, and missing directories are skipped.
     Returns the total number of files deleted.
     """
+    if directories is None:
+        directories = (CAPTURE_DIR, DUMP_DIR)
     cutoff = (time.time() if now is None else float(now)) - float(max_age_days) * 86400.0
     removed = 0
     for directory in directories or ():

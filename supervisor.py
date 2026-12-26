@@ -36,7 +36,7 @@ terminates all running children cleanly on KeyboardInterrupt.
 Stdlib-only by design so the supervisor stays tiny and resilient.
 """
 import argparse
-from datetime import datetime, time as dt_time, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
@@ -44,6 +44,31 @@ import subprocess
 import sys
 import time
 import traceback
+
+from core.alt_schedule import (
+    collapse_merged_entries as _shared_collapse_merged_entries,
+    combine_schedule_reasons as _shared_combine_schedule_reasons,
+    extract_schedule_entries_from_data as _shared_extract_schedule_entries_from_data,
+    is_finite_number as _shared_is_finite_number,
+    normalize_schedule_entries as _shared_normalize_schedule_entries,
+    read_next_run_json_once as _shared_read_next_run_json_once,
+    select_merged_next_run as _shared_select_merged_next_run,
+    strip_reason_from_entries as _shared_strip_reason_from_entries,
+    write_schedule_queue as _shared_write_schedule_queue,
+)
+from core.atomic_io import (
+    PROTECTED_BUSY_PHASES as _PROTECTED_BUSY_PHASES,
+    read_busy_phase as _shared_read_busy_phase,
+    remove_file_retry as _shared_remove_file_retry,
+    write_stop_flag as _shared_write_stop_flag,
+)
+from core.shield_schedule import (
+    DEFAULT_SHIELD_PRE_WAIT_MINUTES,
+    ShieldStateStore as _ShieldStateStore,
+    extract_account_shield_config as _shared_extract_account_shield_config,
+    normalize_shield_config as _shared_normalize_shield_config,
+    resolve_due_shield_slot as _shared_resolve_due_shield_slot,
+)
 
 JST = timezone(timedelta(hours=9))
 
@@ -65,8 +90,6 @@ TERMINATE_TIMEOUT = 5.0
 KILL_TIMEOUT = 2.0
 SUPERVISOR_STOP_GRACE_SECONDS = 30.0
 SUPERVISOR_PROTECTED_STOP_TIMEOUT = 480.0
-DEFAULT_SHIELD_PRE_WAIT_MINUTES = 5
-_PROTECTED_BUSY_PHASES = frozenset({'dig', 'screenshot', 'vs_capture', 'shield'})
 SUPERVISOR_LOG_MAX_BYTES = 5 * 1024 * 1024
 SUPERVISOR_LOG_BACKUP_COUNT = 5
 SUPERVISOR_LOG_RETENTION_DAYS = 30
@@ -348,13 +371,7 @@ def _has_alt_accounts(config_path: str) -> bool:
 
 
 def _remove_file_if_exists(path: str) -> None:
-    if not path:
-        return
-    try:
-        if os.path.exists(path):
-            os.remove(path)
-    except OSError:
-        pass
+    _shared_remove_file_retry(path)
 
 
 def _clear_child_stop_and_busy_flags(child: _ChildState) -> None:
@@ -363,38 +380,11 @@ def _clear_child_stop_and_busy_flags(child: _ChildState) -> None:
 
 
 def _write_stop_flag(stop_flag_path: str) -> bool:
-    if not stop_flag_path:
-        return False
-    abs_path = os.path.abspath(stop_flag_path)
-    parent = os.path.dirname(abs_path)
-    tmp_path = f"{abs_path}.{os.getpid()}.tmp"
-    try:
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(tmp_path, 'w', encoding='utf-8') as f:
-            f.write('stop\n')
-        os.replace(tmp_path, abs_path)
-        return True
-    except OSError:
-        _remove_file_if_exists(tmp_path)
-        return False
+    return _shared_write_stop_flag(stop_flag_path)
 
 
 def _read_busy_phase(busy_flag_path: str):
-    if not busy_flag_path:
-        return None
-    try:
-        if not os.path.isfile(busy_flag_path):
-            return None
-        with open(busy_flag_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            phase = data.get('phase')
-            if isinstance(phase, str) and phase.strip():
-                return phase.strip()
-    except Exception:
-        return None
-    return None
+    return _shared_read_busy_phase(busy_flag_path)
 
 
 def _terminate_and_kill(children, clock_fn=time.monotonic) -> None:
@@ -690,13 +680,7 @@ def _prepare_alt_retry_args(child: _ChildState, now_epoch_fn=time.time) -> None:
 
 
 def _is_finite_number(val) -> bool:
-    if val is None or isinstance(val, bool):
-        return False
-    try:
-        parsed = float(val)
-    except (TypeError, ValueError):
-        return False
-    return parsed == parsed and parsed != float('inf') and parsed != float('-inf')
+    return _shared_is_finite_number(val)
 
 
 def _load_alt_merge_gap_seconds(config_path: str) -> float:
@@ -731,150 +715,36 @@ def _load_alt_interval_seconds(config_path: str) -> float:
     return DEFAULT_ALT_FALLBACK_INTERVAL_SECONDS
 
 
-def _parse_hhmmss_parts(value):
-    if not isinstance(value, str):
-        return None
-    parts = value.strip().split(':')
-    if len(parts) not in (2, 3):
-        return None
-    try:
-        nums = [int(p) for p in parts]
-    except ValueError:
-        return None
-    h, m = nums[0], nums[1]
-    s = nums[2] if len(nums) == 3 else 0
-    if not (0 <= h <= 23 and 0 <= m <= 59 and 0 <= s <= 59):
-        return None
-    return h, m, s
-
-
 def _load_alt_shield_config(config_path: str) -> dict:
     """Pure-stdlib normalization of alt account's shield schedule from config.py."""
-    defaults = {
-        'enabled': False,
-        'weekdays': [6],
-        'time': '11:04',
-        'valid_until': None,
-        'pre_wait_minutes': DEFAULT_SHIELD_PRE_WAIT_MINUTES,
-    }
     if not config_path:
-        return defaults
-    accounts = _load_config_accounts(config_path, log_error=False)
-
-    alt_acc = None
-    if accounts:
-        for acc in accounts:
-            if isinstance(acc, dict) and str(acc.get('mode', '')).strip().lower() == 'alt':
-                alt_acc = acc
-                break
-
-    merged = {}
-    if alt_acc is not None:
-        for top_key in ('shield', 'auto_shield'):
-            val = alt_acc.get(top_key)
-            if isinstance(val, bool):
-                merged['enabled'] = val
-            elif isinstance(val, dict):
-                merged.update(val)
-        tasks_cfg = alt_acc.get('tasks')
-        if isinstance(tasks_cfg, dict):
-            for t_key in ('auto_shield', 'shield'):
-                t_val = tasks_cfg.get(t_key)
-                if isinstance(t_val, bool):
-                    merged['enabled'] = t_val
-                elif isinstance(t_val, dict):
-                    merged.update(t_val)
-
-    enabled = bool(merged.get('enabled', False))
-
-    raw_wds = merged.get('weekdays', [6])
-    weekdays = []
-    if isinstance(raw_wds, str):
-        tokens = [t.strip() for t in raw_wds.replace(',', ' ').split() if t.strip()]
-    elif isinstance(raw_wds, (list, tuple, set)):
-        tokens = list(raw_wds)
+        norm = _shared_normalize_shield_config({})
     else:
-        tokens = []
-    for tok in tokens:
-        if isinstance(tok, bool):
-            continue
-        try:
-            wd = int(tok)
-        except (TypeError, ValueError):
-            continue
-        if 1 <= wd <= 7 and wd not in weekdays:
-            weekdays.append(wd)
-    if not weekdays:
-        weekdays = [6]
-
-    raw_time = merged.get('time', '11:04')
-    if _parse_hhmmss_parts(raw_time) is not None:
-        time_str = str(raw_time).strip()
-    else:
-        time_str = '11:04'
-
-    raw_until = merged.get('valid_until')
-    if raw_until is None or (isinstance(raw_until, str) and not raw_until.strip()):
-        valid_until = None
-    elif _parse_hhmmss_parts(raw_until) is not None:
-        valid_until = str(raw_until).strip()
-    else:
-        valid_until = None
-
-    raw_pre = merged.get('pre_wait_minutes', DEFAULT_SHIELD_PRE_WAIT_MINUTES)
-    if isinstance(raw_pre, bool):
-        pre_wait_minutes = DEFAULT_SHIELD_PRE_WAIT_MINUTES
-    else:
-        try:
-            pre_wait_minutes = max(0, int(raw_pre))
-        except (TypeError, ValueError):
-            pre_wait_minutes = DEFAULT_SHIELD_PRE_WAIT_MINUTES
-
+        accounts = _load_config_accounts(config_path, log_error=False)
+        alt_acc = None
+        if accounts:
+            for acc in accounts:
+                if isinstance(acc, dict) and str(acc.get('mode', '')).strip().lower() == 'alt':
+                    alt_acc = acc
+                    break
+        norm = _shared_extract_account_shield_config(alt_acc)
     return {
-        'enabled': enabled,
-        'weekdays': weekdays,
-        'time': time_str,
-        'valid_until': valid_until,
-        'pre_wait_minutes': pre_wait_minutes,
+        'enabled': bool(norm['enabled']),
+        'weekdays': list(norm['weekdays']),
+        'time': norm['time'],
+        'valid_until': norm['valid_until'],
+        'pre_wait_minutes': int(norm['pre_wait_minutes']),
     }
 
 
 def _load_shield_state(shield_state_path: str) -> dict:
-    empty = {'completed_slots': {}, 'suppressed_slots': {}}
     if not shield_state_path:
-        return empty
-    try:
-        if not os.path.isfile(shield_state_path):
-            return empty
-        with open(shield_state_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return empty
-        completed = data.get('completed_slots')
-        if not isinstance(completed, dict):
-            completed = {}
-        suppressed = data.get('suppressed_slots')
-        if not isinstance(suppressed, dict):
-            suppressed = {}
-        return {'completed_slots': completed, 'suppressed_slots': suppressed}
-    except Exception:
-        return empty
-
-
-def _is_shield_slot_suppressed(suppressed_slots: dict, slot_key: str, now_jst: datetime) -> bool:
-    entry = suppressed_slots.get(slot_key)
-    if not isinstance(entry, dict):
-        return False
-    next_retry_str = entry.get('next_retry_at')
-    if not next_retry_str:
-        return True
-    try:
-        retry_dt = datetime.fromisoformat(str(next_retry_str))
-        if retry_dt.tzinfo is None:
-            retry_dt = retry_dt.replace(tzinfo=JST)
-        return now_jst < retry_dt.astimezone(JST)
-    except Exception:
-        return True
+        return {'completed_slots': {}, 'suppressed_slots': {}}
+    data = _ShieldStateStore(shield_state_path).load()
+    return {
+        'completed_slots': data.get('completed_slots', {}),
+        'suppressed_slots': data.get('suppressed_slots', {}),
+    }
 
 
 def _has_due_alt_shield(
@@ -888,61 +758,19 @@ def _has_due_alt_shield(
     if not cfg.get('enabled'):
         return False
 
+    class _DelegatedStateStore:
+        def load(self):
+            return _load_shield_state(shield_state_path)
+
     jst = datetime.fromtimestamp(float(now_epoch), JST)
-    base_date = jst.date()
-
-    start_parts = _parse_hhmmss_parts(cfg['time']) or (11, 4, 0)
-    start_t = dt_time(start_parts[0], start_parts[1], start_parts[2])
-    pre_delta = timedelta(minutes=int(cfg.get('pre_wait_minutes', DEFAULT_SHIELD_PRE_WAIT_MINUTES)))
-    valid_until = cfg.get('valid_until')
-    end_parts = _parse_hhmmss_parts(valid_until) if valid_until else None
-
-    instances = []
-    for day_offset in range(-2, 3):
-        d = base_date + timedelta(days=day_offset)
-        if d.isoweekday() not in cfg['weekdays']:
-            continue
-        start_dt = datetime.combine(d, start_t, tzinfo=JST)
-        early_dt = (start_dt - pre_delta) if allow_pre_wait else start_dt
-        if end_parts is not None:
-            end_t = dt_time(end_parts[0], end_parts[1], end_parts[2])
-            end_d = (d + timedelta(days=1)) if end_t <= start_t else d
-            end_dt = datetime.combine(end_d, end_t, tzinfo=JST)
-        elif start_t >= dt_time(11, 0, 0):
-            end_dt = datetime.combine(d + timedelta(days=1), dt_time(11, 0, 0), tzinfo=JST)
-        else:
-            end_dt = start_dt + timedelta(hours=24)
-        instances.append({
-            'slot_key': f'shield:{d.isoformat()}',
-            'start_dt': start_dt,
-            'early_dt': early_dt,
-            'end_dt': end_dt,
-        })
-
-    instances.sort(key=lambda item: item['start_dt'])
-    if end_parts is None:
-        for idx in range(len(instances) - 1):
-            nxt_start = instances[idx + 1]['start_dt']
-            if instances[idx]['end_dt'] > nxt_start:
-                instances[idx]['end_dt'] = nxt_start
-
-    active_instances = [
-        inst for inst in instances if inst['early_dt'] <= jst < inst['end_dt']
-    ]
-    if not active_instances:
-        return False
-
-    state = _load_shield_state(shield_state_path)
-    completed = state.get('completed_slots', {})
-    suppressed = state.get('suppressed_slots', {})
-    for inst in active_instances:
-        slot_key = inst['slot_key']
-        if slot_key in completed:
-            continue
-        if _is_shield_slot_suppressed(suppressed, slot_key, jst):
-            continue
-        return True
-    return False
+    due = _shared_resolve_due_shield_slot(
+        jst,
+        cfg,
+        state_store=_DelegatedStateStore(),
+        forced=False,
+        allow_pre_wait=allow_pre_wait,
+    )
+    return due is not None
 
 
 def _has_blocking_alt_defer(next_run_path: str, now_epoch: float) -> bool:
@@ -977,59 +805,17 @@ def _default_alt_crash_report(alt_script: str, rc: int, cwd: str) -> None:
 
 def _normalize_schedule_entries(entries_or_runs):
     """Normalize schedule items (entry dicts or float timestamps) into sorted entry dicts."""
-    normalized = []
-    for item in entries_or_runs or ():
-        if isinstance(item, dict):
-            raw_ts = item.get('ts')
-            if not _is_finite_number(raw_ts):
-                continue
-            reason = item.get('reason', '')
-            normalized.append({
-                'ts': float(raw_ts),
-                'reason': '' if reason is None else str(reason),
-                'pin': bool(item.get('pin', False)),
-            })
-        elif _is_finite_number(item):
-            normalized.append({
-                'ts': float(item),
-                'reason': '',
-                'pin': False,
-            })
-    normalized.sort(key=lambda entry: (entry['ts'], 0 if entry['pin'] else 1))
-    return normalized
+    return _shared_normalize_schedule_entries(entries_or_runs)
 
 
 def _combine_schedule_reasons(*reasons) -> str:
     """Split reasons on ' + ', deduplicate case-insensitively preserving order, and join with ' + '."""
-    parts = []
-    seen = set()
-    for raw in reasons:
-        if raw is None:
-            continue
-        for piece in str(raw).split(' + '):
-            cleaned = piece.strip()
-            if not cleaned:
-                continue
-            key = cleaned.lower()
-            if key not in seen:
-                seen.add(key)
-                parts.append(cleaned)
-    return ' + '.join(parts)
+    return _shared_combine_schedule_reasons(*reasons)
 
 
 def _strip_reboot_from_entries(entries):
     """Remove pure 'reboot' entries and strip 'reboot' from any combined reason."""
-    cleaned = []
-    for entry in _normalize_schedule_entries(entries):
-        raw_parts = [p.strip() for p in str(entry.get('reason', '')).split(' + ') if p.strip()]
-        non_reboot = [p for p in raw_parts if p.lower() != 'reboot']
-        if raw_parts and not non_reboot:
-            continue
-        new_entry = dict(entry)
-        if len(non_reboot) != len(raw_parts):
-            new_entry['reason'] = _combine_schedule_reasons(*non_reboot)
-        cleaned.append(new_entry)
-    return cleaned
+    return _shared_strip_reason_from_entries(entries, 'reboot')
 
 
 def _collapse_merged_entries(
@@ -1037,54 +823,14 @@ def _collapse_merged_entries(
     merge_gap_seconds: float = ALT_SCHEDULE_MERGE_GAP_SECONDS,
 ):
     """Collapse entries within each merge window into a single post-merge entry with combined reasons."""
-    entries = _normalize_schedule_entries(entries_or_runs)
-    if not entries:
-        return []
-    gap = max(0.0, float(merge_gap_seconds))
-    collapsed = []
-    i = 0
-    n = len(entries)
-    while i < n:
-        anchor = entries[i]
-        anchor_ts = anchor['ts']
-        group = [anchor]
-        j = i + 1
-        if not anchor['pin']:
-            while j < n and (entries[j]['ts'] - anchor_ts) < gap:
-                group.append(entries[j])
-                if entries[j]['pin']:
-                    j += 1
-                    break
-                j += 1
-        else:
-            while j < n and abs(entries[j]['ts'] - anchor_ts) < 1.0:
-                group.append(entries[j])
-                j += 1
-        collapsed.append({
-            'ts': anchor_ts if anchor['pin'] else group[-1]['ts'],
-            'reason': _combine_schedule_reasons(*(e['reason'] for e in group)),
-            'pin': any(e['pin'] for e in group),
-        })
-        i = j
-    return collapsed
+    return _shared_collapse_merged_entries(
+        entries_or_runs, merge_gap_seconds=merge_gap_seconds, pin_tie_window=1.0
+    )
 
 
 def _extract_schedule_entries_from_data(data):
-    """Extract normalized schedule entries from a parsed .next_run payload.
-
-    Prefers `scheduled_entries` when present; falls back to synthesizing
-    unpinned entries from `scheduled_runs` for legacy .next_run files.
-    Returns None if neither queue key is a list.
-    """
-    if not isinstance(data, dict):
-        return None
-    raw_entries = data.get('scheduled_entries')
-    if isinstance(raw_entries, list):
-        return _normalize_schedule_entries(raw_entries)
-    raw_runs = data.get('scheduled_runs')
-    if isinstance(raw_runs, list):
-        return _normalize_schedule_entries(raw_runs)
-    return None
+    """Extract normalized schedule entries from a parsed .next_run payload."""
+    return _shared_extract_schedule_entries_from_data(data, include_run_at_fallback=False)
 
 
 def _write_schedule_queue(
@@ -1095,74 +841,19 @@ def _write_schedule_queue(
 ) -> None:
     """Atomically write remaining scheduled entries/runs to next_run_path, or remove if empty."""
     abs_path = os.path.abspath(next_run_path)
-    entries = _normalize_schedule_entries(runs)
-    if not entries:
-        try:
-            os.remove(abs_path)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            _log(f"[alt] Failed to remove .next_run {abs_path}: {exc}")
-        return
-
-    sorted_runs = [entry['ts'] for entry in entries]
-    gap = max(0.0, float(merge_gap_seconds))
-    next_ts, _ = _select_merged_next_run(entries, merge_gap_seconds=gap)
-    payload = {
-        'delay_seconds': max(0.0, next_ts - float(now_epoch)),
-        'run_at': next_ts,
-        'merge_gap_seconds': gap,
-        'scheduled_runs': sorted_runs,
-        'scheduled_entries': entries,
-        'scheduled_runs_human': [
-            datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
-            for ts in sorted_runs
-        ],
-    }
-    parent = os.path.dirname(abs_path)
-    os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{abs_path}.{os.getpid()}.tmp"
-    try:
-        with open(tmp_path, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, indent=2)
-        os.replace(tmp_path, abs_path)
-    except Exception:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-        raise
+    _shared_write_schedule_queue(
+        abs_path,
+        runs,
+        now_epoch,
+        merge_gap_seconds=merge_gap_seconds,
+        remove_if_empty=True,
+        on_remove_error=lambda exc: _log(f"[alt] Failed to remove .next_run {abs_path}: {exc}"),
+    )
 
 
 def _select_merged_next_run(entries_or_runs, merge_gap_seconds: float = ALT_SCHEDULE_MERGE_GAP_SECONDS):
-    """Pick the next launch timestamp from sorted entries anchored at the earliest slot.
-
-    All timestamps within `[first, first + merge_gap_seconds)` (default 900s = 15m)
-    are merged into the latest timestamp inside that window unless pinned:
-    - If the earliest entry has `pin=True`, never merge forward past it.
-    - While scanning forward inside `[first, first + merge_gap_seconds)`, stop
-      immediately upon encountering an entry with `pin=True`.
-    Returns `(chosen_timestamp, merged_slot_count)`.
-    """
-    entries = _normalize_schedule_entries(entries_or_runs)
-    gap = max(0.0, float(merge_gap_seconds))
-    anchor_entry = entries[0]
-    anchor = anchor_entry['ts']
-    if anchor_entry['pin']:
-        return anchor, 1
-
-    chosen = anchor
-    merged_count = 1
-    for entry in entries[1:]:
-        ts = entry['ts']
-        if (ts - anchor) < gap:
-            chosen = ts
-            merged_count += 1
-            if entry['pin']:
-                break
-        else:
-            break
-    return chosen, merged_count
+    """Pick the next launch timestamp from sorted entries anchored at the earliest slot."""
+    return _shared_select_merged_next_run(entries_or_runs, merge_gap_seconds=merge_gap_seconds)
 
 
 def _peek_next_run_schedule(
@@ -1268,18 +959,7 @@ def _pop_scheduled_run(next_run_path: str, target_run_at=None, now_epoch_fn=time
 
 def _read_next_run_json_once(next_run_path: str):
     """Read logs_alt/.next_run once and return (status, data) where status in {'missing', 'corrupt', 'ok'}."""
-    if not next_run_path:
-        return 'missing', None
-    try:
-        if not os.path.isfile(next_run_path):
-            return 'missing', None
-    except OSError:
-        return 'missing', None
-    try:
-        with open(next_run_path, 'r', encoding='utf-8') as f:
-            return 'ok', json.load(f)
-    except Exception:
-        return 'corrupt', None
+    return _shared_read_next_run_json_once(next_run_path)
 
 
 def _prune_expired_scheduled_runs(
@@ -1329,17 +1009,6 @@ def _prune_expired_scheduled_runs(
         )
         _write_schedule_queue(next_run_path, remaining, now_ep, merge_gap_seconds=eff_gap)
     return removed, len(remaining)
-
-
-def _consume_next_run_delay(next_run_path: str):
-    """Read and delete logs_alt/.next_run JSON, returning non-negative delay_seconds or None."""
-    delay, next_ts, _ = _peek_next_run_schedule(next_run_path)
-    if next_ts is not None:
-        try:
-            os.remove(next_run_path)
-        except OSError:
-            pass
-    return delay
 
 
 def _resolve_alt_reboot_wait(

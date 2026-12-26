@@ -10,6 +10,11 @@ import time
 import traceback
 
 from config import LOG_DIR, TELEGRAM_BOT_TOKEN
+from core.driver_factory import build_driver as _factory_build_driver
+from core.atomic_io import (
+    remove_file_retry,
+    write_supervisor_busy,
+)
 from core.adb_driver import AdbDriver
 from core.engine import BotEngine
 from core.logger import cleanup_old_files, prune_activity_db, setup_file_logging
@@ -29,14 +34,12 @@ def build_driver(acc):
     'adb'  — AdbDriver over a device_id (e.g. 172.29.160.1:5555)
     'mumu' — MuMu12IPC over the emulator's simulator_index, no adb needed
     """
-    kind = acc.get('driver', 'adb').lower()
-    if kind == 'mumu':
-        from core.mumu_driver import MuMu12IPC  # imported lazily: loads the renderer DLL
-        return MuMu12IPC(simulator_index=acc.get('simulator_index', 0))
-    if kind == 'adb':
-        return AdbDriver(device_id=acc['device_id'])
-    raise ValueError(
-        f"Unknown driver {kind!r} for account {acc.get('user_id')!r} — expected 'adb' or 'mumu'."
+    return _factory_build_driver(
+        acc,
+        default_driver='adb',
+        adb_cls=AdbDriver,
+        missing_device_id_exc=KeyError,
+        account_label='account',
     )
 
 
@@ -93,46 +96,11 @@ def _active_protected_phase(engines, controller=None):
 def _write_supervisor_busy_flag(busy_path: str, phase: str) -> None:
     if not busy_path:
         return
-    parent = os.path.dirname(os.path.abspath(busy_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = None
-    try:
-        fd, tmp_path = tempfile.mkstemp(prefix='.sup_busy_', suffix='.tmp', dir=parent or '.')
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump({'phase': phase}, f)
-            f.flush()
-        for attempt in range(8):
-            try:
-                os.replace(tmp_path, busy_path)
-                tmp_path = None
-                break
-            except PermissionError:
-                if attempt == 7:
-                    raise
-                time.sleep(0.02)
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    write_supervisor_busy(busy_path, phase)
 
 
 def _clear_flag_file(path: str) -> None:
-    if not path:
-        return
-    for attempt in range(8):
-        try:
-            if os.path.exists(path):
-                os.remove(path)
-            return
-        except PermissionError:
-            if attempt == 7:
-                return
-            time.sleep(0.02)
-        except OSError:
-            return
+    remove_file_retry(path)
 
 
 def _sync_supervisor_busy_flag(busy_path: str, engines, controller=None, state: dict = None) -> str:

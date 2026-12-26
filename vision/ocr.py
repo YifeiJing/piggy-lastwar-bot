@@ -7,7 +7,6 @@ import threading
 import time
 from typing import Iterable, List, Optional, Tuple
 
-import cv2
 import numpy as np
 from rapidocr import RapidOCR
 
@@ -260,13 +259,6 @@ class OCREngine:
             target_text in text
             for text in self.extract_texts(image, scan_area=scan_area, min_score=min_score, debug=debug)
         )
-
-    def recognize_text(self, image_path: str) -> str:
-        """OCR a file on disk; returns the joined text."""
-        image = cv2.imread(image_path)
-        if image is None:
-            raise ValueError(f"Could not read the image at {image_path}")
-        return ' '.join(self.extract_texts(image))
 
     def get_text_position(
         self,

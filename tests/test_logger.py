@@ -325,7 +325,7 @@ class TestCaptureCleanup(unittest.TestCase):
         fixed_now = 1_800_000_000.0
 
         with tempfile.TemporaryDirectory() as tmp:
-            cap_dir = os.path.join(tmp, 'dig_captures')
+            cap_dir = os.path.join(tmp, 'captures')
             dump_dir = os.path.join(tmp, 'dumps')
             missing_dir = os.path.join(tmp, 'does_not_exist')
             os.makedirs(cap_dir)

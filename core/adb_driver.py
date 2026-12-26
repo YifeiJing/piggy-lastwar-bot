@@ -1,5 +1,4 @@
 # -*- coding: utf-8 -*-
-import os
 import shlex
 import time
 import random
@@ -67,10 +66,6 @@ class AdbDriver:
                     return self._run_shell(cmd, timeout=t, _retry=False)
                 return False, res.stdout
             return True, res.stdout
-
-    def shell(self, cmd: str) -> str:
-        _, out = self._run_shell(cmd)
-        return out
 
     def screenshot(self) -> Optional[np.ndarray]:
         with self._lock:
