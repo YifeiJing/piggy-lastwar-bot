@@ -2434,11 +2434,11 @@ class TestUnifiedShieldCommand(unittest.TestCase):
         )
         m_empty = FakeMessage()
         self._run(ctrl._dispatch('/shield', [], m_empty, 100))
-        self.assertEqual(m_empty.replies, ['Usage: /shield <main|alt|user_id>'])
+        self.assertEqual(m_empty.replies, ['Usage: /shield <main|alt|user_id> [12,8,24]'])
 
         m_blank = FakeMessage()
         self._run(ctrl._dispatch('/shield', ['   '], m_blank, 100))
-        self.assertEqual(m_blank.replies, ['Usage: /shield <main|alt|user_id>'])
+        self.assertEqual(m_blank.replies, ['Usage: /shield <main|alt|user_id> [12,8,24]'])
 
         m_unknown = FakeMessage()
         self._run(ctrl._dispatch('/shield', ['unknown_acc'], m_unknown, 100))

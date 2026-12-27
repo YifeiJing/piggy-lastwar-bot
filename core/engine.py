@@ -3010,16 +3010,26 @@ class BotEngine:
         self.pause_event.clear()
         self._notify('▶️ Resumed.')
 
-    def run_task(self, name: str):
+    def run_task(self, name: str, **kwargs):
         if name not in TASK_MAP:
             self._notify(f"❓ Unknown task '{name}'. Available: {', '.join(TASK_MAP)}")
             return
-        self.command_queue.put(('run', name))
-        self._notify(f"🕒 Task '{name}' queued — it will run when the current task finishes.")
+        if kwargs:
+            self.command_queue.put(('run', name, dict(kwargs)))
+        else:
+            self.command_queue.put(('run', name))
+        prio = kwargs.get('shield_priority')
+        if name == 'shield' and prio:
+            prio_s = '→'.join(f'{int(h)}h' for h in prio)
+            self._notify(
+                f"🕒 Task '{name}' (priority: {prio_s}) queued — it will run when the current task finishes."
+            )
+        else:
+            self._notify(f"🕒 Task '{name}' queued — it will run when the current task finishes.")
 
-    def queue_task(self, name: str):
+    def queue_task(self, name: str, **kwargs):
         """Alias for run_task()."""
-        return self.run_task(name)
+        return self.run_task(name, **kwargs)
 
     @_persist_settings_after
     def enable_task(self, name: str):
@@ -3266,12 +3276,18 @@ class BotEngine:
     def _drain_commands(self):
         while not self.exit_event.is_set():
             try:
-                action, name = self.command_queue.get_nowait()
+                item = self.command_queue.get_nowait()
             except queue.Empty:
                 return
+            action = item[0]
+            name = item[1]
+            extra_kwargs = item[2] if len(item) > 2 and isinstance(item[2], dict) else {}
             try:
                 if action == 'run':
-                    self._run_task_once(name)
+                    if extra_kwargs:
+                        self._run_task_once(name, **extra_kwargs)
+                    else:
+                        self._run_task_once(name)
                 elif action == 'recall_gathering':
                     if self.stop_event.is_set() or self.pause_event.is_set():
                         self._pending_recall_gathering = True
@@ -3480,7 +3496,7 @@ class BotEngine:
                     return (True, idle_squads)
         return (False, idle_squads)
 
-    def _run_task_once(self, name: str):
+    def _run_task_once(self, name: str, shield_priority=None):
         self.kill_event.clear()
         with self._config_lock:
             rally_pref = copy.deepcopy(self._rally_preference)
@@ -3506,6 +3522,11 @@ class BotEngine:
                     state_store=self._shield_state_store,
                     forced=True,
                 )
+                if shield_priority and isinstance(forced_slot, dict):
+                    prio_list = [int(h) for h in shield_priority if int(h) > 0]
+                    if prio_list:
+                        forced_slot['priority'] = prio_list
+                        forced_slot['duration_hours'] = prio_list[0]
                 self._reset_frozen_watchdog()
                 try:
                     result = task.run(slot=forced_slot)

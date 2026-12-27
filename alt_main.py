@@ -3923,6 +3923,7 @@ def run_cycle(
     force_share_location: bool = False,
     join_alliance: str = '',
     force_activate_shield: bool = False,
+    shield_priority=None,
     shield_task_cls=ActivateShieldTask,
     run_vs_records_slot: str = '',
     vs_target_day: Optional[str] = None,
@@ -4646,6 +4647,28 @@ def run_cycle(
                     forced=False,
                     allow_pre_wait=True,
                 )
+
+            if due_shield is not None and shield_priority:
+                parsed_prio: List[int] = []
+                raw_prio = (
+                    shield_priority.split(',')
+                    if isinstance(shield_priority, str)
+                    else list(shield_priority)
+                )
+                for tok in raw_prio:
+                    s = str(tok).strip().lower().rstrip('h')
+                    if s in ('3d', '3天'):
+                        val = 72
+                    else:
+                        try:
+                            val = int(s)
+                        except (TypeError, ValueError):
+                            continue
+                    if val > 0 and val not in parsed_prio:
+                        parsed_prio.append(val)
+                if parsed_prio:
+                    due_shield['priority'] = parsed_prio
+                    due_shield['duration_hours'] = parsed_prio[0]
 
             vs_now_jst = to_jst(now_fn() if now_fn else None)
             due_vs = resolve_due_vs_slot(
@@ -5379,6 +5402,7 @@ def run_loop(
     force_share_first_cycle: bool = False,
     join_alliance_first_cycle: str = '',
     force_activate_shield_first_cycle: bool = False,
+    shield_priority_first_cycle=None,
     run_vs_records_first_cycle: str = '',
     vs_target_day_first_cycle: Optional[str] = None,
     vs_test_first_cycle: bool = False,
@@ -5425,6 +5449,10 @@ def run_loop(
             'force_activate_shield' in csig.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
         )
+        accepts_shield_priority = (
+            'shield_priority' in csig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
+        )
         accepts_schedule_out = (
             'schedule_out' in csig.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
@@ -5453,6 +5481,7 @@ def run_loop(
         accepts_force_share = False
         accepts_join_alliance = False
         accepts_force_shield = False
+        accepts_shield_priority = False
         accepts_schedule_out = False
         accepts_vs_slot = False
         accepts_vs_target_day = False
@@ -5525,6 +5554,8 @@ def run_loop(
                     extra_kwargs['join_alliance'] = target_alliance
                 if accepts_force_shield and should_force_shield:
                     extra_kwargs['force_activate_shield'] = True
+                    if accepts_shield_priority and shield_priority_first_cycle:
+                        extra_kwargs['shield_priority'] = shield_priority_first_cycle
                 if accepts_vs_slot and target_vs_slot:
                     extra_kwargs['run_vs_records_slot'] = target_vs_slot
                 if accepts_vs_target_day and target_vs_day:
@@ -5823,6 +5854,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         help='Force activating the configured base shield on the first cycle.',
     )
     parser.add_argument(
+        '--shield-priority',
+        default='',
+        help='Optional comma-separated shield duration priority in hours for the first cycle (e.g. 12,8,24).',
+    )
+    parser.add_argument(
         '--run-vs-records',
         nargs='?',
         const='auto',
@@ -5927,6 +5963,7 @@ def main(
             force_share_first_cycle=bool(args.share_location),
             join_alliance_first_cycle=str(args.join_alliance or '').strip(),
             force_activate_shield_first_cycle=bool(getattr(args, 'activate_shield', False)),
+            shield_priority_first_cycle=str(getattr(args, 'shield_priority', '') or '').strip() or None,
             run_vs_records_first_cycle=str(getattr(args, 'run_vs_records', '') or '').strip(),
             vs_target_day_first_cycle=getattr(args, 'vs_target_day', None),
             vs_test_first_cycle=bool(getattr(args, 'vs_test', False)),

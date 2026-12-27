@@ -299,6 +299,7 @@ class _ChildState:
         self.stopping_until = None
         self.pending_restart_args = None
         self.pending_shield_request = False
+        self.pending_shield_args = []
         self.shield_retry_not_before = 0.0
         self.shield_backoff_attempts = 0
 
@@ -589,7 +590,29 @@ def _parse_alt_trigger_args(payload: str) -> list:
             return ['--join-alliance', target]
     if low == 'activate_shield':
         return ['--activate-shield']
+    if low.startswith('activate_shield:'):
+        prio = raw.split(':', 1)[1].strip()
+        if prio:
+            return ['--activate-shield', '--shield-priority', prio]
+        return ['--activate-shield']
     return ['--share-location']
+
+
+def _extract_shield_launch_args(launch_args) -> list:
+    """Extract ['--activate-shield', ('--shield-priority', ...)] from launch_args if present."""
+    if not launch_args:
+        return []
+    args_list = list(launch_args)
+    if '--activate-shield' not in args_list:
+        return []
+    out = ['--activate-shield']
+    for i, arg in enumerate(args_list):
+        if arg == '--shield-priority' and i + 1 < len(args_list):
+            val = str(args_list[i + 1]).strip()
+            if val and not val.startswith('--'):
+                out.extend(['--shield-priority', val])
+            break
+    return out
 
 
 def _consume_run_vs_flag(flag_path: str):
@@ -657,8 +680,9 @@ def _prepare_alt_retry_args(child: _ChildState, now_epoch_fn=time.time) -> None:
     """Populate `child.next_launch_args` for an alt retry, respecting Sat/Sun 11:00 JST reset."""
     vs_args, slot_name = _extract_vs_launch_args(child.last_launch_args)
     if not vs_args:
-        if child.last_launch_args and '--activate-shield' in child.last_launch_args:
-            child.next_launch_args = ['--activate-shield']
+        shield_args = _extract_shield_launch_args(child.last_launch_args)
+        if shield_args:
+            child.next_launch_args = shield_args
         else:
             child.next_launch_args = []
         return
@@ -1568,6 +1592,7 @@ def _run_supervisor_inner(
                         )
                     if '--activate-shield' in launch_args:
                         alt_child.pending_shield_request = True
+                        alt_child.pending_shield_args = _extract_shield_launch_args(launch_args) or ['--activate-shield']
                         alt_child.shield_retry_not_before = 0.0
                         alt_child.shield_backoff_attempts = 0
                     _begin_graceful_stop(
@@ -1637,6 +1662,7 @@ def _run_supervisor_inner(
                         and '--activate-shield' in (child.last_launch_args or [])
                     ):
                         child.pending_shield_request = False
+                        child.pending_shield_args = []
                         child.shield_retry_not_before = 0.0
                         child.shield_backoff_attempts = 0
                     restart_args = list(child.pending_restart_args or [])
@@ -1666,12 +1692,13 @@ def _run_supervisor_inner(
                     if not skip_shield_promo:
                         if alt_child.proc is None:
                             if alt_child.pending_shield_request:
+                                desired_shield_args = list(alt_child.pending_shield_args or ['--activate-shield'])
                                 if '--activate-shield' not in alt_child.next_launch_args:
-                                    alt_child.next_launch_args = list(alt_child.next_launch_args) + ['--activate-shield']
+                                    alt_child.next_launch_args = list(alt_child.next_launch_args) + desired_shield_args
                                 if alt_child.wait_remaining > 0.0 or alt_child.scheduled_run_at is not None:
                                     _log(
-                                        '[alt] Manual shield requested — '
-                                        'launching alt_main.py --activate-shield immediately.'
+                                        f"[alt] Manual shield requested — "
+                                        f"launching alt_main.py {' '.join(desired_shield_args)} immediately."
                                     )
                             else:
                                 if alt_child.wait_remaining > 0.0 or alt_child.scheduled_run_at is not None:
@@ -1688,7 +1715,7 @@ def _run_supervisor_inner(
                         ):
                             _begin_graceful_stop(
                                 alt_child,
-                                ['--activate-shield'],
+                                list(alt_child.pending_shield_args or ['--activate-shield']),
                                 clock_fn=clock_fn,
                                 sleep_fn=sleep_fn,
                                 min_backoff=min_backoff,
@@ -1853,6 +1880,7 @@ def _run_supervisor_inner(
                     child.shield_retry_not_before = 0.0
                     if '--activate-shield' in (child.last_launch_args or []):
                         child.pending_shield_request = False
+                        child.pending_shield_args = []
                     scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
                         next_run_path,
                         now_epoch_fn=now_epoch_fn,
@@ -1897,6 +1925,7 @@ def _run_supervisor_inner(
                         )
                         if shield_involved:
                             child.pending_shield_request = False
+                            child.pending_shield_args = []
                             child.shield_backoff_attempts += 1
                             backoff_s = (300.0, 900.0, 3600.0)[min(child.shield_backoff_attempts - 1, 2)]
                             child.shield_retry_not_before = clock_fn() + max(error_retry_delay, backoff_s)
@@ -1959,6 +1988,7 @@ def _run_supervisor_inner(
                         )
                         if shield_involved:
                             child.pending_shield_request = False
+                            child.pending_shield_args = []
                             child.shield_backoff_attempts += 1
                             backoff_s = (300.0, 900.0, 3600.0)[min(child.shield_backoff_attempts - 1, 2)]
                             child.shield_retry_not_before = clock_fn() + max(error_retry_delay, backoff_s)

@@ -1450,6 +1450,176 @@ class TestUnifiedShieldConfigAndBehavior(unittest.TestCase):
                 )
             self.assertNotIn('recall', order)
 
+    def test_one_off_shield_priority_override_across_telegram_main_alt_and_supervisor(self):
+        import queue
+        import threading
+        import telegram_controller as tg_mod
+        from core.engine import BotEngine
+
+        # 1. Telegram /shield <main|alt> <priority> & /shield_alt <priority> + invalid priority rejection
+        self.assertEqual(tg_mod.TelegramController._parse_shield_priority_arg('12,8,24'), [12, 8, 24])
+        self.assertEqual(tg_mod.TelegramController._parse_shield_priority_arg('12h, 3d, 8h'), [12, 72, 8])
+        self.assertIsNone(tg_mod.TelegramController._parse_shield_priority_arg('99'))
+        self.assertIsNone(tg_mod.TelegramController._parse_shield_priority_arg('12,,8'))
+
+        class _DummyMsg:
+            def __init__(self):
+                self.replies = []
+            async def reply_text(self, text, **kwargs):
+                self.replies.append(text)
+
+        queued_calls = []
+        fake_eng = types.SimpleNamespace(
+            user_id='olivia01',
+            _notifier=None,
+            queue_task=lambda name, **kw: queued_calls.append((name, kw)),
+        )
+        ctrl = object.__new__(tg_mod.TelegramController)
+        ctrl.engines = {'olivia01': fake_eng}
+        ctrl.drivers = {}
+        ctrl.driver_map = {}
+        ctrl._selected_user = {100: 'olivia01'}
+        ctrl._get_accessible_users = lambda cid: None
+        ctrl._can_access_user = lambda cid, uid: True
+        ctrl._get_alt_user_ids = lambda: {'alt1'}
+
+        # /shield main 12,8,24
+        m_main = _DummyMsg()
+        asyncio.run(ctrl._dispatch('/shield', ['main', '12,8,24'], m_main, 100))
+        self.assertEqual(queued_calls[-1], ('shield', {'shield_priority': [12, 8, 24]}))
+        self.assertIn('12h→8h→24h', m_main.replies[0])
+
+        # /shield main 99 (invalid)
+        m_bad = _DummyMsg()
+        asyncio.run(ctrl._dispatch('/shield', ['main', '99'], m_bad, 100))
+        self.assertIn('Invalid shield priority', m_bad.replies[0])
+
+        # /shield alt 12,8,24 and /shield_alt 8,24
+        with tempfile.TemporaryDirectory() as tmp:
+            trig = os.path.join(tmp, 'logs_alt', '.reboot_alt')
+            with mock.patch.object(tg_mod, '_reboot_alt_trigger_path', return_value=trig), \
+                 mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}):
+                m_alt = _DummyMsg()
+                asyncio.run(ctrl._dispatch('/shield', ['alt', '12,8,24'], m_alt, 100))
+                self.assertIn('12h→8h→24h', m_alt.replies[0])
+                with open(trig, 'r', encoding='utf-8') as f:
+                    self.assertEqual(f.read().strip(), 'activate_shield:12,8,24')
+
+                m_alt2 = _DummyMsg()
+                asyncio.run(ctrl._dispatch('/shield_alt', ['8,24'], m_alt2, 100))
+                with open(trig, 'r', encoding='utf-8') as f:
+                    self.assertEqual(f.read().strip(), 'activate_shield:8,24')
+
+        # 2. Supervisor trigger parsing & retry preservation
+        self.assertEqual(
+            supervisor._parse_alt_trigger_args('activate_shield:12,8,24'),
+            ['--activate-shield', '--shield-priority', '12,8,24'],
+        )
+        child = supervisor._ChildState('alt', 'alt_main.py', False, False, 5.0)
+        child.last_launch_args = ['--activate-shield', '--shield-priority', '12,8,24']
+        supervisor._prepare_alt_retry_args(child)
+        self.assertEqual(child.next_launch_args, ['--activate-shield', '--shield-priority', '12,8,24'])
+
+        # 3. alt_main CLI + run_cycle override
+        parsed_cli = alt_main.parse_args(['--activate-shield', '--shield-priority', '12,8,24'])
+        self.assertTrue(parsed_cli.activate_shield)
+        self.assertEqual(parsed_cli.shield_priority, '12,8,24')
+
+        seen_alt_slots = []
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            cfg = types.SimpleNamespace(
+                BASE_DIR=repo_root,
+                ASSETS_DIR=os.path.join(repo_root, 'assets'),
+                ALT_LOG_DIR=os.path.join(tmp, 'logs_alt'),
+                ALT_DUMP_DIR=os.path.join(tmp, 'dumps_alt'),
+                ALT_CAPTURE_DIR=os.path.join(tmp, 'dumps_alt', 'captures'),
+                ALT_VS_OUTPUT_DIR=os.path.join(tmp, 'vs_records'),
+                ALT_VS_STATE_PATH=os.path.join(tmp, 'logs_alt', 'vs_records_state.json'),
+                ALT_SHIELD_STATE_PATH=os.path.join(tmp, 'logs_alt', 'shield_state.json'),
+                TELEGRAM_BOT_TOKEN='',
+                TELEGRAM_CHAT_ACCESS={},
+                TELEGRAM_ALLOWED_CHATS=[],
+                ACCOUNTS=[{
+                    'user_id': 'alt_prio',
+                    'mode': 'alt',
+                    'driver': 'mumu',
+                    'simulator_index': 0,
+                    'game_package': 'com.fun.lastwar.gp',
+                    'interval_hours': 2,
+                    'post_launch_delay': 0.0,
+                    'post_base_delay': 0.0,
+                    'post_mine_delay': 0.0,
+                    'post_gather_wait': 0.0,
+                    'gather_preference': {'squads': [], 'levels': [10], 'pause_sat': True},
+                    'auto_shield': {'enabled': True, 'priority': [24]},
+                }],
+            )
+
+            class _FakeLaunch:
+                just_launched = False
+                def __init__(self, *a, **kw): pass
+                def _is_game_ready(self, img): return True
+                def run(self, screen=None, allow_launch=True): return True
+
+            class _CaptureShield:
+                def __init__(self, **kw): pass
+                def run(self, slot):
+                    seen_alt_slots.append(dict(slot))
+                    return {'status': 'activated', 'duration_hours': slot['priority'][0]}
+
+            alt_main.run_cycle(
+                driver=_ScriptedDriver(),
+                cfg=cfg,
+                matcher=_SequenceMatcher({'world_btn.png': [(806, 1529)]}),
+                ocr_engine=_ScriptedOCR([[]]),
+                launch_task_cls=_FakeLaunch,
+                shield_task_cls=_CaptureShield,
+                force_activate_shield=True,
+                shield_priority='12,8,24',
+                report_fn=lambda _m: None,
+            )
+        self.assertEqual(len(seen_alt_slots), 1)
+        self.assertEqual(seen_alt_slots[0]['priority'], [12, 8, 24])
+        self.assertEqual(seen_alt_slots[0]['duration_hours'], 12)
+
+        # 4. main BotEngine queue_task + _drain_commands preserves config default while overriding one-off slot
+        seen_main_slots = []
+        notifs = []
+        eng = object.__new__(BotEngine)
+        eng.user_id = 'olivia01'
+        eng.driver = _ScriptedDriver()
+        eng.command_queue = queue.Queue()
+        eng.exit_event = threading.Event()
+        eng.kill_event = threading.Event()
+        eng.stop_event = threading.Event()
+        eng.pause_event = threading.Event()
+        eng._config_lock = threading.RLock()
+        eng._rally_preference = []
+        eng._dig_strategy = 'check_and_tap'
+        eng._shield_cfg = {'enabled': False, 'priority': [24], 'duration_hours': 24}
+        eng._shield_state_store = ShieldStateStore(os.path.join(self._tmp.name, 'main_sh.json'))
+        eng._consecutive_stuck = 0
+        eng._shield_cooldown_until = 0.0
+        eng.current_task = None
+        eng.logger = types.SimpleNamespace(log_shield=lambda _s: None)
+        eng._notify = notifs.append
+        eng._image_notify = lambda _k, _img: None
+        eng._wire_task_notifiers = lambda _t: None
+        eng._reset_frozen_watchdog = lambda: None
+        eng._now_jst = lambda: datetime(2026, 12, 26, 15, 0, 0, tzinfo=JST)
+        eng._build_task_instance = lambda _n: types.SimpleNamespace(
+            run=lambda slot=None: (seen_main_slots.append(dict(slot)), {'status': 'activated', 'duration_hours': slot['priority'][0]})[1]
+        )
+
+        eng.queue_task('shield', shield_priority=[12, 8, 24])
+        self.assertIn('12h→8h→24h', notifs[0])
+        eng._drain_commands()
+        self.assertEqual(len(seen_main_slots), 1)
+        self.assertEqual(seen_main_slots[0]['priority'], [12, 8, 24])
+        # Default config unchanged
+        self.assertEqual(eng._shield_cfg['priority'], [24])
+
     def test_wave45_clipped_72h_card_scrolls_to_read_full_price(self):
         from tasks.shield_task import SHIELD_DIAMOND_BALANCE_AREA
 

@@ -662,7 +662,7 @@ class TelegramController:
             '/resume — resume the auto loop\n'
             '/kill — abort the running task (dead-loop rescue)\n'
             f"/run <task> — run once: {', '.join(TASK_MAP)}\n"
-            '/shield <main|alt|user_id> — activate Base Shield now on main or alt\n'
+            '/shield <main|alt|user_id> [12,8,24] — activate Base Shield now (optional priority)\n'
             '/reboot [start|alt] — restart main.py (paused, or start/-s to auto-start; supervised also restarts alt 10m later) or alt_main.py only (alt)\n'
             '\n'
             '📊 Status & Logs (Main Bot):\n'
@@ -733,7 +733,35 @@ class TelegramController:
                     uids.add(uid)
         return uids
 
-    async def _trigger_alt_shield(self, msg, chat_id: int, cmd_label: str, reply_text: str):
+    @staticmethod
+    def _parse_shield_priority_arg(raw: str):
+        """Parse comma-separated shield durations (8, 12, 24, 72 / 3d). Returns list[int] or None."""
+        text = str(raw or '').strip()
+        if not text:
+            return None
+        valid_hours = {8, 12, 24, 72}
+        parsed = []
+        for tok in text.split(','):
+            s = tok.strip().lower()
+            if not s:
+                return None
+            if s in ('3d', '3天'):
+                val = 72
+            else:
+                if s.endswith('h'):
+                    s = s[:-1].strip()
+                if not s.isdigit():
+                    return None
+                val = int(s)
+            if val not in valid_hours:
+                return None
+            if val not in parsed:
+                parsed.append(val)
+        return parsed if parsed else None
+
+    async def _trigger_alt_shield(
+        self, msg, chat_id: int, cmd_label: str, reply_text: str, priority=None
+    ):
         if self._get_accessible_users(chat_id) is not None:
             await msg.reply_text(f'⛔ Admin access required for {cmd_label}.')
             return
@@ -743,8 +771,13 @@ class TelegramController:
             )
             return
         trigger_path = _reboot_alt_trigger_path()
+        payload = (
+            f"activate_shield:{','.join(str(h) for h in priority)}"
+            if priority
+            else 'activate_shield'
+        )
         try:
-            await asyncio.to_thread(_write_reboot_alt_trigger, trigger_path, 'activate_shield')
+            await asyncio.to_thread(_write_reboot_alt_trigger, trigger_path, payload)
         except Exception as e:
             await msg.reply_text(f'❌ Failed to request alt_main.py shield activation: {e}')
             return
@@ -1410,17 +1443,35 @@ class TelegramController:
                 '🛡️ Launching alt_main.py to apply to alliance DGET (then continuing normal cycle).'
             )
         elif cmd == '/shield':
-            if len(args) != 1 or not str(args[0]).strip():
-                await msg.reply_text('Usage: /shield <main|alt|user_id>')
+            if not args or not str(args[0]).strip():
+                await msg.reply_text('Usage: /shield <main|alt|user_id> [12,8,24]')
                 return
             target = str(args[0]).strip()
             target_low = target.lower()
+            priority_override = None
+            if len(args) >= 2:
+                raw_prio = ' '.join(str(a) for a in args[1:]).strip()
+                priority_override = self._parse_shield_priority_arg(raw_prio)
+                if not priority_override:
+                    await msg.reply_text(
+                        f"❌ Invalid shield priority '{raw_prio}'. "
+                        "Use comma-separated hours from 8, 12, 24, 72 (e.g. /shield main 12,8,24)."
+                    )
+                    return
+
+            prio_suffix = (
+                f" (priority: {'→'.join(f'{h}h' for h in priority_override)})"
+                if priority_override
+                else ''
+            )
+
             if target_low == 'alt' or target_low in self._get_alt_user_ids():
                 await self._trigger_alt_shield(
                     msg,
                     chat_id,
                     '/shield alt',
-                    '🛡️ Launching alt_main.py to activate base shield (then continuing normal cycle).',
+                    f'🛡️ Launching alt_main.py to activate base shield{prio_suffix} (then continuing normal cycle).',
+                    priority=priority_override,
                 )
                 return
 
@@ -1433,18 +1484,33 @@ class TelegramController:
                         matched_uid = uid
                         break
 
+            def _dispatch_engine_shield(eng):
+                if hasattr(eng, 'queue_task'):
+                    if priority_override:
+                        try:
+                            eng.queue_task('shield', shield_priority=priority_override)
+                        except TypeError:
+                            eng.queue_task('shield')
+                    else:
+                        eng.queue_task('shield')
+                else:
+                    if priority_override:
+                        try:
+                            eng.run_task('shield', shield_priority=priority_override)
+                        except TypeError:
+                            eng.run_task('shield')
+                    else:
+                        eng.run_task('shield')
+
             if matched_uid is not None:
                 if not self._can_access_user(chat_id, matched_uid):
                     await msg.reply_text(f"⛔ You don't have access to '{matched_uid}'.")
                     return
                 target_engine = self.engines[matched_uid]
-                if hasattr(target_engine, 'queue_task'):
-                    target_engine.queue_task('shield')
-                else:
-                    target_engine.run_task('shield')
+                _dispatch_engine_shield(target_engine)
                 if not getattr(target_engine, '_notifier', None):
                     await msg.reply_text(
-                        f"🛡️ Queued Base Shield activation for '{matched_uid}' (will run after the current task finishes)."
+                        f"🛡️ Queued Base Shield activation for '{matched_uid}'{prio_suffix} (will run after the current task finishes)."
                     )
                 return
 
@@ -1459,24 +1525,37 @@ class TelegramController:
                             f'/setuser <user_id>  available: {", ".join(accessible)}'
                         )
                     return
-                if hasattr(engine, 'queue_task'):
-                    engine.queue_task('shield')
-                else:
-                    engine.run_task('shield')
+                _dispatch_engine_shield(engine)
                 if not getattr(engine, '_notifier', None):
                     uid_label = getattr(engine, 'user_id', '') or 'main'
                     await msg.reply_text(
-                        f'🛡️ Queued Base Shield activation for {uid_label} (will run after the current task finishes).'
+                        f'🛡️ Queued Base Shield activation for {uid_label}{prio_suffix} (will run after the current task finishes).'
                     )
                 return
 
-            await msg.reply_text(f"❌ Unknown shield target '{args[0]}'. Usage: /shield <main|alt|user_id>")
+            await msg.reply_text(f"❌ Unknown shield target '{args[0]}'. Usage: /shield <main|alt|user_id> [12,8,24]")
         elif cmd == '/shield_alt':
+            priority_override = None
+            if args:
+                raw_prio = ' '.join(str(a) for a in args).strip()
+                priority_override = self._parse_shield_priority_arg(raw_prio)
+                if not priority_override:
+                    await msg.reply_text(
+                        f"❌ Invalid shield priority '{raw_prio}'. "
+                        "Use comma-separated hours from 8, 12, 24, 72 (e.g. /shield_alt 12,8,24)."
+                    )
+                    return
+            prio_suffix = (
+                f" (priority: {'→'.join(f'{h}h' for h in priority_override)})"
+                if priority_override
+                else ''
+            )
             await self._trigger_alt_shield(
                 msg,
                 chat_id,
                 '/shield_alt',
-                '🛡️ Launching alt_main.py to activate base shield (then continuing normal cycle).',
+                f'🛡️ Launching alt_main.py to activate base shield{prio_suffix} (then continuing normal cycle).',
+                priority=priority_override,
             )
         elif cmd == '/skip_alt_cycle':
             if self._get_accessible_users(chat_id) is not None:
