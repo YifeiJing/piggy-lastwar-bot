@@ -18,3 +18,5 @@ vs_records/
 runs/
 weights/
 assets/latest_screen.png
+deploy/redroid/.env
+deploy/redroid/data/

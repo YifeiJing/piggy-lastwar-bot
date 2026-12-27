@@ -1,0 +1,51 @@
+# Redroid container stack for piggy-lastwar-bot (900x1600 portrait).
+#
+# Quick start:
+#   1. cp .env.example .env   (or run ./setup.sh to auto-generate .env)
+#   2. With Intel/AMD GPU (/dev/dri):
+#        docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#      CPU-only (SwiftShader / ARM64 test without /dev/dri):
+#        REDROID_GPU_MODE=guest docker compose up -d
+#
+# Security:
+#   REDROID_ADB_BIND defaults to 127.0.0.1 so ADB (port 5555) is never exposed
+#   to the public internet. For multi-VM setups, set REDROID_ADB_BIND to this
+#   VM's private VPC / WireGuard / Tailscale IP in .env.
+
+services:
+  redroid-main:
+    image: ${REDROID_IMAGE:-redroid/redroid:13.0.0_64only-latest}
+    container_name: ${REDROID_CONTAINER_NAME:-redroid-main}
+    restart: unless-stopped
+    privileged: true
+    ports:
+      - "${REDROID_ADB_BIND:-127.0.0.1}:${REDROID_ADB_PORT:-5555}:5555"
+    volumes:
+      - "${REDROID_DATA_DIR:-./data/redroid-main}:/data"
+    command:
+      - "androidboot.redroid_width=${REDROID_WIDTH:-900}"
+      - "androidboot.redroid_height=${REDROID_HEIGHT:-1600}"
+      - "androidboot.redroid_dpi=${REDROID_DPI:-320}"
+      - "androidboot.redroid_fps=${REDROID_FPS:-30}"
+      - "androidboot.redroid_gpu_mode=${REDROID_GPU_MODE:-guest}"
+      - "androidboot.redroid_gpu_node=${REDROID_GPU_NODE:-/dev/dri/renderD128}"
+      - "ro.product.locale=${REDROID_LOCALE:-zh-TW}"
+
+  # Optional second instance for alt_main.py (uncomment to enable on the same VM):
+  # redroid-alt:
+  #   image: ${REDROID_IMAGE:-redroid/redroid:13.0.0_64only-latest}
+  #   container_name: redroid-alt
+  #   restart: unless-stopped
+  #   privileged: true
+  #   ports:
+  #     - "${REDROID_ADB_BIND:-127.0.0.1}:${REDROID_ALT_ADB_PORT:-5556}:5555"
+  #   volumes:
+  #     - "${REDROID_ALT_DATA_DIR:-./data/redroid-alt}:/data"
+  #   command:
+  #     - "androidboot.redroid_width=${REDROID_WIDTH:-900}"
+  #     - "androidboot.redroid_height=${REDROID_HEIGHT:-1600}"
+  #     - "androidboot.redroid_dpi=${REDROID_DPI:-320}"
+  #     - "androidboot.redroid_fps=${REDROID_FPS:-30}"
+  #     - "androidboot.redroid_gpu_mode=${REDROID_GPU_MODE:-guest}"
+  #     - "androidboot.redroid_gpu_node=${REDROID_GPU_NODE:-/dev/dri/renderD128}"
+  #     - "ro.product.locale=${REDROID_LOCALE:-zh-TW}"

@@ -1,0 +1,11 @@
+# GPU passthrough override for Intel (i915/xe) or AMD (amdgpu) Linux hosts.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+
+services:
+  redroid-main:
+    devices:
+      - "${REDROID_GPU_NODE:-/dev/dri/renderD128}:${REDROID_GPU_NODE:-/dev/dri/renderD128}"
+    group_add:
+      - video
+      - render
