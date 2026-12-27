@@ -84,6 +84,17 @@ from tasks.shield_task import (
     normalize_shield_config,
     resolve_due_shield_slot,
 )
+from tasks.dsb_records_task import (
+    DSBBaseRelocatedError,
+    DSBRecordsError,
+    DSBRecordsStateStore,
+    DSBRecordsTask,
+    cleanup_old_dsb_records,
+    compute_next_dsb_entries,
+    is_in_dsb_gather_guard,
+    normalize_dsb_config,
+    resolve_due_dsb_slot,
+)
 from tasks.vs_records_task import (
     JST,
     WEEKDAY_NAMES_EN,
@@ -244,6 +255,10 @@ def resolve_alt_paths(cfg=config) -> dict:
     vs_state_path = getattr(
         cfg, 'ALT_VS_STATE_PATH', os.path.join(alt_log_dir, 'vs_records_state.json')
     )
+    dsb_output_dir = getattr(cfg, 'ALT_DSB_OUTPUT_DIR', os.path.join(base_dir, 'dsb_records'))
+    dsb_state_path = getattr(
+        cfg, 'ALT_DSB_STATE_PATH', os.path.join(alt_log_dir, 'dsb_records_state.json')
+    )
     shield_state_path = getattr(
         cfg, 'ALT_SHIELD_STATE_PATH', os.path.join(alt_log_dir, 'shield_state.json')
     )
@@ -266,6 +281,8 @@ def resolve_alt_paths(cfg=config) -> dict:
         'capture_dir': alt_capture_dir,
         'vs_output_dir': vs_output_dir,
         'vs_state_path': vs_state_path,
+        'dsb_output_dir': dsb_output_dir,
+        'dsb_state_path': dsb_state_path,
         'shield_state_path': shield_state_path,
         'supervisor_stop_path': supervisor_stop_path,
         'supervisor_busy_path': supervisor_busy_path,
@@ -313,6 +330,7 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
             'pause_sat': False,
         }
     acc['vs_records'] = normalize_vs_config(acc.get('vs_records'))
+    acc['dsb_records'] = normalize_dsb_config(acc.get('dsb_records'))
     acc['auto_shield'] = extract_account_shield_config(acc)
     return acc
 
@@ -3416,6 +3434,9 @@ def skip_next_alt_cycle(
         shield_entries_fn=lambda now_jst, sh_cfg, store: compute_next_shield_entries(
             now_jst, sh_cfg, state_store=store
         ),
+        dsb_entries_fn=lambda now_jst, acc, p: compute_next_dsb_entries(
+            now_jst, acc.get('dsb_records'), state_store=DSBRecordsStateStore(p['dsb_state_path'])
+        ),
     )
 
 
@@ -3592,6 +3613,20 @@ def format_cycle_report(summary: dict) -> str:
             lines.append(f"{prefix} ({', '.join(detail_parts)})")
         else:
             lines.append(prefix)
+
+    if summary.get('dsb_records_ran') or summary.get('dsb_records_status'):
+        dsb_slot = str(summary.get('dsb_records_slot') or 'auto')
+        dsb_status = str(summary.get('dsb_records_status') or '')
+        dsb_test_prefix = '[TEST] ' if summary.get('dsb_records_is_test') else ''
+        dsb_prefix = f"{dsb_test_prefix}DSB Records ({dsb_slot})"
+        if dsb_status == 'failed':
+            lines.append(f"{dsb_prefix}: Failed")
+        elif dsb_status == 'not_implemented':
+            lines.append(f"{dsb_prefix}: Skipped (pending templates)")
+        else:
+            dsb_imgs = int(summary.get('dsb_records_images_captured', 0) or 0)
+            dsb_rows = int(summary.get('dsb_records_rows_parsed', 0) or 0)
+            lines.append(f"{dsb_prefix}: {dsb_rows} rows ({dsb_imgs} page(s))")
 
     if summary.get('crystal_boss_detected'):
         cb_done = int(summary.get('crystal_boss_attacks', 0) or 0)
@@ -3844,6 +3879,21 @@ def record_alt_cycle_stats(
     else:
         last_vs_state = prev_vs
 
+    prev_dsb = existing.get('last_dsb') if isinstance(existing.get('last_dsb'), dict) else None
+    if s.get('dsb_records_ran'):
+        dsb_status = str(s.get('dsb_records_status') or '').strip()
+        dsb_slot = str(s.get('dsb_records_slot') or '').strip()
+        dsb_ok = dsb_status.lower() not in ('failed', 'error', '')
+        last_dsb_state = {
+            'at': ts_str,
+            'epoch': end_ep,
+            'slot': dsb_slot,
+            'status': dsb_status or ('completed' if dsb_ok else 'failed'),
+            'ok': dsb_ok,
+        }
+    else:
+        last_dsb_state = prev_dsb
+
     prev_shield = existing.get('last_shield') if isinstance(existing.get('last_shield'), dict) else None
     if s.get('shield_ran'):
         sh_status = str(s.get('shield_status') or '').strip().lower()
@@ -3875,6 +3925,7 @@ def record_alt_cycle_stats(
         'total_tech_rmd_donated': total_tech_rmd_donated,
         'crystal_boss': crystal_boss_state,
         'last_vs': last_vs_state,
+        'last_dsb': last_dsb_state,
         'last_shield': last_shield_state,
     }
 
@@ -3929,6 +3980,9 @@ def run_cycle(
     vs_target_day: Optional[str] = None,
     vs_test: bool = False,
     vs_task_cls=VSRecordsTask,
+    run_dsb_records_slot: str = '',
+    dsb_test: bool = False,
+    dsb_task_cls=DSBRecordsTask,
     report_fn: Optional[Callable[[str], object]] = None,
     photo_report_fn: Optional[Callable[[object, str], object]] = None,
     schedule_out: Optional[dict] = None,
@@ -4028,6 +4082,13 @@ def run_cycle(
         'error_msg': '',
         'interval_hours': interval_hours,
         'duration_s': 0.0,
+        'dsb_records_ran': False,
+        'dsb_records_slot': '',
+        'dsb_records_status': '',
+        'dsb_records_is_test': bool(dsb_test),
+        'dsb_records_images_captured': 0,
+        'dsb_records_rows_parsed': 0,
+        'dsb_records_teams': {},
     }
     was_killed = False
     cycle_ok = False
@@ -4051,6 +4112,7 @@ def run_cycle(
     phase_lock = threading.Lock()
     phase_state = {
         'vs_active': False,
+        'dsb_active': False,
         'shield_active': False,
         'screenshot_active': False,
         'busy_phase': None,
@@ -4061,13 +4123,14 @@ def run_cycle(
             desired_phase = 'screenshot'
         elif phase_state['shield_active']:
             desired_phase = 'shield'
-        elif phase_state['vs_active']:
+        elif phase_state['vs_active'] or phase_state['dsb_active']:
             desired_phase = phase_state['busy_phase']
         else:
             desired_phase = None
         _write_supervisor_busy(resolved_busy_path, desired_phase)
         if (
             not phase_state['vs_active']
+            and not phase_state['dsb_active']
             and not phase_state['shield_active']
             and not phase_state['screenshot_active']
             and supervisor_stop_ev.is_set()
@@ -4126,10 +4189,13 @@ def run_cycle(
 
     vs_cfg = normalize_vs_config(acc.get('vs_records'))
     vs_state_store = VSRecordsStateStore(paths['vs_state_path'])
+    dsb_cfg = normalize_dsb_config(acc.get('dsb_records'))
+    dsb_state_store = DSBRecordsStateStore(paths['dsb_state_path'])
     shield_cfg = normalize_shield_config(acc.get('auto_shield'))
     shield_state_store = ShieldStateStore(paths['shield_state_path'])
     forced_vs_slot = str(run_vs_records_slot or '').strip() or None
     forced_vs_target_day = str(vs_target_day or '').strip() or None
+    forced_dsb_slot = str(run_dsb_records_slot or '').strip() or None
     pre_due_vs = resolve_due_vs_slot(
         to_jst(now_fn() if now_fn else None),
         vs_cfg,
@@ -4768,6 +4834,120 @@ def run_cycle(
                     cycle_ok = True
                 break
 
+            # Step 1.6: DSB Records — always runs right after VS Records (isolated from VS errors).
+            def _run_dsb_step(dsb_slot: dict) -> bool:
+                summary['dsb_records_ran'] = True
+                summary['dsb_records_slot'] = dsb_slot['slot_name']
+                summary['dsb_records_is_test'] = bool(dsb_slot.get('is_test', dsb_test))
+                try:
+                    dsb_notify = (
+                        (lambda msg: report_fn(msg))
+                        if report_fn is not None
+                        else (lambda msg: send_telegram_report(msg, cfg=cfg, user_id=uid))
+                    )
+                    dsb_kwargs = dict(
+                        driver=driver,
+                        dsb_cfg=dsb_cfg,
+                        assets_dir=assets_dir,
+                        dsb_output_dir=paths['dsb_output_dir'],
+                        state_path=paths['dsb_state_path'],
+                        matcher=tm,
+                        ocr_engine=ocr,
+                        stop_event=stop_ev,
+                    )
+                    try:
+                        dsb_task = dsb_task_cls(
+                            now_fn=now_fn,
+                            user_id=uid,
+                            notify_fn=dsb_notify,
+                            supervisor_stop_fn=supervisor_stop_ev.is_set,
+                            phase_cb=_vs_phase_cb,
+                            **dsb_kwargs,
+                        )
+                    except TypeError:
+                        dsb_task = dsb_task_cls(**dsb_kwargs)
+
+                    with phase_lock:
+                        phase_state['dsb_active'] = True
+                        phase_state['busy_phase'] = 'dsb_capture'
+                        _sync_busy_and_stop_locked()
+                    try:
+                        dsb_res = dsb_task.run(dsb_slot)
+                    finally:
+                        with phase_lock:
+                            phase_state['dsb_active'] = False
+                            phase_state['busy_phase'] = None
+                            _sync_busy_and_stop_locked()
+
+                    if isinstance(dsb_res, dict):
+                        summary['dsb_records_slot'] = dsb_res.get('slot_name') or summary['dsb_records_slot']
+                        summary['dsb_records_status'] = str(dsb_res.get('status') or 'completed')
+                        summary['dsb_records_is_test'] = bool(dsb_res.get('is_test', dsb_test))
+                        summary['dsb_records_images_captured'] = int(dsb_res.get('images_captured', 0) or 0)
+                        summary['dsb_records_rows_parsed'] = int(dsb_res.get('rows_parsed', 0) or 0)
+                        summary['dsb_records_teams'] = dict(dsb_res.get('teams') or {})
+                    if supervisor_stop_ev.is_set() or stop_ev.is_set():
+                        stop_ev.set()
+                        return True
+                except TaskKilled:
+                    raise
+                except (DSBBaseRelocatedError, DSBRecordsError, Exception) as dsb_exc:
+                    summary['dsb_records_status'] = 'failed'
+                    cycle_errors.append(f'DSB Records failed: {dsb_exc}')
+                    print(f"[-] [alt] DSB Records error: {dsb_exc}")
+                    _capture_error_screenshot_protected()
+                    if driver is not None:
+                        try:
+                            _return_to_world_map(
+                                driver=driver,
+                                assets_dir=assets_dir,
+                                matcher=tm,
+                                stop_event=stop_ev,
+                                stuck_task_cls=stuck_task_cls,
+                            )
+                        except TaskKilled:
+                            raise
+                        except Exception:
+                            pass
+                return False
+
+            dsb_now_jst = to_jst(now_fn() if now_fn else None)
+            due_dsb = resolve_due_dsb_slot(
+                dsb_now_jst,
+                dsb_cfg,
+                state_store=dsb_state_store,
+                forced_slot=forced_dsb_slot,
+                is_test=bool(dsb_test),
+            )
+            if due_dsb is not None and float(due_dsb.get('wait_seconds', 0.0) or 0.0) > 0:
+                dsb_wait_s = float(due_dsb['wait_seconds'])
+                print(
+                    f"[*] [alt] Pre-wait {dsb_wait_s:.1f}s before DSB slot {due_dsb['slot_name']}..."
+                )
+                if _interruptible_sleep(dsb_wait_s, stop_ev):
+                    raise TaskKilled('alt cycle stopped during DSB pre-wait')
+            if due_dsb is not None:
+                if _run_dsb_step(due_dsb):
+                    if cycle_errors:
+                        summary['outcome'] = 'error'
+                        summary['error_msg'] = '; '.join(cycle_errors)
+                        cycle_ok = False
+                    else:
+                        summary['outcome'] = 'success'
+                        cycle_ok = True
+                    break
+
+            if stop_ev.is_set() or supervisor_stop_ev.is_set():
+                stop_ev.set()
+                if cycle_errors:
+                    summary['outcome'] = 'error'
+                    summary['error_msg'] = '; '.join(cycle_errors)
+                    cycle_ok = False
+                else:
+                    summary['outcome'] = 'success'
+                    cycle_ok = True
+                break
+
             # Step 2: Run existing gather functionality for all idle configured squads.
             gp = acc.get('gather_preference') or {}
             gather_squads = list(gp.get('squads', [2, 3]))
@@ -4906,6 +5086,19 @@ def run_cycle(
                     f"{vs_cfg['guard_minutes']}m) — skipping GatherGoldTask."
                 )
                 summary['gather_status'] = f"VS guard ({guard_vs['slot_name']})"
+            elif (
+                guard_dsb := is_in_dsb_gather_guard(
+                    to_jst(now_fn() if now_fn else None),
+                    dsb_cfg,
+                    state_store=dsb_state_store,
+                )
+            ) is not None:
+                _maybe_run_crystal_boss_when_gather_skipped()
+                print(
+                    f"[*] [alt] DSB guard active ({guard_dsb['slot_name']} starting within "
+                    f"{dsb_cfg['guard_minutes']}m) — skipping GatherGoldTask."
+                )
+                summary['gather_status'] = f"DSB guard ({guard_dsb['slot_name']})"
             else:
                 skip_gather = False
                 all_squads_busy = False
@@ -5245,6 +5438,11 @@ def run_cycle(
         vs_cfg,
         state_store=vs_state_store,
     )
+    dsb_entries = compute_next_dsb_entries(
+        datetime.fromtimestamp(end_ep, tz=JST),
+        dsb_cfg,
+        state_store=dsb_state_store,
+    )
     shield_entries = compute_next_shield_entries(
         datetime.fromtimestamp(end_ep, tz=JST),
         shield_cfg,
@@ -5258,6 +5456,7 @@ def run_cycle(
         maint_ts = end_ep + maint_delay
         existing_entries = [e for e in existing_entries if float(e['ts']) >= maint_ts]
         vs_entries = [e for e in vs_entries if float(e['ts']) >= maint_ts]
+        dsb_entries = [e for e in dsb_entries if float(e['ts']) >= maint_ts]
         shield_entries = [e for e in shield_entries if float(e['ts']) >= maint_ts]
         new_gather_entries = [{
             'ts': maint_ts,
@@ -5285,7 +5484,7 @@ def run_cycle(
         has_slot_within_interval = bool(genuine_gather_entries)
         if not has_slot_within_interval and config_interval_s > 0.0:
             interval_cutoff = end_ep + config_interval_s + 1e-6
-            for entry in list(vs_entries) + list(shield_entries) + list(existing_entries):
+            for entry in list(vs_entries) + list(dsb_entries) + list(shield_entries) + list(existing_entries):
                 if end_ep < float(entry['ts']) <= interval_cutoff:
                     has_slot_within_interval = True
                     break
@@ -5299,7 +5498,7 @@ def run_cycle(
             })
     upcoming_entries = merge_scheduled_entries(
         existing_entries,
-        new_gather_entries + vs_entries + shield_entries,
+        new_gather_entries + vs_entries + dsb_entries + shield_entries,
         now_epoch=end_ep,
         merge_gap_seconds=1.0,
     )
@@ -5406,6 +5605,8 @@ def run_loop(
     run_vs_records_first_cycle: str = '',
     vs_target_day_first_cycle: Optional[str] = None,
     vs_test_first_cycle: bool = False,
+    run_dsb_records_first_cycle: str = '',
+    dsb_test_first_cycle: bool = False,
     supervised: Optional[bool] = None,
     now_epoch_fn: Callable[[], float] = time.time,
 ) -> int:
@@ -5469,6 +5670,14 @@ def run_loop(
             'vs_test' in csig.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
         )
+        accepts_dsb_slot = (
+            'run_dsb_records_slot' in csig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
+        )
+        accepts_dsb_test = (
+            'dsb_test' in csig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
+        )
         accepts_supervisor_stop_path = (
             'supervisor_stop_path' in csig.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
@@ -5486,6 +5695,8 @@ def run_loop(
         accepts_vs_slot = False
         accepts_vs_target_day = False
         accepts_vs_test = False
+        accepts_dsb_slot = False
+        accepts_dsb_test = False
         accepts_supervisor_stop_path = False
         accepts_supervisor_busy_path = False
 
@@ -5494,6 +5705,7 @@ def run_loop(
     joined_once = [False for _ in entries]
     shield_once = [False for _ in entries]
     vs_slot_once = [False for _ in entries]
+    dsb_slot_once = [False for _ in entries]
     cycles = 0
     virtual_elapsed = 0.0
     last_cleanup_epoch = float(now_epoch_fn())
@@ -5547,6 +5759,13 @@ def run_loop(
                 )
                 target_vs_test = bool(vs_test_first_cycle and not vs_slot_once[idx])
                 vs_slot_once[idx] = True
+                target_dsb_slot = (
+                    str(run_dsb_records_first_cycle or '').strip()
+                    if not dsb_slot_once[idx]
+                    else ''
+                )
+                target_dsb_test = bool(dsb_test_first_cycle and not dsb_slot_once[idx])
+                dsb_slot_once[idx] = True
                 extra_kwargs = {}
                 if accepts_force_share:
                     extra_kwargs['force_share_location'] = should_force_share
@@ -5562,6 +5781,10 @@ def run_loop(
                     extra_kwargs['vs_target_day'] = target_vs_day
                 if accepts_vs_test and target_vs_test:
                     extra_kwargs['vs_test'] = True
+                if accepts_dsb_slot and target_dsb_slot:
+                    extra_kwargs['run_dsb_records_slot'] = target_dsb_slot
+                if accepts_dsb_test and target_dsb_test:
+                    extra_kwargs['dsb_test'] = True
                 if accepts_supervisor_stop_path and paths.get('supervisor_stop_path'):
                     extra_kwargs['supervisor_stop_path'] = paths['supervisor_stop_path']
                 if accepts_supervisor_busy_path and paths.get('supervisor_busy_path'):
@@ -5626,6 +5849,14 @@ def run_loop(
                             datetime.fromtimestamp(now_ep, tz=JST),
                             acc.get('vs_records'),
                             state_store=vs_state_st,
+                        )
+                    )
+                    dsb_state_st = DSBRecordsStateStore(paths['dsb_state_path'])
+                    cycle_new_entries.extend(
+                        compute_next_dsb_entries(
+                            datetime.fromtimestamp(now_ep, tz=JST),
+                            acc.get('dsb_records'),
+                            state_store=dsb_state_st,
                         )
                     )
                     shield_state_st = ShieldStateStore(paths['shield_state_path'])
@@ -5834,6 +6065,26 @@ def _cleanup_alt_storage(
     except Exception as e:
         print(f"[-] [alt] Shield state prune error: {e}")
 
+    dsb_dir = paths.get('dsb_output_dir') or (
+        os.path.join(paths['base_dir'], 'dsb_records') if paths.get('base_dir') else ''
+    )
+    dsb_state_path = paths.get('dsb_state_path')
+    try:
+        if dsb_dir:
+            cleanup_old_dsb_records(dsb_records_dir=dsb_dir, max_age_days=max_age_days, now=now)
+    except Exception as e:
+        print(f"[-] [alt] DSB Records cleanup error: {e}")
+
+    try:
+        if dsb_state_path:
+            now_jst = datetime.fromtimestamp(float(now), tz=JST) if now is not None else None
+            DSBRecordsStateStore(dsb_state_path).prune_old_slots(
+                max_age_days=max_age_days,
+                now_jst=now_jst,
+            )
+    except Exception as e:
+        print(f"[-] [alt] DSB state prune error: {e}")
+
 
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='Last War: Survival Alt Bot Loop')
@@ -5876,6 +6127,19 @@ def parse_args(argv=None) -> argparse.Namespace:
         action='store_true',
         default=False,
         help='Mark forced VS Records run as a test (isolated test: slot key and [TEST] logs).',
+    )
+    parser.add_argument(
+        '--run-dsb-records',
+        nargs='?',
+        const='auto',
+        default='',
+        help='Run DSB Records capture & OCR on the first cycle (optional slot: auto, thu_members, fri_results, sat_results).',
+    )
+    parser.add_argument(
+        '--dsb-test',
+        action='store_true',
+        default=False,
+        help='Mark forced DSB Records run as a test (week_*_test dir and isolated test: slot key).',
     )
     parser.add_argument(
         '--crash-report',
@@ -5967,6 +6231,8 @@ def main(
             run_vs_records_first_cycle=str(getattr(args, 'run_vs_records', '') or '').strip(),
             vs_target_day_first_cycle=getattr(args, 'vs_target_day', None),
             vs_test_first_cycle=bool(getattr(args, 'vs_test', False)),
+            run_dsb_records_first_cycle=str(getattr(args, 'run_dsb_records', '') or '').strip(),
+            dsb_test_first_cycle=bool(getattr(args, 'dsb_test', False)),
         )
     finally:
         _restore_signal_handlers(prev_handlers)

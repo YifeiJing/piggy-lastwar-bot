@@ -63,6 +63,7 @@ _BASE_BOT_COMMANDS = (
     ('kill', 'Abort the running task (dead-loop rescue)'),
     ('run', 'Run a single task once (/run <task>)'),
     ('shield', 'Activate Base Shield (/shield main|alt)'),
+    ('record_dsb', 'Run DSB capture/OCR (/record_dsb main|alt [A|B] [test])'),
     # Status & Logs
     ('status', 'Engine state and screenshot'),
     ('report', 'Stats and settings (text)'),
@@ -125,6 +126,28 @@ def _write_reboot_alt_trigger(path: str, payload: str = 'reboot') -> None:
 
 def _run_vs_records_trigger_path() -> str:
     return os.path.join(BASE_DIR, 'logs_alt', '.run_vs_records')
+
+
+def _run_dsb_records_trigger_path() -> str:
+    return os.path.join(BASE_DIR, 'logs_alt', '.run_dsb_records')
+
+
+def _write_run_dsb_records_trigger(
+    path: str,
+    slot: str,
+    is_test: bool = False,
+) -> None:
+    payload = {'slot': str(slot)}
+    if is_test:
+        payload['test'] = True
+    atomic_write_json(
+        path,
+        payload,
+        indent=None,
+        ensure_ascii=False,
+        prefix='.run_dsb_',
+        suffix='.tmp',
+    )
 
 
 def _reload_alt_schedule_trigger_path() -> str:
@@ -663,7 +686,8 @@ class TelegramController:
             '/kill — abort the running task (dead-loop rescue)\n'
             f"/run <task> — run once: {', '.join(TASK_MAP)}\n"
             '/shield <main|alt|user_id> [12,8,24] — activate Base Shield now (optional priority)\n'
-            '/reboot [start|alt] — restart main.py (paused, or start/-s to auto-start; supervised also restarts alt 10m later) or alt_main.py only (alt)\n'
+            '/record_dsb <main|alt|uid> [A|B] [test] — DSB capture/OCR\n'
+            '/reboot [start|alt] — restart main.py (paused, or start/-s) or alt_main.py (alt)\n'
             '\n'
             '📊 Status & Logs (Main Bot):\n'
             '/status — engine state + screenshot\n'
@@ -704,9 +728,9 @@ class TelegramController:
             '/skip_alt_cycle — skip next non-VS alt cycle, keeping VS slots (admin, supervised)\n'
             '/join_DGET — run alt_main.py to apply to DGET, then resume cycle (admin, supervised)\n'
             '/shield alt — activate base shield on alt_main.py now (admin, supervised)\n'
-            '/record_vs_daily [today] [test] — VS daily capture/upload on alt_main.py (admin, supervised; today=current day, test=test key)\n'
-            '/record_vs_weekly [test] — VS weekly ranking + contribution capture/upload on alt_main.py (admin, supervised)\n'
-            '/record_contribute [test] — weekly contribute (Top N + < 40K) on alt_main.py (admin, supervised)\n'
+            '/record_vs_daily [today] [test] — VS daily on alt (admin, supervised)\n'
+            '/record_vs_weekly [test] — VS weekly + contribute on alt (admin, supervised)\n'
+            '/record_contribute [test] — weekly contribute on alt (admin, supervised)\n'
             '\n'
             '🔧 Other:\n'
             + user_cmds +
@@ -1650,6 +1674,109 @@ class TelegramController:
             await msg.reply_text(
                 f'📊 Launching alt_main.py for {run_kind} ({slot}{detail}) without stopping main.py.'
             )
+        elif cmd == '/record_dsb':
+            usage = 'Usage: /record_dsb <main|alt|user_id> [A|B|members|auto] [test]'
+            if not args or not str(args[0]).strip():
+                await msg.reply_text(usage)
+                return
+            target = str(args[0]).strip()
+            target_low = target.lower()
+            extra_tokens = [str(a).strip().lower() for a in args[1:] if str(a).strip()]
+            is_test = False
+            slot_token = None
+            slot_aliases = {
+                'a': 'fri_results',
+                'teama': 'fri_results',
+                'team_a': 'fri_results',
+                'b': 'sat_results',
+                'teamb': 'sat_results',
+                'team_b': 'sat_results',
+                'members': 'thu_members',
+                'auto': 'auto',
+            }
+            for tok in extra_tokens:
+                if tok == 'test':
+                    is_test = True
+                elif tok in slot_aliases and slot_token is None:
+                    slot_token = slot_aliases[tok]
+                else:
+                    await msg.reply_text(f"❌ Invalid argument '{tok}'. {usage}")
+                    return
+            slot = slot_token or 'auto'
+            test_suffix = ' (TEST mode)' if is_test else ''
+
+            if target_low == 'alt' or target_low in self._get_alt_user_ids():
+                if self._get_accessible_users(chat_id) is not None:
+                    await msg.reply_text('⛔ Admin access required for /record_dsb alt.')
+                    return
+                if os.environ.get('BOT_SUPERVISED') != '1':
+                    await msg.reply_text(
+                        '⚠️ /record_dsb alt requires running under supervisor.py (BOT_SUPERVISED=1).'
+                    )
+                    return
+                trigger_path = _run_dsb_records_trigger_path()
+                try:
+                    await asyncio.to_thread(
+                        _write_run_dsb_records_trigger,
+                        trigger_path,
+                        slot,
+                        is_test,
+                    )
+                except Exception as e:
+                    await msg.reply_text(f'❌ Failed to request DSB Records run: {e}')
+                    return
+                await msg.reply_text(
+                    f'📊 Launching alt_main.py for DSB Records ({slot}{test_suffix}) without stopping main.py.'
+                )
+                return
+
+            matched_uid = None
+            if target in self.engines:
+                matched_uid = target
+            else:
+                for uid in self.engines:
+                    if str(uid).lower() == target_low:
+                        matched_uid = uid
+                        break
+
+            def _dispatch_engine_dsb(eng):
+                if hasattr(eng, 'queue_task'):
+                    eng.queue_task('dsb_records', dsb_slot=slot, dsb_test=is_test)
+                else:
+                    eng.run_task('dsb_records', dsb_slot=slot, dsb_test=is_test)
+
+            if matched_uid is not None:
+                if not self._can_access_user(chat_id, matched_uid):
+                    await msg.reply_text(f"⛔ You don't have access to '{matched_uid}'.")
+                    return
+                target_engine = self.engines[matched_uid]
+                _dispatch_engine_dsb(target_engine)
+                if not getattr(target_engine, '_notifier', None):
+                    await msg.reply_text(
+                        f"📊 Queued DSB Records ({slot}{test_suffix}) for '{matched_uid}' (will run after the current task finishes)."
+                    )
+                return
+
+            if target_low == 'main':
+                if engine is None:
+                    accessible = self._accessible_engine_uids(chat_id)
+                    if not accessible:
+                        await msg.reply_text('⛔ You have no access to any account.')
+                    else:
+                        await msg.reply_text(
+                            f'⚠️ Select an account first.\n'
+                            f'/setuser <user_id>  available: {", ".join(accessible)}'
+                        )
+                    return
+                _dispatch_engine_dsb(engine)
+                if not getattr(engine, '_notifier', None):
+                    uid_label = getattr(engine, 'user_id', '') or 'main'
+                    await msg.reply_text(
+                        f"📊 Queued DSB Records ({slot}{test_suffix}) for {uid_label} (will run after the current task finishes)."
+                    )
+                return
+
+            await msg.reply_text(f"❌ Unknown DSB target '{args[0]}'. {usage}")
         elif cmd == '/reboot':
             if self._get_accessible_users(chat_id) is not None:
                 await msg.reply_text('⛔ Admin access required for /reboot.')

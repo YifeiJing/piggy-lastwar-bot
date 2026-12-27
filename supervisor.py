@@ -676,10 +676,63 @@ def _extract_vs_launch_args(launch_args):
     return vs_args, slot_name
 
 
+def _consume_run_dsb_flag(flag_path: str):
+    """Read and remove logs_alt/.run_dsb_records, returning (slot, is_test) or None."""
+    payload = _consume_reboot_flag_payload(flag_path)
+    if payload is None:
+        return None
+    if not payload:
+        return 'auto', False
+    try:
+        data = json.loads(payload)
+    except Exception:
+        return 'auto', False
+    if not isinstance(data, dict):
+        return 'auto', False
+    raw_slot = data.get('slot')
+    slot = raw_slot.strip() if isinstance(raw_slot, str) and raw_slot.strip() else 'auto'
+    is_test = bool(data.get('test', False))
+    return slot, is_test
+
+
+def _extract_dsb_launch_args(launch_args):
+    """Extract DSB Records CLI args from `launch_args`, returning `(dsb_args, slot_name)`."""
+    if not launch_args:
+        return [], None
+    args_list = list(launch_args)
+    dsb_args = []
+    slot_name = None
+    i = 0
+    while i < len(args_list):
+        arg = args_list[i]
+        if arg == '--run-dsb-records':
+            if i + 1 < len(args_list) and not str(args_list[i + 1]).startswith('--'):
+                slot_name = str(args_list[i + 1])
+                dsb_args.extend(['--run-dsb-records', slot_name])
+                i += 2
+            else:
+                slot_name = 'auto'
+                dsb_args.extend(['--run-dsb-records', slot_name])
+                i += 1
+        elif arg == '--dsb-test':
+            dsb_args.append('--dsb-test')
+            i += 1
+        else:
+            i += 1
+    if slot_name is None:
+        return [], None
+    return dsb_args, slot_name
+
+
 def _prepare_alt_retry_args(child: _ChildState, now_epoch_fn=time.time) -> None:
     """Populate `child.next_launch_args` for an alt retry, respecting Sat/Sun 11:00 JST reset."""
     vs_args, slot_name = _extract_vs_launch_args(child.last_launch_args)
+    dsb_args, _dsb_slot = _extract_dsb_launch_args(child.last_launch_args)
     if not vs_args:
+        if dsb_args:
+            child.next_launch_args = list(dsb_args)
+            _log(f"[alt] Preserving DSB args ({' '.join(dsb_args)}) for retry #{child.error_retry_count}.")
+            return
         shield_args = _extract_shield_launch_args(child.last_launch_args)
         if shield_args:
             child.next_launch_args = shield_args
@@ -693,14 +746,14 @@ def _prepare_alt_retry_args(child: _ChildState, now_epoch_fn=time.time) -> None:
         or (slot_name == 'auto' and now_jst.hour == 11)
     )
     if is_weekend_post_11 and is_pre11_slot:
-        child.next_launch_args = []
+        child.next_launch_args = list(dsb_args)
         _log(
             f"[alt] Dropping VS args ({' '.join(vs_args)}) on retry #{child.error_retry_count} — "
             f"past 11:00 JST reset ({now_jst.strftime('%a %H:%M')} JST); retrying plain alt_main.py."
         )
     else:
-        child.next_launch_args = list(vs_args)
-        _log(f"[alt] Preserving VS args ({' '.join(vs_args)}) for retry #{child.error_retry_count}.")
+        child.next_launch_args = list(vs_args) + list(dsb_args)
+        _log(f"[alt] Preserving VS args ({' '.join(child.next_launch_args)}) for retry #{child.error_retry_count}.")
 
 
 def _is_finite_number(val) -> bool:
@@ -1244,6 +1297,7 @@ def run_supervisor(
     now_epoch_fn=time.time,
     alt_crash_report_fn=None,
     alt_run_vs_flag_path: str = None,
+    alt_run_dsb_flag_path: str = None,
     alt_reload_schedule_flag_path: str = None,
     log_path: str = None,
     alt_shield_state_path: str = None,
@@ -1290,6 +1344,7 @@ def run_supervisor(
             now_epoch_fn=now_epoch_fn,
             alt_crash_report_fn=alt_crash_report_fn,
             alt_run_vs_flag_path=alt_run_vs_flag_path,
+            alt_run_dsb_flag_path=alt_run_dsb_flag_path,
             alt_reload_schedule_flag_path=alt_reload_schedule_flag_path,
             alt_shield_state_path=alt_shield_state_path,
             alt_stop_flag_path=alt_stop_flag_path,
@@ -1318,6 +1373,7 @@ def _run_supervisor_inner(
     now_epoch_fn=time.time,
     alt_crash_report_fn=None,
     alt_run_vs_flag_path: str = None,
+    alt_run_dsb_flag_path: str = None,
     alt_reload_schedule_flag_path: str = None,
     alt_shield_state_path: str = None,
     alt_stop_flag_path: str = None,
@@ -1341,6 +1397,7 @@ def _run_supervisor_inner(
     default_alt_dir = None if is_mocked_spawn else os.path.join(repo_root, 'logs_alt')
     flag_path = alt_reboot_flag_path or (os.path.join(default_alt_dir, '.reboot_alt') if default_alt_dir else '')
     run_vs_flag_path = alt_run_vs_flag_path or (os.path.join(default_alt_dir, '.run_vs_records') if default_alt_dir else '')
+    run_dsb_flag_path = alt_run_dsb_flag_path or (os.path.join(default_alt_dir, '.run_dsb_records') if default_alt_dir else '')
     reload_schedule_flag_path = alt_reload_schedule_flag_path or (
         os.path.join(default_alt_dir, '.reload_alt_schedule') if default_alt_dir else ''
     )
@@ -1443,6 +1500,8 @@ def _run_supervisor_inner(
         _log('[alt] Removed stale .reboot_alt trigger file at startup.')
     if _consume_run_vs_flag(run_vs_flag_path) is not None:
         _log('[alt] Removed stale .run_vs_records trigger file at startup.')
+    if _consume_run_dsb_flag(run_dsb_flag_path) is not None:
+        _log('[alt] Removed stale .run_dsb_records trigger file at startup.')
     if _consume_reboot_flag(reload_schedule_flag_path):
         _log('[alt] Removed stale .reload_alt_schedule trigger file at startup.')
     startup_snap = _read_next_run_json_once(next_run_path)
@@ -1552,11 +1611,12 @@ def _run_supervisor_inner(
                             f"{int(SUPERVISOR_LOG_RETENTION_DAYS)} days."
                         )
 
-            # 0. Check for independent /reboot alt, /join_DGET, /record_vs_*, or /skip_alt_cycle trigger files
+            # 0. Check for independent /reboot alt, /join_DGET, /record_vs_*, /record_dsb, or /skip_alt_cycle trigger files
             trigger_payload = _consume_reboot_flag_payload(flag_path)
             vs_trigger = _consume_run_vs_flag(run_vs_flag_path)
+            dsb_trigger = _consume_run_dsb_flag(run_dsb_flag_path)
             reload_schedule_triggered = _consume_reboot_flag(reload_schedule_flag_path)
-            if trigger_payload is not None or vs_trigger is not None:
+            if trigger_payload is not None or vs_trigger is not None or dsb_trigger is not None:
                 launch_args = []
                 if trigger_payload is not None:
                     launch_args.extend(_parse_alt_trigger_args(trigger_payload))
@@ -1567,17 +1627,29 @@ def _run_supervisor_inner(
                         launch_args.extend(['--vs-target-day', vs_target_day])
                     if vs_is_test:
                         launch_args.append('--vs-test')
+                if dsb_trigger is not None:
+                    dsb_slot, dsb_is_test = dsb_trigger
+                    launch_args.extend(['--run-dsb-records', dsb_slot])
+                    if dsb_is_test:
+                        launch_args.append('--dsb-test')
 
                 trigger_names = []
                 if trigger_payload is not None:
                     trigger_names.append('.reboot_alt')
                 if vs_trigger is not None:
                     trigger_names.append('.run_vs_records')
+                if dsb_trigger is not None:
+                    trigger_names.append('.run_dsb_records')
                 trigger_label = '+'.join(trigger_names)
 
                 if alt_child is not None:
                     args_str = ' '.join(launch_args)
-                    label = 'VS Records' if vs_trigger is not None and trigger_payload is None else 'Reboot'
+                    if dsb_trigger is not None and vs_trigger is None and trigger_payload is None:
+                        label = 'DSB Records'
+                    elif vs_trigger is not None and trigger_payload is None:
+                        label = 'VS Records'
+                    else:
+                        label = 'Reboot'
                     _log(
                         f"[alt] {label} trigger detected ({trigger_label}) — restarting "
                         f"alt_main.py {args_str} without touching main."

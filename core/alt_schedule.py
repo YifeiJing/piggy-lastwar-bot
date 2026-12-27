@@ -33,6 +33,12 @@ _DEFAULT_VS_SCHEDULE = {
     'sun_close': {'weekdays': [7], 'time': '10:50'},
 }
 
+_DEFAULT_DSB_SCHEDULE = {
+    'thu_members': {'weekdays': [4], 'time': '12:00', 'kind': 'members', 'teams': ['A', 'B']},
+    'fri_results': {'weekdays': [5], 'time': '20:30', 'kind': 'results', 'teams': ['A']},
+    'sat_results': {'weekdays': [6], 'time': '10:30', 'kind': 'results', 'teams': ['B']},
+}
+
 
 def is_finite_number(val) -> bool:
     if val is None or isinstance(val, bool):
@@ -356,7 +362,7 @@ def write_schedule_queue(
 
 
 def is_vs_schedule_entry(entry: dict) -> bool:
-    """Return True if a schedule entry is pinned or has a VS reason."""
+    """Return True if a schedule entry is pinned or has a VS/DSB reason."""
     if not isinstance(entry, dict):
         return False
     if bool(entry.get('pin', False)):
@@ -364,7 +370,14 @@ def is_vs_schedule_entry(entry: dict) -> bool:
     reason = str(entry.get('reason') or '')
     for part in reason.split(' + '):
         low = part.strip().lower()
-        if low == 'vs' or low.startswith('vs ') or low.startswith('vs_'):
+        if (
+            low == 'vs'
+            or low.startswith('vs ')
+            or low.startswith('vs_')
+            or low == 'dsb'
+            or low.startswith('dsb ')
+            or low.startswith('dsb_')
+        ):
             return True
     return False
 
@@ -385,6 +398,12 @@ def resolve_alt_paths_pure(cfg) -> dict:
         ),
         'vs_state_path': getattr(
             cfg, 'ALT_VS_STATE_PATH', os.path.join(alt_log_dir, 'vs_records_state.json')
+        ),
+        'dsb_output_dir': getattr(
+            cfg, 'ALT_DSB_OUTPUT_DIR', os.path.join(base_dir, 'dsb_records')
+        ),
+        'dsb_state_path': getattr(
+            cfg, 'ALT_DSB_STATE_PATH', os.path.join(alt_log_dir, 'dsb_records_state.json')
         ),
         'shield_state_path': getattr(
             cfg, 'ALT_SHIELD_STATE_PATH', os.path.join(alt_log_dir, 'shield_state.json')
@@ -485,6 +504,25 @@ def _format_alt_stats_last_vs_line(last_vs: Optional[dict]) -> str:
     return f"Last VS Record: {at_str} ({detail})"
 
 
+def _format_alt_stats_last_dsb_line(last_dsb: Optional[dict]) -> Optional[str]:
+    if not isinstance(last_dsb, dict):
+        return None
+    at_str = str(last_dsb.get('at') or '').strip()
+    if not at_str:
+        return None
+    status = str(last_dsb.get('status') or '').strip()
+    slot = str(last_dsb.get('slot') or '').strip()
+    ok = bool(last_dsb.get('ok', False))
+    if not ok:
+        outcome_s = 'FAILED'
+    elif status == 'not_implemented':
+        outcome_s = 'SKIPPED (pending templates)'
+    else:
+        outcome_s = 'OK'
+    detail = f"{outcome_s} — {slot}" if slot else outcome_s
+    return f"Last DSB Record: {at_str} ({detail})"
+
+
 def format_alt_stats_report_pure(
     cfg=None,
     now_epoch: Optional[float] = None,
@@ -540,6 +578,7 @@ def format_alt_stats_report_pure(
             stats_data.get('crystal_boss'), current_day_key
         )
         vs_line = _format_alt_stats_last_vs_line(stats_data.get('last_vs'))
+        dsb_line = _format_alt_stats_last_dsb_line(stats_data.get('last_dsb'))
         last_shield_data = stats_data.get('last_shield')
         shield_line = None
         if isinstance(last_shield_data, dict) and str(last_shield_data.get('at') or '').strip():
@@ -564,6 +603,7 @@ def format_alt_stats_report_pure(
         last_cycle_line = 'Last Cycle: none'
         cb_line = 'Crystal Boss: none'
         vs_line = 'Last VS Record: none'
+        dsb_line = None
         shield_line = None
 
     lines = [
@@ -578,6 +618,8 @@ def format_alt_stats_report_pure(
         cb_line,
         vs_line,
     ]
+    if dsb_line:
+        lines.append(dsb_line)
     if shield_line:
         lines.append(shield_line)
     lines.extend([
@@ -676,6 +718,65 @@ def _compute_next_vs_entries_pure(
     return entries
 
 
+def _compute_next_dsb_entries_pure(
+    now_jst: datetime,
+    raw_dsb_cfg: Optional[dict],
+    dsb_state_path: Optional[str],
+    horizon_hours: float = 28.0,
+) -> List[dict]:
+    """Pure-stdlib DSB schedule predictor for ``skip_next_alt_cycle_pure`` fallback."""
+    if not isinstance(raw_dsb_cfg, dict) or not raw_dsb_cfg.get('enabled', False):
+        return []
+    sched = {}
+    for k, v in _DEFAULT_DSB_SCHEDULE.items():
+        sched[k] = dict(v)
+    user_sched = raw_dsb_cfg.get('schedule')
+    if isinstance(user_sched, dict):
+        for k, v in user_sched.items():
+            if isinstance(v, dict):
+                base = dict(sched.get(k, {}))
+                base.update(v)
+                sched[k] = base
+
+    completed = {}
+    if dsb_state_path and os.path.isfile(dsb_state_path):
+        try:
+            with open(dsb_state_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get('completed_slots'), dict):
+                completed = data['completed_slots']
+        except Exception:
+            completed = {}
+
+    jst = to_jst(now_jst)
+    base_date = jst.date()
+    horizon_end = jst + timedelta(hours=max(1.0, float(horizon_hours)))
+    entries: List[dict] = []
+    for day_offset in range(-1, 4):
+        d = base_date + timedelta(days=day_offset)
+        iso_wd = d.isoweekday()
+        for slot_name, slot_cfg in sched.items():
+            wds = [int(w) for w in slot_cfg.get('weekdays', []) if not isinstance(w, bool)]
+            if iso_wd not in wds:
+                continue
+            try:
+                start_t = _parse_hhmmss(slot_cfg.get('time', '12:00'))
+            except ValueError:
+                start_t = dt_time(12, 0, 0)
+            start_dt = datetime.combine(d, start_t, tzinfo=JST)
+            slot_key = f'{slot_name}:{d.isoformat()}'
+            if slot_key in completed:
+                continue
+            if jst < start_dt <= horizon_end:
+                entries.append({
+                    'ts': start_dt.timestamp(),
+                    'reason': f'DSB {slot_name}',
+                    'pin': True,
+                })
+    entries.sort(key=lambda e: (e['ts'], e['reason']))
+    return entries
+
+
 def skip_next_alt_cycle_pure(
     cfg=None,
     now_epoch: Optional[float] = None,
@@ -683,6 +784,7 @@ def skip_next_alt_cycle_pure(
     *,
     vs_entries_fn=None,
     shield_entries_fn=None,
+    dsb_entries_fn=None,
 ) -> dict:
     """Pure-stdlib implementation of Telegram ``/skip_alt_cycle`` (never imports ``alt_main``)."""
     if cfg is None:
@@ -725,7 +827,18 @@ def skip_next_alt_cycle_pure(
             or part.strip().lower().startswith('vs_')
             for part in first_reason.split(' + ')
         )
-        slot_kind_label = 'VS slot' if is_vs_reason else 'pinned slot'
+        is_dsb_reason = any(
+            part.strip().lower() == 'dsb'
+            or part.strip().lower().startswith('dsb ')
+            or part.strip().lower().startswith('dsb_')
+            for part in first_reason.split(' + ')
+        )
+        if is_vs_reason:
+            slot_kind_label = 'VS slot'
+        elif is_dsb_reason:
+            slot_kind_label = 'DSB slot'
+        else:
+            slot_kind_label = 'pinned slot'
         return {
             'status': 'blocked_vs',
             'skipped': first,
@@ -743,6 +856,7 @@ def skip_next_alt_cycle_pure(
         alt_accounts = _get_alt_accounts_raw(cfg)
         interval_vals = []
         vs_entries: List[dict] = []
+        dsb_entries: List[dict] = []
         shield_entries: List[dict] = []
         shield_state_store = ShieldStateStore(paths['shield_state_path'])
         now_jst = datetime.fromtimestamp(now, tz=JST)
@@ -756,6 +870,14 @@ def skip_next_alt_cycle_pure(
                 vs_entries.extend(
                     _compute_next_vs_entries_pure(
                         now_jst, acc.get('vs_records'), paths['vs_state_path']
+                    )
+                )
+            if callable(dsb_entries_fn):
+                dsb_entries.extend(dsb_entries_fn(now_jst, acc, paths))
+            else:
+                dsb_entries.extend(
+                    _compute_next_dsb_entries_pure(
+                        now_jst, acc.get('dsb_records'), paths['dsb_state_path']
                     )
                 )
             sh_cfg = extract_account_shield_config(acc)
@@ -775,7 +897,7 @@ def skip_next_alt_cycle_pure(
         }
         synthesized = merge_scheduled_entries(
             [],
-            [fallback_entry] + vs_entries + shield_entries,
+            [fallback_entry] + vs_entries + dsb_entries + shield_entries,
             now_epoch=now,
             merge_gap_seconds=1.0,
         )

@@ -48,6 +48,11 @@ ACCOUNTS = [
                 'overwrite_active': True,     # True = overwrite active shield; False = keep existing and notify
                 'base_heart_pos': (704, 550), # Base-view HQ tap coordinate before shield_entry.png
             },
+            'dsb_records': {
+                'enabled': False,             # Automated DSB schedule on main (shares state with alt; enable on only one)
+                # Default main schedule (JST): Thu 04:30 (A+B members), Sat 04:30 (Team A results), Sun 04:30 (Team B results)
+                # Override 'schedule' or 'mail_lookback_hours' (default 20h for main) if needed.
+            },
             'gather': {
                 'enabled': True,
                 'squads': [2, 3],
@@ -163,6 +168,37 @@ ACCOUNTS = [
     #                 'target_day': 'current_day',
     #                 'stages': ['daily', 'weekly', 'contribute', 'contribute_unqualified'],
     #                 'cutoff': '10:59:45',
+    #             },
+    #         },
+    #     },
+    #     'dsb_records': {
+    #         'enabled': False,              # Automated Desert Storm Battlefield (DSB) roster & results OCR
+    #         'guard_minutes': 15,           # Merge normal gather runs falling within 15m before a DSB slot into the DSB slot
+    #         'pre_wait_minutes': 5,         # If launched <= 5m before a DSB slot, wait in-game until trigger time
+    #         'max_age_days': 90,            # Retention days for old week_* folders (None = keep forever)
+    #         'mail_lookback_hours': 4,      # Max hours before slot_start allowed for results mail timestamp
+    #         'mail_lookahead_hours': 24,    # Max hours after slot_start allowed for results mail timestamp
+    #         'schedule': {
+    #             'thu_members': {
+    #                 'weekdays': [4],       # ISO Thursday
+    #                 'time': '12:00',       # JST (merges with VS daily at 12:00; runs right after VS)
+    #                 'kind': 'members',
+    #                 'teams': ['A', 'B'],
+    #                 'valid_until': '23:59',
+    #             },
+    #             'fri_results': {
+    #                 'weekdays': [5],       # ISO Friday
+    #                 'time': '20:30',       # JST
+    #                 'kind': 'results',
+    #                 'teams': ['A'],        # Or 'team': 'A' (configurable)
+    #                 'valid_until_next_day': '10:30',
+    #             },
+    #             'sat_results': {
+    #                 'weekdays': [6],       # ISO Saturday
+    #                 'time': '10:30',       # JST
+    #                 'kind': 'results',
+    #                 'teams': ['B'],        # Or 'team': 'B' (configurable)
+    #                 'valid_until_next_day': '10:30',
     #             },
     #         },
     #     },

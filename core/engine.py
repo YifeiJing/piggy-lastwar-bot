@@ -52,6 +52,14 @@ from tasks.daily_tasks import (
     parse_zb_any_squad_max_level,
     read_sidebar_status_and_remaining,
 )
+from tasks.dsb_records_task import (
+    DSBRecordsStateStore,
+    DSBRecordsTask,
+    build_forced_dsb_slot,
+    extract_account_dsb_config,
+    normalize_dsb_config,
+    resolve_due_dsb_slot,
+)
 from tasks.shield_task import (
     ActivateShieldTask,
     JST,
@@ -76,6 +84,7 @@ TASK_MAP = {
     'learn_squads': LearnSquadsTask,
     'donate': AllianceDonateTask,
     'shield': ActivateShieldTask,
+    'dsb_records': DSBRecordsTask,
 }
 
 # Tasks that participate in the automatic cycle and can be toggled on/off.
@@ -336,6 +345,7 @@ def normalize_account_tasks_config(acc: Optional[dict]) -> dict:
         enabled_set.add('rally')
 
     shield_config = extract_account_shield_config(acc)
+    dsb_config = extract_account_dsb_config(acc, mode='main')
 
     return {
         'uses_unified_tasks': has_tasks_dict,
@@ -354,6 +364,7 @@ def normalize_account_tasks_config(acc: Optional[dict]) -> dict:
         'daily_alliance_donate': daily_alliance_donate,
         'daily_alliance_donate_count': daily_alliance_donate_count,
         'shield_config': shield_config,
+        'dsb_config': dsb_config,
     }
 
 # Priority-ordered trigger detection for the automatic cycle: task name →
@@ -714,7 +725,9 @@ class BotEngine:
                  daily_alliance_donate_count: Optional[int] = None,
                  settings_path: Optional[str] = None,
                  shield_config: Optional[dict] = None,
-                 shield_state_path: Optional[str] = None):
+                 shield_state_path: Optional[str] = None,
+                 dsb_config: Optional[dict] = None,
+                 dsb_state_path: Optional[str] = None):
         self.user_id = user_id
         # JSON file where settings changed at runtime (Telegram) are saved so a
         # /reboot or crash restart keeps them. None = no persistence.
@@ -891,6 +904,26 @@ class BotEngine:
         self._shield_fail_slot_key = ''
         self._shield_fail_attempts = 0
 
+        self._dsb_cfg = (
+            normalize_dsb_config(dsb_config, mode='main')
+            if dsb_config is not None
+            else norm_cfg['dsb_config']
+        )
+        if dsb_state_path:
+            resolved_dsb_state_path = str(dsb_state_path)
+        else:
+            import config as _cfg
+            _base_dir = getattr(_cfg, 'BASE_DIR', os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            default_alt_log_dir = getattr(_cfg, 'ALT_LOG_DIR', os.path.join(_base_dir, 'logs_alt'))
+            resolved_dsb_state_path = getattr(
+                _cfg, 'ALT_DSB_STATE_PATH', os.path.join(default_alt_log_dir, 'dsb_records_state.json')
+            )
+        self._dsb_state_path = resolved_dsb_state_path
+        self._dsb_state_store = DSBRecordsStateStore(self._dsb_state_path)
+        self._dsb_cooldown_until = 0.0
+        self._dsb_fail_slot_key = ''
+        self._dsb_fail_attempts = 0
+
         raw_mode = recover_mode if recover_mode is not None else (
             matched_acc.get('recover', 'safe') if matched_acc else 'safe'
         )
@@ -931,7 +964,7 @@ class BotEngine:
         # create all task instances here
         self._task_instances = {}
         for name in TASK_MAP:
-            if name == 'shield':
+            if name in ('shield', 'dsb_records'):
                 continue
             self._task_instances[name] = self._build_task_instance(name)
         if 'rally' in self._task_instances:
@@ -1526,6 +1559,27 @@ class BotEngine:
                     post_base_delay=shield_cfg.get('post_base_delay', 7.0),
                     now_fn=self._now_jst,
                     log_prefix=f'[{self.user_id}]',
+                )
+            except TypeError:
+                return cls(self.driver)
+        if name == 'dsb_records':
+            import config as _cfg
+            _base_dir = getattr(_cfg, 'BASE_DIR', os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            dsb_out_dir = getattr(_cfg, 'ALT_DSB_OUTPUT_DIR', os.path.join(_base_dir, 'dsb_records'))
+            with self._config_lock:
+                dsb_cfg = dict(self._dsb_cfg)
+            try:
+                return cls(
+                    driver=self.driver,
+                    dsb_cfg=dsb_cfg,
+                    assets_dir=ASSETS_DIR,
+                    dsb_output_dir=dsb_out_dir,
+                    state_path=self._dsb_state_path,
+                    matcher=self.matcher,
+                    ocr_engine=self.ocr_engine,
+                    stop_event=self.kill_event,
+                    now_fn=self._now_jst,
+                    user_id=self.user_id,
                 )
             except TypeError:
                 return cls(self.driver)
@@ -2980,6 +3034,9 @@ class BotEngine:
         self._shield_cooldown_until = 0.0
         self._shield_fail_slot_key = ''
         self._shield_fail_attempts = 0
+        self._dsb_cooldown_until = 0.0
+        self._dsb_fail_slot_key = ''
+        self._dsb_fail_attempts = 0
         self.stop_event.clear()
         self.pause_event.clear()
         self.is_fresh_start = True
@@ -3023,6 +3080,12 @@ class BotEngine:
             prio_s = '→'.join(f'{int(h)}h' for h in prio)
             self._notify(
                 f"🕒 Task '{name}' (priority: {prio_s}) queued — it will run when the current task finishes."
+            )
+        elif name == 'dsb_records':
+            slot_s = str(kwargs.get('dsb_slot') or 'auto')
+            test_s = ' [TEST]' if kwargs.get('dsb_test') else ''
+            self._notify(
+                f"🕒 Task '{name}' ({slot_s}{test_s}) queued — it will run when the current task finishes."
             )
         else:
             self._notify(f"🕒 Task '{name}' queued — it will run when the current task finishes.")
@@ -3496,14 +3559,20 @@ class BotEngine:
                     return (True, idle_squads)
         return (False, idle_squads)
 
-    def _run_task_once(self, name: str, shield_priority=None):
+    def _run_task_once(
+        self,
+        name: str,
+        shield_priority=None,
+        dsb_slot: str = 'auto',
+        dsb_test: bool = False,
+    ):
         self.kill_event.clear()
         with self._config_lock:
             rally_pref = copy.deepcopy(self._rally_preference)
             dig_strategy = self._dig_strategy
         if name == 'rally':
             task = TASK_MAP[name](self.driver, rally_pref)
-        elif name in ('gather', 'learn_squads', 'shield'):
+        elif name in ('gather', 'learn_squads', 'shield', 'dsb_records'):
             task = self._build_task_instance(name)
         else:
             task = TASK_MAP[name](self.driver)
@@ -3535,6 +3604,31 @@ class BotEngine:
                 ok = self._handle_shield_result(result, scheduled=False)
                 icon = '✅' if ok else '❌'
                 self._notify(f"{icon} Task '{name}' {'succeeded.' if ok else 'failed.'}")
+                return
+            if name == 'dsb_records':
+                forced_slot = build_forced_dsb_slot(
+                    self._now_jst(),
+                    getattr(task, 'cfg', normalize_dsb_config({'enabled': True})),
+                    forced_slot=str(dsb_slot or 'auto'),
+                    is_test=bool(dsb_test),
+                )
+                if forced_slot is None:
+                    self._notify(f"❌ Unknown DSB slot '{dsb_slot}'.")
+                    return
+                self._reset_frozen_watchdog()
+                res = task.run(forced_slot)
+                status = str((res or {}).get('status') or 'completed') if isinstance(res, dict) else 'completed'
+                if status == 'not_implemented':
+                    self._notify(
+                        f"⚠️ DSB Records ({forced_slot['slot_name']}): skipped (Thursday templates pending)."
+                    )
+                else:
+                    imgs = int((res or {}).get('images_captured', 0) or 0) if isinstance(res, dict) else 0
+                    rows = int((res or {}).get('rows_parsed', 0) or 0) if isinstance(res, dict) else 0
+                    test_tag = '[TEST] ' if forced_slot.get('is_test') else ''
+                    self._notify(
+                        f"✅ {test_tag}DSB Records ({forced_slot['slot_name']}) complete: {rows} rows ({imgs} page(s))."
+                    )
                 return
             if name == 'rally':
                 _, idle_squads = self._eligible_rally_check()
@@ -5120,6 +5214,66 @@ class BotEngine:
             self._reset_frozen_watchdog()
         return True
 
+    def _run_scheduled_dsb_check(self) -> bool:
+        with self._config_lock:
+            dsb_cfg = dict(self._dsb_cfg)
+        if not dsb_cfg.get('enabled') or time.monotonic() < self._dsb_cooldown_until:
+            return False
+
+        due = resolve_due_dsb_slot(
+            self._now_jst(),
+            dsb_cfg,
+            state_store=self._dsb_state_store,
+        )
+        if due is None or float(due.get('wait_seconds', 0.0)) > 0.0:
+            return False
+
+        slot_key = str(due.get('slot_key') or '')
+        task = self._build_task_instance('dsb_records')
+        self._wire_task_notifiers(task)
+        print(f"[Engine] Triggering scheduled DSB Records (slot={slot_key})")
+        self._reset_frozen_watchdog()
+        prev_task = self.current_task
+        self.current_task = 'dsb_records'
+        try:
+            res = task.run(due)
+            status = str((res or {}).get('status') or 'completed') if isinstance(res, dict) else 'completed'
+            if status == 'not_implemented':
+                # Avoid retrying uncalibrated Thursday members slot every cycle
+                self._dsb_cooldown_until = time.monotonic() + 21600.0
+                self._notify(
+                    f"⚠️ Scheduled DSB Records ({due['slot_name']}): skipped (Thursday templates pending)."
+                )
+            else:
+                self._dsb_fail_slot_key = ''
+                self._dsb_fail_attempts = 0
+                self._dsb_cooldown_until = 0.0
+                imgs = int((res or {}).get('images_captured', 0) or 0) if isinstance(res, dict) else 0
+                rows = int((res or {}).get('rows_parsed', 0) or 0) if isinstance(res, dict) else 0
+                self._notify(
+                    f"✅ Scheduled DSB Records ({due['slot_name']}) complete: {rows} rows ({imgs} page(s))."
+                )
+        except TaskKilled:
+            raise
+        except Exception as e:
+            if slot_key == self._dsb_fail_slot_key:
+                self._dsb_fail_attempts += 1
+            else:
+                self._dsb_fail_slot_key = slot_key
+                self._dsb_fail_attempts = 1
+            if self._dsb_fail_attempts >= 3:
+                self._dsb_cooldown_until = time.monotonic() + 21600.0
+                note = ' (paused after 3 attempts; use /record_dsb main to retry)'
+            else:
+                backoff_s = (300.0, 900.0, 3600.0)[min(self._dsb_fail_attempts - 1, 2)]
+                self._dsb_cooldown_until = time.monotonic() + backoff_s
+                note = ''
+            self._notify(f"❌ Scheduled DSB Records ({due['slot_name']}) failed: {e}{note}")
+        finally:
+            self.current_task = prev_task
+            self._reset_frozen_watchdog()
+        return True
+
     def _maybe_cleanup_old_captures(self):
         now_mono = time.monotonic()
         if now_mono - self._last_capture_cleanup_ts < self.CAPTURE_CLEANUP_INTERVAL_SECONDS:
@@ -5376,6 +5530,9 @@ class BotEngine:
             if self.exit_event.is_set():
                 return True
             if self._run_scheduled_shield_check():
+                frame_cache.clear()
+                return
+            if self._run_scheduled_dsb_check():
                 frame_cache.clear()
                 return
             with self._config_lock:

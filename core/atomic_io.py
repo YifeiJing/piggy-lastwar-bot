@@ -10,7 +10,7 @@ import tempfile
 import time
 from typing import Optional
 
-PROTECTED_BUSY_PHASES = frozenset({'dig', 'screenshot', 'vs_capture', 'shield'})
+PROTECTED_BUSY_PHASES = frozenset({'dig', 'screenshot', 'vs_capture', 'dsb_capture', 'shield'})
 
 
 def remove_file_retry(
