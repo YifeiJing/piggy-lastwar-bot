@@ -595,7 +595,7 @@ def _parse_alt_trigger_args(payload: str) -> list:
 def _consume_run_vs_flag(flag_path: str):
     """Read and remove logs_alt/.run_vs_records, returning (slot, target_day, is_test) or None.
 
-    Expects JSON ``{"slot": "<daily|sat_weekly|sun_close>", "target_day": "<optional>", "test": <optional bool>}``.
+    Expects JSON ``{"slot": "<daily|sat_weekly|sun_close|contribute>", "target_day": "<optional>", "test": <optional bool>}``.
     Validates that `slot` is a non-empty string and falls back to `'auto'` (with
     `target_day=None`, `is_test=False`) if the file is empty or contains invalid/non-dict JSON.
     """

@@ -102,20 +102,42 @@ class TestVSRecordsParsingAndSchedule(unittest.TestCase):
             self.assertEqual(due_sat_pre['slot_name'], 'sat_weekly')
             self.assertEqual(due_sat_pre['wait_seconds'], 180.0)
 
-        # Sun 10:50 JST -> sun_close targeting current game day (Saturday = 6)
+        # Sun 10:50 JST -> sun_close targeting current game day (Saturday = 6) with 4 stages
         sun_1050 = datetime(2026, 12, 27, 10, 50, tzinfo=JST)
         due_sun = resolve_due_vs_slot(sun_1050, cfg)
         self.assertEqual(due_sun['slot_name'], 'sun_close')
+        self.assertEqual(
+            due_sun['stages'],
+            ['daily', 'weekly', 'contribute', 'contribute_unqualified'],
+        )
         self.assertEqual(due_sun['target_weekday'], 6)
         self.assertEqual(resolve_target_vs_weekday(sun_1050, 'current_day'), 6)
         self.assertEqual(due_sun['week_monday'], '2026-12-21')
 
-        # Upcoming pinned entries from Sun 10:30 include sun_close at 10:50 with pin=True
+        # Upcoming pinned entries from Sun 10:30 include sun_close at 10:50 (and no separate Sun 21:00 slot)
         sun_1030 = datetime(2026, 12, 27, 10, 30, tzinfo=JST)
         entries = compute_next_vs_entries(sun_1030, cfg)
         self.assertTrue(entries)
         self.assertEqual(entries[0]['reason'], 'VS sun_close')
         self.assertTrue(entries[0]['pin'])
+        self.assertFalse(any(e['reason'] == 'VS sun_contribute' for e in entries))
+
+        # Manual-only forced slot 'contribute' runs both Top N and unqualified (<40K)
+        sun_2100 = datetime(2026, 12, 27, 21, 0, tzinfo=JST)
+        forced_contrib_both = resolve_due_vs_slot(sun_2100, cfg, forced_slot='contribute')
+        self.assertIsNotNone(forced_contrib_both)
+        self.assertEqual(forced_contrib_both['slot_name'], 'contribute')
+        self.assertEqual(forced_contrib_both['stages'], ['contribute', 'contribute_unqualified'])
+        self.assertEqual(forced_contrib_both['target_weekday'], 7)
+        self.assertEqual(forced_contrib_both['week_monday'], '2026-12-21')
+
+        # Legacy manual alias 'contribute_unqualified' still resolves cleanly on demand
+        forced_contrib = resolve_due_vs_slot(sun_2100, cfg, forced_slot='contribute_unqualified')
+        self.assertIsNotNone(forced_contrib)
+        self.assertEqual(forced_contrib['slot_name'], 'contribute_unqualified')
+        self.assertEqual(forced_contrib['stages'], ['contribute_unqualified'])
+        self.assertEqual(forced_contrib['target_weekday'], 7)
+        self.assertEqual(forced_contrib['week_monday'], '2026-12-21')
 
 
 class TestMuMuGalleryAndInputText(unittest.TestCase):
@@ -762,7 +784,10 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                 if code == 7:
                     return [_box(450, 180, 550, 220)], ['每周']
                 if code == 8:
-                    return [_box(100, 100, 140, 140)], ['31']
+                    return (
+                        [_box(100, 100, 140, 140), _box(690, 60, 830, 90), _box(690, 260, 830, 290)],
+                        ['31', '50000', '20000'],
+                    )
                 if code == 9:
                     if cropped.shape[0] > 200:
                         return [_box(350, 470, 550, 530)], ['VS Records']
@@ -776,7 +801,8 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             sun_1050 = datetime(2026, 12, 27, 10, 50, tzinfo=JST)
             slot = resolve_due_vs_slot(sun_1050, cfg)
 
-            # 1. Combined sun_close emits 12 Telegram progress notifications AND exact interleaved chat texts + images
+            # 1. Combined sun_close emits 16 Telegram progress notifications AND exact interleaved chat texts + images
+            #    and reuses the already-open Weekly Contribution screen for contribute_unqualified.
             events = []
             chat_timeline = []
 
@@ -808,6 +834,8 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             )
             res1 = task1.run(slot)
             self.assertEqual(res1['status'], 'completed')
+            # Alliance entry (820, 1140) should only be tapped ONCE across contribute + contribute_unqualified
+            self.assertEqual(drv1.taps.count((820, 1140)), 1)
             self.assertEqual(
                 events,
                 [
@@ -817,12 +845,16 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     '[AltBot: alt1] VS weekly Top 30 (end of Saturday) capture complete (1 image(s))',
                     '[AltBot: alt1] Starting Alliance contribute Top 30 capture...',
                     '[AltBot: alt1] Alliance contribute Top 30 capture complete (1 image(s))',
+                    '[AltBot: alt1] Starting Alliance contribute unqualified (< 40K) capture...',
+                    '[AltBot: alt1] Alliance contribute unqualified (< 40K) capture complete (1 image(s))',
                     '[AltBot: alt1] Sending VS daily (Saturday) screenshots to VS Records (1 image(s))...',
                     '[AltBot: alt1] VS daily (Saturday) screenshots sent -> VS Records (1/1 image(s))',
                     '[AltBot: alt1] Sending VS weekly Top 30 (end of Saturday) screenshots to VS Records (1 image(s))...',
                     '[AltBot: alt1] VS weekly Top 30 (end of Saturday) screenshots sent -> VS Records (1/1 image(s))',
                     '[AltBot: alt1] Sending Alliance contribute Top 30 screenshots to VS Records (1 image(s))...',
                     '[AltBot: alt1] Alliance contribute Top 30 screenshots sent -> VS Records (1/1 image(s))',
+                    '[AltBot: alt1] Sending Alliance contribute unqualified (< 40K) screenshots to VS Records (1 image(s))...',
+                    '[AltBot: alt1] Alliance contribute unqualified (< 40K) screenshots sent -> VS Records (1/1 image(s))',
                 ],
             )
             self.assertEqual(
@@ -838,6 +870,9 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     'IMAGE',
                     ('TEXT', 'Finished sending alliance contribute Top 30 screenshots (1/1), captured time 2026-12-27 10:50:00 JST'),
                     ('TEXT', 'Alliance contribute Top 30 Summary:\n(no rows extracted)'),
+                    'IMAGE',
+                    ('TEXT', 'Finished sending alliance contribute unqualified (< 40K) screenshots (1/1), captured time 2026-12-27 10:50:00 JST'),
+                    ('TEXT', 'Alliance contribute unqualified (< 40K) Summary:\n(no rows extracted)'),
                 ],
             )
 
@@ -2424,24 +2459,26 @@ class TestVSSafeYieldAndPhaseProtection(unittest.TestCase):
                 mock.patch.object(task, '_capture_daily_stage', side_effect=lambda r, s, c: fake_stage('daily', r, s, c)),
                 mock.patch.object(task, '_capture_weekly_stage', side_effect=lambda r, s, c: fake_stage('weekly', r, s, c)),
                 mock.patch.object(task, '_capture_contribute_stage', side_effect=lambda r, s, c: fake_stage('contribute', r, s, c)),
+                mock.patch.object(task, '_capture_contribute_unqualified_stage', side_effect=lambda r, s, c: fake_stage('contribute_unqualified', r, s, c)),
                 mock.patch.object(task, '_return_to_world_map', side_effect=lambda **_kw: captured_stages.append(('world_map', phases[-1] if phases else None))) as mock_wmap,
             ):
                 res = task.run(sun_slot)
 
-            # All 3 capture stages completed under phase='vs_capture', followed by phase=None before Gate A
+            # All 4 capture stages completed under phase='vs_capture', followed by phase=None before Gate A
             self.assertEqual(
                 [st for st in captured_stages if st[0] != 'world_map'],
                 [
                     ('daily', 'vs_capture'),
                     ('weekly', 'vs_capture'),
                     ('contribute', 'vs_capture'),
+                    ('contribute_unqualified', 'vs_capture'),
                 ],
             )
             self.assertEqual(phases, ['vs_capture', None])
             self.assertGreaterEqual(mock_wmap.call_count, 1)
             self.assertEqual(res['status'], 'yielded_before_upload')
             self.assertTrue(res['yielded'])
-            self.assertEqual(res['images_captured'], 3)
+            self.assertEqual(res['images_captured'], 4)
             self.assertEqual(res['images_sent'], 0)
             self.assertEqual(drv.pushed, [])  # Never pushed or uploaded to album!
 
@@ -2450,7 +2487,7 @@ class TestVSSafeYieldAndPhaseProtection(unittest.TestCase):
             self.assertIsNotNone(saved['active_slot'])
             self.assertEqual(saved['completed_slots'], {})
             self.assertTrue(store.has_pending_uploads())
-            self.assertEqual(len(saved['active_slot']['images']), 3)
+            self.assertEqual(len(saved['active_slot']['images']), 4)
             self.assertTrue(all(not img['sent'] for img in saved['active_slot']['images']))
 
     def test_vs_run_and_flush_yield_mid_upload_preserving_remaining_pending_uploads(self):
@@ -2530,6 +2567,587 @@ class TestVSSafeYieldAndPhaseProtection(unittest.TestCase):
             self.assertIsNone(saved2['active_slot'])
             self.assertIn(daily_slot['slot_key'], saved2['completed_slots'])
             self.assertFalse(store.has_pending_uploads())
+
+
+class TestSunContributeUnqualified(unittest.TestCase):
+    def _make_contribute_env(self, tmp, *, all_reached=False):
+        out_dir = os.path.join(tmp, 'vs_records')
+        names = [
+            'world', 'alliance_menu', 'rank_power', 'rank_contrib_daily',
+            'contrib_bottom', 'contrib_top',
+            'chat_list', 'chat_room', 'chat_drawer', 'album_grid', 'album_confirm',
+        ]
+        screens = {
+            name: np.full((1600, 900, 3), idx, dtype=np.uint8)
+            for idx, name in enumerate(names, start=1)
+        }
+        screens['contrib_top'][400:520, 200:450] = 210
+
+        def on_tap(drv, pt):
+            if drv.state == 'world' and pt == (720, 1480):
+                drv.state = 'alliance_menu'
+            elif drv.state == 'world' and pt == (400, 1500):
+                drv.state = 'chat_list'
+            elif drv.state == 'alliance_menu' and pt == (450, 980):
+                drv.state = 'rank_power'
+            elif drv.state == 'rank_power' and pt == (740, 180):
+                drv.state = 'rank_contrib_daily'
+            elif drv.state == 'rank_contrib_daily' and pt == (410, 220):
+                drv.state = 'contrib_bottom'
+            elif drv.state in ('contrib_bottom', 'contrib_top') and pt == (60, 1500):
+                drv.state = 'world'
+            elif drv.state == 'chat_list' and pt == (550, 720):
+                drv.state = 'chat_room'
+            elif drv.state == 'chat_room' and pt == (795, 1290):
+                drv.state = 'chat_drawer'
+            elif drv.state == 'chat_drawer' and pt == (140, 1440):
+                drv.state = 'album_grid'
+            elif drv.state == 'album_grid' and pt in ((110, 1143), (337, 1143)):
+                drv.state = 'album_confirm'
+            elif drv.state == 'album_confirm' and pt == (600, 890):
+                drv.state = 'chat_room'
+            elif drv.state == 'chat_room' and pt == (60, 1500):
+                drv.state = 'world'
+
+        def on_swipe(drv, sw):
+            _, y1, _, y2 = sw
+            if y2 < y1 and drv.state == 'contrib_bottom':
+                drv.state = 'contrib_bottom'
+            elif y2 > y1 and drv.state == 'contrib_bottom':
+                drv.state = 'contrib_top'
+
+        def match_fn(screen, tpl, scan_area):
+            code = int(screen[0, 0, 0])
+            if code == 1 and tpl == 'base_btn.png':
+                return (830, 1520)
+            if code == 1 and tpl == 'alliance_entry.png':
+                return (720, 1480)
+            if code in (5, 6, 8) and tpl == 'go_back_btn.png':
+                return (60, 1500)
+            if code == 8 and tpl == 'chat_plus_btn.png':
+                return (795, 1290)
+            if code == 8 and tpl == 'chat_input_box.png':
+                return (280, 1290)
+            if code == 8 and tpl == 'send_msg_btn.png':
+                return (815, 1290)
+            if code == 9 and tpl == 'chat_album_btn.png':
+                return (140, 1440)
+            if code == 11 and tpl == 'chat_album_send_btn.png':
+                return (600, 890)
+            return None
+
+        def boxes_fn(cropped):
+            h, w = cropped.shape[:2]
+            code = int(cropped[0, 0, 0])
+            if code == 2:
+                return [_box(350, 260, 470, 300)], ['实力排行']
+            if code == 3:
+                return [_box(700, 160, 780, 200)], ['捐献']
+            if code == 4:
+                return [_box(370, 200, 450, 240)], ['每周']
+            if code == 5:
+                # Tight right-side cell crop for single-digit '0' fallback rescan
+                if w <= 220 and h <= 120:
+                    return [_box(60, 20, 90, 50)], ['0']
+                if all_reached:
+                    return (
+                        [
+                            _box(70, 80, 120, 120), _box(290, 80, 330, 120), _box(350, 80, 520, 120), _box(720, 80, 830, 120),
+                            _box(70, 220, 120, 260), _box(290, 220, 330, 260), _box(350, 220, 520, 260), _box(720, 220, 830, 260),
+                        ],
+                        ['88', 'R3', 'ActiveA', '45000', '89', 'R3', 'ActiveB', '40000'],
+                    )
+                # Bottom page: rank 88 (12000), rank 89 (4600), rank 90 (missing '0' caught by rescan!)
+                return (
+                    [
+                        _box(70, 80, 120, 120), _box(290, 80, 330, 120), _box(350, 80, 520, 120), _box(720, 80, 830, 120),
+                        _box(70, 220, 120, 260), _box(290, 220, 330, 260), _box(350, 220, 520, 260), _box(720, 220, 830, 260),
+                        _box(70, 360, 120, 400), _box(290, 360, 330, 400), _box(350, 360, 520, 400),
+                    ],
+                    [
+                        '88', 'R2', 'ExampleC', '12000',
+                        '89', 'R1', 'Olivia小小明', '4600',
+                        '90', 'R1', 'ZeroGuy',
+                    ],
+                )
+            if code == 6:
+                # Top transition page: rank 85 >= 40K (stops scroll), rank 86 < 40K, rank 88 overlaps bottom page
+                return (
+                    [
+                        _box(70, 80, 120, 120), _box(290, 80, 330, 120), _box(350, 80, 520, 120), _box(720, 80, 830, 120),
+                        _box(70, 220, 120, 260), _box(290, 220, 330, 260), _box(350, 220, 520, 260), _box(720, 220, 830, 260),
+                        _box(70, 360, 120, 400), _box(290, 360, 330, 400), _box(350, 360, 520, 400), _box(720, 360, 830, 400),
+                    ],
+                    [
+                        '85', 'R3', 'QualifiedTop', '42000',
+                        '86', 'R3', 'ExampleA', '38500',
+                        '88', 'R2', 'ExampleC', '12000',
+                    ],
+                )
+            if code == 7:
+                if h <= 120:
+                    return [_box(300, 30, 380, 70)], ['私聊']
+                return [_box(350, 480, 550, 520)], ['VS Records']
+            if code == 8:
+                return [_box(250, 40, 450, 80)], ['VS Records']
+            return [], []
+
+        return out_dir, screens, on_tap, on_swipe, match_fn, boxes_fn
+
+    def test_sun_contribute_unqualified_full_flow_json_chat_and_notifications(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir, screens, on_tap, on_swipe, match_fn, boxes_fn = self._make_contribute_env(tmp)
+            state_path = os.path.join(tmp, 'vs_state.json')
+            cfg = normalize_vs_config({'enabled': True, 'contribute_score_min': 40_000})
+            drv = _DummyVSDriver(screens, on_tap=on_tap, on_swipe=on_swipe)
+            notifications = []
+            now_dt = datetime(2026, 12, 27, 21, 0, 18, tzinfo=JST)
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: now_dt,
+                notify_fn=notifications.append,
+            )
+
+            slot = resolve_due_vs_slot(now_dt, cfg, forced_slot='contribute_unqualified')
+            self.assertEqual(slot['slot_name'], 'contribute_unqualified')
+            res = task.run(slot)
+
+            self.assertEqual(res['status'], 'completed')
+            self.assertEqual(res['target_weekday'], 7)
+            self.assertEqual(res['images_captured'], 2)
+            self.assertEqual(res['images_sent'], 2)
+            self.assertFalse(res['contribute_unqualified_all_reached'])
+            self.assertEqual(res['contribute_unqualified_below_count'], 4)
+            self.assertEqual(res['contribute_threshold_label'], '40K')
+
+            week_dir = os.path.join(out_dir, 'week_2026-12-21')
+            self.assertTrue(os.path.isfile(os.path.join(week_dir, 'weekly_contribute_unqualified_01.png')))
+            self.assertTrue(os.path.isfile(os.path.join(week_dir, 'weekly_contribute_unqualified_02.png')))
+
+            json_path = os.path.join(week_dir, 'weekly_contribute_unqualified.json')
+            self.assertTrue(os.path.isfile(json_path))
+            with open(json_path, 'r', encoding='utf-8') as f:
+                saved_json = json.load(f)
+            self.assertEqual(saved_json['week'], '2026-12-21')
+            self.assertEqual(saved_json['threshold'], 40000)
+            self.assertEqual(saved_json['count'], 4)
+            self.assertEqual(
+                saved_json['members'],
+                [
+                    {'rank': 86, 'name': 'R3 ExampleA', 'score': 38500},
+                    {'rank': 88, 'name': 'R2 ExampleC', 'score': 12000},
+                    {'rank': 89, 'name': 'R1 Olivia小小明', 'score': 4600},
+                    {'rank': 90, 'name': 'R1 ZeroGuy', 'score': 0},
+                ],
+            )
+
+            # In-game VS Records chat texts: pre-capture, finish, summary (R1/R2/R3 prefix, NO #rank)
+            self.assertEqual(
+                drv.texts[0],
+                'Starting Alliance contribute unqualified (< 40K) records capture',
+            )
+            self.assertEqual(
+                drv.texts[1],
+                'Finished sending alliance contribute unqualified (< 40K) screenshots (2/2), captured time 2026-12-27 21:00:18 JST',
+            )
+            self.assertEqual(
+                drv.texts[2],
+                '\n'.join([
+                    'Alliance contribute unqualified (< 40K, 4 members) Summary:',
+                    '- R3 ExampleA: 38,500',
+                    '- R2 ExampleC: 12,000',
+                    '- R1 Olivia小小明: 4,600',
+                    '- R1 ZeroGuy: 0',
+                ]),
+            )
+
+            # Telegram notifications sequence
+            self.assertEqual(
+                notifications,
+                [
+                    '[AltBot: alt1] Starting Alliance contribute unqualified (< 40K) capture...',
+                    '[AltBot: alt1] Alliance contribute unqualified (< 40K) capture complete (2 image(s))',
+                    '[AltBot: alt1] Sending Alliance contribute unqualified (< 40K) screenshots to VS Records (2 image(s))...',
+                    '[AltBot: alt1] Alliance contribute unqualified (< 40K) screenshots sent -> VS Records (2/2 image(s))',
+                    '[AltBot: alt1] Alliance contribute unqualified (< 40K) summary sent: 4 member(s) < 40K',
+                ],
+            )
+
+    def test_sun_contribute_all_reached_skips_upload_and_writes_empty_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir, screens, on_tap, on_swipe, match_fn, boxes_fn = self._make_contribute_env(
+                tmp, all_reached=True
+            )
+            state_path = os.path.join(tmp, 'vs_state.json')
+            cfg = normalize_vs_config({'enabled': True, 'contribute_score_min': 40_000})
+            drv = _DummyVSDriver(screens, on_tap=on_tap, on_swipe=on_swipe)
+            notifications = []
+            now_dt = datetime(2026, 12, 27, 21, 0, 18, tzinfo=JST)
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: now_dt,
+                notify_fn=notifications.append,
+            )
+
+            slot = resolve_due_vs_slot(now_dt, cfg, forced_slot='contribute_unqualified')
+            res = task.run(slot)
+
+            self.assertEqual(res['status'], 'completed')
+            self.assertEqual(res['images_captured'], 0)
+            self.assertEqual(res['images_sent'], 0)
+            self.assertTrue(res['contribute_unqualified_all_reached'])
+            self.assertEqual(res['contribute_unqualified_below_count'], 0)
+            self.assertEqual(drv.pushed, [])
+
+            json_path = os.path.join(out_dir, 'week_2026-12-21', 'weekly_contribute_unqualified.json')
+            with open(json_path, 'r', encoding='utf-8') as f:
+                saved_json = json.load(f)
+            self.assertEqual(saved_json['count'], 0)
+            self.assertEqual(saved_json['members'], [])
+
+            self.assertEqual(
+                drv.texts,
+                [
+                    'Starting Alliance contribute unqualified (< 40K) records capture',
+                    'Alliance contribute weekly: All members reached 40K!',
+                ],
+            )
+            self.assertEqual(
+                notifications,
+                [
+                    '[AltBot: alt1] Starting Alliance contribute unqualified (< 40K) capture...',
+                    '[AltBot: alt1] Alliance contribute weekly: All members reached 40K!',
+                ],
+            )
+
+    def test_manual_contribute_slot_runs_top_and_unqualified_reusing_screen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir, screens, on_tap, on_swipe, match_fn, boxes_fn = self._make_contribute_env(tmp)
+            state_path = os.path.join(tmp, 'vs_state.json')
+            cfg = normalize_vs_config({
+                'enabled': True,
+                'contribute_top_rank': 2,
+                'contribute_score_min': 40_000,
+            })
+
+            # Add a Top-2 page when first opening 每周; swiping down transitions to contrib_bottom
+            screens['contrib_rank_top'] = np.full((1600, 900, 3), 12, dtype=np.uint8)
+            screens['contrib_rank_top'][300:360, 150:350] = 180
+
+            def on_tap_both(drv, pt):
+                if drv.state == 'rank_contrib_daily' and pt == (410, 220):
+                    drv.state = 'contrib_rank_top'
+                    return
+                if drv.state == 'contrib_rank_top' and pt == (60, 1500):
+                    drv.state = 'world'
+                    return
+                on_tap(drv, pt)
+
+            def on_swipe_both(drv, sw):
+                _, y1, _, y2 = sw
+                if y2 < y1 and drv.state == 'contrib_rank_top':
+                    drv.state = 'contrib_bottom'
+                    return
+                on_swipe(drv, sw)
+
+            def match_fn_both(screen, tpl, scan_area):
+                if int(screen[0, 0, 0]) == 12 and tpl == 'go_back_btn.png':
+                    return (60, 1500)
+                return match_fn(screen, tpl, scan_area)
+
+            def boxes_fn_both(cropped):
+                if int(cropped[0, 0, 0]) == 12:
+                    return (
+                        [
+                            _box(70, 80, 120, 120), _box(290, 80, 330, 120), _box(350, 80, 520, 120), _box(720, 80, 830, 120),
+                            _box(70, 220, 120, 260), _box(290, 220, 330, 260), _box(350, 220, 520, 260), _box(720, 220, 830, 260),
+                        ],
+                        ['1', 'R3', 'TopOne', '109900', '2', 'R4', 'TopTwo', '98000'],
+                    )
+                return boxes_fn(cropped)
+
+            drv = _DummyVSDriver(screens, on_tap=on_tap_both, on_swipe=on_swipe_both)
+            now_dt = datetime(2026, 12, 27, 12, 30, 0, tzinfo=JST)
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn_both),
+                ocr_engine=_StubOCR(boxes_fn_both),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: now_dt,
+            )
+
+            slot = resolve_due_vs_slot(now_dt, cfg, forced_slot='contribute')
+            res = task.run(slot)
+
+            self.assertEqual(res['status'], 'completed')
+            self.assertEqual(res['counts'], {'contribute': 1, 'contribute_unqualified': 2})
+            self.assertEqual(res['images_sent'], 3)
+            # Alliance entry tapped only ONCE (screen reused for contribute_unqualified)
+            self.assertEqual(drv.taps.count((720, 1480)), 1)
+
+            week_dir = os.path.join(out_dir, 'week_2026-12-21')
+            self.assertTrue(os.path.isfile(os.path.join(week_dir, 'weekly_contribute_sun_01.png')))
+            self.assertTrue(os.path.isfile(os.path.join(week_dir, 'weekly_contribute_unqualified_01.png')))
+            self.assertTrue(os.path.isfile(os.path.join(week_dir, 'weekly_contribute_unqualified_02.png')))
+
+            with open(os.path.join(week_dir, 'contribute_ranking.json'), 'r', encoding='utf-8') as f:
+                top_json = json.load(f)
+            self.assertEqual(top_json['snapshots']['7']['weekday_en'], 'Sunday')
+            self.assertEqual(top_json['snapshots']['7']['weekday_zh'], '星期日')
+            self.assertEqual(
+                [m['name'] for m in top_json['snapshots']['7']['members']],
+                ['R3 TopOne', 'R4 TopTwo'],
+            )
+
+            with open(os.path.join(week_dir, 'weekly_contribute_unqualified.json'), 'r', encoding='utf-8') as f:
+                unq_json = json.load(f)
+            self.assertEqual(unq_json['count'], 4)
+
+            self.assertEqual(
+                drv.texts[0],
+                'Starting Alliance contribute Top 2 + unqualified (< 40K) records capture',
+            )
+            self.assertIn('Alliance contribute Top 2 Summary:\n1: R3 TopOne\n2: R4 TopTwo', drv.texts)
+            self.assertIn(
+                'Alliance contribute unqualified (< 40K, 4 members) Summary:\n'
+                '- R3 ExampleA: 38,500\n'
+                '- R2 ExampleC: 12,000\n'
+                '- R1 Olivia小小明: 4,600\n'
+                '- R1 ZeroGuy: 0',
+                drv.texts,
+            )
+
+    def test_contribute_error_notice_says_contribution_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir, screens, on_tap, on_swipe, match_fn, boxes_fn = self._make_contribute_env(tmp)
+            state_path = os.path.join(tmp, 'vs_state.json')
+            cfg = normalize_vs_config({'enabled': True})
+            drv = _DummyVSDriver(screens, on_tap=on_tap, on_swipe=on_swipe)
+            now_dt = datetime(2026, 12, 27, 12, 55, 0, tzinfo=JST)
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: now_dt,
+                will_retry_on_error=True,
+            )
+            slot = resolve_due_vs_slot(now_dt, cfg, forced_slot='contribute', is_test=True)
+            with mock.patch.object(
+                task,
+                '_capture_contribute_stage',
+                side_effect=VSRecordsError("OCR target not found: '实力排行'"),
+            ):
+                with self.assertRaises(VSRecordsError):
+                    task.run(slot)
+            self.assertIn('[TEST] Contribution records error, will retry shortly.', drv.texts)
+
+            # Also verify non-retry plain error notice on contribute_unqualified failure during sun_close
+            drv2 = _DummyVSDriver(screens, on_tap=on_tap, on_swipe=on_swipe)
+            task2 = VSRecordsTask(
+                driver=drv2,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=os.path.join(tmp, 'out2'),
+                state_path=os.path.join(tmp, 'vs_state2.json'),
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: datetime(2026, 12, 27, 10, 52, 0, tzinfo=JST),
+                will_retry_on_error=False,
+            )
+            sun_slot = resolve_due_vs_slot(datetime(2026, 12, 27, 10, 52, 0, tzinfo=JST), cfg)
+            with (
+                mock.patch.object(task2, '_capture_daily_stage'),
+                mock.patch.object(task2, '_capture_weekly_stage'),
+                mock.patch.object(task2, '_capture_contribute_stage'),
+                mock.patch.object(
+                    task2,
+                    '_capture_contribute_unqualified_stage',
+                    side_effect=VSRecordsError('scroll error'),
+                ),
+            ):
+                with self.assertRaises(VSRecordsError):
+                    task2.run(sun_slot)
+            self.assertIn('Contribution records error.', drv2.texts)
+
+    def test_open_weekly_contribute_scrolls_alliance_menu_when_power_rank_hidden(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir, screens, on_tap, on_swipe, match_fn, boxes_fn = self._make_contribute_env(tmp)
+            screens['alliance_menu_scrolled'] = np.full((1600, 900, 3), 13, dtype=np.uint8)
+            state_path = os.path.join(tmp, 'vs_state.json')
+            cfg = normalize_vs_config({'enabled': True})
+
+            def on_tap_scroll(drv, pt):
+                if drv.state == 'alliance_menu_scrolled' and pt == (450, 980):
+                    drv.state = 'rank_power'
+                    return
+                on_tap(drv, pt)
+
+            def on_swipe_scroll(drv, sw):
+                _, y1, _, y2 = sw
+                if drv.state == 'alliance_menu' and y2 < y1:
+                    drv.state = 'alliance_menu_scrolled'
+                    return
+                on_swipe(drv, sw)
+
+            def boxes_fn_scroll(cropped):
+                code = int(cropped[0, 0, 0])
+                if code == 2:
+                    # Initial alliance menu has no '实力排行' visible yet
+                    return [_box(200, 200, 360, 240)], ['同盟科技']
+                if code == 13:
+                    # Revealed after scrolling down
+                    return [_box(350, 260, 470, 300)], ['实力排行']
+                return boxes_fn(cropped)
+
+            drv = _DummyVSDriver(screens, on_tap=on_tap_scroll, on_swipe=on_swipe_scroll)
+            task = VSRecordsTask(
+                driver=drv,
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(match_fn),
+                ocr_engine=_StubOCR(boxes_fn_scroll),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: datetime(2026, 12, 27, 13, 0, tzinfo=JST),
+            )
+            task._open_weekly_contribute_ranking(cutoff_dt=None)
+            self.assertEqual(drv.state, 'contrib_bottom')
+            self.assertIn((300, 1120, 300, 760), drv.swipes)
+            self.assertTrue(task._on_weekly_contribute_screen)
+
+    def test_contrib_badge_rescan_recovers_missing_r1_to_r5_and_normalizes_space(self):
+        img = np.zeros((1600, 900, 3), dtype=np.uint8)
+        precomputed_top = [
+            ([80, 420, 120, 460], '4', 1.0),
+            ([284, 415, 326, 445], 'R4', 1.0),
+            ([335, 415, 450, 450], 'ψ魔靈Ψ', 1.0),
+            ([715, 415, 825, 445], '71700', 1.0),
+            ([80, 580, 120, 620], '5', 1.0),
+            ([338, 575, 505, 610], '随心Mitsui', 1.0),
+            ([715, 575, 825, 608], '69850', 1.0),
+        ]
+
+        class _BadgeOCR:
+            def __init__(self, badge_text):
+                self.badge_text = badge_text
+                self.calls = 0
+
+            def extract_items(self, image, scan_area=None):
+                self.calls += 1
+                return [(self.badge_text, [10, 10, 50, 40], 1.0)]
+
+        badge_ocr = _BadgeOCR('R4')
+        top_rows = VSRecordsTask._extract_ranked_rows(
+            img=None,
+            list_area=(0, 260, 900, 1220),
+            ocr_engine=badge_ocr,
+            precomputed_items=precomputed_top,
+            img_loader=lambda: img,
+            rescan_contrib_badge=True,
+        )
+        self.assertEqual(
+            [(r, n, s) for r, n, s, _sr in top_rows],
+            [(4, 'R4 ψ魔靈Ψ', 71700.0), (5, 'R4 随心Mitsui', 69850.0)],
+        )
+        self.assertEqual(badge_ocr.calls, 1)  # Only rescanned row 5 (row 4 already had R4)
+
+        precomputed_unq = [
+            ([80, 420, 120, 460], '88', 1.0),
+            ([338, 415, 480, 450], 'Imstew2k', 1.0),
+            ([715, 415, 825, 445], '7300', 1.0),
+        ]
+        badge_ocr_r1 = _BadgeOCR('R1')
+        unq_rows = VSRecordsTask._extract_contribute_unqualified_rows(
+            img=None,
+            ocr_engine=badge_ocr_r1,
+            precomputed_items=precomputed_unq,
+            img_loader=lambda: img,
+        )
+        self.assertEqual(
+            [(r, n, s) for r, n, s, _sr in unq_rows],
+            [(88, 'R1 Imstew2k', 7300.0)],
+        )
+        self.assertEqual(badge_ocr_r1.calls, 1)
+
+    def test_fuzzy_dedupe_handles_special_glyphs_and_protects_distinct_similar_names(self):
+        # Same rank -> duplicate even with special-glyph OCR wobble
+        self.assertTrue(
+            VSRecordsTask._is_duplicate_member_row(
+                {'rank': 83, 'name': 'R3 øつきはなę', 'score': 26350.0},
+                'R3 ａつきはなę',
+                26350.0,
+                83,
+            )
+        )
+        # Missing rank + same non-zero score + Latin lookalike wobble -> duplicate
+        self.assertTrue(
+            VSRecordsTask._is_duplicate_member_row(
+                {'rank': 88, 'name': 'R1 Imstew2k', 'score': 7300.0},
+                'Imctow2k',
+                7300.0,
+                None,
+            )
+        )
+        # VS daily (no rank) + same score + 1-char special-glyph wobble -> duplicate
+        self.assertTrue(
+            VSRecordsTask._is_duplicate_member_row(
+                {'name': 'øつきはなę', 'score': 3_250_000.0},
+                'ａつきはなę',
+                3_250_000.0,
+                None,
+            )
+        )
+        # Distinct zero-score accounts with similar names MUST NOT be merged
+        self.assertFalse(
+            VSRecordsTask._is_duplicate_member_row(
+                {'name': 'R4 Olivia小明', 'score': 0.0},
+                'R1 Olivia小小明',
+                0.0,
+                None,
+            )
+        )
+        self.assertFalse(
+            VSRecordsTask._is_duplicate_member_row(
+                {'name': 'Imstew2k', 'score': 0.0},
+                'notstew2k',
+                0.0,
+                None,
+            )
+        )
+        # Different known ranks with same score MUST NOT be merged
+        self.assertFalse(
+            VSRecordsTask._is_duplicate_member_row(
+                {'rank': 65, 'name': 'R3 wyn3', 'score': 38000.0},
+                'R3 NOTcabbage',
+                38000.0,
+                66,
+            )
+        )
 
 
 if __name__ == '__main__':

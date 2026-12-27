@@ -3505,6 +3505,15 @@ def format_cycle_report(summary: dict) -> str:
             except (TypeError, ValueError):
                 daily_below_count = None
         threshold_label = str(summary.get('vs_records_threshold_label') or '7.2M')
+        contrib_unq_all_reached = bool(summary.get('vs_records_contribute_unqualified_all_reached'))
+        raw_contrib_below = summary.get('vs_records_contribute_unqualified_below_count')
+        contrib_below_count = None
+        if raw_contrib_below is not None:
+            try:
+                contrib_below_count = int(raw_contrib_below)
+            except (TypeError, ValueError):
+                contrib_below_count = None
+        contrib_threshold_label = str(summary.get('vs_records_contribute_threshold_label') or '40K')
 
         raw_wd = summary.get('vs_records_target_weekday')
         wd_name = None
@@ -3514,29 +3523,49 @@ def format_cycle_report(summary: dict) -> str:
             except (TypeError, ValueError):
                 wd_name = None
 
+        is_contrib_slot = vs_slot in ('contribute', 'contribute_unqualified')
+        report_label = 'Contribution Records' if is_contrib_slot else 'VS Records'
         if wd_name:
-            prefix = f"{test_prefix}VS Records ({wd_name})"
+            prefix = f"{test_prefix}{report_label} ({wd_name})"
         else:
-            prefix = f"{test_prefix}VS Records: {vs_slot}"
+            prefix = f"{test_prefix}{report_label}: {vs_slot}"
 
-        count_labels = {'daily': 'Daily', 'weekly': 'Weekly', 'contribute': 'Contribute'}
+        count_labels = {
+            'daily': 'Daily',
+            'weekly': 'Weekly',
+            'contribute': 'Contribute',
+            'contribute_unqualified': f'Contribute (< {contrib_threshold_label})',
+        }
         count_parts = []
         daily_rendered = False
+        contrib_unq_rendered = False
         for k, v in vs_counts.items():
             if k == 'daily' and daily_all_reached:
                 count_parts.append(f"Daily: all >= {threshold_label}")
                 daily_rendered = True
+            elif k == 'contribute_unqualified' and contrib_unq_all_reached:
+                count_parts.append(f"Contribute: all >= {contrib_threshold_label}")
+                contrib_unq_rendered = True
             else:
                 count_parts.append(f"{count_labels.get(k, k)} {int(v or 0)}")
         if daily_all_reached and not daily_rendered:
             count_parts.insert(0, f"Daily: all >= {threshold_label}")
+        if contrib_unq_all_reached and not contrib_unq_rendered:
+            count_parts.append(f"Contribute: all >= {contrib_threshold_label}")
         counts_s = ', '.join(count_parts)
         sent_part = f"{vs_sent}/{vs_total} sent to {chat_name}"
 
         detail_parts = []
         if not daily_all_reached and daily_below_count is not None and daily_below_count > 0:
             detail_parts.append(f"{daily_below_count} < {threshold_label}")
-        if not (daily_all_reached and vs_total == 0 and vs_sent == 0):
+        if not contrib_unq_all_reached and contrib_below_count is not None and contrib_below_count > 0:
+            detail_parts.append(f"{contrib_below_count} < {contrib_threshold_label}")
+        all_reached_zero_imgs = (
+            (daily_all_reached or contrib_unq_all_reached)
+            and vs_total == 0
+            and vs_sent == 0
+        )
+        if not all_reached_zero_imgs:
             detail_parts.append(sent_part)
 
         if vs_status == 'failed':
@@ -3967,6 +3996,9 @@ def run_cycle(
         'vs_records_daily_all_reached': False,
         'vs_records_daily_below_count': None,
         'vs_records_threshold_label': '7.2M',
+        'vs_records_contribute_unqualified_all_reached': False,
+        'vs_records_contribute_unqualified_below_count': None,
+        'vs_records_contribute_threshold_label': '40K',
         'crystal_boss_detected': False,
         'crystal_boss_attacks': 0,
         'crystal_boss_remaining_before': None,
@@ -4541,6 +4573,19 @@ def run_cycle(
                             )
                         if vs_res.get('threshold_label'):
                             summary['vs_records_threshold_label'] = str(vs_res.get('threshold_label'))
+                        if 'contribute_unqualified_all_reached' in vs_res:
+                            summary['vs_records_contribute_unqualified_all_reached'] = bool(
+                                vs_res.get('contribute_unqualified_all_reached')
+                            )
+                        if 'contribute_unqualified_below_count' in vs_res:
+                            raw_cb = vs_res.get('contribute_unqualified_below_count')
+                            summary['vs_records_contribute_unqualified_below_count'] = (
+                                int(raw_cb) if raw_cb is not None else None
+                            )
+                        if vs_res.get('contribute_threshold_label'):
+                            summary['vs_records_contribute_threshold_label'] = str(
+                                vs_res.get('contribute_threshold_label')
+                            )
                         if vs_res.get('yielded'):
                             summary['vs_records_yielded'] = True
                             stop_ev.set()
@@ -4552,8 +4597,13 @@ def run_cycle(
                     raise
                 except (VSBaseRelocatedError, VSRecordsError, Exception) as vs_exc:
                     summary['vs_records_status'] = 'failed'
-                    cycle_errors.append(f'VS Records failed: {vs_exc}')
-                    print(f"[-] [alt] VS Records error: {vs_exc}")
+                    is_contrib_slot = str(summary.get('vs_records_slot') or '') in (
+                        'contribute',
+                        'contribute_unqualified',
+                    )
+                    err_label = 'Contribution Records' if is_contrib_slot else 'VS Records'
+                    cycle_errors.append(f'{err_label} failed: {vs_exc}')
+                    print(f"[-] [alt] {err_label} error: {vs_exc}")
                     _capture_error_screenshot_protected()
                     if driver is not None:
                         try:
@@ -5777,7 +5827,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         nargs='?',
         const='auto',
         default='',
-        help='Run VS Records capture & chat upload on the first cycle (optional slot: auto, daily, sat_weekly, sun_close).',
+        help='Run VS Records capture & chat upload on the first cycle (optional slot: auto, daily, sat_weekly, sun_close, contribute).',
     )
     parser.add_argument(
         '--vs-target-day',

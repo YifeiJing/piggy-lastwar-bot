@@ -101,6 +101,7 @@ _ADMIN_BOT_COMMANDS = (
     ('join_dget', 'Run alt bot to apply to DGET'),
     ('record_vs_daily', 'Run VS daily capture/upload on alt bot'),
     ('record_vs_weekly', 'Run VS weekly capture/upload on alt bot'),
+    ('record_contribute', 'Run weekly contribute (Top + <40K) on alt bot'),
 )
 
 _MULTI_USER_BOT_COMMANDS = (
@@ -705,6 +706,7 @@ class TelegramController:
             '/shield alt — activate base shield on alt_main.py now (admin, supervised)\n'
             '/record_vs_daily [today] [test] — VS daily capture/upload on alt_main.py (admin, supervised; today=current day, test=test key)\n'
             '/record_vs_weekly [test] — VS weekly ranking + contribution capture/upload on alt_main.py (admin, supervised)\n'
+            '/record_contribute [test] — weekly contribute (Top N + < 40K) on alt_main.py (admin, supervised)\n'
             '\n'
             '🔧 Other:\n'
             + user_cmds +
@@ -1501,8 +1503,8 @@ class TelegramController:
                     )
                     return
             await msg.reply_text(result.get('message') or '⚠️ /skip_alt_cycle did not take effect.')
-        elif cmd in ('/record_vs_daily', '/record_vs_weekly'):
-            label = '/record_vs_daily' if cmd == '/record_vs_daily' else '/record_vs_weekly'
+        elif cmd in ('/record_vs_daily', '/record_vs_weekly', '/record_contribute'):
+            label = cmd
             if self._get_accessible_users(chat_id) is not None:
                 await msg.reply_text(f'⛔ Admin access required for {label}.')
                 return
@@ -1524,7 +1526,7 @@ class TelegramController:
                 slot = 'daily'
                 target_day = 'current_day' if ('today' in tokens or 'current' in tokens) else None
                 is_test = 'test' in tokens
-            else:
+            elif cmd == '/record_vs_weekly':
                 tokens = [str(a).strip().lower() for a in args]
                 if not tokens:
                     is_test = False
@@ -1535,8 +1537,20 @@ class TelegramController:
                     return
                 slot = 'sat_weekly'
                 target_day = None
+            else:
+                tokens = [str(a).strip().lower() for a in args]
+                if not tokens:
+                    is_test = False
+                elif tokens == ['test']:
+                    is_test = True
+                else:
+                    await msg.reply_text('Usage: /record_contribute [test]')
+                    return
+                slot = 'contribute'
+                target_day = None
 
             trigger_path = _run_vs_records_trigger_path()
+            run_kind = 'Contribution Records' if cmd == '/record_contribute' else 'VS Records'
             try:
                 await asyncio.to_thread(
                     _write_run_vs_records_trigger,
@@ -1546,7 +1560,7 @@ class TelegramController:
                     is_test,
                 )
             except Exception as e:
-                await msg.reply_text(f'❌ Failed to request VS Records run ({label}): {e}')
+                await msg.reply_text(f'❌ Failed to request {run_kind} run ({label}): {e}')
                 return
             notes = []
             if target_day == 'current_day':
@@ -1555,7 +1569,7 @@ class TelegramController:
                 notes.append('TEST mode')
             detail = f" ({', '.join(notes)})" if notes else ''
             await msg.reply_text(
-                f'📊 Launching alt_main.py for VS Records ({slot}{detail}) without stopping main.py.'
+                f'📊 Launching alt_main.py for {run_kind} ({slot}{detail}) without stopping main.py.'
             )
         elif cmd == '/reboot':
             if self._get_accessible_users(chat_id) is not None:

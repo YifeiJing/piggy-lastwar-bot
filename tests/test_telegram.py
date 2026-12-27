@@ -1543,14 +1543,15 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
         help_txt = ctrl.help_text(100)
         self.assertIn('/record_vs_daily', help_txt)
         self.assertIn('/record_vs_weekly', help_txt)
+        self.assertIn('/record_contribute', help_txt)
 
         async def _verify():
             with tempfile.TemporaryDirectory() as tmp:
                 trigger_path = os.path.join(tmp, 'logs_alt', '.run_vs_records')
                 with mock.patch.object(tg_mod, 'BASE_DIR', tmp):
-                    # 1. Non-admin denied for both commands
+                    # 1. Non-admin denied for all VS record commands
                     with mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}, clear=False):
-                        for cmd in ('/record_vs_daily', '/record_vs_weekly'):
+                        for cmd in ('/record_vs_daily', '/record_vs_weekly', '/record_contribute'):
                             msg_denied = FakeMessage()
                             await ctrl._dispatch(cmd, [], msg_denied, 200)
                             self.assertTrue(any('Admin access required' in r for r in msg_denied.replies))
@@ -1559,7 +1560,7 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
                     # 2. Admin when NOT supervised -> warning, no trigger file
                     with mock.patch.dict(os.environ, {}, clear=False) as env_dict:
                         env_dict.pop('BOT_SUPERVISED', None)
-                        for cmd in ('/record_vs_daily', '/record_vs_weekly'):
+                        for cmd in ('/record_vs_daily', '/record_vs_weekly', '/record_contribute'):
                             msg_unsup = FakeMessage()
                             await ctrl._dispatch(cmd, [], msg_unsup, 100)
                             self.assertTrue(any('supervisor.py' in r for r in msg_unsup.replies))
@@ -1579,6 +1580,11 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
                         msg_bad_w = FakeMessage()
                         await ctrl._dispatch('/record_vs_weekly', ['extra'], msg_bad_w, 100)
                         self.assertEqual(msg_bad_w.replies, ['Usage: /record_vs_weekly [test]'])
+                        self.assertFalse(os.path.exists(trigger_path))
+
+                        msg_bad_c = FakeMessage()
+                        await ctrl._dispatch('/record_contribute', ['extra'], msg_bad_c, 100)
+                        self.assertEqual(msg_bad_c.replies, ['Usage: /record_contribute [test]'])
                         self.assertFalse(os.path.exists(trigger_path))
 
                         msg_d = FakeMessage()
@@ -1619,6 +1625,20 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
                         await ctrl._dispatch('/record_vs_weekly', ['Test'], msg_w_test, 100)
                         with open(trigger_path, 'r', encoding='utf-8') as f:
                             self.assertEqual(json.load(f), {'slot': 'sat_weekly', 'test': True})
+
+                        msg_c = FakeMessage()
+                        await ctrl._dispatch('/record_contribute', [], msg_c, 100)
+                        with open(trigger_path, 'r', encoding='utf-8') as f:
+                            self.assertEqual(json.load(f), {'slot': 'contribute'})
+                        self.assertTrue(any('Contribution Records' in r for r in msg_c.replies))
+                        self.assertEqual(ctrl.exit_code, 0)
+                        self.assertFalse(ev.is_set())
+
+                        msg_c_test = FakeMessage()
+                        await ctrl._dispatch('/record_contribute', ['Test'], msg_c_test, 100)
+                        with open(trigger_path, 'r', encoding='utf-8') as f:
+                            self.assertEqual(json.load(f), {'slot': 'contribute', 'test': True})
+                        self.assertTrue(any('Contribution Records' in r for r in msg_c_test.replies))
 
         asyncio.run(_verify())
 
@@ -1933,6 +1953,7 @@ class TestStatsAltCommand(unittest.TestCase):
             '/join_DGET',
             '/record_vs_daily',
             '/record_vs_weekly',
+            '/record_contribute',
         ):
             self.assertIn(alt_cmd, alt_section)
         self.assertLessEqual(len(help_txt), 4096)
@@ -2215,7 +2236,10 @@ class TestStatsAltCommand(unittest.TestCase):
             single_names = {c.command for c in single_cmds}
             multi_names = {c.command for c in multi_cmds}
 
-            admin_only = {'reboot', 'logs', 'skip_alt_cycle', 'join_dget', 'record_vs_daily', 'record_vs_weekly'}
+            admin_only = {
+                'reboot', 'logs', 'skip_alt_cycle', 'join_dget',
+                'record_vs_daily', 'record_vs_weekly', 'record_contribute',
+            }
             self.assertTrue(admin_only.issubset(admin_names))
             self.assertTrue(admin_only.isdisjoint(default_names))
             self.assertTrue(admin_only.isdisjoint(single_names))

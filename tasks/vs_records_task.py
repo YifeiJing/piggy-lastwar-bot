@@ -3,6 +3,7 @@
 from copy import deepcopy
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
+from difflib import SequenceMatcher
 import json
 import os
 import re
@@ -27,6 +28,7 @@ DEFAULT_GALLERY_SUBDIR = 'vs_records'
 DEFAULT_ALLIANCE_SCORE_MAX = 7_200_000
 DEFAULT_WEEKLY_TOP_RANK = 30
 DEFAULT_CONTRIBUTE_TOP_RANK = 30
+DEFAULT_CONTRIBUTE_SCORE_MIN = 40_000
 DEFAULT_GUARD_MINUTES = 15
 DEFAULT_PRE_WAIT_MINUTES = 5
 
@@ -49,8 +51,17 @@ DEFAULT_VS_SCHEDULE = {
         'weekdays': [7],  # ISO Sun
         'time': '10:50',
         'target_day': 'current_day',
-        'stages': ['daily', 'weekly', 'contribute'],
+        'stages': ['daily', 'weekly', 'contribute', 'contribute_unqualified'],
         'cutoff': '10:59:45',
+    },
+}
+
+MANUAL_ONLY_VS_SLOTS = {
+    'contribute': {
+        'stages': ['contribute', 'contribute_unqualified'],
+    },
+    'contribute_unqualified': {
+        'stages': ['contribute_unqualified'],
     },
 }
 
@@ -89,6 +100,11 @@ WEEKDAY_TAB_TEXTS = {
     4: '星期四',
     5: '星期五',
     6: '星期六',
+}
+
+WEEKDAY_NAMES_ZH = {
+    **WEEKDAY_TAB_TEXTS,
+    7: '星期日',
 }
 
 WEEKDAY_TAB_OCR_ALIASES = {
@@ -132,16 +148,23 @@ WEEKDAY_SHORT_EN = {
     7: 'Sun',
 }
 
+STAGE_ORDER = ('daily', 'weekly', 'contribute', 'contribute_unqualified')
+
 STAGE_PROGRESS_LABELS = {
     'daily': 'VS daily',
     'weekly': 'VS weekly',
     'contribute': 'Alliance contribute',
+    'contribute_unqualified': 'Alliance contribute unqualified',
 }
 
 STAGE_CHAT_LABELS = {
     'daily': ('daily VS records', 'daily screenshots'),
     'weekly': ('weekly VS records', 'weekly screenshots'),
     'contribute': ('alliance contribute records', 'alliance contribute screenshots'),
+    'contribute_unqualified': (
+        'alliance contribute unqualified records',
+        'alliance contribute unqualified screenshots',
+    ),
 }
 
 TEMPLATE_VS_ENTRY_LEAGUE = 'vs_entry_league.png'
@@ -216,6 +239,7 @@ def normalize_vs_config(raw_cfg: Optional[dict]) -> dict:
         'alliance_score_max': float(cfg.get('alliance_score_max', DEFAULT_ALLIANCE_SCORE_MAX)),
         'weekly_top_rank': int(cfg.get('weekly_top_rank', DEFAULT_WEEKLY_TOP_RANK)),
         'contribute_top_rank': int(cfg.get('contribute_top_rank', DEFAULT_CONTRIBUTE_TOP_RANK)),
+        'contribute_score_min': float(cfg.get('contribute_score_min', DEFAULT_CONTRIBUTE_SCORE_MIN)),
         'guard_minutes': int(cfg.get('guard_minutes', DEFAULT_GUARD_MINUTES)),
         'pre_wait_minutes': int(cfg.get('pre_wait_minutes', DEFAULT_PRE_WAIT_MINUTES)),
         'mumu_shared_dir': cfg.get('mumu_shared_dir'),
@@ -398,12 +422,12 @@ class VSRecordsStateStore:
             return True
         txt = active.get('text_messages') or {}
         stages = active.get('stages') or {}
-        for st_name in ('daily', 'weekly', 'contribute'):
+        for st_name in STAGE_ORDER:
             if st_name not in stages:
                 continue
             st_info = stages.get(st_name) or {}
-            if st_name == 'daily' and st_info.get('all_reached'):
-                if not txt.get('daily_all_reached_sent', False):
+            if st_name in ('daily', 'contribute_unqualified') and st_info.get('all_reached'):
+                if not txt.get(f'{st_name}_all_reached_sent', False):
                     return True
                 continue
             if not any(img.get('stage') == st_name for img in images):
@@ -558,6 +582,18 @@ def build_slot_instances_around(now_jst: datetime, vs_cfg: dict) -> List[dict]:
             else:
                 end_dt = datetime.combine(d + timedelta(days=1), dt_time(10, 50, 0), tzinfo=JST)
             target_mode = str(slot_cfg.get('target_day', 'current_day'))
+            stages_list = list(slot_cfg.get('stages', ['daily']))
+            uses_vs_tabs = any(st in ('daily', 'weekly') for st in stages_list)
+            target_wd = (
+                resolve_target_vs_weekday(start_dt, target_mode)
+                if uses_vs_tabs
+                else d.isoweekday()
+            )
+            target_d = (
+                resolve_target_vs_date(start_dt, target_mode)
+                if uses_vs_tabs
+                else d
+            )
             instances.append({
                 'slot_key': f'{slot_name}:{d.isoformat()}',
                 'slot_name': slot_name,
@@ -566,10 +602,10 @@ def build_slot_instances_around(now_jst: datetime, vs_cfg: dict) -> List[dict]:
                 'early_dt': start_dt - pre_wait_delta,
                 'end_dt': end_dt,
                 'cutoff_dt': cutoff_dt,
-                'stages': list(slot_cfg.get('stages', ['daily'])),
+                'stages': stages_list,
                 'target_day_mode': target_mode,
-                'target_weekday': resolve_target_vs_weekday(start_dt, target_mode),
-                'target_date': resolve_target_vs_date(start_dt, target_mode),
+                'target_weekday': target_wd,
+                'target_date': target_d,
                 'week_monday': get_week_monday_date(start_dt).isoformat(),
             })
     instances.sort(key=lambda item: (item['start_dt'], item['slot_name']))
@@ -615,9 +651,13 @@ def build_forced_vs_slot(
 
     slot_cfg = cfg['schedule'].get(slot_name)
     if not isinstance(slot_cfg, dict):
+        slot_cfg = MANUAL_ONLY_VS_SLOTS.get(slot_name)
+    if not isinstance(slot_cfg, dict):
         return None
 
     target_mode = str(target_day_override or slot_cfg.get('target_day', 'current_day'))
+    stages_list = list(slot_cfg.get('stages', ['daily']))
+    uses_vs_tabs = any(st in ('daily', 'weekly') for st in stages_list)
     d = jst.date()
     slot_key = (
         f"test:{slot_name}:{jst.strftime('%Y-%m-%d_%H%M%S')}"
@@ -632,10 +672,10 @@ def build_forced_vs_slot(
         'early_dt': jst,
         'end_dt': jst + timedelta(days=1),
         'cutoff_dt': None,
-        'stages': list(slot_cfg.get('stages', ['daily'])),
+        'stages': stages_list,
         'target_day_mode': target_mode,
-        'target_weekday': resolve_target_vs_weekday(jst, target_mode),
-        'target_date': resolve_target_vs_date(jst, target_mode),
+        'target_weekday': resolve_target_vs_weekday(jst, target_mode) if uses_vs_tabs else d.isoweekday(),
+        'target_date': resolve_target_vs_date(jst, target_mode) if uses_vs_tabs else d,
         'week_monday': get_week_monday_date(jst).isoformat(),
         'wait_seconds': 0.0,
         'forced': True,
@@ -777,6 +817,7 @@ class VSRecordsTask:
         self.phase_cb = phase_cb
         self._active_supervisor_stop_fn: Optional[Callable[[], bool]] = supervisor_stop_fn
         self._last_upload_yielded: bool = False
+        self._on_weekly_contribute_screen: bool = False
         self._ocr_cache: Dict[
             Tuple[str, Tuple[int, int, int, int], int],
             Tuple[int, int, List[Tuple[List[int], str, float]]],
@@ -839,6 +880,9 @@ class VSRecordsTask:
             return f"VS weekly Top {int(self.cfg['weekly_top_rank'])} (end of {wd})"
         if stage_name == 'contribute':
             return f"Alliance contribute Top {int(self.cfg['contribute_top_rank'])}"
+        if stage_name == 'contribute_unqualified':
+            thresh = self._format_threshold_label(float(self.cfg['contribute_score_min']))
+            return f'Alliance contribute unqualified (< {thresh})'
         return STAGE_PROGRESS_LABELS.get(stage_name, f'VS {stage_name}')
 
     def _pre_capture_scope_label(self, slot_state: dict) -> str:
@@ -847,16 +891,26 @@ class VSRecordsTask:
         has_daily = 'daily' in stages_dict
         has_weekly = 'weekly' in stages_dict
         has_contribute = 'contribute' in stages_dict
+        has_contrib_unq = 'contribute_unqualified' in stages_dict
         weekly_top = int(self.cfg['weekly_top_rank'])
         contrib_top = int(self.cfg['contribute_top_rank'])
+        contrib_thresh = self._format_threshold_label(float(self.cfg['contribute_score_min']))
         if has_daily and has_weekly:
             return f'VS daily ({wd}) + weekly Top {weekly_top} (end of {wd})'
         if has_daily and has_contribute:
             return f'VS daily ({wd}) + alliance contribute Top {contrib_top}'
+        if has_daily and has_contrib_unq:
+            return f'VS daily ({wd}) + alliance contribute unqualified (< {contrib_thresh})'
         if has_daily:
             return f'VS daily ({wd})'
         if has_weekly:
             return f'VS weekly Top {weekly_top} (end of {wd})'
+        if has_contribute and has_contrib_unq:
+            return f'Alliance contribute Top {contrib_top} + unqualified (< {contrib_thresh})'
+        if has_contribute:
+            return f'Alliance contribute Top {contrib_top}'
+        if has_contrib_unq:
+            return f'Alliance contribute unqualified (< {contrib_thresh})'
         return f'Alliance contribute Top {contrib_top}'
 
     def _log(self, level: str, msg: str) -> None:
@@ -1011,6 +1065,8 @@ class VSRecordsTask:
         name_ym: float,
         list_area: Tuple[int, int, int, int],
         ocr_engine,
+        y_pad_up: int = 20,
+        y_pad_down: int = 80,
     ) -> Optional[Tuple[float, str]]:
         """Re-run OCR on a tight right-side score cell crop to catch short scores like single-digit '0'."""
         if not isinstance(img, np.ndarray) or img.ndim < 2 or ocr_engine is None:
@@ -1020,8 +1076,8 @@ class VSRecordsTask:
             return None
         x1 = max(list_area[0], 680)
         x2 = min(list_area[2], w, 860)
-        y1 = max(list_area[1], int(round(name_ym - 20)))
-        y2 = min(list_area[3], h, int(round(name_ym + 80)))
+        y1 = max(list_area[1], int(round(name_ym - y_pad_up)))
+        y2 = min(list_area[3], h, int(round(name_ym + y_pad_down)))
         if x2 - x1 < 40 or y2 - y1 < 30:
             return None
         cell_items = cls._ocr_items_for_engine(img, (x1, y1, x2, y2), ocr_engine)
@@ -1030,6 +1086,129 @@ class VSRecordsTask:
             val = parse_vs_score(s)
             if val is not None:
                 return float(val), s
+        return None
+
+    @staticmethod
+    def _normalize_contrib_badge_prefix(name: str) -> str:
+        """Ensure consistent single space after an R1-R5 alliance rank prefix (e.g. 'R4ψ魔靈Ψ' -> 'R4 ψ魔靈Ψ')."""
+        s = str(name or '').strip()
+        m = re.match(r'^(R[1-5])(?:\s+|$|(?=[^0-9A-Za-z]))(.*)$', s, flags=re.IGNORECASE)
+        if not m:
+            return s
+        badge = m.group(1).upper()
+        rest = m.group(2).strip()
+        return f'{badge} {rest}' if rest else badge
+
+    @staticmethod
+    def _strip_contrib_badge_prefix(name: str) -> str:
+        """Strip leading R1-R5 alliance rank prefix for core-name comparison."""
+        s = str(name or '').strip()
+        m = re.match(r'^R[1-5](?:\s+|(?=[^0-9A-Za-z]))(.*)$', s, flags=re.IGNORECASE)
+        return m.group(1).strip() if m else s
+
+    @staticmethod
+    def _has_contrib_badge_prefix(name: str) -> bool:
+        s = str(name or '').strip()
+        return bool(re.match(r'^R[1-5](?:\s+|(?=[^0-9A-Za-z]))', s, flags=re.IGNORECASE))
+
+    @classmethod
+    def _ocr_single_row_badge(
+        cls,
+        img: Optional[np.ndarray],
+        name_ym: float,
+        list_area: Tuple[int, int, int, int],
+        ocr_engine,
+    ) -> Optional[str]:
+        """Re-run OCR on an upscaled tight crop of the R1-R5 badge icon to recover missed rank prefixes."""
+        if not isinstance(img, np.ndarray) or img.ndim < 2 or ocr_engine is None:
+            return None
+        h, w = img.shape[:2]
+        if h < 100 or w < 400:
+            return None
+        x1 = max(list_area[0], 270)
+        x2 = min(list_area[2], w, 338)
+        y1 = max(list_area[1], int(round(name_ym - 36)))
+        y2 = min(list_area[3], h, int(round(name_ym + 36)))
+        if x2 - x1 < 30 or y2 - y1 < 24:
+            return None
+        crop = img[y1:y2, x1:x2]
+        if crop.size == 0:
+            return None
+        upscaled = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        padded = cv2.copyMakeBorder(upscaled, 16, 16, 16, 16, cv2.BORDER_REPLICATE)
+        badge_items = cls._ocr_items_for_engine(padded, None, ocr_engine)
+        for _xyxy, txt, _sc in badge_items:
+            token = re.sub(r'\s+', '', str(txt or '')).upper()
+            if re.fullmatch(r'R[1-5]', token):
+                return token
+        return None
+
+    @classmethod
+    def _is_duplicate_member_row(
+        cls,
+        existing_row: dict,
+        cand_name: str,
+        cand_score: Optional[float],
+        cand_rank: Optional[int] = None,
+    ) -> bool:
+        """Return True if candidate row refers to the same player as `existing_row`.
+
+        Handles overlapping scrolled screenshots where special glyphs or Latin lookalikes
+        wobble by 1-2 characters (e.g. 'øつきはなę' vs 'ａつきはなę', 'Imstew2k' vs 'Imctow2k'):
+        - Same known rank => duplicate; different known ranks => distinct players.
+        - Exact core-name match (ignoring R1-R5 prefix) => duplicate.
+        - Exact same score + high core-name similarity => duplicate (strict 1-char same-length
+          rule when score == 0 to avoid conflating distinct zero-score accounts like
+          'Olivia小明' vs 'Olivia小小明').
+        """
+        ex_rank = existing_row.get('rank')
+        if ex_rank is not None and cand_rank is not None:
+            return int(ex_rank) == int(cand_rank)
+
+        ex_name = str(existing_row.get('name') or '').strip()
+        c_name = str(cand_name or '').strip()
+        if not ex_name or not c_name:
+            return False
+        if ex_name == c_name:
+            return True
+
+        core_a = cls._strip_contrib_badge_prefix(ex_name)
+        core_b = cls._strip_contrib_badge_prefix(c_name)
+        if core_a and core_a == core_b:
+            return True
+
+        ex_score = existing_row.get('score')
+        if ex_score is None or cand_score is None:
+            return False
+        ex_score_int = int(round(float(ex_score)))
+        c_score_int = int(round(float(cand_score)))
+        if ex_score_int != c_score_int:
+            return False
+
+        norm_a = re.sub(r'\s+', '', core_a).lower()
+        norm_b = re.sub(r'\s+', '', core_b).lower()
+        if min(len(norm_a), len(norm_b)) < 3:
+            return False
+        if norm_a == norm_b:
+            return True
+        if ex_score_int == 0:
+            if len(norm_a) != len(norm_b):
+                return False
+            diff_chars = sum(1 for ca, cb in zip(norm_a, norm_b) if ca != cb)
+            return diff_chars <= 1
+        return SequenceMatcher(None, norm_a, norm_b).ratio() >= 0.72
+
+    @classmethod
+    def _find_matching_stage_row(
+        cls,
+        stage_rows: Sequence[dict],
+        cand_name: str,
+        cand_score: Optional[float],
+        cand_rank: Optional[int] = None,
+    ) -> Optional[dict]:
+        for row in stage_rows:
+            if cls._is_duplicate_member_row(row, cand_name, cand_score, cand_rank):
+                return row
         return None
 
     @classmethod
@@ -1113,6 +1292,8 @@ class VSRecordsTask:
         list_area: Tuple[int, int, int, int],
         ocr_engine,
         precomputed_items: Optional[List[Tuple[List[int], str, float]]] = None,
+        img_loader: Optional[Callable[[], Optional[np.ndarray]]] = None,
+        rescan_contrib_badge: bool = False,
     ) -> List[Tuple[int, str, Optional[float], Optional[str]]]:
         """Extract [(rank, name, score_val, raw_score_str), ...] from WEEKLY/CONTRIBUTE_LIST_AREA."""
         header_words = {'排名', '指挥官', '积分', '贡献', '未上榜', '我的同盟', '当日排名', '本周排名'}
@@ -1196,10 +1377,21 @@ class VSRecordsTask:
             for i in range(len(row_records)):
                 row_records[i][1] = i + 1
 
+        loaded_img = img
+        tried_lazy_load = False
         results: List[Tuple[int, str, Optional[float], Optional[str]]] = []
         for nym, r, n in row_records:
             if r is None:
                 continue
+            if rescan_contrib_badge:
+                n = cls._normalize_contrib_badge_prefix(n)
+                if not cls._has_contrib_badge_prefix(n):
+                    if loaded_img is None and img_loader is not None and not tried_lazy_load:
+                        tried_lazy_load = True
+                        loaded_img = img_loader()
+                    badge = cls._ocr_single_row_badge(loaded_img, nym, list_area, ocr_engine)
+                    if badge:
+                        n = f'{badge} {n}'
             best_sc_idx = None
             best_sc_dist = None
             for sc_idx, (sym, _sval, _sraw, sc_used) in enumerate(score_items):
@@ -1217,6 +1409,115 @@ class VSRecordsTask:
                 sval = None
                 sraw = None
             results.append((int(r), n, sval, sraw))
+        return results
+
+    @classmethod
+    def _extract_contribute_unqualified_rows(
+        cls,
+        img: Optional[np.ndarray],
+        ocr_engine,
+        precomputed_items: Optional[List[Tuple[List[int], str, float]]] = None,
+        img_loader: Optional[Callable[[], Optional[np.ndarray]]] = None,
+    ) -> List[Tuple[Optional[int], str, float, str]]:
+        """Extract [(rank_or_none, name, score_val, raw_score_str), ...] from CONTRIBUTE_LIST_AREA."""
+        header_words = {
+            '排名', '排行', '指挥官', '积分', '贡献', '捐献积分',
+            '未上榜', '我的同盟', '当日排名', '本周排名', '每日', '每周',
+        }
+        if precomputed_items is not None:
+            items = list(precomputed_items)
+        else:
+            items = cls._ocr_items_for_engine(img, CONTRIBUTE_LIST_AREA, ocr_engine)
+        rank_items: List[Tuple[float, int]] = []
+        scores: List[Tuple[float, float, str]] = []
+        raw_name_items: List[Tuple[List[int], str]] = []
+        for xyxy, txt, _sc in items:
+            s = txt.strip()
+            if not s:
+                continue
+            xc = (xyxy[0] + xyxy[2]) / 2.0
+            ym = (xyxy[1] + xyxy[3]) / 2.0
+            if xc < 230:
+                r = parse_rank_number(s)
+                if r is not None:
+                    rank_items.append((ym, int(r)))
+            elif xc >= 600:
+                val = parse_vs_score(s)
+                if val is not None:
+                    scores.append((ym, float(val), s))
+            else:
+                raw_name_items.append((xyxy, s))
+
+        names = [
+            entry
+            for entry in cls._merge_name_fragments(raw_name_items)
+            if entry[1] and entry[1] not in header_words and not entry[1].startswith('[')
+        ]
+
+        rows_with_y: List[Tuple[float, str, float, str]] = []
+        for sym, sval, sraw in scores:
+            best_idx = None
+            best_dist = None
+            for idx, (nym, _ntxt, used) in enumerate(names):
+                if used or not (sym - 65 <= nym <= sym + 35):
+                    continue
+                dist = abs(sym - nym)
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+                    best_idx = idx
+            if best_idx is not None:
+                names[best_idx][2] = True
+                rows_with_y.append((names[best_idx][0], names[best_idx][1], float(sval), sraw))
+
+        # Fallback for unmatched rows whose short score (e.g. single-digit '0') was missed on full-list OCR.
+        loaded_img = img
+        tried_lazy_load = False
+        for nym, ntxt, used in names:
+            if used:
+                continue
+            if nym < CONTRIBUTE_LIST_AREA[1] + 40:
+                continue
+            if loaded_img is None and img_loader is not None and not tried_lazy_load:
+                tried_lazy_load = True
+                loaded_img = img_loader()
+            rescanned = cls._ocr_single_row_score(
+                loaded_img,
+                nym,
+                CONTRIBUTE_LIST_AREA,
+                ocr_engine,
+                y_pad_up=30,
+                y_pad_down=50,
+            )
+            if rescanned is not None:
+                sval, sraw = rescanned
+                rows_with_y.append((nym, ntxt, sval, sraw))
+
+        rows_with_y.sort(key=lambda r: r[0])
+        used_rank_indices = set()
+        results: List[Tuple[Optional[int], str, float, str]] = []
+        for nym, name, sval, sraw in rows_with_y:
+            name = cls._normalize_contrib_badge_prefix(name)
+            if not cls._has_contrib_badge_prefix(name):
+                if loaded_img is None and img_loader is not None and not tried_lazy_load:
+                    tried_lazy_load = True
+                    loaded_img = img_loader()
+                badge = cls._ocr_single_row_badge(loaded_img, nym, CONTRIBUTE_LIST_AREA, ocr_engine)
+                if badge:
+                    name = f'{badge} {name}'
+            best_r_idx = None
+            best_r_dist = None
+            for r_idx, (rym, _rval) in enumerate(rank_items):
+                if r_idx in used_rank_indices or abs(rym - nym) > 45.0:
+                    continue
+                dist = abs(rym - nym)
+                if best_r_dist is None or dist < best_r_dist:
+                    best_r_dist = dist
+                    best_r_idx = r_idx
+            rank_val: Optional[int] = None
+            if best_r_idx is not None:
+                used_rank_indices.add(best_r_idx)
+                rank_val = int(rank_items[best_r_idx][1])
+            results.append((rank_val, name, sval, sraw))
         return results
 
     def _ocr_boxes_with_retry(
@@ -1303,6 +1604,7 @@ class VSRecordsTask:
         raise VSRecordsError(f'Template not found: {list(templates)!r}')
 
     def _return_to_world_map(self, cutoff_dt: Optional[datetime] = None, check_cutoff: bool = False) -> None:
+        self._on_weekly_contribute_screen = False
         for _ in range(10):
             screen = self._check_safety(None, cutoff_dt, check_cutoff=check_cutoff)
             if self.matcher.find_template(screen, self._tpl(TEMPLATE_BASE_BTN), threshold=0.8):
@@ -1719,6 +2021,46 @@ class VSRecordsTask:
             cutoff_dt,
         )
 
+    def _tap_alliance_power_rank(self, cutoff_dt: Optional[datetime]) -> Tuple[int, int]:
+        """Locate and tap '实力排行' in the Alliance menu, scrolling down if not initially visible."""
+        targets = ('实力排行', '實力排行')
+        for attempt in range(2):
+            screen = self._check_safety(None, cutoff_dt, check_cutoff=True)
+            pos = self._find_ocr_center(screen, targets, ALLIANCE_MENU_BUTTONS_AREA)
+            if pos is not None:
+                self.driver.tap(pos[0], pos[1])
+                self._sleep(0.9)
+                return pos
+            if attempt == 0:
+                self._sleep(0.6)
+
+        for scroll_idx in range(1, 4):
+            self._log(
+                'info',
+                f"[VS] '实力排行' not visible in Alliance menu; scrolling down ({scroll_idx}/3)...",
+            )
+            # Keep swipe strictly inside the scrollable Alliance button grid (y≈725..1205),
+            # staying above the pinned bottom event banner (y≥1250, e.g. 同盟之星).
+            self.driver.swipe(300, 1120, 300, 760, 400)
+            self._sleep(0.7)
+            screen = self._check_safety(None, cutoff_dt, check_cutoff=True)
+            pos = self._find_ocr_center(screen, targets, ALLIANCE_MENU_BUTTONS_AREA)
+            if pos is not None:
+                self.driver.tap(pos[0], pos[1])
+                self._sleep(0.9)
+                return pos
+
+        raise VSRecordsError("OCR target not found: '实力排行'")
+
+    def _open_weekly_contribute_ranking(self, cutoff_dt: Optional[datetime]) -> None:
+        """Navigate from World Map to Alliance -> 实力排行 -> 捐献 -> 每周."""
+        self._return_to_world_map(cutoff_dt, check_cutoff=True)
+        self._tap_template([TEMPLATE_ALLIANCE_ENTRY], cutoff_dt, settle=0.9)
+        self._tap_alliance_power_rank(cutoff_dt)
+        self._tap_ocr('捐献', None, cutoff_dt, settle=0.9)
+        self._tap_ocr('每周', None, cutoff_dt, settle=0.9)
+        self._on_weekly_contribute_screen = True
+
     def _capture_contribute_stage(
         self,
         root_state: dict,
@@ -1730,11 +2072,7 @@ class VSRecordsTask:
             return
         self._reset_stage_partial_captures(slot_state, stage)
         self._log('info', '[VS] Step 4: Capturing Alliance Weekly Contribution ranking')
-        self._return_to_world_map(cutoff_dt, check_cutoff=True)
-        self._tap_template([TEMPLATE_ALLIANCE_ENTRY], cutoff_dt, settle=0.9)
-        self._tap_ocr('实力排行', ALLIANCE_MENU_BUTTONS_AREA, cutoff_dt, settle=0.9)
-        self._tap_ocr('捐献', None, cutoff_dt, settle=0.9)
-        self._tap_ocr('每周', None, cutoff_dt, settle=0.9)
+        self._open_weekly_contribute_ranking(cutoff_dt)
 
         slot_state['stages'][stage]['captured_at'] = self._now_jst().isoformat()
         self._persist_slot(root_state, slot_state)
@@ -1750,6 +2088,94 @@ class VSRecordsTask:
             cutoff_dt,
         )
 
+    def _capture_contribute_unqualified_stage(
+        self,
+        root_state: dict,
+        slot_state: dict,
+        cutoff_dt: Optional[datetime],
+    ) -> None:
+        stage = 'contribute_unqualified'
+        if slot_state['stages'][stage]['status'] in ('done', 'cutoff_partial'):
+            return
+        self._reset_stage_partial_captures(slot_state, stage)
+        score_min = float(self.cfg['contribute_score_min'])
+        self._log(
+            'info',
+            f'[VS] Capturing Alliance Weekly Contribution unqualified (< {int(round(score_min))})',
+        )
+        if not self._on_weekly_contribute_screen:
+            self._open_weekly_contribute_ranking(cutoff_dt)
+
+        slot_state['stages'][stage]['captured_at'] = self._now_jst().isoformat()
+        self._persist_slot(root_state, slot_state)
+
+        # Scroll to bottom (2 consecutive stable frames)
+        prev = self._check_safety(None, cutoff_dt, check_cutoff=True)
+        stable_count = 0
+        for _ in range(30):
+            self.driver.swipe(450, 1180, 450, 360, 300)
+            self._sleep(0.5)
+            cur = self._check_safety(None, cutoff_dt, check_cutoff=True)
+            if self._frames_similar(prev, cur, CONTRIBUTE_LIST_AREA):
+                stable_count += 1
+                if stable_count >= 2:
+                    prev = cur
+                    break
+            else:
+                stable_count = 0
+            prev = cur
+
+        page_idx = 0
+        stable_top_count = 0
+        saw_valid_scores = False
+        cur_screen = prev
+
+        for _ in range(30):
+            cur_screen = self._check_safety(cur_screen, cutoff_dt, check_cutoff=True)
+            cur_screen, boxes = self._ocr_boxes_with_retry(cur_screen, CONTRIBUTE_LIST_AREA, cutoff_dt)
+            scores = self._scores_from_list_boxes(boxes)
+            if scores:
+                saw_valid_scores = True
+            has_below = any(s < score_min for s in scores)
+            if not has_below and page_idx == 0 and scores:
+                extracted_bottom = self._extract_contribute_unqualified_rows(
+                    cur_screen,
+                    self.ocr_engine,
+                    precomputed_items=boxes,
+                )
+                if any(s_val < score_min for _r, _n, s_val, _sr in extracted_bottom):
+                    has_below = True
+            should_save = (not scores) or has_below
+            if should_save:
+                page_idx += 1
+                out_path = self._save_stage_image(
+                    slot_state,
+                    stage,
+                    f'weekly_contribute_unqualified_{page_idx:02d}.png',
+                    cur_screen,
+                )
+                self._cache_put_ocr_items(out_path, CONTRIBUTE_LIST_AREA, boxes)
+                self._persist_slot(root_state, slot_state)
+
+            if scores and scores[0] >= score_min:
+                break
+
+            before_swipe = cur_screen
+            self.driver.swipe(450, 390, 450, 1170, 500)
+            self._sleep(0.5)
+            next_screen = self._check_safety(None, cutoff_dt, check_cutoff=True)
+            if self._frames_similar(before_swipe, next_screen, CONTRIBUTE_LIST_AREA):
+                stable_top_count += 1
+                if stable_top_count >= 2:
+                    break
+            else:
+                stable_top_count = 0
+            cur_screen = next_screen
+
+        slot_state['stages'][stage]['all_reached'] = bool(page_idx == 0 and saw_valid_scores)
+        slot_state['stages'][stage]['status'] = 'done'
+        self._persist_slot(root_state, slot_state)
+
     def _stage_chat_labels(self, slot_state: dict, stage_name: str) -> Tuple[str, str]:
         wd = self._stage_weekday_name(slot_state)
         if stage_name == 'daily':
@@ -1760,6 +2186,12 @@ class VSRecordsTask:
         if stage_name == 'contribute':
             top_n = int(self.cfg['contribute_top_rank'])
             return (f'alliance contribute Top {top_n} records', f'alliance contribute Top {top_n} screenshots')
+        if stage_name == 'contribute_unqualified':
+            thresh = self._format_threshold_label(float(self.cfg['contribute_score_min']))
+            return (
+                f'alliance contribute unqualified (< {thresh}) records',
+                f'alliance contribute unqualified (< {thresh}) screenshots',
+            )
         return STAGE_CHAT_LABELS[stage_name]
 
     def _chat_title_matches(self, screen: np.ndarray, chat_name: str) -> Tuple[bool, List[str]]:
@@ -1966,7 +2398,7 @@ class VSRecordsTask:
 
         snapshots[wd_key] = {
             'weekday_en': WEEKDAY_NAMES_EN.get(wd_num, 'Monday'),
-            'weekday_zh': WEEKDAY_TAB_TEXTS.get(wd_num, '星期一'),
+            'weekday_zh': WEEKDAY_NAMES_ZH.get(wd_num, '星期一'),
             'target_date': slot_state.get('target_date'),
             'captured_at': st_info.get('captured_at'),
             'top_rank': top_rank,
@@ -1979,6 +2411,35 @@ class VSRecordsTask:
                 k: snapshots[k]
                 for k in sorted(snapshots.keys(), key=lambda x: int(x) if str(x).isdigit() else 99)
             },
+        }
+        _atomic_write_json(path, payload)
+        return payload
+
+    def _save_contribute_unqualified_json(
+        self,
+        slot_state: dict,
+        sorted_rows: List[dict],
+    ) -> dict:
+        """Atomically write week_<YYYY-MM-DD>[_test]/weekly_contribute_unqualified.json."""
+        week_dir = self._week_dir(slot_state)
+        path = os.path.join(week_dir, 'weekly_contribute_unqualified.json')
+        score_min = float(self.cfg['contribute_score_min'])
+        st_info = (slot_state.get('stages') or {}).get('contribute_unqualified') or {}
+        members = []
+        for r in sorted_rows:
+            entry: Dict[str, Any] = {}
+            if r.get('rank') is not None:
+                entry['rank'] = int(r['rank'])
+            entry['name'] = str(r['name'])
+            entry['score'] = int(round(float(r['score'])))
+            members.append(entry)
+        payload = {
+            'week': slot_state.get('week') or get_week_monday_date(self._now_jst()).isoformat(),
+            'threshold': int(round(score_min)),
+            'captured_at': st_info.get('captured_at'),
+            'updated_at': self._now_jst().isoformat(),
+            'count': len(members),
+            'members': members,
         }
         _atomic_write_json(path, payload)
         return payload
@@ -2124,6 +2585,7 @@ class VSRecordsTask:
         seen_ranks = {int(r.get('rank')) for r in stage_rows if r.get('rank') is not None}
 
         saw_any_daily_ocr_row = False
+        saw_any_contrib_unq_ocr_row = False
         to_upload: List[dict] = []
         for img in stage_unsent:
             if self.ocr_engine is None:
@@ -2154,7 +2616,32 @@ class VSRecordsTask:
                 if extracted:
                     saw_any_daily_ocr_row = True
                 relevant = [(n, s_val, s_raw) for n, s_val, s_raw in extracted if s_val < score_max]
-                extracted_names = [n for n, _s_val, _s_raw in relevant]
+                all_already_seen = bool(relevant) and all(
+                    (n in seen_names)
+                    or (self._find_matching_stage_row(stage_rows, n, s_val) is not None)
+                    for n, s_val, _s_raw in relevant
+                )
+            elif stage_name == 'contribute_unqualified':
+                score_min = float(self.cfg['contribute_score_min'])
+                extracted = self._extract_contribute_unqualified_rows(
+                    shot,
+                    self.ocr_engine,
+                    precomputed_items=cached_items,
+                    img_loader=(lambda p=img_path: self._read_image_file(p)) if cached_items is not None else None,
+                )
+                if extracted:
+                    saw_any_contrib_unq_ocr_row = True
+                relevant = [
+                    (r, n, s_val, s_raw)
+                    for r, n, s_val, s_raw in extracted
+                    if s_val < score_min
+                ]
+                all_already_seen = bool(relevant) and all(
+                    (n in seen_names)
+                    or (r is not None and int(r) in seen_ranks)
+                    or (self._find_matching_stage_row(stage_rows, n, s_val, r) is not None)
+                    for r, n, s_val, _sr in relevant
+                )
             else:
                 top_rank = (
                     int(self.cfg['weekly_top_rank'])
@@ -2166,11 +2653,18 @@ class VSRecordsTask:
                     area,
                     self.ocr_engine,
                     precomputed_items=cached_items,
+                    img_loader=(lambda p=img_path: self._read_image_file(p)) if cached_items is not None else None,
+                    rescan_contrib_badge=(stage_name == 'contribute'),
                 )
                 relevant = [(r, n, s_val, s_raw) for r, n, s_val, s_raw in extracted if 1 <= r <= top_rank]
-                extracted_names = [n for _r, n, _sv, _sr in relevant]
+                all_already_seen = bool(relevant) and all(
+                    (n in seen_names)
+                    or (int(r) in seen_ranks)
+                    or (self._find_matching_stage_row(stage_rows, n, s_val, r) is not None)
+                    for r, n, s_val, _sr in relevant
+                )
 
-            if relevant and all(name in seen_names for name in extracted_names):
+            if all_already_seen:
                 img['sent'] = True
                 img['skipped_duplicate'] = True
                 img['sent_at'] = self._now_jst().isoformat()
@@ -2185,42 +2679,79 @@ class VSRecordsTask:
 
             if stage_name == 'daily':
                 for name, s_val, s_raw in relevant:
-                    if name not in seen_names:
-                        stage_rows.append({
-                            'name': name,
-                            'score': float(s_val),
-                            'score_str': s_raw,
-                        })
-                        seen_names.add(name)
+                    if name in seen_names or self._find_matching_stage_row(stage_rows, name, s_val) is not None:
+                        continue
+                    stage_rows.append({
+                        'name': name,
+                        'score': float(s_val),
+                        'score_str': s_raw,
+                    })
+                    seen_names.add(name)
+            elif stage_name == 'contribute_unqualified':
+                for rank, name, s_val, s_raw in relevant:
+                    existing = self._find_matching_stage_row(stage_rows, name, s_val, rank)
+                    if existing is not None:
+                        if existing.get('rank') is None and rank is not None:
+                            existing['rank'] = int(rank)
+                            seen_ranks.add(int(rank))
+                        if (
+                            not self._has_contrib_badge_prefix(existing.get('name', ''))
+                            and self._has_contrib_badge_prefix(name)
+                        ):
+                            existing['name'] = name
+                            seen_names.add(name)
+                        continue
+                    row_entry = {
+                        'name': name,
+                        'score': float(s_val),
+                        'score_str': s_raw,
+                    }
+                    if rank is not None:
+                        row_entry['rank'] = int(rank)
+                        seen_ranks.add(int(rank))
+                    stage_rows.append(row_entry)
+                    seen_names.add(name)
             else:
                 for rank, name, s_val, s_raw in relevant:
-                    if name not in seen_names and int(rank) not in seen_ranks:
-                        row_entry = {'rank': int(rank), 'name': name}
-                        if s_val is not None:
-                            row_entry['score'] = float(s_val)
-                            row_entry['score_str'] = s_raw
-                        stage_rows.append(row_entry)
-                        seen_names.add(name)
-                        seen_ranks.add(int(rank))
+                    existing = self._find_matching_stage_row(stage_rows, name, s_val, rank)
+                    if existing is not None:
+                        if (
+                            stage_name == 'contribute'
+                            and not self._has_contrib_badge_prefix(existing.get('name', ''))
+                            and self._has_contrib_badge_prefix(name)
+                        ):
+                            existing['name'] = name
+                            seen_names.add(name)
+                        continue
+                    row_entry = {'rank': int(rank), 'name': name}
+                    if s_val is not None:
+                        row_entry['score'] = float(s_val)
+                        row_entry['score_str'] = s_raw
+                    stage_rows.append(row_entry)
+                    seen_names.add(name)
+                    seen_ranks.add(int(rank))
 
             self._persist_slot(root_state, slot_state)
             to_upload.append(img)
 
-        # If daily screenshots were captured, OCR extracted >=1 member row, and ZERO members were < threshold
-        # (and nothing was uploaded/started yet), treat as all_reached and skip uploading images.
-        if stage_name == 'daily' and saw_any_daily_ocr_row and not stage_rows:
-            all_daily_imgs = [img for img in slot_state.get('images', []) if img.get('stage') == 'daily']
+        # If daily/contribute_unqualified screenshots were captured, OCR extracted >=1 member row, and ZERO members
+        # were < threshold (and nothing was uploaded/started yet), treat as all_reached and skip uploading images.
+        if (
+            (stage_name == 'daily' and saw_any_daily_ocr_row and not stage_rows)
+            or (stage_name == 'contribute_unqualified' and saw_any_contrib_unq_ocr_row and not stage_rows)
+        ):
+            all_stage_imgs = [img for img in slot_state.get('images', []) if img.get('stage') == stage_name]
             txt_flags = slot_state.get('text_messages') or {}
             if (
-                not txt_flags.get('daily_finish_sent', False)
-                and not any(img.get('sent', False) for img in all_daily_imgs)
+                not txt_flags.get(f'{stage_name}_finish_sent', False)
+                and not any(img.get('sent', False) for img in all_stage_imgs)
             ):
                 now_iso = self._now_jst().isoformat()
                 for img in to_upload:
                     img['sent'] = True
                     img['skipped_all_reached'] = True
                     img['sent_at'] = now_iso
-                slot_state['stages']['daily']['all_reached'] = True
+                slot_state['stages'][stage_name]['all_reached'] = True
                 self._persist_slot(root_state, slot_state)
                 return []
 
@@ -2299,6 +2830,46 @@ class VSRecordsTask:
                     )
             return
 
+        if stage_name == 'contribute_unqualified':
+            score_min = float(self.cfg['contribute_score_min'])
+            thresh = self._format_threshold_label(score_min)
+            sorted_rows = sorted(
+                stage_rows,
+                key=lambda r: (
+                    -float(r.get('score', 0.0)),
+                    int(r['rank']) if r.get('rank') is not None else 999999,
+                    str(r.get('name') or ''),
+                ),
+            )
+            unq_cnt = len(sorted_rows)
+            if sorted_rows:
+                self._save_contribute_unqualified_json(slot_state, sorted_rows)
+                count_label = '1 member' if unq_cnt == 1 else f'{unq_cnt} members'
+                header = f'{test_prefix}Alliance contribute unqualified (< {thresh}, {count_label}) Summary:'
+                lines = [
+                    f"- {r['name']}: {int(round(float(r['score']))):,}"
+                    for r in sorted_rows
+                ]
+            else:
+                header = f'{test_prefix}Alliance contribute unqualified (< {thresh}) Summary:'
+                lines = ['(no rows extracted)']
+            if self._should_supervisor_yield():
+                self._last_upload_yielded = True
+                self._persist_slot(root_state, slot_state)
+                return
+            if not self._send_chunked_chat_summary(header, lines):
+                self._persist_slot(root_state, slot_state)
+                return
+            txt_flags['contribute_unqualified_summary_sent'] = True
+            self._persist_slot(root_state, slot_state)
+            if sorted_rows:
+                stage_label = self._stage_progress_label(slot_state, 'contribute_unqualified')
+                self._notify_stage(
+                    slot_state,
+                    f'{stage_label} summary sent: {unq_cnt} member(s) < {thresh}',
+                )
+            return
+
         if stage_name == 'weekly':
             top_n = int(self.cfg['weekly_top_rank'])
             header = f'{test_prefix}VS weekly Top {top_n} (end of {wd}) Summary:'
@@ -2350,23 +2921,28 @@ class VSRecordsTask:
         all_stage_imgs = [img for img in slot_state.get('images', []) if img.get('stage') == stage_name]
         stage_unsent_raw = [img for img in unsent_all if img.get('stage') == stage_name]
 
-        if stage_name == 'daily' and st_info.get('all_reached'):
-            if not txt_flags.get('daily_all_reached_sent', False):
+        if stage_name in ('daily', 'contribute_unqualified') and st_info.get('all_reached'):
+            if not txt_flags.get(f'{stage_name}_all_reached_sent', False):
                 if self._should_supervisor_yield():
                     self._last_upload_yielded = True
                     self._persist_slot(root_state, slot_state)
                     return 0, album_idx_start
-                self._save_daily_below_threshold_json(slot_state, [])
                 test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
-                wd = self._stage_weekday_name(slot_state)
-                thresh = self._format_threshold_label(float(self.cfg['alliance_score_max']))
-                msg = f'VS daily ({wd}): All members reached {thresh}!'
+                if stage_name == 'daily':
+                    self._save_daily_below_threshold_json(slot_state, [])
+                    wd = self._stage_weekday_name(slot_state)
+                    thresh = self._format_threshold_label(float(self.cfg['alliance_score_max']))
+                    msg = f'VS daily ({wd}): All members reached {thresh}!'
+                    txt_flags['daily_merged_summary_sent'] = True
+                else:
+                    self._save_contribute_unqualified_json(slot_state, [])
+                    thresh = self._format_threshold_label(float(self.cfg['contribute_score_min']))
+                    msg = f'Alliance contribute weekly: All members reached {thresh}!'
                 self._send_chat_text(f'{test_prefix}{msg}')
                 self._notify_stage(slot_state, msg)
-                txt_flags['daily_all_reached_sent'] = True
-                txt_flags['daily_finish_sent'] = True
-                txt_flags['daily_summary_sent'] = True
-                txt_flags['daily_merged_summary_sent'] = True
+                txt_flags[f'{stage_name}_all_reached_sent'] = True
+                txt_flags[f'{stage_name}_finish_sent'] = True
+                txt_flags[f'{stage_name}_summary_sent'] = True
                 self._persist_slot(root_state, slot_state)
             return 0, album_idx_start
 
@@ -2386,23 +2962,28 @@ class VSRecordsTask:
             root_state, slot_state, stage_name, stage_unsent_raw
         )
 
-        if stage_name == 'daily' and st_info.get('all_reached'):
-            if not txt_flags.get('daily_all_reached_sent', False):
+        if stage_name in ('daily', 'contribute_unqualified') and st_info.get('all_reached'):
+            if not txt_flags.get(f'{stage_name}_all_reached_sent', False):
                 if self._should_supervisor_yield():
                     self._last_upload_yielded = True
                     self._persist_slot(root_state, slot_state)
                     return 0, album_idx_start
-                self._save_daily_below_threshold_json(slot_state, [])
                 test_prefix = '[TEST] ' if slot_state.get('is_test') else ''
-                wd = self._stage_weekday_name(slot_state)
-                thresh = self._format_threshold_label(float(self.cfg['alliance_score_max']))
-                msg = f'VS daily ({wd}): All members reached {thresh}!'
+                if stage_name == 'daily':
+                    self._save_daily_below_threshold_json(slot_state, [])
+                    wd = self._stage_weekday_name(slot_state)
+                    thresh = self._format_threshold_label(float(self.cfg['alliance_score_max']))
+                    msg = f'VS daily ({wd}): All members reached {thresh}!'
+                    txt_flags['daily_merged_summary_sent'] = True
+                else:
+                    self._save_contribute_unqualified_json(slot_state, [])
+                    thresh = self._format_threshold_label(float(self.cfg['contribute_score_min']))
+                    msg = f'Alliance contribute weekly: All members reached {thresh}!'
                 self._send_chat_text(f'{test_prefix}{msg}')
                 self._notify_stage(slot_state, msg)
-                txt_flags['daily_all_reached_sent'] = True
-                txt_flags['daily_finish_sent'] = True
-                txt_flags['daily_summary_sent'] = True
-                txt_flags['daily_merged_summary_sent'] = True
+                txt_flags[f'{stage_name}_all_reached_sent'] = True
+                txt_flags[f'{stage_name}_finish_sent'] = True
+                txt_flags[f'{stage_name}_summary_sent'] = True
                 self._persist_slot(root_state, slot_state)
             return 0, album_idx_start
 
@@ -2523,8 +3104,8 @@ class VSRecordsTask:
     def _stage_has_pending_upload(self, slot_state: dict, stage_name: str) -> bool:
         st_info = (slot_state.get('stages') or {}).get(stage_name) or {}
         txt = slot_state.get('text_messages') or {}
-        if stage_name == 'daily' and st_info.get('all_reached'):
-            return not txt.get('daily_all_reached_sent', False)
+        if stage_name in ('daily', 'contribute_unqualified') and st_info.get('all_reached'):
+            return not txt.get(f'{stage_name}_all_reached_sent', False)
         imgs = [img for img in slot_state.get('images', []) if img.get('stage') == stage_name]
         if not imgs:
             return False
@@ -2543,7 +3124,7 @@ class VSRecordsTask:
         self._last_upload_yielded = False
         stages_dict = slot_state.get('stages') or {}
         pending_stages = [
-            st for st in ('daily', 'weekly', 'contribute')
+            st for st in STAGE_ORDER
             if st in stages_dict and self._stage_has_pending_upload(slot_state, st)
         ]
         unsent = [img for img in slot_state.get('images', []) if not img.get('sent', False)]
@@ -2624,6 +3205,9 @@ class VSRecordsTask:
                 'weekly_summary_sent': False,
                 'contribute_finish_sent': False,
                 'contribute_summary_sent': False,
+                'contribute_unqualified_finish_sent': False,
+                'contribute_unqualified_summary_sent': False,
+                'contribute_unqualified_all_reached_sent': False,
             },
         }
 
@@ -2637,10 +3221,27 @@ class VSRecordsTask:
             daily_below_count = len((slot_state.get('parsed_rows') or {}).get('daily') or [])
         else:
             daily_below_count = None
+        has_contrib_unq = 'contribute_unqualified' in stages
+        contrib_unq_all_reached = bool(
+            has_contrib_unq and (stages['contribute_unqualified'] or {}).get('all_reached') is True
+        )
+        if contrib_unq_all_reached:
+            contrib_unq_below_count: Optional[int] = 0
+        elif has_contrib_unq:
+            contrib_unq_below_count = len(
+                (slot_state.get('parsed_rows') or {}).get('contribute_unqualified') or []
+            )
+        else:
+            contrib_unq_below_count = None
         return {
             'daily_all_reached': daily_all_reached,
             'daily_below_count': daily_below_count,
             'threshold_label': self._format_threshold_label(float(self.cfg['alliance_score_max'])),
+            'contribute_unqualified_all_reached': contrib_unq_all_reached,
+            'contribute_unqualified_below_count': contrib_unq_below_count,
+            'contribute_threshold_label': self._format_threshold_label(
+                float(self.cfg['contribute_score_min'])
+            ),
         }
 
     def flush_pending_uploads(
@@ -2713,6 +3314,7 @@ class VSRecordsTask:
         slot_state: dict,
         cutoff_dt: Optional[datetime],
         zero_captured_on_cutoff: bool = False,
+        active_stage: Optional[str] = None,
     ) -> None:
         """Best-effort short ASCII error notice to the in-game VS Records group chat."""
         try:
@@ -2720,6 +3322,16 @@ class VSRecordsTask:
             is_test = bool(slot_state.get('is_test', False))
             test_prefix = '[TEST] ' if is_test else ''
             slot_name = str(slot_state.get('slot_name') or '')
+            stages_dict = slot_state.get('stages') or {}
+            is_contribute = (
+                active_stage in ('contribute', 'contribute_unqualified')
+                or slot_name in ('contribute', 'contribute_unqualified')
+                or (
+                    bool(stages_dict)
+                    and all(st in ('contribute', 'contribute_unqualified') for st in stages_dict)
+                )
+            )
+            record_label = 'Contribution records' if is_contribute else 'VS records'
             too_late = (cutoff_dt is not None and now_jst >= cutoff_dt) or (
                 not is_test
                 and slot_name in ('sat_weekly', 'sun_close')
@@ -2727,13 +3339,13 @@ class VSRecordsTask:
                 and now_jst.hour >= 11
             )
             if zero_captured_on_cutoff:
-                msg = f'{test_prefix}VS records capture incomplete, too late to retry.'
+                msg = f'{test_prefix}{record_label} capture incomplete, too late to retry.'
             elif too_late:
-                msg = f'{test_prefix}VS records error, too late to retry.'
+                msg = f'{test_prefix}{record_label} error, too late to retry.'
             elif self.will_retry_on_error:
-                msg = f'{test_prefix}VS records error, will retry shortly.'
+                msg = f'{test_prefix}{record_label} error, will retry shortly.'
             else:
-                msg = f'{test_prefix}VS records error.'
+                msg = f'{test_prefix}{record_label} error.'
 
             screen = self._check_safety(None, None, check_cutoff=False)
             in_room, _ = self._chat_title_matches(screen, self.cfg['chat_name'])
@@ -2751,6 +3363,7 @@ class VSRecordsTask:
     ) -> dict:
         """Execute (or resume) a due VS Records slot through Steps 1-5."""
         self._ocr_cache.clear()
+        self._on_weekly_contribute_screen = False
         prev_stop_fn = self._active_supervisor_stop_fn
         eff_stop_fn = supervisor_stop_fn if supervisor_stop_fn is not None else self.supervisor_stop_fn
         self._active_supervisor_stop_fn = eff_stop_fn
@@ -2779,6 +3392,7 @@ class VSRecordsTask:
                 ('daily', self._capture_daily_stage),
                 ('weekly', self._capture_weekly_stage),
                 ('contribute', self._capture_contribute_stage),
+                ('contribute_unqualified', self._capture_contribute_unqualified_stage),
             ]
 
             txt_flags = slot_state.setdefault('text_messages', {})
@@ -2816,12 +3430,15 @@ class VSRecordsTask:
                             self._notify_stage(slot_state, f"Starting {stage_label} capture...")
                             st_fn(root_state, slot_state, cutoff_dt)
                             n_cnt = int(stages_dict[st_name].get('count', 0))
-                            if not (st_name == 'daily' and stages_dict[st_name].get('all_reached')):
+                            if not (
+                                st_name in ('daily', 'contribute_unqualified')
+                                and stages_dict[st_name].get('all_reached')
+                            ):
                                 self._notify_stage(
                                     slot_state,
                                     f"{stage_label} capture complete ({n_cnt} image(s))",
                                 )
-                        if captured_any_stage and active_stage != 'contribute':
+                        if captured_any_stage and active_stage not in ('contribute', 'contribute_unqualified'):
                             self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
                     except VSCutoffReached:
                         cutoff_hit = True
@@ -2841,7 +3458,10 @@ class VSRecordsTask:
                         self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
                         if not slot_state.get('images'):
                             self._send_error_notice_to_chat(
-                                slot_state, cutoff_dt, zero_captured_on_cutoff=True
+                                slot_state,
+                                cutoff_dt,
+                                zero_captured_on_cutoff=True,
+                                active_stage=active_stage,
                             )
                             try:
                                 self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
@@ -2907,7 +3527,9 @@ class VSRecordsTask:
             except TaskKilled:
                 raise
             except Exception:
-                self._send_error_notice_to_chat(slot_state, cutoff_dt)
+                self._send_error_notice_to_chat(
+                    slot_state, cutoff_dt, active_stage=active_stage
+                )
                 raise
             slot_state['completed_at'] = self._now_jst().isoformat()
             root_state['completed_slots'][slot_key] = {

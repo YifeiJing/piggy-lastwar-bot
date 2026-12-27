@@ -5221,6 +5221,78 @@ class TestVSPinScheduleAndCycleIntegration(unittest.TestCase):
             rep_sat_weekly.splitlines(),
         )
 
+        # 3b. Manual contribute (Top + < 40K) and combined 4-stage sun_close
+        rep_sun_contrib_below = alt_main.format_cycle_report({
+            **base,
+            'vs_records_slot': 'contribute',
+            'vs_records_status': 'completed',
+            'vs_records_target_weekday': 7,
+            'vs_records_counts': {'contribute': 2, 'contribute_unqualified': 3},
+            'vs_records_images_sent': 5,
+            'vs_records_images_total': 5,
+            'vs_records_contribute_unqualified_all_reached': False,
+            'vs_records_contribute_unqualified_below_count': 4,
+            'vs_records_contribute_threshold_label': '40K',
+        })
+        self.assertIn(
+            'Contribution Records (Sunday) — Contribute 2, Contribute (< 40K) 3 (4 < 40K, 5/5 sent to VS Records)',
+            rep_sun_contrib_below.splitlines(),
+        )
+
+        rep_sun_contrib_ok = alt_main.format_cycle_report({
+            **base,
+            'vs_records_slot': 'contribute_unqualified',
+            'vs_records_status': 'completed',
+            'vs_records_target_weekday': 7,
+            'vs_records_counts': {'contribute_unqualified': 0},
+            'vs_records_images_sent': 0,
+            'vs_records_images_total': 0,
+            'vs_records_contribute_unqualified_all_reached': True,
+            'vs_records_contribute_unqualified_below_count': 0,
+            'vs_records_contribute_threshold_label': '40K',
+        })
+        self.assertIn(
+            'Contribution Records (Sunday) — Contribute: all >= 40K',
+            rep_sun_contrib_ok.splitlines(),
+        )
+
+        rep_sun_contrib_failed = alt_main.format_cycle_report({
+            **base,
+            'outcome': 'error',
+            'vs_records_slot': 'contribute',
+            'vs_records_status': 'failed',
+            'vs_records_target_weekday': 7,
+        })
+        self.assertIn(
+            'Contribution Records (Sunday) (failed)',
+            rep_sun_contrib_failed.splitlines(),
+        )
+
+        rep_sun_close_4stage = alt_main.format_cycle_report({
+            **base,
+            'vs_records_slot': 'sun_close',
+            'vs_records_status': 'completed',
+            'vs_records_target_weekday': 6,
+            'vs_records_counts': {
+                'daily': 2,
+                'weekly': 9,
+                'contribute': 2,
+                'contribute_unqualified': 3,
+            },
+            'vs_records_images_sent': 16,
+            'vs_records_images_total': 16,
+            'vs_records_daily_all_reached': False,
+            'vs_records_daily_below_count': 3,
+            'vs_records_threshold_label': '7.2M',
+            'vs_records_contribute_unqualified_all_reached': False,
+            'vs_records_contribute_unqualified_below_count': 4,
+            'vs_records_contribute_threshold_label': '40K',
+        })
+        self.assertIn(
+            'VS Records (Saturday) — Daily 2, Weekly 9, Contribute 2, Contribute (< 40K) 3 (3 < 7.2M, 4 < 40K, 16/16 sent to VS Records)',
+            rep_sun_close_4stage.splitlines(),
+        )
+
         # 4. Multi-stage with daily all >= 7.2M (sun_close, Saturday)
         rep_sun_all_ok = alt_main.format_cycle_report({
             **base,

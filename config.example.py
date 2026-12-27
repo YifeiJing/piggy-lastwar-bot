@@ -137,6 +137,7 @@ ACCOUNTS = [
     #         'alliance_score_max': 7_200_000,
     #         'weekly_top_rank': 30,
     #         'contribute_top_rank': 30,
+    #         'contribute_score_min': 40_000,
     #         'guard_minutes': 15,           # Merge normal gather runs falling within 15m before a VS slot into the VS slot
     #         'pre_wait_minutes': 5,         # If launched <= 5m before a VS slot, wait in-game until trigger time to run VS first
     #         'mumu_shared_dir': None,       # Auto-detect MuMu shared folder if None
@@ -160,7 +161,7 @@ ACCOUNTS = [
     #                 'weekdays': [7],              # ISO Sun
     #                 'time': '10:50',
     #                 'target_day': 'current_day',
-    #                 'stages': ['daily', 'weekly', 'contribute'],
+    #                 'stages': ['daily', 'weekly', 'contribute', 'contribute_unqualified'],
     #                 'cutoff': '10:59:45',
     #             },
     #         },
