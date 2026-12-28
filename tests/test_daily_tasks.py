@@ -2010,6 +2010,256 @@ class TestDigTaskRegressions(unittest.TestCase):
         self.assertEqual(len(wac_calls2), 1)  # skipped 5.5s second wait!
         self.assertEqual(driver2.backs, 0)
 
+    def test_dig_wait_does_not_timeout_while_countdown_readable_up_to_half_hour(self):
+        from unittest import mock
+
+        # 1. pre_tap: 20-minute (1200s) countdown exceeds base 300s timeout -> extends by max(5, s+5) and collects gift
+        now1 = [1000.0]
+        target_end = 2200.0
+        notices1 = []
+        taps1 = []
+
+        class TapDriver(FakeDriver):
+            def tap(self, x, y, jitter=3, hold_time=0.05, sleep_time=0.5):
+                taps1.append((now1[0], x, y))
+                now1[0] += hold_time
+                return True
+
+        t1 = self._make_dig(driver=TapDriver(), strategy='pre_tap')
+        t1._notifier = notices1.append
+        t1._sleep = lambda sec: now1.__setitem__(0, now1[0] + sec)
+        t1.matcher = FakeMatcherByTemplate({'dig_result_normal.png': (450, 490)})
+
+        def fake_counter_20m(max_wait=60.0):
+            self.assertLessEqual(max_wait, 60.0)
+            t1._last_counter_snap_ts = now1[0]
+            return max(0, int(round(target_end - now1[0])))
+
+        t1.get_counter_seconds = fake_counter_20m
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now1[0]):
+            ok1 = t1.wait_and_collect_gift(timeout=300.0)
+        self.assertTrue(ok1)
+        self.assertGreaterEqual(now1[0], 2195.0)
+        self.assertGreaterEqual(len(taps1), 1)
+        self.assertFalse(any('Timed out waiting for gift' in n or 'stagnant' in n for n in notices1))
+
+        # 1b. pre_tap: unstarted excavator paused for 5.5m while marching, then ticks down 3m -> NOT falsely aborted
+        now1b = [1000.0]
+        notices1b = []
+        t1b = self._make_dig(driver=FakeDriver(), strategy='pre_tap')
+        t1b._notifier = notices1b.append
+        t1b._sleep = lambda sec: now1b.__setitem__(0, now1b[0] + sec)
+        t1b.matcher = FakeMatcherByTemplate({'dig_result_normal.png': (450, 490)})
+
+        def fake_counter_march_then_dig(max_wait=60.0):
+            t1b._last_counter_snap_ts = now1b[0]
+            elapsed = now1b[0] - 1000.0
+            if elapsed < 330.0:
+                return 180  # paused while squad marches 5.5 min
+            return max(0, int(round(180.0 - (elapsed - 330.0))))
+
+        t1b.get_counter_seconds = fake_counter_march_then_dig
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now1b[0]):
+            ok1b = t1b.wait_and_collect_gift(timeout=300.0)
+        self.assertTrue(ok1b)
+        self.assertGreaterEqual(now1b[0] - 1000.0, 505.0)
+        self.assertFalse(any('stagnant' in n or 'Timed out' in n for n in notices1b))
+
+        # 1c. pre_tap: active ticking countdown freezes (with 1s OCR jitter) -> aborts in 60s, not 30m
+        now1c = [1500.0]
+        notices1c = []
+        jitter_flip = [0]
+        t1c = self._make_dig(driver=FakeDriver(), strategy='pre_tap')
+        t1c._notifier = notices1c.append
+        t1c._sleep = lambda sec: now1c.__setitem__(0, now1c[0] + sec)
+        t1c.matcher = FakeMatcherByTemplate({})
+
+        def fake_counter_freeze_after_tick(max_wait=60.0):
+            t1c._last_counter_snap_ts = now1c[0]
+            elapsed = now1c[0] - 1500.0
+            if elapsed < 20.0:
+                return int(round(180.0 - elapsed))
+            jitter_flip[0] ^= 1
+            return 160 if jitter_flip[0] else 159  # 1s OCR jitter around frozen 160s
+
+        t1c.get_counter_seconds = fake_counter_freeze_after_tick
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now1c[0]):
+            ok1c = t1c.wait_and_collect_gift(timeout=300.0)
+        self.assertFalse(ok1c)
+        self.assertLess(now1c[0] - 1500.0, 100.0)
+        self.assertTrue(any('Countdown stagnant' in n and '(pre_tap)' in n for n in notices1c))
+
+        # 1d. pre_tap: squad recall causes countdown to jump UP (+150s), then resume ticking -> succeeds
+        now1d = [1700.0]
+        t1d = self._make_dig(driver=FakeDriver(), strategy='pre_tap')
+        t1d._sleep = lambda sec: now1d.__setitem__(0, now1d[0] + sec)
+        t1d.matcher = FakeMatcherByTemplate({'dig_result_normal.png': (450, 490)})
+
+        def fake_counter_recall_jump(max_wait=60.0):
+            t1d._last_counter_snap_ts = now1d[0]
+            elapsed = now1d[0] - 1700.0
+            if elapsed < 30.0:
+                return int(round(180.0 - elapsed))
+            return max(0, int(round(300.0 - (elapsed - 30.0))))
+
+        t1d.get_counter_seconds = fake_counter_recall_jump
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now1d[0]):
+            ok1d = t1d.wait_and_collect_gift(timeout=300.0)
+        self.assertTrue(ok1d)
+
+        # 2. pre_tap: unstarted/static countdown stays readable past 30 minutes (1800s) -> times out cleanly at 1800s
+        now2 = [2000.0]
+        notices2 = []
+        t2 = self._make_dig(driver=FakeDriver(), strategy='pre_tap')
+        t2._notifier = notices2.append
+        t2._sleep = lambda sec: now2.__setitem__(0, now2[0] + sec)
+        t2.matcher = FakeMatcherByTemplate({})
+
+        def fake_counter_forever(max_wait=60.0):
+            t2._last_counter_snap_ts = now2[0]
+            return 600
+
+        t2.get_counter_seconds = fake_counter_forever
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now2[0]):
+            ok2 = t2.wait_and_collect_gift(timeout=300.0)
+        self.assertFalse(ok2)
+        self.assertGreaterEqual(now2[0] - 2000.0, 1800.0)
+        self.assertLess(now2[0] - 2000.0, 1810.0)
+        self.assertTrue(any('Timed out waiting for gift (pre_tap)' in n for n in notices2))
+
+        # 3. pre_tap: countdown readable at first, then lost -> exits immediately on -1 (not waiting 30m)
+        now3 = [3000.0]
+        calls3 = [0]
+        t3 = self._make_dig(driver=FakeDriver(), strategy='pre_tap')
+        t3._sleep = lambda sec: now3.__setitem__(0, now3[0] + sec)
+        t3.matcher = FakeMatcherByTemplate({})
+
+        def fake_counter_lost(max_wait=60.0):
+            calls3[0] += 1
+            t3._last_counter_snap_ts = now3[0]
+            return 400 if calls3[0] == 1 else -1
+
+        t3.get_counter_seconds = fake_counter_lost
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now3[0]):
+            ok3 = t3.wait_and_collect_gift(timeout=300.0)
+        self.assertFalse(ok3)
+        self.assertLess(now3[0] - 3000.0, 20.0)
+
+        # 4. check_and_tap: 9-minute dig extends directly by max(5, secs+5) (only 1 OCR call at 300s!)
+        now4 = [4000.0]
+        taps4 = []
+        ocr_calls4 = [0]
+
+        class CheckDriver4(FakeDriver):
+            def tap(self, x, y, jitter=3, hold_time=0.05, sleep_time=0.5):
+                taps4.append((now4[0], x, y))
+                now4[0] += hold_time
+                return True
+
+        class CheckMatcher4:
+            def find_template(self, img, path, threshold=0.8, scan_area=None):
+                name = os.path.basename(path)
+                if name == 'gift_available.png' and now4[0] >= 4540.0:
+                    return (449, 701)
+                if name == 'dig_result_normal.png' and now4[0] >= 4540.0:
+                    return (450, 490)
+                return None
+
+        class CountdownOCR4:
+            def extract_texts(self, img, scan_area=None):
+                ocr_calls4[0] += 1
+                rem = max(0, int(round(4540.0 - now4[0])))
+                m, s = divmod(rem, 60)
+                return [f'00:{m:02d}:{s:02d}']
+
+        t4 = self._make_dig(
+            driver=CheckDriver4(),
+            detections=[{'class_id': 1, 'confidence': 0.9, 'box': [350, 650, 550, 850]}],
+            strategy='check_and_tap',
+        )
+        t4.matcher = CheckMatcher4()
+        t4.ocr_engine = CountdownOCR4()
+        t4._sleep = lambda sec: now4.__setitem__(0, now4[0] + sec)
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now4[0]):
+            ok4 = t4.wait_and_collect_gift(timeout=300.0)
+        self.assertTrue(ok4)
+        self.assertEqual(len(taps4), 1)
+        self.assertEqual(ocr_calls4[0], 1)  # extended directly to 4545s in one shot!
+        self.assertGreaterEqual(taps4[0][0], 4540.0)
+
+        # 5. check_and_tap: frozen countdown (180s) -> aborts at next extension check (~485s), single notice
+        now5 = [6000.0]
+        notices5 = []
+
+        class FrozenOCR5:
+            def extract_texts(self, img, scan_area=None):
+                return ['00:03:00']
+
+        t5 = self._make_dig(
+            driver=FakeDriver(),
+            detections=[{'class_id': 1, 'confidence': 0.9, 'box': [350, 650, 550, 850]}],
+            strategy='check_and_tap',
+        )
+        t5.matcher = FakeMatcherByTemplate({})
+        t5.ocr_engine = FrozenOCR5()
+        t5._notifier = notices5.append
+        t5._sleep = lambda sec: now5.__setitem__(0, now5[0] + sec)
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now5[0]):
+            ok5 = t5.wait_and_collect_gift(timeout=300.0)
+        self.assertFalse(ok5)
+        self.assertLess(now5[0] - 6000.0, 500.0)
+        self.assertTrue(any('Countdown stagnant' in n and '(check_and_tap)' in n for n in notices5))
+        self.assertFalse(any('Timed out waiting for gift (check_and_tap)' in n for n in notices5))
+
+        # 5b. check_and_tap: short frozen countdown (10s) -> keeps original window ts and aborts after 60s
+        now5b = [7000.0]
+        notices5b = []
+
+        class ShortFrozenOCR5b:
+            def extract_texts(self, img, scan_area=None):
+                return ['00:00:10']
+
+        t5b = self._make_dig(
+            driver=FakeDriver(),
+            detections=[{'class_id': 1, 'confidence': 0.9, 'box': [350, 650, 550, 850]}],
+            strategy='check_and_tap',
+        )
+        t5b.matcher = FakeMatcherByTemplate({})
+        t5b.ocr_engine = ShortFrozenOCR5b()
+        t5b._notifier = notices5b.append
+        t5b._sleep = lambda sec: now5b.__setitem__(0, now5b[0] + sec)
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now5b[0]):
+            ok5b = t5b.wait_and_collect_gift(timeout=300.0)
+        self.assertFalse(ok5b)
+        self.assertLess(now5b[0] - 7000.0, 380.0)
+        self.assertTrue(any('Countdown stagnant' in n and '(check_and_tap)' in n for n in notices5b))
+
+        # 6. check_and_tap: genuinely ticking 35-minute countdown -> hits 30-minute (1800s) hard cap cleanly
+        now6 = [9000.0]
+        notices6 = []
+
+        class Ticking35mOCR6:
+            def extract_texts(self, img, scan_area=None):
+                rem = max(0, int(round(2100.0 - (now6[0] - 9000.0))))
+                m, s = divmod(rem, 60)
+                return [f'00:{m:02d}:{s:02d}']
+
+        t6 = self._make_dig(
+            driver=FakeDriver(),
+            detections=[{'class_id': 1, 'confidence': 0.9, 'box': [350, 650, 550, 850]}],
+            strategy='check_and_tap',
+        )
+        t6.matcher = FakeMatcherByTemplate({})
+        t6.ocr_engine = Ticking35mOCR6()
+        t6._notifier = notices6.append
+        t6._sleep = lambda sec: now6.__setitem__(0, now6[0] + sec)
+        with mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now6[0]):
+            ok6 = t6.wait_and_collect_gift(timeout=300.0)
+        self.assertFalse(ok6)
+        self.assertGreaterEqual(now6[0] - 9000.0, 1800.0)
+        self.assertLess(now6[0] - 9000.0, 1805.0)
+        self.assertTrue(any('Timed out waiting for gift (check_and_tap)' in n for n in notices6))
+
 
 class TestJoinRallyTaskRegressions(unittest.TestCase):
     def setUp(self):

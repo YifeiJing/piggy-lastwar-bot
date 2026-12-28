@@ -388,6 +388,11 @@ DIG_PRE_TAP_JITTER = 4
 DIG_PRE_TAP_HOLD_RANGE = (0.035, 0.045)
 DIG_PRE_TAP_GAP_RANGE = (0.025, 0.055)
 DIG_GIFT_MATCH_THRESHOLD = 0.78
+DIG_WAIT_MAX_TIMEOUT = 1800.0  # 30-minute hard cap while countdown remains readable
+DIG_COUNTDOWN_STAGNANT_TIMEOUT = 60.0  # abort if an active countdown stops decreasing for 60s
+DIG_COUNTDOWN_PROGRESS_MIN_DROP = 5  # net drop (seconds) to confirm progress (filters 1-2s OCR jitter)
+DIG_COUNTDOWN_JUMP_UP_THRESHOLD = 15  # upward jump (seconds) treated as squad recall/re-estimation
+DIG_COUNTDOWN_MAX_JUMP_RESETS = 5  # cap jump-up resets so oscillating OCR cannot loop forever
 DIG_CHECK_POLL_INTERVAL = 0.045
 DIG_CHECK_HOLD_RANGE = (0.048, 0.058)
 DIG_SHARE_FRAME_TEMPLATES = ('dig_excavator_share_frame.png', 'dig_drone_share_frame.png')
@@ -770,11 +775,43 @@ class DigTask(BaseTask):
             self._notify('[Dig Task] Could not send squad — staying at dig site to collect treasure')
         return False
 
+    def _read_counter_seconds_from_frame(
+        self,
+        frame,
+        gift_scan_area=(370, 600, 510, 770),
+    ) -> int:
+        if frame is None:
+            return -1
+        ocr = getattr(self, 'ocr_engine', None)
+        extract = getattr(ocr, 'extract_texts', None)
+        if not callable(extract):
+            return -1
+        lower_white = np.array([240, 240, 245])  # BGR order
+        upper_white = np.array([255, 255, 255])
+        frame_shape = getattr(frame, 'shape', None)
+        if frame_shape is not None and len(frame_shape) >= 2:
+            h, w = int(frame_shape[0]), int(frame_shape[1])
+            x1 = max(0, min(w, gift_scan_area[0]))
+            y1 = max(0, min(h, gift_scan_area[1]))
+            x2 = max(0, min(w, gift_scan_area[2]))
+            y2 = max(0, min(h, gift_scan_area[3]))
+        else:
+            x1 = y1 = x2 = y2 = 0
+        if x2 > x1 and y2 > y1:
+            roi = frame[y1:y2, x1:x2]
+            mask = cv2.inRange(roi, lower_white, upper_white)
+            binary_img = cv2.bitwise_not(mask)
+            txts = extract(binary_img, None)
+        else:
+            txts = extract(frame, gift_scan_area)
+        seconds = self.extract_digits_from_txts(txts)
+        if len(txts) > 0 and seconds != -1:
+            return seconds
+        return -1
+
     def get_counter_seconds(self, max_wait: float = 60.0) -> int:
         gift_scan_area = (370, 600, 510, 770)
         gift_path = os.path.join(ASSETS_DIR, 'gift_available.png')
-        lower_white = np.array([240, 240, 245])  # BGR order
-        upper_white = np.array([255, 255, 255])
         deadline = time.monotonic() + max_wait
 
         while True:
@@ -801,25 +838,8 @@ class DigTask(BaseTask):
                 return 0
 
             # Filter white timer text from overlapping player names (crop ROI first)
-            frame_shape = getattr(current_frame, 'shape', None)
-            if frame_shape is not None and len(frame_shape) >= 2:
-                h, w = int(frame_shape[0]), int(frame_shape[1])
-                x1 = max(0, min(w, gift_scan_area[0]))
-                y1 = max(0, min(h, gift_scan_area[1]))
-                x2 = max(0, min(w, gift_scan_area[2]))
-                y2 = max(0, min(h, gift_scan_area[3]))
-            else:
-                x1 = y1 = x2 = y2 = 0
-            if x2 > x1 and y2 > y1:
-                roi = current_frame[y1:y2, x1:x2]
-                mask = cv2.inRange(roi, lower_white, upper_white)
-                binary_img = cv2.bitwise_not(mask)
-                txts = self.ocr_engine.extract_texts(binary_img, None)
-            else:
-                txts = self.ocr_engine.extract_texts(current_frame, gift_scan_area)
-            seconds = self.extract_digits_from_txts(txts)
-
-            if len(txts) > 0 and seconds != -1:
+            seconds = self._read_counter_seconds_from_frame(current_frame, gift_scan_area)
+            if seconds != -1:
                 return seconds
 
             if self.determine_dig_type(current_frame) == DigType.UN:
@@ -1028,6 +1048,8 @@ class DigTask(BaseTask):
         timeout: float = 300.0,
         pre_tap_lead: float = 1.5,
         pre_tap_duration: float = 4.0,
+        max_countdown_timeout: float = DIG_WAIT_MAX_TIMEOUT,
+        stagnant_timeout: float = DIG_COUNTDOWN_STAGNANT_TIMEOUT,
     ) -> bool:
         self._raise_if_killed()
         self._pre_tap_result_img = None
@@ -1035,11 +1057,17 @@ class DigTask(BaseTask):
         self._notify("[Dig Task] Waiting for gift to be available")
         gift_scan_area = (370, 600, 510, 770)
         gift_path = os.path.join(ASSETS_DIR, 'gift_available.png')
-        deadline = time.monotonic() + timeout
+        start_ts = time.monotonic()
+        deadline = start_ts + timeout
+        hard_deadline = start_ts + max(timeout, max_countdown_timeout)
 
         if self.dig_strategy == 'pre_tap':
             prev_seconds = None
             prev_snap_ts = None
+            window_start_ts = None
+            window_start_seconds = None
+            countdown_started_ticking = False
+            jump_resets = 0
             while True:
                 self._raise_if_killed()
                 remaining = deadline - time.monotonic()
@@ -1167,12 +1195,51 @@ class DigTask(BaseTask):
                     )
                     return True
 
+                # Countdown is readable — extend deadline by max(5.0, seconds + 5.0)
+                # (never shrinking on transient low OCR misreads), capped at 30 minutes.
+                now_ext = time.monotonic()
+                if now_ext < hard_deadline:
+                    extend_by = max(5.0, float(seconds) + 5.0)
+                    deadline = max(deadline, min(hard_deadline, now_ext + extend_by))
+
+                # Stagnation guard: only engages after the countdown has actually started
+                # ticking down (net drop >= 5s) so marching squads waiting at an unstarted
+                # excavator are never falsely aborted.
+                if window_start_seconds is None:
+                    window_start_seconds = seconds
+                    window_start_ts = now_read
+                elif seconds <= window_start_seconds - DIG_COUNTDOWN_PROGRESS_MIN_DROP:
+                    countdown_started_ticking = True
+                    window_start_seconds = seconds
+                    window_start_ts = now_read
+                elif (
+                    seconds >= window_start_seconds + DIG_COUNTDOWN_JUMP_UP_THRESHOLD
+                    and jump_resets < DIG_COUNTDOWN_MAX_JUMP_RESETS
+                ):
+                    jump_resets += 1
+                    window_start_seconds = seconds
+                    window_start_ts = now_read
+                elif (
+                    countdown_started_ticking
+                    and stagnant_timeout > 0
+                    and (now_read - window_start_ts) >= stagnant_timeout
+                ):
+                    if self._try_rescue_gift(timeout=1.0):
+                        return True
+                    self._notify(
+                        f"[Dig Task] Countdown stagnant at {seconds}s for "
+                        f"{int(now_read - window_start_ts)}s (pre_tap)"
+                    )
+                    return False
+
                 prev_seconds = seconds
                 prev_snap_ts = now_read
                 elapsed = max(0.0, time.monotonic() - snap_ts) if snap_ts is not None else 0.0
                 effective_seconds = max(0.0, seconds - elapsed)
-                wait_step = min(4.0, max(0.5, effective_seconds - 5.0), remaining)
-                self._sleep(wait_step)
+                rem_after = max(0.0, deadline - time.monotonic())
+                wait_step = min(4.0, max(0.5, effective_seconds - 5.0), rem_after)
+                if wait_step > 0:
+                    self._sleep(wait_step)
         else:
             share_btn_path = os.path.join(ASSETS_DIR, 'share_btn.png')
             poll_start = time.monotonic()
@@ -1180,13 +1247,58 @@ class DigTask(BaseTask):
             # First YOLO deadlock check at +5s (fast wrong-screen exit), then every 30s.
             next_yolo_check_ts = poll_start + 5.0
             yolo_un_first_ts = None
+            last_ext_secs = None
+            last_ext_ts = None
+            ext_jump_resets = 0
+            stagnant_notified = False
+
+            def _maybe_extend_deadline_from_countdown(frame) -> bool:
+                nonlocal deadline, last_ext_secs, last_ext_ts, ext_jump_resets, stagnant_notified
+                now_ext = time.monotonic()
+                if now_ext >= hard_deadline:
+                    return False
+                if frame is None:
+                    frame = self.driver.screenshot()
+                if frame is None:
+                    return False
+                secs = self._read_counter_seconds_from_frame(frame, gift_scan_area)
+                if secs < 0:
+                    return False
+
+                if last_ext_secs is None:
+                    last_ext_secs = secs
+                    last_ext_ts = now_ext
+                elif secs <= last_ext_secs - DIG_COUNTDOWN_PROGRESS_MIN_DROP:
+                    last_ext_secs = secs
+                    last_ext_ts = now_ext
+                elif (
+                    secs >= last_ext_secs + DIG_COUNTDOWN_JUMP_UP_THRESHOLD
+                    and ext_jump_resets < DIG_COUNTDOWN_MAX_JUMP_RESETS
+                ):
+                    ext_jump_resets += 1
+                    last_ext_secs = secs
+                    last_ext_ts = now_ext
+                elif stagnant_timeout > 0 and (now_ext - last_ext_ts) >= stagnant_timeout:
+                    stagnant_notified = True
+                    self._notify(
+                        f"[Dig Task] Countdown stagnant at {secs}s for "
+                        f"{int(now_ext - last_ext_ts)}s (check_and_tap)"
+                    )
+                    return False
+
+                extend_by = max(5.0, float(secs) + 5.0)
+                deadline = min(hard_deadline, now_ext + extend_by)
+                return deadline > now_ext
 
             while True:
                 self._raise_if_killed()
                 now = time.monotonic()
                 remaining = deadline - now
                 if remaining <= 0:
-                    self._notify('[Dig Task] Timed out waiting for gift (check_and_tap)')
+                    if _maybe_extend_deadline_from_countdown(None):
+                        continue
+                    if not stagnant_notified:
+                        self._notify('[Dig Task] Timed out waiting for gift (check_and_tap)')
                     return False
 
                 t_iter = now
@@ -1288,8 +1400,12 @@ class DigTask(BaseTask):
                 iter_elapsed = time.monotonic() - t_iter
                 rem_after = deadline - time.monotonic()
                 if rem_after <= 0:
-                    self._notify('[Dig Task] Timed out waiting for gift (check_and_tap)')
-                    return False
+                    if _maybe_extend_deadline_from_countdown(img):
+                        rem_after = max(0.0, deadline - time.monotonic())
+                    else:
+                        if not stagnant_notified:
+                            self._notify('[Dig Task] Timed out waiting for gift (check_and_tap)')
+                        return False
                 sleep_dur = min(DIG_CHECK_POLL_INTERVAL, rem_after) - iter_elapsed
                 if sleep_dur > 0:
                     self._sleep(sleep_dur)
