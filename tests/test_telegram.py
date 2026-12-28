@@ -1972,6 +1972,108 @@ class TestStatsAltCommand(unittest.TestCase):
         self.assertTrue(msg_unknown.replies[0].startswith('❓ Unknown command.\n'))
         self.assertLessEqual(len(msg_unknown.replies[0]), 4096 - 100)
 
+    def test_status_alt_dispatches_without_setuser_and_handles_errors(self):
+        eng_b = RecordingEngine(self.logger)
+        ctrl = TelegramController({'a': self.eng, 'b': eng_b}, {'a': FakeDriver(), 'b': FakeDriver()})
+
+        expected = '⚙️ Alt Settings (alt1)\n📊 VS Records: ON\n🏜️ DSB Records: OFF'
+        msg = FakeMessage()
+        with unittest.mock.patch.object(ctrl, '_format_alt_status', return_value=expected) as mock_fmt:
+            self._run(ctrl._dispatch('/status', ['alt'], msg, 100))
+        mock_fmt.assert_called_once_with()
+        self.assertEqual(msg.replies, [expected])
+
+        msg_err = FakeMessage()
+        with unittest.mock.patch.object(ctrl, '_format_alt_status', side_effect=RuntimeError('boom')):
+            self._run(ctrl._dispatch('/status', ['ALT'], msg_err, 100))
+        self.assertEqual(msg_err.replies, ['❌ Failed to load alt status: boom'])
+
+        # Plain /status still requires /setuser when multiple engines exist
+        msg_plain = FakeMessage()
+        self._run(ctrl._dispatch('/status', [], msg_plain, 100))
+        self.assertIn('/setuser', msg_plain.replies[0])
+
+    def test_set_alt_vs_and_dsb_iam_validation_and_reload_trigger(self):
+        orig_access = tg_mod.TELEGRAM_CHAT_ACCESS
+        orig_allowed = tg_mod.TELEGRAM_ALLOWED_CHATS
+        tg_mod.TELEGRAM_ALLOWED_CHATS = []
+        tg_mod.TELEGRAM_CHAT_ACCESS = {100: 'admin', 200: ['a']}
+        try:
+            eng_b = RecordingEngine(self.logger)
+            ctrl = TelegramController({'a': self.eng, 'b': eng_b}, {'a': FakeDriver(), 'b': FakeDriver()})
+
+            # Non-admin denied
+            msg_denied = FakeMessage()
+            self._run(ctrl._dispatch('/set', ['alt', 'vs', 'off'], msg_denied, 200))
+            self.assertIn('Admin access required', msg_denied.replies[0])
+
+            # Validation errors
+            for bad_args in ([], ['main', 'vs', 'on'], ['alt', 'foo', 'on'], ['alt', 'vs'], ['alt', 'vs', 'maybe'], ['alt', 'vs', 'on', 'extra']):
+                m = FakeMessage()
+                self._run(ctrl._dispatch('/set', bad_args, m, 100))
+                self.assertTrue(m.replies)
+                self.assertIn('/set alt', m.replies[0])
+
+            # `/set alt` shows status
+            msg_view = FakeMessage()
+            with unittest.mock.patch.object(ctrl, '_format_alt_status', return_value='ALT STATUS') as mock_st:
+                self._run(ctrl._dispatch('/set', ['alt'], msg_view, 100))
+            mock_st.assert_called_once_with()
+            self.assertEqual(msg_view.replies, ['ALT STATUS'])
+
+            # Supervised `/set alt vs off` persists and writes .reload_alt_schedule
+            with tempfile.TemporaryDirectory() as tmp:
+                reload_path = os.path.join(tmp, '.reload_alt_schedule')
+                msg_vs = FakeMessage()
+                with unittest.mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}), \
+                     unittest.mock.patch.object(tg_mod, '_reload_alt_schedule_trigger_path', return_value=reload_path), \
+                     unittest.mock.patch.object(
+                         ctrl,
+                         '_set_alt_feature',
+                         return_value={
+                             'status': 'updated',
+                             'feature': 'vs',
+                             'enabled': False,
+                             'schedule_updated': True,
+                             'message': '✅ Alt VS Records set to OFF (was ON).',
+                         },
+                     ) as mock_set:
+                    self._run(ctrl._dispatch('/set', ['alt', 'vs', 'off'], msg_vs, 100))
+                mock_set.assert_called_once_with('vs', False)
+                self.assertEqual(msg_vs.replies, ['✅ Alt VS Records set to OFF (was ON).'])
+                self.assertTrue(os.path.isfile(reload_path))
+                with open(reload_path, 'r', encoding='utf-8') as f:
+                    self.assertEqual(f.read().strip(), 'set_alt_vs')
+
+            # Unsupervised `/set alt dsb on` still succeeds without touching reload trigger
+            msg_dsb = FakeMessage()
+            with unittest.mock.patch.dict(os.environ, {'BOT_SUPERVISED': '0'}), \
+                 unittest.mock.patch.object(tg_mod, '_write_reload_alt_schedule_trigger') as mock_reload, \
+                 unittest.mock.patch.object(
+                     ctrl,
+                     '_set_alt_feature',
+                     return_value={
+                         'status': 'updated',
+                         'feature': 'dsb',
+                         'enabled': True,
+                         'schedule_updated': True,
+                         'message': '✅ Alt DSB Records set to ON (was OFF).',
+                     },
+                 ) as mock_set_dsb:
+                self._run(ctrl._dispatch('/set', ['alt', 'dsb', 'on'], msg_dsb, 100))
+            mock_set_dsb.assert_called_once_with('dsb', True)
+            mock_reload.assert_not_called()
+            self.assertEqual(msg_dsb.replies, ['✅ Alt DSB Records set to ON (was OFF).'])
+
+            # help_text documents both commands and stays under Telegram's 4096-char limit
+            help_txt = ctrl.help_text(100)
+            self.assertIn('/status alt', help_txt)
+            self.assertIn('/set alt <vs|dsb> <on|off>', help_txt)
+            self.assertLessEqual(len(help_txt), 4096)
+        finally:
+            tg_mod.TELEGRAM_CHAT_ACCESS = orig_access
+            tg_mod.TELEGRAM_ALLOWED_CHATS = orig_allowed
+
     def test_setinterval_requires_selected_engine_on_multi_account_chat(self):
         eng2 = RecordingEngine(self.logger)
         ctrl = TelegramController({'a': self.eng, 'b': eng2}, {'a': FakeDriver(), 'b': FakeDriver()})
@@ -2237,7 +2339,7 @@ class TestStatsAltCommand(unittest.TestCase):
             multi_names = {c.command for c in multi_cmds}
 
             admin_only = {
-                'reboot', 'logs', 'skip_alt_cycle', 'join_dget',
+                'reboot', 'logs', 'set', 'skip_alt_cycle', 'join_dget',
                 'record_vs_daily', 'record_vs_weekly', 'record_contribute',
             }
             self.assertTrue(admin_only.issubset(admin_names))

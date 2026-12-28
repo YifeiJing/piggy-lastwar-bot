@@ -37,6 +37,8 @@ import numpy as np
 import config
 from core.adb_driver import AdbDriver
 from core.alt_schedule import (
+    ALT_SETTINGS_FILENAME,
+    apply_alt_settings_to_account as _shared_apply_alt_settings_to_account,
     collapse_merged_entries as _shared_collapse_merged_entries,
     combine_schedule_reasons as _shared_combine_schedule_reasons,
     format_alt_stats_report_pure as _shared_format_alt_stats_report,
@@ -45,7 +47,9 @@ from core.alt_schedule import (
     load_scheduled_entries_and_gap as _shared_load_scheduled_entries_and_gap,
     merge_scheduled_entries as _shared_merge_scheduled_entries,
     normalize_schedule_entries as _shared_normalize_schedule_entries,
+    reconcile_alt_settings_baseline as _shared_reconcile_alt_settings_baseline,
     skip_next_alt_cycle_pure as _shared_skip_next_alt_cycle,
+    strip_feature_from_entries as _shared_strip_feature_from_entries,
     strip_reason_from_entries as _shared_strip_reason_from_entries,
 )
 from core.atomic_io import (
@@ -249,6 +253,9 @@ def resolve_alt_paths(cfg=config) -> dict:
     alt_stats_path = getattr(
         cfg, 'ALT_STATS_PATH', os.path.join(alt_log_dir, ALT_STATS_FILENAME)
     )
+    alt_settings_path = getattr(
+        cfg, 'ALT_SETTINGS_PATH', os.path.join(alt_log_dir, ALT_SETTINGS_FILENAME)
+    )
     alt_dump_dir = getattr(cfg, 'ALT_DUMP_DIR', os.path.join(base_dir, 'dumps_alt'))
     alt_capture_dir = getattr(cfg, 'ALT_CAPTURE_DIR', os.path.join(alt_dump_dir, 'captures'))
     vs_output_dir = getattr(cfg, 'ALT_VS_OUTPUT_DIR', os.path.join(base_dir, 'vs_records'))
@@ -277,6 +284,7 @@ def resolve_alt_paths(cfg=config) -> dict:
         'log_db': alt_log_db,
         'next_run_path': alt_next_run_path,
         'stats_path': alt_stats_path,
+        'settings_path': alt_settings_path,
         'dump_dir': alt_dump_dir,
         'capture_dir': alt_capture_dir,
         'vs_output_dir': vs_output_dir,
@@ -336,13 +344,22 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
 
 
 def get_alt_accounts(cfg=config) -> List[dict]:
-    """Return normalized accounts from cfg.ACCOUNTS where mode == 'alt'."""
+    """Return normalized accounts from cfg.ACCOUNTS where mode == 'alt' (with runtime overrides)."""
     accounts = getattr(cfg, 'ACCOUNTS', None) or ()
-    return [
-        resolve_alt_account(acc, cfg)
-        for acc in accounts
-        if isinstance(acc, dict) and str(acc.get('mode', 'main')).strip().lower() == 'alt'
-    ]
+    paths = resolve_alt_paths(cfg)
+    settings_data = _shared_reconcile_alt_settings_baseline(
+        cfg=cfg, settings_path=paths['settings_path']
+    )
+    result = []
+    for raw_acc in accounts:
+        if isinstance(raw_acc, dict) and str(raw_acc.get('mode', 'main')).strip().lower() == 'alt':
+            resolved = resolve_alt_account(raw_acc, cfg)
+            if settings_data:
+                eff = _shared_apply_alt_settings_to_account(resolved, settings_data=settings_data)
+                resolved['vs_records'] = normalize_vs_config(eff.get('vs_records'))
+                resolved['dsb_records'] = normalize_dsb_config(eff.get('dsb_records'))
+            result.append(resolved)
+    return result
 
 
 def build_alt_driver(acc: dict, cfg=config):
@@ -4187,9 +4204,12 @@ def run_cycle(
         )
         stop_watcher_thread.start()
 
-    vs_cfg = normalize_vs_config(acc.get('vs_records'))
+    acc_with_settings = _shared_apply_alt_settings_to_account(
+        acc, settings_path=paths['settings_path']
+    )
+    vs_cfg = normalize_vs_config(acc_with_settings.get('vs_records'))
     vs_state_store = VSRecordsStateStore(paths['vs_state_path'])
-    dsb_cfg = normalize_dsb_config(acc.get('dsb_records'))
+    dsb_cfg = normalize_dsb_config(acc_with_settings.get('dsb_records'))
     dsb_state_store = DSBRecordsStateStore(paths['dsb_state_path'])
     shield_cfg = normalize_shield_config(acc.get('auto_shield'))
     shield_state_store = ShieldStateStore(paths['shield_state_path'])
@@ -5428,19 +5448,28 @@ def run_cycle(
         else SCHEDULE_MERGE_GAP_SECONDS
     )
     cycle_delays = list(summary.get('scheduled_delays') or [summary['next_delay_seconds']])
+    end_acc_settings = _shared_apply_alt_settings_to_account(
+        acc, settings_path=paths['settings_path']
+    )
+    end_vs_cfg = normalize_vs_config(end_acc_settings.get('vs_records'))
+    end_dsb_cfg = normalize_dsb_config(end_acc_settings.get('dsb_records'))
     existing_entries = (
         []
         if summary.get('timers_scanned', False)
         else _strip_cycle_entries(_strip_reboot_entries(load_scheduled_entries(paths['next_run_path'])))
     )
+    if existing_entries and not end_vs_cfg.get('enabled'):
+        existing_entries = _shared_strip_feature_from_entries(existing_entries, 'vs')
+    if existing_entries and not end_dsb_cfg.get('enabled'):
+        existing_entries = _shared_strip_feature_from_entries(existing_entries, 'dsb')
     vs_entries = compute_next_vs_entries(
         datetime.fromtimestamp(end_ep, tz=JST),
-        vs_cfg,
+        end_vs_cfg,
         state_store=vs_state_store,
     )
     dsb_entries = compute_next_dsb_entries(
         datetime.fromtimestamp(end_ep, tz=JST),
-        dsb_cfg,
+        end_dsb_cfg,
         state_store=dsb_state_store,
     )
     shield_entries = compute_next_shield_entries(
@@ -5843,11 +5872,14 @@ def run_loop(
                         {'ts': now_ep + d, 'reason': 'Gather', 'pin': False}
                         for d in per_squad_delays
                     )
+                    loop_acc_eff = _shared_apply_alt_settings_to_account(
+                        acc, settings_path=paths['settings_path']
+                    )
                     vs_state_st = VSRecordsStateStore(paths['vs_state_path'])
                     cycle_new_entries.extend(
                         compute_next_vs_entries(
                             datetime.fromtimestamp(now_ep, tz=JST),
-                            acc.get('vs_records'),
+                            loop_acc_eff.get('vs_records'),
                             state_store=vs_state_st,
                         )
                     )
@@ -5855,7 +5887,7 @@ def run_loop(
                     cycle_new_entries.extend(
                         compute_next_dsb_entries(
                             datetime.fromtimestamp(now_ep, tz=JST),
-                            acc.get('dsb_records'),
+                            loop_acc_eff.get('dsb_records'),
                             state_store=dsb_state_st,
                         )
                     )

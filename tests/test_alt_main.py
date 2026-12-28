@@ -7594,6 +7594,99 @@ class TestAltUnifiedShieldIntegration(unittest.TestCase):
             self.assertTrue(stop_ev.is_set())
             self.assertFalse(os.path.exists(busy_flag_path))
 
+    def test_alt_settings_override_honored_by_get_alt_accounts_and_run_cycle(self):
+        from core.alt_schedule import set_alt_feature_enabled_pure
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Thu 2026-12-24 12:05 JST: both VS daily (12:00) and DSB thu_members (12:00) are in active window
+            thu_1205 = datetime(2026, 12, 24, 12, 5, 0, tzinfo=alt_main.JST)
+            cfg = _make_merged_cfg(
+                tmp,
+                accounts=[
+                    {
+                        'user_id': 'alt1',
+                        'mode': 'alt',
+                        'driver': 'mumu',
+                        'simulator_index': 2,
+                        'interval_hours': 5.0,
+                        'post_launch_delay': 0.0,
+                        'post_base_delay': 0.0,
+                        'post_mine_delay': 0.0,
+                        'post_gather_wait': 0.0,
+                        'vs_records': {'enabled': True},
+                        'dsb_records': {'enabled': False},
+                    }
+                ],
+            )
+            # Flip VS -> OFF, DSB -> ON via Telegram helper
+            set_alt_feature_enabled_pure('vs', False, cfg=cfg, now_epoch=thu_1205.timestamp())
+            set_alt_feature_enabled_pure('dsb', True, cfg=cfg, now_epoch=thu_1205.timestamp())
+
+            alts = alt_main.get_alt_accounts(cfg)
+            self.assertEqual(len(alts), 1)
+            self.assertFalse(alts[0]['vs_records']['enabled'])
+            self.assertTrue(alts[0]['dsb_records']['enabled'])
+
+            # Verify run_cycle honors overrides: skips VS, runs DSB, and only schedules future DSB (not VS)
+            ran = []
+
+            class FakeLaunchTask:
+                def __init__(self, *a, **kw):
+                    pass
+
+                def run(self, *a, **kw):
+                    return True
+
+            class NoopGatherTask:
+                def __init__(self, *a, **kw):
+                    pass
+
+                def run(self, *a, **kw):
+                    return False
+
+            class TrackingVSTask:
+                def __init__(self, **kwargs):
+                    pass
+
+                def run(self, slot):
+                    ran.append(('vs', slot['slot_name']))
+                    return {'status': 'completed'}
+
+            class TrackingDSBTask:
+                def __init__(self, **kwargs):
+                    pass
+
+                def run(self, slot):
+                    ran.append(('dsb', slot['slot_name']))
+                    return {
+                        'status': 'completed',
+                        'slot_name': slot['slot_name'],
+                        'images_captured': 1,
+                        'rows_parsed': 10,
+                        'teams': {'A': 5, 'B': 5},
+                    }
+
+            f_world = np.zeros((1600, 900, 3), dtype=np.uint8)
+            sched_out = {}
+            with mock.patch.object(alt_main, '_interruptible_sleep', return_value=False):
+                ok = alt_main.run_cycle(
+                    driver=_FakeDriver([], [f_world]),
+                    cfg=cfg,
+                    matcher=_FakeMatcher({'base_btn.png': (806, 1529)}),
+                    ocr_engine=types.SimpleNamespace(extract_texts=lambda *a, **kw: []),
+                    launch_task_cls=FakeLaunchTask,
+                    gather_task_cls=NoopGatherTask,
+                    vs_task_cls=TrackingVSTask,
+                    dsb_task_cls=TrackingDSBTask,
+                    now_fn=lambda: thu_1205,
+                    report_fn=lambda _m: None,
+                    schedule_out=sched_out,
+                )
+            self.assertTrue(ok)
+            self.assertEqual(ran, [('dsb', 'thu_members')])
+            sched_reasons = [e.get('reason', '') for e in sched_out.get('scheduled_entries', [])]
+            self.assertFalse(any('VS ' in r for r in sched_reasons), sched_reasons)
+
 
 if __name__ == '__main__':
     unittest.main()

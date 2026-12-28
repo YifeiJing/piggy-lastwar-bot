@@ -10,8 +10,14 @@ import unittest
 from unittest import mock
 
 from core.alt_schedule import (
+    apply_alt_settings_to_account,
     format_alt_stats_report_pure,
+    format_alt_status_report_pure,
+    load_alt_settings,
+    reconcile_alt_settings_baseline,
+    set_alt_feature_enabled_pure,
     skip_next_alt_cycle_pure,
+    strip_feature_from_entries,
 )
 from core.atomic_io import (
     PROTECTED_BUSY_PHASES,
@@ -168,6 +174,121 @@ class TestWave5CoreModules(unittest.TestCase):
             skip_res = skip_next_alt_cycle_pure(cfg=cfg, now_epoch=now_ep)
             self.assertEqual(skip_res['status'], 'skipped')
             self.assertIn('VS daily', skip_res['message'])
+
+    def test_alt_settings_override_schedule_sync_and_status_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Thu 2026-12-24 10:00 JST -> upcoming Thu 12:00 VS daily + DSB thu_members
+            now_dt = datetime(2026, 12, 24, 10, 0, 0, tzinfo=JST)
+            now_ep = now_dt.timestamp()
+            thu_1200 = datetime(2026, 12, 24, 12, 0, 0, tzinfo=JST).timestamp()
+            cfg = types.SimpleNamespace(
+                BASE_DIR=tmp,
+                ALT_LOG_DIR=os.path.join(tmp, 'logs_alt'),
+                ACCOUNTS=[
+                    {
+                        'user_id': 'alt1',
+                        'mode': 'alt',
+                        'driver': 'mumu',
+                        'simulator_index': 2,
+                        'interval_hours': 5,
+                        'gather_preference': {'squads': [2, 3], 'levels': [10, 9], 'pause_sat': True},
+                        'gold_mine_pos': (115, 456),
+                        'auto_shield': {'enabled': True, 'weekdays': [6], 'time': '11:04', 'priority': [24, 12]},
+                        'vs_records': {'enabled': True, 'chat_name': 'VS Records'},
+                        'dsb_records': {'enabled': False},
+                    }
+                ],
+            )
+            next_run = os.path.join(tmp, 'logs_alt', '.next_run')
+            atomic_write_json(
+                next_run,
+                {
+                    'merge_gap_seconds': 900.0,
+                    'scheduled_entries': [
+                        {'ts': thu_1200, 'reason': 'Gather + VS daily', 'pin': True},
+                        {'ts': thu_1200 + 7200.0, 'reason': 'VS sat_weekly', 'pin': True},
+                    ],
+                },
+            )
+
+            # Initial /status alt reflects config.py values
+            status_txt = format_alt_status_report_pure(cfg=cfg, now_epoch=now_ep)
+            self.assertIn('Alt Settings (alt1)', status_txt)
+            self.assertIn('Driver: mumu (#2) | Interval: 5h', status_txt)
+            self.assertIn('Gather: squads [2, 3] | levels [10, 9] | pause_sat: ON', status_txt)
+            self.assertIn('Auto Shield: ON', status_txt)
+            self.assertIn('VS Records: ON', status_txt)
+            self.assertIn('DSB Records: OFF', status_txt)
+            self.assertNotIn('(override)', status_txt)
+
+            # Turn VS OFF: strips pure VS slot and unpins Gather + VS daily -> Gather (pin=False)
+            res_vs_off = set_alt_feature_enabled_pure('vs', False, cfg=cfg, now_epoch=now_ep)
+            self.assertEqual(res_vs_off['status'], 'updated')
+            self.assertTrue(res_vs_off['changed'])
+            self.assertTrue(res_vs_off['schedule_updated'])
+            self.assertIn('Alt VS Records set to OFF (was ON)', res_vs_off['message'])
+
+            with open(next_run, 'r', encoding='utf-8') as f:
+                nr_after_vs_off = json.load(f)
+            entries_after_vs_off = nr_after_vs_off['scheduled_entries']
+            self.assertEqual(len(entries_after_vs_off), 1)
+            self.assertEqual(entries_after_vs_off[0]['reason'], 'Gather')
+            self.assertFalse(entries_after_vs_off[0]['pin'])
+
+            # Turn DSB ON: adds pinned DSB thu_members at Thu 12:00 JST
+            res_dsb_on = set_alt_feature_enabled_pure('dsb', True, cfg=cfg, now_epoch=now_ep)
+            self.assertEqual(res_dsb_on['status'], 'updated')
+            self.assertTrue(res_dsb_on['changed'])
+            self.assertTrue(res_dsb_on['schedule_updated'])
+            self.assertIn('Alt DSB Records set to ON (was OFF)', res_dsb_on['message'])
+            self.assertIn('DSB thu_members', res_dsb_on['message'])
+
+            with open(next_run, 'r', encoding='utf-8') as f:
+                nr_after_dsb_on = json.load(f)
+            reasons = [e['reason'] for e in nr_after_dsb_on['scheduled_entries']]
+            self.assertTrue(any('DSB thu_members' in r for r in reasons), reasons)
+
+            # /status alt now shows overrides
+            status_after = format_alt_status_report_pure(cfg=cfg, now_epoch=now_ep)
+            self.assertIn('VS Records: OFF (override)', status_after)
+            self.assertIn('DSB Records: ON (override)', status_after)
+
+            # Strip feature from combined pinned entry keeps remaining pinned feature
+            stripped = strip_feature_from_entries(
+                [{'ts': thu_1200, 'reason': 'VS daily + DSB thu_members', 'pin': True}],
+                'vs',
+            )
+            self.assertEqual(stripped, [{'ts': thu_1200, 'reason': 'DSB thu_members', 'pin': True}])
+
+            # Editing config.py flips baseline: config change wins and reconciles cleanly
+            cfg.ACCOUNTS[0]['vs_records']['enabled'] = False
+            reconciled = reconcile_alt_settings_baseline(cfg=cfg)
+            self.assertNotIn('vs_records_enabled', reconciled)
+            self.assertTrue(reconciled.get('dsb_records_enabled'))
+            cfg.ACCOUNTS[0]['vs_records']['enabled'] = True
+            eff = apply_alt_settings_to_account(
+                cfg.ACCOUNTS[0], settings_path=os.path.join(tmp, 'logs_alt', 'alt_settings.json')
+            )
+            self.assertTrue(eff['vs_records']['enabled'])
+            self.assertTrue(eff['dsb_records']['enabled'])
+
+            # Disabling the only remaining pinned entry when both VS & DSB are OFF synthesizes a Cycle fallback
+            cfg.ACCOUNTS[0]['vs_records']['enabled'] = False
+            atomic_write_json(
+                next_run,
+                {
+                    'merge_gap_seconds': 900.0,
+                    'scheduled_entries': [
+                        {'ts': thu_1200, 'reason': 'DSB thu_members', 'pin': True},
+                    ],
+                },
+            )
+            res_dsb_off = set_alt_feature_enabled_pure('dsb', False, cfg=cfg, now_epoch=now_ep)
+            self.assertTrue(res_dsb_off['schedule_updated'])
+            with open(next_run, 'r', encoding='utf-8') as f:
+                nr_fallback = json.load(f)
+            self.assertEqual(nr_fallback['scheduled_entries'][0]['reason'], 'Cycle')
+            self.assertFalse(nr_fallback['scheduled_entries'][0]['pin'])
 
     def test_base_task_primitives_and_logger_contracts(self):
         class DummyDriver:

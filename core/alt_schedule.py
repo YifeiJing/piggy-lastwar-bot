@@ -11,7 +11,7 @@ import os
 import time
 from typing import Callable, List, Optional, Sequence, Tuple
 
-from core.atomic_io import atomic_write_json, remove_file_retry
+from core.atomic_io import atomic_write_json, read_busy_phase, remove_file_retry
 from core.shield_schedule import (
     JST,
     ShieldStateStore,
@@ -26,6 +26,32 @@ DEFAULT_ALT_INTERVAL_HOURS = 5.0
 ALT_STATS_DAILY_RESET_HOUR = 11
 ALT_NEXT_RUN_FILENAME = '.next_run'
 ALT_STATS_FILENAME = 'alt_stats.json'
+ALT_SETTINGS_FILENAME = 'alt_settings.json'
+ALT_SETTINGS_VERSION = 1
+
+_ALT_FEATURE_ALIASES = {
+    'vs': 'vs',
+    'vs_records': 'vs',
+    'dsb': 'dsb',
+    'dsb_records': 'dsb',
+}
+_ALT_FEATURE_KEY_MAP = {
+    'vs': 'vs_records_enabled',
+    'dsb': 'dsb_records_enabled',
+}
+_ALT_FEATURE_LABELS = {
+    'vs': 'VS Records',
+    'dsb': 'DSB Records',
+}
+_WEEKDAY_SHORT = {
+    1: 'Mon',
+    2: 'Tue',
+    3: 'Wed',
+    4: 'Thu',
+    5: 'Fri',
+    6: 'Sat',
+    7: 'Sun',
+}
 
 _DEFAULT_VS_SCHEDULE = {
     'daily': {'weekdays': [2, 3, 4, 5, 6], 'time': '12:00'},
@@ -396,6 +422,9 @@ def resolve_alt_paths_pure(cfg) -> dict:
         'stats_path': getattr(
             cfg, 'ALT_STATS_PATH', os.path.join(alt_log_dir, ALT_STATS_FILENAME)
         ),
+        'settings_path': getattr(
+            cfg, 'ALT_SETTINGS_PATH', os.path.join(alt_log_dir, ALT_SETTINGS_FILENAME)
+        ),
         'vs_state_path': getattr(
             cfg, 'ALT_VS_STATE_PATH', os.path.join(alt_log_dir, 'vs_records_state.json')
         ),
@@ -408,7 +437,200 @@ def resolve_alt_paths_pure(cfg) -> dict:
         'shield_state_path': getattr(
             cfg, 'ALT_SHIELD_STATE_PATH', os.path.join(alt_log_dir, 'shield_state.json')
         ),
+        'supervisor_busy_path': getattr(
+            cfg, 'ALT_SUPERVISOR_BUSY_PATH', os.path.join(alt_log_dir, '.supervisor_busy')
+        ),
     }
+
+
+def normalize_alt_feature_name(raw_feature: str) -> Optional[str]:
+    """Normalize an alt toggle feature token ('vs'/'vs_records' -> 'vs', 'dsb'/'dsb_records' -> 'dsb')."""
+    if raw_feature is None:
+        return None
+    return _ALT_FEATURE_ALIASES.get(str(raw_feature).strip().lower())
+
+
+def load_alt_settings(settings_path: Optional[str]) -> dict:
+    """Load persisted alt runtime settings from ``logs_alt/alt_settings.json``."""
+    try:
+        if not settings_path or not os.path.isfile(settings_path):
+            return {}
+        with open(settings_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_alt_settings(settings_path: str, data: dict) -> None:
+    """Atomically persist alt runtime settings to ``logs_alt/alt_settings.json``."""
+    atomic_write_json(
+        os.path.abspath(settings_path),
+        dict(data),
+        indent=2,
+        ensure_ascii=False,
+        prefix='.alt_settings_',
+        suffix='.tmp',
+    )
+
+
+def _extract_raw_account_vs_dict(acc: Optional[dict]) -> dict:
+    if not isinstance(acc, dict):
+        return {}
+    raw: dict = {}
+    if isinstance(acc.get('vs_records'), dict):
+        raw.update(acc['vs_records'])
+    tasks_cfg = acc.get('tasks')
+    if isinstance(tasks_cfg, dict) and isinstance(tasks_cfg.get('vs_records'), dict):
+        raw.update(tasks_cfg['vs_records'])
+    return raw
+
+
+def _extract_raw_account_dsb_dict(acc: Optional[dict]) -> dict:
+    if not isinstance(acc, dict):
+        return {}
+    raw: dict = {}
+    if isinstance(acc.get('dsb_records'), dict):
+        raw.update(acc['dsb_records'])
+    tasks_cfg = acc.get('tasks')
+    if isinstance(tasks_cfg, dict) and isinstance(tasks_cfg.get('dsb_records'), dict):
+        raw.update(tasks_cfg['dsb_records'])
+    return raw
+
+
+def resolve_alt_feature_enabled(
+    feature: str,
+    raw_cfg_enabled: bool,
+    settings_data: Optional[dict] = None,
+) -> Tuple[bool, str]:
+    """Resolve effective ``enabled`` flag for ``'vs'`` or ``'dsb'``.
+
+    Returns ``(enabled, source)`` where ``source`` is ``'telegram'`` when a
+    persisted Telegram setting is active, or ``'config'`` when ``config.py``
+    is used (either no saved override or ``config.py`` changed since the last
+    saved baseline).
+    """
+    norm = normalize_alt_feature_name(feature)
+    if norm is None:
+        raise ValueError(f'Unknown alt feature: {feature!r}')
+    key = _ALT_FEATURE_KEY_MAP[norm]
+    cfg_val = bool(raw_cfg_enabled)
+    if isinstance(settings_data, dict):
+        saved_val = settings_data.get(key)
+        if isinstance(saved_val, bool):
+            baseline = settings_data.get('config_baseline')
+            if isinstance(baseline, dict) and isinstance(baseline.get(key), bool):
+                if cfg_val != baseline[key]:
+                    return cfg_val, 'config'
+            return saved_val, 'telegram'
+    return cfg_val, 'config'
+
+
+def apply_alt_settings_to_account(
+    acc: Optional[dict],
+    settings_path: Optional[str] = None,
+    settings_data: Optional[dict] = None,
+) -> dict:
+    """Return a shallow copy of ``acc`` with persisted VS/DSB enabled overrides applied."""
+    base = dict(acc) if isinstance(acc, dict) else {}
+    data = settings_data if isinstance(settings_data, dict) else load_alt_settings(settings_path)
+
+    raw_vs = _extract_raw_account_vs_dict(base)
+    vs_enabled, _ = resolve_alt_feature_enabled('vs', bool(raw_vs.get('enabled', False)), data)
+    vs_copy = dict(raw_vs)
+    vs_copy['enabled'] = vs_enabled
+    base['vs_records'] = vs_copy
+
+    raw_dsb = _extract_raw_account_dsb_dict(base)
+    dsb_enabled, _ = resolve_alt_feature_enabled('dsb', bool(raw_dsb.get('enabled', False)), data)
+    dsb_copy = dict(raw_dsb)
+    dsb_copy['enabled'] = dsb_enabled
+    base['dsb_records'] = dsb_copy
+    return base
+
+
+def reconcile_alt_settings_baseline(
+    cfg=None,
+    settings_path: Optional[str] = None,
+) -> dict:
+    """Clear stale Telegram overrides in ``alt_settings.json`` when ``config.py`` changed."""
+    if cfg is None:
+        import config as _cfg
+        cfg = _cfg
+    paths = resolve_alt_paths_pure(cfg)
+    resolved_path = settings_path or paths['settings_path']
+    data = load_alt_settings(resolved_path)
+    if not data:
+        return {}
+    baseline = data.get('config_baseline')
+    if not isinstance(baseline, dict):
+        return data
+    alt_accounts = _get_alt_accounts_raw(cfg)
+    cfg_vals = {
+        'vs_records_enabled': any(
+            bool(_extract_raw_account_vs_dict(a).get('enabled', False)) for a in alt_accounts
+        ),
+        'dsb_records_enabled': any(
+            bool(_extract_raw_account_dsb_dict(a).get('enabled', False)) for a in alt_accounts
+        ),
+    }
+    dirty = False
+    new_data = dict(data)
+    new_baseline = dict(baseline)
+    for key, cfg_val in cfg_vals.items():
+        if isinstance(new_baseline.get(key), bool) and cfg_val != new_baseline[key]:
+            new_baseline[key] = cfg_val
+            new_data.pop(key, None)
+            dirty = True
+    if dirty:
+        new_data['config_baseline'] = new_baseline
+        try:
+            save_alt_settings(resolved_path, new_data)
+        except OSError:
+            pass
+        return new_data
+    return data
+
+
+def _is_feature_reason_part(part: str, feature: str) -> bool:
+    low = str(part or '').strip().lower()
+    if feature == 'vs':
+        return low == 'vs' or low.startswith('vs ') or low.startswith('vs_')
+    if feature == 'dsb':
+        return low == 'dsb' or low.startswith('dsb ') or low.startswith('dsb_')
+    return False
+
+
+def _is_pinned_reason_part(part: str) -> bool:
+    low = str(part or '').strip().lower()
+    return (
+        _is_feature_reason_part(low, 'vs')
+        or _is_feature_reason_part(low, 'dsb')
+        or low == 'shield'
+        or low.startswith('shield ')
+        or low.startswith('shield_')
+    )
+
+
+def strip_feature_from_entries(entries: Sequence, feature: str) -> List[dict]:
+    """Remove VS or DSB entries (or strip their tags from combined entries) cleanly."""
+    norm = normalize_alt_feature_name(feature)
+    if norm is None:
+        return normalize_schedule_entries(entries)
+    cleaned: List[dict] = []
+    for entry in normalize_schedule_entries(entries):
+        raw_parts = [p.strip() for p in str(entry.get('reason', '')).split(' + ') if p.strip()]
+        if not any(_is_feature_reason_part(p, norm) for p in raw_parts):
+            cleaned.append(dict(entry))
+            continue
+        remaining_parts = [p for p in raw_parts if not _is_feature_reason_part(p, norm)]
+        if not remaining_parts:
+            continue
+        new_entry = dict(entry)
+        new_entry['reason'] = combine_schedule_reasons(*remaining_parts)
+        new_entry['pin'] = any(_is_pinned_reason_part(p) for p in remaining_parts)
+        cleaned.append(new_entry)
+    return cleaned
 
 
 def _get_alt_accounts_raw(cfg) -> List[dict]:
@@ -755,6 +977,7 @@ def _compute_next_dsb_entries_pure(
     for day_offset in range(-1, 4):
         d = base_date + timedelta(days=day_offset)
         iso_wd = d.isoweekday()
+        week_monday = (d - timedelta(days=iso_wd - 1)).isoformat()
         for slot_name, slot_cfg in sched.items():
             wds = [int(w) for w in slot_cfg.get('weekdays', []) if not isinstance(w, bool)]
             if iso_wd not in wds:
@@ -766,6 +989,17 @@ def _compute_next_dsb_entries_pure(
             start_dt = datetime.combine(d, start_t, tzinfo=JST)
             slot_key = f'{slot_name}:{d.isoformat()}'
             if slot_key in completed:
+                continue
+            week_done = False
+            for c_key, c_entry in completed.items():
+                if not isinstance(c_entry, dict):
+                    continue
+                e_name = str(c_entry.get('slot_name') or str(c_key).split(':', 1)[0]).strip()
+                e_week = str(c_entry.get('week') or '').strip()
+                if e_name == str(slot_name) and e_week == week_monday:
+                    week_done = True
+                    break
+            if week_done:
                 continue
             if jst < start_dt <= horizon_end:
                 entries.append({
@@ -854,13 +1088,15 @@ def skip_next_alt_cycle_pure(
     remaining = list(merged_entries[1:])
     if not remaining:
         alt_accounts = _get_alt_accounts_raw(cfg)
+        settings_data = load_alt_settings(paths['settings_path'])
         interval_vals = []
         vs_entries: List[dict] = []
         dsb_entries: List[dict] = []
         shield_entries: List[dict] = []
         shield_state_store = ShieldStateStore(paths['shield_state_path'])
         now_jst = datetime.fromtimestamp(now, tz=JST)
-        for acc in alt_accounts:
+        for raw_acc in alt_accounts:
+            acc = apply_alt_settings_to_account(raw_acc, settings_data=settings_data)
             raw_iv = acc.get('interval_hours', DEFAULT_ALT_INTERVAL_HOURS)
             if is_finite_number(raw_iv) and float(raw_iv) > 0:
                 interval_vals.append(float(raw_iv) * 3600.0)
@@ -942,4 +1178,479 @@ def skip_next_alt_cycle_pure(
             f"⏭️ Skipped next alt cycle: {first_dt.strftime('%Y-%m-%d %H:%M:%S')} ({first_reason})\n"
             f"📅 New next run: {next_dt.strftime('%Y-%m-%d %H:%M:%S')} (in {next_dur}) — {next_reason}"
         ),
+    }
+
+
+def _format_weekdays_short(weekdays) -> str:
+    days: List[int] = []
+    for raw in weekdays or ():
+        if isinstance(raw, bool):
+            continue
+        try:
+            wd = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= wd <= 7 and wd not in days:
+            days.append(wd)
+    days.sort()
+    if not days:
+        return 'none'
+    if len(days) == 7:
+        return 'Daily'
+    # Collapse contiguous runs of length >= 3 (e.g. [2,3,4,5,6] -> 'Tue-Sat')
+    parts: List[str] = []
+    i = 0
+    while i < len(days):
+        j = i
+        while j + 1 < len(days) and days[j + 1] == days[j] + 1:
+            j += 1
+        if j - i >= 2:
+            parts.append(f"{_WEEKDAY_SHORT[days[i]]}-{_WEEKDAY_SHORT[days[j]]}")
+        else:
+            for k in range(i, j + 1):
+                parts.append(_WEEKDAY_SHORT[days[k]])
+        i = j + 1
+    return ','.join(parts)
+
+
+def _format_compact_number(val: float) -> str:
+    num = float(val)
+    if num >= 1_000_000:
+        scaled = num / 1_000_000.0
+        return f"{scaled:.2f}".rstrip('0').rstrip('.') + 'M'
+    if num >= 1_000:
+        scaled = num / 1_000.0
+        return f"{scaled:.2f}".rstrip('0').rstrip('.') + 'K'
+    return str(int(round(num)))
+
+
+def _format_hours_value(hours: float) -> str:
+    h = float(hours)
+    if abs(h - round(h)) < 1e-6:
+        return f"{int(round(h))}h"
+    return f"{h:.2f}".rstrip('0').rstrip('.') + 'h'
+
+
+def _resolve_alt_merge_gap_seconds(alt_accounts: Sequence[dict]) -> float:
+    vals = []
+    for acc in alt_accounts or ():
+        if isinstance(acc, dict):
+            raw = acc.get('schedule_merge_minutes')
+            if is_finite_number(raw):
+                vals.append(max(0.0, float(raw) * 60.0))
+    return min(vals) if vals else ALT_SCHEDULE_MERGE_GAP_SECONDS
+
+
+def _resolve_alt_interval_seconds(alt_accounts: Sequence[dict]) -> float:
+    vals = []
+    for acc in alt_accounts or ():
+        if isinstance(acc, dict):
+            raw = acc.get('interval_hours')
+            if is_finite_number(raw) and float(raw) > 0:
+                vals.append(float(raw) * 3600.0)
+    return min(vals) if vals else (DEFAULT_ALT_INTERVAL_HOURS * 3600.0)
+
+
+def format_alt_status_report_pure(
+    cfg=None,
+    now_epoch: Optional[float] = None,
+    next_run_path: Optional[str] = None,
+    settings_path: Optional[str] = None,
+) -> str:
+    """Pure-stdlib AltBot detailed settings & schedule formatter for Telegram ``/status alt``."""
+    if cfg is None:
+        import config as _cfg
+        cfg = _cfg
+    paths = resolve_alt_paths_pure(cfg)
+    resolved_next_run_path = next_run_path or paths['next_run_path']
+    resolved_settings_path = settings_path or paths['settings_path']
+
+    alt_accounts = _get_alt_accounts_raw(cfg)
+    if not alt_accounts:
+        return '⚠️ No alt account configured in config.py.'
+
+    settings_data = load_alt_settings(resolved_settings_path)
+    now = time.time() if now_epoch is None else float(now_epoch)
+
+    lines: List[str] = []
+    for idx, raw_acc in enumerate(alt_accounts):
+        if idx > 0:
+            lines.append('')
+        uid = str(raw_acc.get('user_id') or f'alt{idx + 1}').strip() or f'alt{idx + 1}'
+        driver_kind = str(raw_acc.get('driver') or 'mumu').strip().lower()
+        if driver_kind == 'mumu':
+            sim_idx = raw_acc.get('simulator_index', 2)
+            driver_str = f"mumu (#{sim_idx})"
+        else:
+            dev_id = str(raw_acc.get('device_id') or '').strip() or '?'
+            driver_str = f"{driver_kind} ({dev_id})"
+
+        raw_iv = raw_acc.get('interval_hours', DEFAULT_ALT_INTERVAL_HOURS)
+        iv_h = float(raw_iv) if is_finite_number(raw_iv) and float(raw_iv) > 0 else DEFAULT_ALT_INTERVAL_HOURS
+        raw_merge = raw_acc.get('schedule_merge_minutes', ALT_SCHEDULE_MERGE_GAP_SECONDS / 60.0)
+        merge_m = int(round(float(raw_merge))) if is_finite_number(raw_merge) else int(round(ALT_SCHEDULE_MERGE_GAP_SECONDS / 60.0))
+
+        # Gather preference (tasks.gather overrides gather_preference, matching alt_main.resolve_alt_account)
+        gp: dict = {}
+        if isinstance(raw_acc.get('gather_preference'), dict):
+            gp.update(raw_acc['gather_preference'])
+        tasks_cfg = raw_acc.get('tasks')
+        if isinstance(tasks_cfg, dict) and isinstance(tasks_cfg.get('gather'), dict):
+            gp.update(tasks_cfg['gather'])
+        squads = gp.get('squads', [2, 3])
+        levels = gp.get('levels', [10, 9, 8, 7])
+        pause_sat = bool(gp.get('pause_sat', False))
+        gold_pos = raw_acc.get('gold_mine_pos')
+        if gold_pos is None:
+            gold_pos = raw_acc.get('gold_mine_fallback_pos')
+        purple_pos = raw_acc.get('purple_mine_pos')
+        relocate_target = str(raw_acc.get('relocate_notify_target') or '').strip()
+
+        lines.append(f"⚙️ Alt Settings ({uid})")
+        lines.append(f"• Driver: {driver_str} | Interval: {_format_hours_value(iv_h)} | Merge gap: {merge_m}m")
+        lines.append(
+            f"• Gather: squads {list(squads)} | levels {list(levels)} | pause_sat: {'ON' if pause_sat else 'OFF'}"
+        )
+        mine_parts = []
+        if gold_pos is not None:
+            mine_parts.append(f"gold {tuple(gold_pos)}")
+        if purple_pos is not None:
+            mine_parts.append(f"purple {tuple(purple_pos)}")
+        if mine_parts:
+            lines.append(f"• Mines: {' | '.join(mine_parts)}")
+        if relocate_target:
+            lines.append(f"• Relocate notify: {relocate_target}")
+
+        # Auto Shield
+        sh_cfg = extract_account_shield_config(raw_acc)
+        sh_enabled = bool(sh_cfg.get('enabled', False))
+        sh_wds = _format_weekdays_short(sh_cfg.get('weekdays', [6]))
+        sh_time = str(sh_cfg.get('time') or '11:04')
+        sh_pre = int(sh_cfg.get('pre_wait_minutes', 5))
+        sh_prio = '→'.join(f"{int(h)}h" for h in (sh_cfg.get('priority') or [24, 12, 8]))
+        sh_diamond = 'ON' if sh_cfg.get('allow_diamond_buy', False) else 'OFF'
+        sh_overwrite = 'ON' if sh_cfg.get('overwrite_active', True) else 'OFF'
+        lines.append('')
+        lines.append(f"🛡️ Auto Shield: {'ON' if sh_enabled else 'OFF'}")
+        lines.append(f"• Schedule: {sh_wds} {sh_time} JST (pre-wait {sh_pre}m)")
+        lines.append(f"• Priority: {sh_prio} | diamond_buy: {sh_diamond} | overwrite: {sh_overwrite}")
+
+        # VS Records
+        raw_vs = _extract_raw_account_vs_dict(raw_acc)
+        vs_cfg_enabled = bool(raw_vs.get('enabled', False))
+        vs_enabled, vs_source = resolve_alt_feature_enabled('vs', vs_cfg_enabled, settings_data)
+        vs_src_tag = ' (override)' if (vs_source == 'telegram' and vs_enabled != vs_cfg_enabled) else ''
+        vs_chat = str(raw_vs.get('chat_name') or 'VS Records')
+        vs_daily_max = _format_compact_number(raw_vs.get('alliance_score_max', 7_200_000))
+        vs_weekly_top = int(raw_vs.get('weekly_top_rank', 30))
+        vs_contrib_top = int(raw_vs.get('contribute_top_rank', 30))
+        vs_contrib_min = _format_compact_number(raw_vs.get('contribute_score_min', 40_000))
+        vs_guard = int(raw_vs.get('guard_minutes', 15))
+        vs_pre = int(raw_vs.get('pre_wait_minutes', 5))
+        vs_sched = {}
+        for k, v in _DEFAULT_VS_SCHEDULE.items():
+            vs_sched[k] = dict(v)
+        if isinstance(raw_vs.get('schedule'), dict):
+            for k, v in raw_vs['schedule'].items():
+                if isinstance(v, dict):
+                    merged_slot = dict(vs_sched.get(k, {}))
+                    merged_slot.update(v)
+                    vs_sched[k] = merged_slot
+        vs_slot_parts = [
+            f"{sname} ({_format_weekdays_short(scfg.get('weekdays'))} {scfg.get('time', '12:00')})"
+            for sname, scfg in vs_sched.items()
+        ]
+        lines.append('')
+        lines.append(f"📊 VS Records: {'ON' if vs_enabled else 'OFF'}{vs_src_tag}")
+        lines.append(
+            f"• Chat: {vs_chat} | daily <= {vs_daily_max} | weekly Top {vs_weekly_top} | "
+            f"contrib Top {vs_contrib_top} / <{vs_contrib_min}"
+        )
+        lines.append(f"• Timing: guard {vs_guard}m | pre-wait {vs_pre}m")
+        lines.append(f"• Schedule: {', '.join(vs_slot_parts)}")
+
+        # DSB Records
+        raw_dsb = _extract_raw_account_dsb_dict(raw_acc)
+        dsb_cfg_enabled = bool(raw_dsb.get('enabled', False))
+        dsb_enabled, dsb_source = resolve_alt_feature_enabled('dsb', dsb_cfg_enabled, settings_data)
+        dsb_src_tag = ' (override)' if (dsb_source == 'telegram' and dsb_enabled != dsb_cfg_enabled) else ''
+        dsb_guard = int(raw_dsb.get('guard_minutes', 15))
+        dsb_pre = int(raw_dsb.get('pre_wait_minutes', 5))
+        dsb_lb = float(raw_dsb.get('mail_lookback_hours', 4.0))
+        dsb_la = float(raw_dsb.get('mail_lookahead_hours', 24.0))
+        raw_age = raw_dsb.get('max_age_days', 90)
+        retain_str = 'forever' if raw_age is None else f"{int(round(float(raw_age)))}d"
+        dsb_sched = {}
+        for k, v in _DEFAULT_DSB_SCHEDULE.items():
+            dsb_sched[k] = dict(v)
+        if isinstance(raw_dsb.get('schedule'), dict):
+            for k, v in raw_dsb['schedule'].items():
+                if isinstance(v, dict):
+                    merged_slot = dict(dsb_sched.get(k, {}))
+                    if 'team' in v and 'teams' not in v:
+                        merged_slot.pop('teams', None)
+                    merged_slot.update(v)
+                    dsb_sched[k] = merged_slot
+        dsb_slot_parts = []
+        for sname, scfg in dsb_sched.items():
+            raw_teams = scfg.get('teams')
+            if isinstance(raw_teams, (list, tuple)) and raw_teams:
+                teams_s = '/'.join(str(t).strip().upper() for t in raw_teams if str(t).strip())
+            elif scfg.get('team'):
+                teams_s = str(scfg.get('team')).strip().upper()
+            else:
+                teams_s = ''
+            team_tag = f" {teams_s}" if teams_s else ''
+            dsb_slot_parts.append(
+                f"{sname} ({_format_weekdays_short(scfg.get('weekdays'))} {scfg.get('time', '12:00')}{team_tag})"
+            )
+        lines.append('')
+        lines.append(f"🏜️ DSB Records: {'ON' if dsb_enabled else 'OFF'}{dsb_src_tag}")
+        lines.append(
+            f"• Timing: guard {dsb_guard}m | pre-wait {dsb_pre}m | "
+            f"mail -{_format_hours_value(dsb_lb)}/+{_format_hours_value(dsb_la)} | retain {retain_str}"
+        )
+        lines.append(f"• Schedule: {', '.join(dsb_slot_parts)}")
+
+    # Runtime & Next Schedule summary
+    busy_phase = read_busy_phase(paths.get('supervisor_busy_path', ''))
+    lines.append('')
+    lines.append('📅 Next Schedule:')
+    if busy_phase:
+        lines.append(f"• Running now: {busy_phase}")
+
+    raw_entries, merge_gap_s = load_scheduled_entries_and_gap(resolved_next_run_path)
+    future_entries = [e for e in raw_entries if float(e['ts']) > now]
+    merged_entries = (
+        collapse_merged_entries(future_entries, merge_gap_seconds=merge_gap_s, pin_tie_window=0.0)
+        if future_entries
+        else []
+    )
+    if not merged_entries:
+        lines.append('• Next run: none scheduled')
+    else:
+        first = merged_entries[0]
+        first_dt = datetime.fromtimestamp(float(first['ts']), tz=JST)
+        first_dur = format_alt_duration(float(first['ts']) - now)
+        first_reason = str(first.get('reason') or '').strip() or 'Scheduled'
+        lines.append(
+            f"• Next run: {first_dt.strftime('%Y-%m-%d %H:%M:%S')} (in {first_dur}) — {first_reason}"
+        )
+        remaining = merged_entries[1:]
+        if remaining:
+            lines.append(f"• Upcoming queue ({len(remaining)}):")
+            for q_idx, entry in enumerate(remaining[:5], start=1):
+                entry_dt = datetime.fromtimestamp(float(entry['ts']), tz=JST)
+                entry_reason = str(entry.get('reason') or '').strip() or 'Scheduled'
+                lines.append(f"  {q_idx}. {entry_dt.strftime('%m-%d %H:%M:%S')} — {entry_reason}")
+            if len(remaining) > 5:
+                lines.append(f"  ... and {len(remaining) - 5} more")
+
+    lines.append('')
+    lines.append('💡 Toggle: /set alt vs <on|off> | /set alt dsb <on|off>')
+    return '\n'.join(lines)
+
+
+def set_alt_feature_enabled_pure(
+    feature: str,
+    enabled: bool,
+    cfg=None,
+    now_epoch: Optional[float] = None,
+    next_run_path: Optional[str] = None,
+    settings_path: Optional[str] = None,
+) -> dict:
+    """Persist ``vs`` / ``dsb`` enabled override in ``logs_alt/alt_settings.json`` and sync ``.next_run``."""
+    norm = normalize_alt_feature_name(feature)
+    if norm is None:
+        raise ValueError(f'Unknown alt feature: {feature!r}')
+    if cfg is None:
+        import config as _cfg
+        cfg = _cfg
+
+    paths = resolve_alt_paths_pure(cfg)
+    resolved_settings_path = settings_path or paths['settings_path']
+    resolved_next_run_path = next_run_path or paths['next_run_path']
+    now = time.time() if now_epoch is None else float(now_epoch)
+    now_jst = datetime.fromtimestamp(now, tz=JST)
+
+    alt_accounts = _get_alt_accounts_raw(cfg)
+    if not alt_accounts:
+        return {
+            'status': 'no_alt',
+            'feature': norm,
+            'label': _ALT_FEATURE_LABELS[norm],
+            'enabled': bool(enabled),
+            'previous': None,
+            'changed': False,
+            'schedule_updated': False,
+            'next_entry': None,
+            'message': '⚠️ No alt account configured in config.py.',
+        }
+
+    key = _ALT_FEATURE_KEY_MAP[norm]
+    label = _ALT_FEATURE_LABELS[norm]
+    target_val = bool(enabled)
+
+    if norm == 'vs':
+        raw_cfg_enabled = any(
+            bool(_extract_raw_account_vs_dict(a).get('enabled', False)) for a in alt_accounts
+        )
+    else:
+        raw_cfg_enabled = any(
+            bool(_extract_raw_account_dsb_dict(a).get('enabled', False)) for a in alt_accounts
+        )
+
+    existing_settings = load_alt_settings(resolved_settings_path)
+    previous_enabled, _ = resolve_alt_feature_enabled(norm, raw_cfg_enabled, existing_settings)
+
+    updated_settings = dict(existing_settings)
+    updated_settings['version'] = ALT_SETTINGS_VERSION
+    updated_settings[key] = target_val
+    baseline = (
+        dict(updated_settings.get('config_baseline'))
+        if isinstance(updated_settings.get('config_baseline'), dict)
+        else {}
+    )
+    baseline[key] = raw_cfg_enabled
+    updated_settings['config_baseline'] = baseline
+    updated_settings['updated_at'] = now_jst.strftime('%Y-%m-%d %H:%M:%S JST')
+    save_alt_settings(resolved_settings_path, updated_settings)
+
+    # Sync logs_alt/.next_run so upcoming VS/DSB slots are added or stripped immediately.
+    status_next, _ = read_next_run_json_once(resolved_next_run_path)
+    default_gap = _resolve_alt_merge_gap_seconds(alt_accounts)
+    raw_entries, merge_gap_s = load_scheduled_entries_and_gap(
+        resolved_next_run_path, default_gap=default_gap
+    )
+    future_entries = [e for e in raw_entries if float(e['ts']) > now]
+    schedule_updated = False
+    final_entries: List[dict] = []
+
+    if not target_val:
+        if status_next == 'ok' and future_entries:
+            cleaned = strip_feature_from_entries(future_entries, norm)
+            if cleaned != future_entries:
+                if not cleaned:
+                    interval_s = _resolve_alt_interval_seconds(alt_accounts)
+                    fallback_entries: List[dict] = [{
+                        'ts': now + interval_s,
+                        'reason': 'Cycle',
+                        'pin': False,
+                    }]
+                    shield_state_store = ShieldStateStore(paths['shield_state_path'])
+                    for raw_acc in alt_accounts:
+                        acc_eff = apply_alt_settings_to_account(
+                            raw_acc, settings_data=updated_settings
+                        )
+                        fallback_entries.extend(
+                            _compute_next_vs_entries_pure(
+                                now_jst, acc_eff.get('vs_records'), paths['vs_state_path']
+                            )
+                        )
+                        fallback_entries.extend(
+                            _compute_next_dsb_entries_pure(
+                                now_jst, acc_eff.get('dsb_records'), paths['dsb_state_path']
+                            )
+                        )
+                        sh_cfg = extract_account_shield_config(acc_eff)
+                        fallback_entries.extend(
+                            compute_next_shield_entries(
+                                now_jst, sh_cfg, state_store=shield_state_store
+                            )
+                        )
+                    synthesized = merge_scheduled_entries(
+                        [], fallback_entries, now_epoch=now, merge_gap_seconds=1.0
+                    )
+                    final_entries = collapse_merged_entries(
+                        synthesized, merge_gap_seconds=merge_gap_s, pin_tie_window=0.0
+                    )
+                else:
+                    final_entries = collapse_merged_entries(
+                        cleaned, merge_gap_seconds=merge_gap_s, pin_tie_window=0.0
+                    )
+                write_schedule_queue(
+                    resolved_next_run_path,
+                    final_entries,
+                    now_epoch=now,
+                    merge_gap_seconds=merge_gap_s,
+                )
+                schedule_updated = True
+            else:
+                final_entries = collapse_merged_entries(
+                    future_entries, merge_gap_seconds=merge_gap_s, pin_tie_window=0.0
+                )
+    else:
+        added_entries: List[dict] = []
+        for raw_acc in alt_accounts:
+            acc_eff = apply_alt_settings_to_account(raw_acc, settings_data=updated_settings)
+            if norm == 'vs':
+                added_entries.extend(
+                    _compute_next_vs_entries_pure(
+                        now_jst, acc_eff.get('vs_records'), paths['vs_state_path']
+                    )
+                )
+            else:
+                added_entries.extend(
+                    _compute_next_dsb_entries_pure(
+                        now_jst, acc_eff.get('dsb_records'), paths['dsb_state_path']
+                    )
+                )
+        if added_entries:
+            base_entries = list(future_entries)
+            if not base_entries and status_next != 'ok':
+                # Preserve normal cycle fallback alongside newly enabled pinned slots
+                interval_s = _resolve_alt_interval_seconds(alt_accounts)
+                base_entries = [{
+                    'ts': now + interval_s,
+                    'reason': 'Cycle',
+                    'pin': False,
+                }]
+            merged = merge_scheduled_entries(
+                base_entries, added_entries, now_epoch=now, merge_gap_seconds=1.0
+            )
+            final_entries = collapse_merged_entries(
+                merged, merge_gap_seconds=merge_gap_s, pin_tie_window=0.0
+            )
+            write_schedule_queue(
+                resolved_next_run_path,
+                final_entries,
+                now_epoch=now,
+                merge_gap_seconds=merge_gap_s,
+            )
+            schedule_updated = True
+        elif future_entries:
+            final_entries = collapse_merged_entries(
+                future_entries, merge_gap_seconds=merge_gap_s, pin_tie_window=0.0
+            )
+
+    state_word = 'ON' if target_val else 'OFF'
+    prev_word = 'ON' if previous_enabled else 'OFF'
+    if target_val != previous_enabled:
+        header = f"✅ Alt {label} set to {state_word} (was {prev_word})."
+    else:
+        header = f"✅ Alt {label} is already {state_word}."
+
+    msg_lines = [header]
+    next_entry = final_entries[0] if final_entries else None
+    if next_entry is not None:
+        next_ts = float(next_entry['ts'])
+        next_dt = datetime.fromtimestamp(next_ts, tz=JST)
+        next_dur = format_alt_duration(max(0.0, next_ts - now))
+        next_reason = str(next_entry.get('reason') or '').strip() or 'Scheduled'
+        msg_lines.append(
+            f"📅 Next run: {next_dt.strftime('%Y-%m-%d %H:%M:%S')} (in {next_dur}) — {next_reason}"
+        )
+    elif not target_val:
+        msg_lines.append("ℹ️ Scheduled slots will be skipped on future cycles.")
+
+    return {
+        'status': 'updated',
+        'feature': norm,
+        'label': label,
+        'enabled': target_val,
+        'previous': previous_enabled,
+        'changed': target_val != previous_enabled,
+        'schedule_updated': schedule_updated,
+        'next_entry': next_entry,
+        'message': '\n'.join(msg_lines),
     }

@@ -18,6 +18,9 @@ from telegram.ext import Application, MessageHandler, filters
 from config import TELEGRAM_ALLOWED_CHATS, TELEGRAM_BOT_TOKEN
 from core.alt_schedule import (
     format_alt_stats_report_pure,
+    format_alt_status_report_pure,
+    normalize_alt_feature_name,
+    set_alt_feature_enabled_pure,
     skip_next_alt_cycle_pure,
 )
 from core.atomic_io import atomic_write_json, atomic_write_text
@@ -65,7 +68,7 @@ _BASE_BOT_COMMANDS = (
     ('shield', 'Activate Base Shield (/shield main|alt)'),
     ('record_dsb', 'Run DSB capture/OCR (/record_dsb main|alt [A|B] [test])'),
     # Status & Logs
-    ('status', 'Engine state and screenshot'),
+    ('status', 'Engine state & screenshot (/status [alt])'),
     ('report', 'Stats and settings (text)'),
     ('stats', 'Today & total stats (/stats [alt])'),
     ('resetstats', 'Reset stats (/resetstats [today])'),
@@ -98,6 +101,7 @@ _BASE_BOT_COMMANDS = (
 _ADMIN_BOT_COMMANDS = (
     ('reboot', 'Restart main or alt bot (/reboot [start|alt])'),
     ('logs', 'Last N lines from bot log (/logs [n])'),
+    ('set', 'Configure alt settings (/set alt <vs|dsb> <on|off>)'),
     ('skip_alt_cycle', 'Skip next non-VS alt cycle'),
     ('join_dget', 'Run alt bot to apply to DGET'),
     ('record_vs_daily', 'Run VS daily capture/upload on alt bot'),
@@ -723,7 +727,9 @@ class TelegramController:
             '/back — Android back button\n'
             '\n'
             '🤖 Alt Bot (alt_main.py):\n'
+            '/status alt — AltBot settings & switches\n'
             '/stats alt — AltBot cycles & next schedule (no /setuser needed)\n'
+            '/set alt <vs|dsb> <on|off> — toggle AltBot VS/DSB (admin)\n'
             '/reboot alt — restart alt_main.py without stopping main.py (admin, supervised)\n'
             '/skip_alt_cycle — skip next non-VS alt cycle, keeping VS slots (admin, supervised)\n'
             '/join_DGET — run alt_main.py to apply to DGET, then resume cycle (admin, supervised)\n'
@@ -739,6 +745,12 @@ class TelegramController:
 
     def _format_alt_stats(self) -> str:
         return format_alt_stats_report_pure()
+
+    def _format_alt_status(self) -> str:
+        return format_alt_status_report_pure()
+
+    def _set_alt_feature(self, feature: str, enabled: bool) -> dict:
+        return set_alt_feature_enabled_pure(feature, enabled)
 
     def _skip_alt_cycle(self) -> dict:
         return skip_next_alt_cycle_pure()
@@ -847,7 +859,8 @@ class TelegramController:
         driver = self._get_driver(chat_id)
 
         is_alt_stats = cmd == '/stats' and bool(args) and args[0].strip().lower() == 'alt'
-        if cmd in _engine_cmds and not is_alt_stats and engine is None:
+        is_alt_status = cmd == '/status' and bool(args) and args[0].strip().lower() == 'alt'
+        if cmd in _engine_cmds and not is_alt_stats and not is_alt_status and engine is None:
             accessible = self._accessible_engine_uids(chat_id)
             if not accessible:
                 await msg.reply_text('⛔ You have no access to any account.')
@@ -857,7 +870,7 @@ class TelegramController:
                     f'/setuser <user_id>  available: {", ".join(accessible)}'
                 )
             return
-        if cmd in _driver_cmds and driver is None:
+        if cmd in _driver_cmds and not is_alt_status and driver is None:
             if engine is not None:
                 await msg.reply_text('❌ No driver configured for this account.')
             else:
@@ -903,9 +916,69 @@ class TelegramController:
             self._active_user[chat_id] = uid
             await msg.reply_text(f'✅ Now watching: {uid}')
         elif cmd == '/status':
-            await msg.reply_text(f'📊 Engine: {engine.status}\n{engine.stats.format_stats()}\n{engine.format_settings()}')
-            if not await self._send_screenshot(chat_id, driver):
-                await msg.reply_text('❌ Screenshot failed (device not reachable?)')
+            if args and args[0].strip().lower() == 'alt':
+                try:
+                    report = await asyncio.to_thread(self._format_alt_status)
+                    await msg.reply_text(report)
+                except Exception as e:
+                    await msg.reply_text(f'❌ Failed to load alt status: {e}')
+            else:
+                await msg.reply_text(f'📊 Engine: {engine.status}\n{engine.stats.format_stats()}\n{engine.format_settings()}')
+                if not await self._send_screenshot(chat_id, driver):
+                    await msg.reply_text('❌ Screenshot failed (device not reachable?)')
+        elif cmd == '/set':
+            usage = (
+                'Usage:\n'
+                '/set alt vs <on|off>\n'
+                '/set alt dsb <on|off>'
+            )
+            if self._get_accessible_users(chat_id) is not None:
+                await msg.reply_text('⛔ Admin access required for /set.')
+                return
+            if not args or args[0].strip().lower() != 'alt':
+                await msg.reply_text(usage)
+                return
+            if len(args) == 1:
+                try:
+                    report = await asyncio.to_thread(self._format_alt_status)
+                    await msg.reply_text(report)
+                except Exception as e:
+                    await msg.reply_text(f'❌ Failed to load alt status: {e}')
+                return
+            feature = normalize_alt_feature_name(args[1])
+            if feature is None:
+                await msg.reply_text(f"❌ Unknown alt setting '{args[1]}'.\n{usage}")
+                return
+            if len(args) == 2:
+                await msg.reply_text(f'Usage: /set alt {feature} <on|off>')
+                return
+            if len(args) > 3:
+                await msg.reply_text(usage)
+                return
+            val = _parse_bool_arg(args[2])
+            if val is None:
+                await msg.reply_text(f"❌ Invalid value '{args[2]}'. Use on or off.\n{usage}")
+                return
+            try:
+                result = await asyncio.to_thread(self._set_alt_feature, feature, val)
+            except Exception as e:
+                await msg.reply_text(f'❌ Failed to update alt {feature} setting: {e}')
+                return
+            if result.get('schedule_updated') and os.environ.get('BOT_SUPERVISED') == '1':
+                trigger_path = _reload_alt_schedule_trigger_path()
+                try:
+                    await asyncio.to_thread(
+                        _write_reload_alt_schedule_trigger,
+                        trigger_path,
+                        f'set_alt_{feature}',
+                    )
+                except Exception as e:
+                    await msg.reply_text(
+                        f"{result.get('message', '✅ Alt setting updated.')}\n"
+                        f"⚠️ Setting saved, but failed to notify supervisor: {e}"
+                    )
+                    return
+            await msg.reply_text(result.get('message') or '✅ Alt setting updated.')
         elif cmd == '/screenshot':
             if not await self._send_screenshot(chat_id, driver, annotated=True):
                 await msg.reply_text('❌ Screenshot failed (device not reachable?)')
