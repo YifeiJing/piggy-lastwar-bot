@@ -309,6 +309,7 @@ class TestAltCycleAndFinally(unittest.TestCase):
             cfg = _make_merged_cfg(tmp)
             paths = alt_main.resolve_alt_paths(cfg)
             cfg.ACCOUNTS[1]['dispatch_settle_delay'] = 0.0
+            cfg.ACCOUNTS[1]['gather_preference']['levels'] = [6, 12]
             driver = _FakeDriver(call_log)
             matcher = _FakeMatcher({'base_btn.png': (111, 222)})
             logger = ActivityLogger(db_path=paths['log_db'], user_id='alt_test')
@@ -323,7 +324,7 @@ class TestAltCycleAndFinally(unittest.TestCase):
                 )
                 self.assertTrue(ok)
                 self.assertEqual(captured_gather_kwargs['gather_squads'], [2, 4])
-                self.assertEqual(captured_gather_kwargs['gather_levels'], [9, 8])
+                self.assertEqual(captured_gather_kwargs['gather_levels'], [12, 11, 10, 9, 8, 7, 6])
 
                 # Squad avatar saved strictly under logs_alt (not logs/)
                 expected_avatar = os.path.join(paths['log_dir'], 'squad_alt_test_2.png')

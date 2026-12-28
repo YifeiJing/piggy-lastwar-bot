@@ -12,6 +12,13 @@ import time
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from core.atomic_io import atomic_write_json, read_busy_phase, remove_file_retry
+from core.gather_levels import (
+    DEFAULT_GATHER_LEVELS,
+    GATHER_LEVEL_CONFIG_KEYS,
+    extract_gather_levels,
+    format_gather_level_range,
+    has_gather_level_config,
+)
 from core.shield_schedule import (
     JST,
     ShieldStateStore,
@@ -1296,9 +1303,13 @@ def format_alt_status_report_pure(
             gp.update(raw_acc['gather_preference'])
         tasks_cfg = raw_acc.get('tasks')
         if isinstance(tasks_cfg, dict) and isinstance(tasks_cfg.get('gather'), dict):
+            if has_gather_level_config(tasks_cfg['gather']):
+                for _k in GATHER_LEVEL_CONFIG_KEYS:
+                    gp.pop(_k, None)
             gp.update(tasks_cfg['gather'])
         squads = gp.get('squads', [2, 3])
-        levels = gp.get('levels', [10, 9, 8, 7])
+        levels = extract_gather_levels(gp, default=DEFAULT_GATHER_LEVELS)
+        levels_str = format_gather_level_range(levels) or 'none'
         pause_sat = bool(gp.get('pause_sat', False))
         gold_pos = raw_acc.get('gold_mine_pos')
         if gold_pos is None:
@@ -1309,7 +1320,7 @@ def format_alt_status_report_pure(
         lines.append(f"⚙️ Alt Settings ({uid})")
         lines.append(f"• Driver: {driver_str} | Interval: {_format_hours_value(iv_h)} | Merge gap: {merge_m}m")
         lines.append(
-            f"• Gather: squads {list(squads)} | levels {list(levels)} | pause_sat: {'ON' if pause_sat else 'OFF'}"
+            f"• Gather: squads {list(squads)} | levels {levels_str} | pause_sat: {'ON' if pause_sat else 'OFF'}"
         )
         mine_parts = []
         if gold_pos is not None:

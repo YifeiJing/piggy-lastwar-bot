@@ -342,7 +342,7 @@ class RecordingEngine:
 
     def set_gather_levels(self, levels):
         self.gather_levels_calls.append(list(levels))
-        return bool(levels) and all(1 <= lv <= 10 for lv in levels)
+        return bool(levels) and all(1 <= lv <= 15 for lv in levels)
 
     def format_gather_status(self):
         return (
@@ -891,17 +891,28 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self._run(ctrl._dispatch('/setgather', ['squads', 'abc'], msg_sq_bad2, 100))
         self.assertEqual(msg_sq_bad2.replies, ['Usage: /setgather squads <2,3,4>'])
 
-        # levels valid & invalid
+        # levels valid (range & legacy list) & invalid
         msg_lv = FakeMessage()
         self._run(ctrl._dispatch('/setgather', ['levels', '10,9,8,7'], msg_lv, 100))
         self.assertEqual(self.eng_a.gather_levels_calls[-1], [10, 9, 8, 7])
-        self.assertTrue(any('Gather levels set to: 10,9,8,7' in r for r in msg_lv.replies))
+        self.assertTrue(any('Gather levels set to: 10→9→8→7' in r for r in msg_lv.replies))
+        for raw_lv, expected_lv in (
+            (['6,12'], [12, 11, 10, 9, 8, 7, 6]),
+            (['12-6'], [12, 11, 10, 9, 8, 7, 6]),
+            (['6-12'], [12, 11, 10, 9, 8, 7, 6]),
+            (['6，12'], [12, 11, 10, 9, 8, 7, 6]),
+            (['6', '12'], [12, 11, 10, 9, 8, 7, 6]),
+            (['12'], [12]),
+        ):
+            m_rng = FakeMessage()
+            self._run(ctrl._dispatch('/setgather', ['levels'] + raw_lv, m_rng, 100))
+            self.assertEqual(self.eng_a.gather_levels_calls[-1], expected_lv, raw_lv)
         msg_lv_bad1 = FakeMessage()
         self._run(ctrl._dispatch('/setgather', ['levels', '99'], msg_lv_bad1, 100))
         self.assertTrue(any('Invalid levels' in r for r in msg_lv_bad1.replies))
         msg_lv_bad2 = FakeMessage()
         self._run(ctrl._dispatch('/setgather', ['levels', 'foo'], msg_lv_bad2, 100))
-        self.assertEqual(msg_lv_bad2.replies, ['Usage: /setgather levels <10,9,8,7>'])
+        self.assertEqual(msg_lv_bad2.replies, ['Usage: /setgather levels <min,max> (e.g. 6,12 or 6-12)'])
 
         # Unknown subcommand -> usage
         msg_unk = FakeMessage()

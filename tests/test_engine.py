@@ -2478,7 +2478,7 @@ class TestMondayGatherScheduling(EngineTestCase):
 
             e_leg = BotEngine(RecoverDriver(), cycle_interval=0.1, logger=self.logger, user_id='legacy_acc')
             self.assertEqual(e_leg._gather_squads, [3, 4])
-            self.assertEqual(e_leg._gather_levels, [10, 8])
+            self.assertEqual(e_leg._gather_levels, [10, 9, 8])  # [10, 8] range expands highest -> lowest
             self.assertTrue(e_leg.monday_gather_enabled)
             self.assertFalse(e_leg.pause_gather_sat)
         finally:
@@ -2555,12 +2555,18 @@ class TestMondayGatherScheduling(EngineTestCase):
             self.assertFalse(e.set_gather_squads(bad))
         self.assertEqual(e._gather_squads, [2, 3, 4])
 
-        # set_gather_levels validates 1..10, deduplicates, syncs gather & learn_squads
+        # set_gather_levels validates 1..15, expands ranges highest->lowest, syncs gather & learn_squads
         self.assertTrue(e.set_gather_levels([10, 9, 8, 9]))
         self.assertEqual(e._gather_levels, [10, 9, 8])
         self.assertEqual(e._task_instances['gather'].gather_levels, [10, 9, 8])
         self.assertEqual(e._task_instances['learn_squads'].gather_levels, [10, 9, 8])
-        for bad in ([], [0], [11], [False], ['bad']):
+        # Range syntax ([min, max], [max, min], 'min-max') expands highest -> lowest up to Lv.15
+        self.assertTrue(e.set_gather_levels([6, 12]))
+        self.assertEqual(e._gather_levels, [12, 11, 10, 9, 8, 7, 6])
+        self.assertEqual(e._task_instances['gather'].gather_levels, [12, 11, 10, 9, 8, 7, 6])
+        self.assertTrue(e.set_gather_levels('8-10'))
+        self.assertEqual(e._gather_levels, [10, 9, 8])
+        for bad in ([], [0], [16], [False], ['bad']):
             self.assertFalse(e.set_gather_levels(bad))
         self.assertEqual(e._gather_levels, [10, 9, 8])
 
@@ -5978,6 +5984,18 @@ class TestUnifiedTasksConfigSchema(EngineTestCase):
         self.assertEqual(set(by_name.keys()), {'DE', 'DS', 'DW', 'ZB'})
         self.assertTrue(by_name['ZB']['enabled'])
         self.assertEqual(by_name['ZB']['any_squad_lead_levels'], {'Alice': 85})
+
+        # Gather level ranges: [min, max], [max, min], 'level' alias, and min_level/max_level
+        for gather_cfg, expected in (
+            ({'levels': [6, 12]}, [12, 11, 10, 9, 8, 7, 6]),
+            ({'levels': [12, 6]}, [12, 11, 10, 9, 8, 7, 6]),
+            ({'level': [1, 12]}, list(range(12, 0, -1))),
+            ({'min_level': 8, 'max_level': 11}, [11, 10, 9, 8]),
+            ({'levels': '7-10'}, [10, 9, 8, 7]),
+            ({'levels': 12}, [12]),
+        ):
+            norm_g = engine_mod.normalize_account_tasks_config({'tasks': {'gather': gather_cfg}})
+            self.assertEqual(norm_g['gather_levels'], expected, gather_cfg)
 
     def test_normalize_rally_bool_shorthand_and_enabled_false_guard(self):
         norm_bool = engine_mod.normalize_account_tasks_config({

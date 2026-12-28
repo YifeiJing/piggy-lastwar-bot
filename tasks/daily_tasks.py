@@ -10,6 +10,12 @@ import numpy as np
 from tasks.base_task import BaseTask
 import config as _config
 from config import ASSETS_DIR, DUMP_DIR, MODEL_DIR
+from core.gather_levels import (
+    DEFAULT_GATHER_LEVELS,
+    GATHER_MAX_LEVEL,
+    GATHER_MIN_LEVEL,
+    expand_gather_levels,
+)
 from core.logger import save_capture
 from enum import Enum
 from vision.detector import GameObjectDetector
@@ -2413,8 +2419,8 @@ def build_squad_preview_image(templates: dict, states: dict, squad_ids=(1, 2, 3,
 
 
 class GatherGoldTask(BaseTask):
-    """Search for Gold Mines (Lv.10 -> Lv.7) on the World Map and dispatch an
-    idle configured squad (default Squads 2 & 3, leaving Squad 1 free)."""
+    """Search for Gold Mines (highest configured level -> lowest) on the World Map
+    and dispatch an idle configured squad (default Squads 2 & 3, leaving Squad 1 free)."""
 
     def __init__(
         self,
@@ -2426,13 +2432,30 @@ class GatherGoldTask(BaseTask):
     ):
         super().__init__(driver, kill_event=kill_event)
         self.gather_squads = list(gather_squads) if gather_squads is not None else [2, 3]
-        self.gather_levels = list(gather_levels) if gather_levels is not None else [10, 9, 8, 7]
+        self._gather_levels = []
+        self.gather_levels = gather_levels
         self._on_avatar_learned = on_avatar_learned
         self.last_gather_info = None
         self.dispatched_squad = None
         self.last_badge_diag = {}
         self.last_failure_reason = None
         self._current_search_level = None
+
+    @property
+    def gather_levels(self):
+        return self._gather_levels
+
+    @gather_levels.setter
+    def gather_levels(self, value):
+        if value is None:
+            self._gather_levels = list(DEFAULT_GATHER_LEVELS)
+        elif isinstance(value, (list, tuple)) and len(value) == 0:
+            self._gather_levels = []
+        else:
+            expanded = expand_gather_levels(value, default=None)
+            self._gather_levels = (
+                expanded if expanded is not None else list(DEFAULT_GATHER_LEVELS)
+            )
 
     def _cleanup_gather_ui(self):
         """Best-effort close of Conflict/Search/Mine/Dispatch overlays, then unwind home."""
@@ -2617,19 +2640,21 @@ class GatherGoldTask(BaseTask):
                 m = re.search(r'(\d+)', txt)
                 if m:
                     parsed = int(m.group(1))
-                    if 1 <= parsed <= 15:
+                    if GATHER_MIN_LEVEL <= parsed <= GATHER_MAX_LEVEL:
                         cur_lv = parsed
                         break
             print(f"[Gather] Search level OCR={txts} -> cur={cur_lv}, target={target_lv}")
             if cur_lv is None:
+                top_lv = max(10, target_lv, max(self.gather_levels) if self.gather_levels else 10)
+                plus_taps = max(9, top_lv - GATHER_MIN_LEVEL)
                 print(
                     f"[Gather] Warning: could not parse current search level from OCR={txts} "
-                    f"— tapping '+' 9x to reach Lv.10 then stepping to Lv.{target_lv}"
+                    f"— tapping '+' {plus_taps}x to reach Lv.{top_lv} then stepping to Lv.{target_lv}"
                 )
-                for _ in range(9):
+                for _ in range(plus_taps):
                     self._raise_if_killed()
                     self.driver.tap(SEARCH_PLUS_POS[0], SEARCH_PLUS_POS[1], jitter=2, sleep_time=0.08)
-                for _ in range(max(0, 10 - target_lv)):
+                for _ in range(max(0, top_lv - target_lv)):
                     self._raise_if_killed()
                     self.driver.tap(SEARCH_MINUS_POS[0], SEARCH_MINUS_POS[1], jitter=2, sleep_time=0.15)
                 return target_lv
@@ -2638,7 +2663,7 @@ class GatherGoldTask(BaseTask):
 
         if cur_lv != target_lv:
             diff = target_lv - cur_lv
-            steps = min(abs(diff), 10)
+            steps = min(abs(diff), GATHER_MAX_LEVEL - GATHER_MIN_LEVEL)
             btn_pos = SEARCH_PLUS_POS if diff > 0 else SEARCH_MINUS_POS
             for _ in range(steps):
                 self._raise_if_killed()

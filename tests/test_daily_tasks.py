@@ -3642,6 +3642,36 @@ class TestGatherGoldAndLearnSquads(unittest.TestCase):
         self.assertEqual(driver.taps.count(dt_mod.SEARCH_PLUS_POS), 9)
         self.assertEqual(driver.taps.count(dt_mod.SEARCH_MINUS_POS), 2)
 
+    def test_gather_level_range_expands_highest_to_lowest_and_steps_above_10(self):
+        frame = np.full((1600, 900, 3), 50, dtype=np.uint8)
+
+        # Range [6, 12] and [12, 6] both expand descending 12 -> 6
+        drv = FakeDriver(screen=frame)
+        task = dt_mod.GatherGoldTask(drv, gather_squads=[2], gather_levels=[6, 12])
+        self.assertEqual(task.gather_levels, [12, 11, 10, 9, 8, 7, 6])
+        task.gather_levels = [12, 6]
+        self.assertEqual(task.gather_levels, [12, 11, 10, 9, 8, 7, 6])
+        task.gather_levels = '9-12'
+        self.assertEqual(task.gather_levels, [12, 11, 10, 9])
+
+        # Stepping from Lv.1 to Lv.12 requires 11 '+' taps (must not clamp at 10)
+        task._sleep = lambda _s: None
+        task.ocr_engine = type('Lv1OCR', (), {'extract_texts': lambda self, *a, **kw: ['Lv.1']})()
+        res = task._adjust_search_level(target_lv=12, current_lv=None)
+        self.assertEqual(res, 12)
+        self.assertEqual(drv.taps.count(dt_mod.SEARCH_PLUS_POS), 11)
+        self.assertEqual(drv.taps.count(dt_mod.SEARCH_MINUS_POS), 0)
+
+        # OCR failure fallback with max configured Lv.12 taps '+' 11x to reach Lv.12
+        drv2 = FakeDriver(screen=frame)
+        task2 = dt_mod.GatherGoldTask(drv2, gather_squads=[2], gather_levels=[6, 12])
+        task2._sleep = lambda _s: None
+        task2.ocr_engine = type('EmptyOCR', (), {'extract_texts': lambda self, *a, **kw: ['no-digits']})()
+        res2 = task2._adjust_search_level(target_lv=12, current_lv=None)
+        self.assertEqual(res2, 12)
+        self.assertEqual(drv2.taps.count(dt_mod.SEARCH_PLUS_POS), 11)
+        self.assertEqual(drv2.taps.count(dt_mod.SEARCH_MINUS_POS), 0)
+
     def test_wait_for_dispatch_screen_handles_pre_dispatch_black_zone_and_conflict(self):
         frame_modal = np.full((1600, 900, 3), 40, dtype=np.uint8)
         frame_disp = np.full((1600, 900, 3), 90, dtype=np.uint8)

@@ -21,6 +21,14 @@ from config import ASSETS_DIR, ACCOUNTS, LOG_DIR
 from core.adb_driver import AdbDriver
 from core.atomic_io import atomic_write_json
 from core.cancel import TaskKilled, create_kill_event
+from core.gather_levels import (
+    DEFAULT_GATHER_LEVELS,
+    GATHER_MAX_LEVEL,
+    GATHER_MIN_LEVEL,
+    expand_gather_levels,
+    extract_gather_levels,
+    has_gather_level_config,
+)
 from core.logger import ActivityLogger, cleanup_old_files
 from core.shield_schedule import (
     format_shield_log_info,
@@ -225,16 +233,21 @@ def normalize_account_tasks_config(acc: Optional[dict]) -> dict:
     )
     gather_squads = list(raw_gather_squads) if raw_gather_squads else [2, 3]
 
-    raw_gather_levels = (
-        tasks_gather.get('levels')
-        if tasks_gather.get('levels') is not None
-        else (
-            legacy_gp.get('levels')
-            if legacy_gp.get('levels') is not None
-            else acc.get('gather_levels', [10, 9, 8, 7])
+    if has_gather_level_config(tasks_gather):
+        gather_levels = extract_gather_levels(tasks_gather, default=DEFAULT_GATHER_LEVELS)
+    elif has_gather_level_config(legacy_gp):
+        gather_levels = extract_gather_levels(legacy_gp, default=DEFAULT_GATHER_LEVELS)
+    else:
+        raw_top_levels = (
+            acc.get('gather_level_range')
+            if acc.get('gather_level_range') is not None
+            else (
+                acc.get('gather_level')
+                if acc.get('gather_level') is not None
+                else acc.get('gather_levels')
+            )
         )
-    )
-    gather_levels = list(raw_gather_levels) if raw_gather_levels else [10, 9, 8, 7]
+        gather_levels = expand_gather_levels(raw_top_levels, default=DEFAULT_GATHER_LEVELS)
 
     # ---- Daily DW / DE / DS automation settings ----
     dw_cfg = next(
@@ -877,8 +890,13 @@ class BotEngine:
         self._gather_squads = (
             list(gather_squads) if gather_squads else list(norm_cfg['gather_squads'])
         )
+        parsed_init_levels = (
+            expand_gather_levels(gather_levels, default=None)
+            if gather_levels
+            else None
+        )
         self._gather_levels = (
-            list(gather_levels) if gather_levels else list(norm_cfg['gather_levels'])
+            parsed_init_levels if parsed_init_levels else list(norm_cfg['gather_levels'])
         )
         self._shield_cfg = (
             normalize_shield_config(shield_config)
@@ -1378,7 +1396,7 @@ class BotEngine:
         if _config_changed('gather_levels'):
             config_overridden.append('gather_levels')
         else:
-            levels = self._clean_int_list(data.get('gather_levels'), range(1, 11))
+            levels = expand_gather_levels(data.get('gather_levels'), default=None)
             if levels:
                 self._gather_levels = levels
                 applied.append('gather_levels')
@@ -2372,22 +2390,14 @@ class BotEngine:
         return True
 
     @_persist_settings_after
-    def set_gather_levels(self, levels: list) -> bool:
-        """Set gold mine search levels in priority order (non-empty unique ints in 1..10)."""
-        cleaned = []
-        try:
-            for lv in levels or ():
-                if isinstance(lv, bool):
-                    raise ValueError('bool not allowed')
-                val = int(lv)
-                if not (1 <= val <= 10):
-                    raise ValueError(f'invalid level {val}')
-                if val not in cleaned:
-                    cleaned.append(val)
-        except (TypeError, ValueError):
-            cleaned = []
+    def set_gather_levels(self, levels) -> bool:
+        """Set gold mine search level range (1..15); always expands highest -> lowest."""
+        cleaned = expand_gather_levels(levels, default=None)
         if not cleaned:
-            self._notify('❌ Invalid gather levels. Must be non-empty integers in 1..10 (e.g. 10,9,8,7).')
+            self._notify(
+                f'❌ Invalid gather levels. Must be a level range in '
+                f'{GATHER_MIN_LEVEL}..{GATHER_MAX_LEVEL} (e.g. 6,12 or 6-12).'
+            )
             return False
         with self._config_lock:
             self._gather_levels = cleaned

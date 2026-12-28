@@ -215,11 +215,17 @@ class TestWave5CoreModules(unittest.TestCase):
             status_txt = format_alt_status_report_pure(cfg=cfg, now_epoch=now_ep)
             self.assertIn('Alt Settings (alt1)', status_txt)
             self.assertIn('Driver: mumu (#2) | Interval: 5h', status_txt)
-            self.assertIn('Gather: squads [2, 3] | levels [10, 9] | pause_sat: ON', status_txt)
+            self.assertIn('Gather: squads [2, 3] | levels Lv.10→9 | pause_sat: ON', status_txt)
             self.assertIn('Auto Shield: ON', status_txt)
             self.assertIn('VS Records: ON', status_txt)
             self.assertIn('DSB Records: OFF', status_txt)
             self.assertNotIn('(override)', status_txt)
+
+            # Range syntax [1, 12] displays highest->lowest as Lv.12→1
+            cfg.ACCOUNTS[0]['gather_preference']['levels'] = [1, 12]
+            status_rng = format_alt_status_report_pure(cfg=cfg, now_epoch=now_ep)
+            self.assertIn('Gather: squads [2, 3] | levels Lv.12→1 | pause_sat: ON', status_rng)
+            cfg.ACCOUNTS[0]['gather_preference']['levels'] = [10, 9]
 
             # Turn VS OFF: strips pure VS slot and unpins Gather + VS daily -> Gather (pin=False)
             res_vs_off = set_alt_feature_enabled_pure('vs', False, cfg=cfg, now_epoch=now_ep)
@@ -337,6 +343,53 @@ class TestWave5CoreModules(unittest.TestCase):
                 self.assertIsInstance(logger.log_shield('24h'), int)
             finally:
                 logger.close()
+
+    def test_gather_levels_range_parsing_and_expansion(self):
+        from core.gather_levels import (
+            DEFAULT_GATHER_LEVELS,
+            expand_gather_levels,
+            extract_gather_levels,
+            format_gather_level_range,
+            parse_gather_level_range,
+        )
+
+        # Range inputs in either order expand highest -> lowest
+        self.assertEqual(parse_gather_level_range([6, 12]), (6, 12))
+        self.assertEqual(parse_gather_level_range([12, 6]), (6, 12))
+        self.assertEqual(expand_gather_levels([6, 12]), [12, 11, 10, 9, 8, 7, 6])
+        self.assertEqual(expand_gather_levels([12, 6]), [12, 11, 10, 9, 8, 7, 6])
+        self.assertEqual(expand_gather_levels([1, 12]), list(range(12, 0, -1)))
+        self.assertEqual(expand_gather_levels(10), [10])
+        self.assertEqual(expand_gather_levels([10]), [10])
+        self.assertEqual(expand_gather_levels([10, 10]), [10])
+        self.assertEqual(expand_gather_levels('6-12'), [12, 11, 10, 9, 8, 7, 6])
+        self.assertEqual(expand_gather_levels('12-6'), [12, 11, 10, 9, 8, 7, 6])
+        self.assertEqual(expand_gather_levels('6,12'), [12, 11, 10, 9, 8, 7, 6])
+        self.assertEqual(expand_gather_levels('6，12'), [12, 11, 10, 9, 8, 7, 6])
+        self.assertEqual(expand_gather_levels('6 12'), [12, 11, 10, 9, 8, 7, 6])
+        self.assertEqual(expand_gather_levels({'min_level': 6, 'max_level': 12}), [12, 11, 10, 9, 8, 7, 6])
+        self.assertEqual(expand_gather_levels({'min': 8, 'max': 10}), [10, 9, 8])
+        # Legacy explicit lists (ascending or descending) still expand highest -> lowest
+        self.assertEqual(expand_gather_levels([12, 11, 10, 9, 8, 7, 6]), [12, 11, 10, 9, 8, 7, 6])
+        self.assertEqual(expand_gather_levels([6, 7, 8, 9]), [9, 8, 7, 6])
+
+        # Invalid inputs return None (or default)
+        for bad in (None, [], [0], [16], [-1, 5], [True], [False, 10], ['bad'], '-5', 'foo', '6--12', True):
+            self.assertIsNone(parse_gather_level_range(bad), bad)
+            self.assertIsNone(expand_gather_levels(bad, default=None), bad)
+            self.assertEqual(expand_gather_levels(bad), DEFAULT_GATHER_LEVELS, bad)
+
+        # Dict extraction supports level_range, level, levels, and min_level/max_level
+        self.assertEqual(extract_gather_levels({'levels': [6, 12]}), [12, 11, 10, 9, 8, 7, 6])
+        self.assertEqual(extract_gather_levels({'level': [1, 5]}), [5, 4, 3, 2, 1])
+        self.assertEqual(extract_gather_levels({'level_range': [9, 11]}), [11, 10, 9])
+        self.assertEqual(extract_gather_levels({'min_level': 7, 'max_level': 9}), [9, 8, 7])
+        self.assertEqual(extract_gather_levels({}), DEFAULT_GATHER_LEVELS)
+
+        # Short formatting
+        self.assertEqual(format_gather_level_range([12, 11, 10, 9, 8, 7, 6]), 'Lv.12→6')
+        self.assertEqual(format_gather_level_range([10]), 'Lv.10')
+        self.assertEqual(format_gather_level_range([]), '')
 
 
 if __name__ == '__main__':

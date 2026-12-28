@@ -58,6 +58,13 @@ from core.atomic_io import (
 )
 from core.cancel import TaskKilled
 from core.driver_factory import build_driver as _factory_build_driver
+from core.gather_levels import (
+    DEFAULT_GATHER_LEVEL_RANGE,
+    DEFAULT_GATHER_LEVELS,
+    GATHER_LEVEL_CONFIG_KEYS,
+    extract_gather_levels,
+    has_gather_level_config,
+)
 from core.shield_schedule import (
     format_shield_log_info as _format_shield_log_info,
     parse_shield_result as _parse_shield_result,
@@ -329,12 +336,15 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
     gp = acc.get('gather_preference')
     if tasks_gather is not None:
         merged_gp = dict(gp) if isinstance(gp, dict) else {}
+        if has_gather_level_config(tasks_gather):
+            for _k in GATHER_LEVEL_CONFIG_KEYS:
+                merged_gp.pop(_k, None)
         merged_gp.update(tasks_gather)
         acc['gather_preference'] = merged_gp
     elif not isinstance(gp, dict):
         acc['gather_preference'] = {
             'squads': [2, 3],
-            'levels': [10, 9, 8, 7],
+            'levels': list(DEFAULT_GATHER_LEVEL_RANGE),
             'pause_sat': False,
         }
     acc['vs_records'] = normalize_vs_config(acc.get('vs_records'))
@@ -4971,7 +4981,7 @@ def run_cycle(
             # Step 2: Run existing gather functionality for all idle configured squads.
             gp = acc.get('gather_preference') or {}
             gather_squads = list(gp.get('squads', [2, 3]))
-            gather_levels = list(gp.get('levels', [10, 9, 8, 7]))
+            gather_levels = extract_gather_levels(gp, default=DEFAULT_GATHER_LEVELS)
             if 'pause_sat' in gp:
                 pause_sat = bool(gp['pause_sat'])
             elif 'pause_gather_sat' in acc:

@@ -25,6 +25,11 @@ from core.alt_schedule import (
 )
 from core.atomic_io import atomic_write_json, atomic_write_text
 from core.engine import TASK_MAP
+from core.gather_levels import (
+    GATHER_MAX_LEVEL,
+    GATHER_MIN_LEVEL,
+    expand_gather_levels,
+)
 from core.logger import CAPTURE_DIR, read_recent_logs, save_capture
 from core.telegram_iam import (
     all_authorized_chat_ids as _iam_all_authorized_chat_ids,
@@ -264,6 +269,24 @@ def _parse_int_list_args(raw_args):
         if val not in values:
             values.append(val)
     return values or None
+
+
+def _parse_gather_levels_args(raw_args):
+    """Parse `/setgather levels` args as a range (e.g. `6,12`, `6-12`, `12-6`, `6 12`, `10`)
+    or legacy list (`10,9,8,7`), returning descending list[int] or raw out-of-range ints
+    for engine validation, or None on syntax error."""
+    raw = ' '.join(raw_args).strip()
+    if not raw:
+        return None
+    expanded = expand_gather_levels(raw, default=None)
+    if expanded is not None:
+        return expanded
+    # Allow out-of-range integer inputs (e.g. '99' or '0,10') to reach engine.set_gather_levels()
+    # so the engine emits its invalid-range notification rather than generic Usage text.
+    unbounded = expand_gather_levels(raw, default=None, min_allowed=0, max_allowed=1000)
+    if unbounded is not None:
+        return [unbounded[0]] if len(unbounded) == 1 else [unbounded[-1], unbounded[0]]
+    return None
 
 
 def _parse_rally_squads_args(squad_args):
@@ -1437,7 +1460,7 @@ class TelegramController:
                 '/setgather satpause <on|off>\n'
                 '/setgather dailyrecall <on|off>\n'
                 '/setgather squads <2,3,4>\n'
-                '/setgather levels <10,9,8,7>'
+                '/setgather levels <min,max> (e.g. 6,12 or 6-12)'
             )
             if not args:
                 await msg.reply_text(f'{engine.format_gather_status()}\n{usage}')
@@ -1485,21 +1508,23 @@ class TelegramController:
                         f"✅ Gather squads set to: {','.join(str(s) for s in squads)}"
                     )
             elif sub == 'levels':
+                levels_usage = 'Usage: /setgather levels <min,max> (e.g. 6,12 or 6-12)'
                 if len(args) < 2:
-                    await msg.reply_text('Usage: /setgather levels <10,9,8,7>')
+                    await msg.reply_text(levels_usage)
                     return
-                levels = _parse_int_list_args(args[1:])
+                levels = _parse_gather_levels_args(args[1:])
                 if levels is None:
-                    await msg.reply_text('Usage: /setgather levels <10,9,8,7>')
+                    await msg.reply_text(levels_usage)
                     return
                 if not engine.set_gather_levels(levels):
                     if not getattr(engine, '_notifier', None):
                         await msg.reply_text(
-                            '❌ Invalid levels. Must be non-empty gold mine levels in 1..10.'
+                            f'❌ Invalid levels. Must be gold mine level range in '
+                            f'{GATHER_MIN_LEVEL}..{GATHER_MAX_LEVEL} (e.g. 6,12 or 6-12).'
                         )
                 elif not getattr(engine, '_notifier', None):
                     await msg.reply_text(
-                        f"✅ Gather levels set to: {','.join(str(lv) for lv in levels)}"
+                        f"✅ Gather levels set to: {'→'.join(str(lv) for lv in levels)}"
                     )
             else:
                 await msg.reply_text(usage)

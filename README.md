@@ -213,7 +213,7 @@ ACCOUNTS = [
         'game_package': 'com.fun.lastwar.gp',
         'gather_preference': {
             'squads': [2, 3],             # Squads 2..4 (Squad 1 reserved)
-            'levels': [10, 9, 8, 7],      # Gold Mine levels 1..10
+            'levels': [7, 10],            # [min_level, max_level] — Gold Mine levels 1..15, searches highest -> lowest
             'monday_gather': False,       # Weekly Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall
             'pause_sat': True,            # Auto-pause gather Sat 11:00–Sun 11:00
             'daily_recall': True,         # Daily 10:55 recall all gathering squads (Mon with monday_gather recalls after 11:00)
@@ -231,7 +231,7 @@ ACCOUNTS = [
     #     'simulator_index': 2,
     #     'game_package': 'com.fun.lastwar.gp',
     #     'interval_hours': 5,
-    #     'gather_preference': {'squads': [2, 3], 'levels': [10, 9, 8, 7], 'pause_sat': False},
+    #     'gather_preference': {'squads': [2, 3], 'levels': [7, 10], 'pause_sat': False},
     #     'gold_mine_pos': (115, 456),   # Direct tap coordinate for Base gold mine
     #     'relocate_notify_target': 'Olivia小明',  # Optional private-chat target for base relocation share
     #     'vs_records': {
