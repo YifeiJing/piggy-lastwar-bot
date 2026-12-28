@@ -157,6 +157,11 @@ CHAT_BAR_POS = (400, 1500)
 CHAT_TOP_TAB_AREA = (0, 115, 900, 205)
 CHAT_PRIVATE_LIST_AREA = (150, 300, 880, 1430)
 BASE_RELOCATED_POPUP_TEMPLATE = 'base_relocated_popup.png'
+BASE_RELOCATED_OCR_KEYWORDS = (
+    '基地已被擊飛', '基地已被击飞', '已被擊飛', '已被击飞',
+    '重新選擇世界座標', '重新选择世界坐标',
+)
+BASE_RELOCATED_OCR_SCAN_AREA = ALT_MAINTENANCE_OCR_SCAN_AREA
 CHAT_PLUS_BTN_TEMPLATE = 'chat_plus_btn.png'
 CHAT_SHARE_LOCATION_BTN_TEMPLATE = 'chat_share_location_btn.png'
 CHAT_SEND_CONFIRM_BTN_TEMPLATE = 'chat_send_confirm_btn.png'
@@ -199,6 +204,7 @@ CRYSTAL_BOSS_ENTRY_SCAN_AREA = (50, 1170, 820, 1350)
 CRYSTAL_BOSS_GOTO_SCAN_AREA = (250, 1380, 650, 1540)
 CRYSTAL_BOSS_CHEST_SCAN_AREA = (720, 560, 900, 740)
 CRYSTAL_BOSS_RECORD_CONFIRM_SCAN_AREA = (240, 1020, 660, 1280)
+CRYSTAL_BOSS_RECORD_CONFIRM_OCR_KEYWORDS = ('確定', '确定', '確認', '确认')
 CRYSTAL_BOSS_TAB_OCR_AREA = (520, 180, 820, 290)
 CRYSTAL_BOSS_ATTEMPTS_OCR_AREA = (180, 1510, 720, 1595)
 CRYSTAL_BOSS_TAP_POS = (450, 750)
@@ -548,16 +554,37 @@ def _is_logout_screen(matcher: TemplateMatcher, screen, assets_dir: str) -> bool
     return matcher.find_template(screen, logout_path) is not None
 
 
-def _is_base_relocated_popup(matcher: TemplateMatcher, screen, assets_dir: str) -> bool:
+def _is_base_relocated_popup(
+    matcher: TemplateMatcher,
+    screen,
+    assets_dir: str,
+    ocr_engine=None,
+    ocr_texts=None,
+) -> bool:
     if screen is None:
         return False
     popup_path = os.path.join(assets_dir, BASE_RELOCATED_POPUP_TEMPLATE)
-    if not os.path.isfile(popup_path):
-        return False
-    return matcher.find_template(screen, popup_path, threshold=0.82) is not None
+    if os.path.isfile(popup_path) and matcher.find_template(screen, popup_path, threshold=0.82) is not None:
+        return True
+    if ocr_texts is not None:
+        texts = ocr_texts
+    else:
+        if ocr_engine is None or not hasattr(ocr_engine, 'extract_texts'):
+            return False
+        try:
+            texts = ocr_engine.extract_texts(screen, scan_area=BASE_RELOCATED_OCR_SCAN_AREA)
+        except Exception as e:
+            print(f"[-] [alt] Base-relocated OCR fallback error: {e}")
+            return False
+    for text in texts or ():
+        s = str(text)
+        if any(kw in s for kw in BASE_RELOCATED_OCR_KEYWORDS):
+            print(f"[!] [alt] Base relocated popup detected via OCR fallback in {s!r}")
+            return True
+    return False
 
 
-def _is_maintenance_screen(ocr_engine, screen) -> bool:
+def _is_maintenance_screen(ocr_engine, screen, texts_out: Optional[list] = None) -> bool:
     """Return True if center-screen OCR contains server maintenance/update keywords."""
     if ocr_engine is None or screen is None or not hasattr(ocr_engine, 'extract_texts'):
         return False
@@ -566,6 +593,8 @@ def _is_maintenance_screen(ocr_engine, screen) -> bool:
     except Exception as e:
         print(f"[-] [alt] Maintenance OCR check error: {e}")
         return False
+    if texts_out is not None and texts:
+        texts_out.extend(texts)
     for text in texts or ():
         lower = str(text).lower()
         for kw in ALT_MAINTENANCE_OCR_KEYWORDS:
@@ -623,7 +652,8 @@ def _try_recover_from_maintenance(
     if _is_logout_screen(matcher, after, assets_dir):
         print('[!] [alt] Logout dialog detected after maintenance wait — aborting.')
         return False
-    if _is_maintenance_screen(ocr_engine, after):
+    after_texts: list = []
+    if _is_maintenance_screen(ocr_engine, after, texts_out=after_texts):
         print('[!] [alt] Maintenance/update popup still present after 2m wait — deferring cycle by 30m.')
         return False
 
@@ -638,7 +668,7 @@ def _try_recover_from_maintenance(
             matcher.find_template(after, os.path.join(assets_dir, 'base_btn.png'), threshold=0.8) is not None
             or matcher.find_template(after, os.path.join(assets_dir, 'world_btn.png'), threshold=0.8) is not None
         )
-    if ready or _is_base_relocated_popup(matcher, after, assets_dir):
+    if ready or _is_base_relocated_popup(matcher, after, assets_dir, ocr_texts=after_texts):
         print('[+] [alt] Game is ready after 2m maintenance wait — continuing cycle.')
         return True
 
@@ -660,13 +690,14 @@ def _launch_and_wait_ready(
     maintenance_out: Optional[dict] = None,
 ) -> bool:
     """Launch Last War (if not already ready) and wait until home/world screen is ready."""
-    if _is_maintenance_screen(ocr_engine, screen):
+    initial_texts: list = []
+    if _is_maintenance_screen(ocr_engine, screen, texts_out=initial_texts):
         if maintenance_out is not None:
             maintenance_out['detected'] = True
             maintenance_out['screen'] = screen
         return False
 
-    if _is_base_relocated_popup(matcher, screen, assets_dir):
+    if _is_base_relocated_popup(matcher, screen, assets_dir, ocr_texts=initial_texts):
         return True
 
     try:
@@ -679,12 +710,16 @@ def _launch_and_wait_ready(
     orig_ready = getattr(launch_task, '_is_game_ready', None)
     if callable(orig_ready):
         def _ready_or_relocated(img):
-            if img is not screen and _is_maintenance_screen(ocr_engine, img):
-                if maintenance_out is not None:
-                    maintenance_out['detected'] = True
-                    maintenance_out['screen'] = img
-                return True
-            return bool(orig_ready(img) or _is_base_relocated_popup(matcher, img, assets_dir))
+            if img is screen:
+                frame_texts = initial_texts
+            else:
+                frame_texts = []
+                if _is_maintenance_screen(ocr_engine, img, texts_out=frame_texts):
+                    if maintenance_out is not None:
+                        maintenance_out['detected'] = True
+                        maintenance_out['screen'] = img
+                    return True
+            return bool(orig_ready(img) or _is_base_relocated_popup(matcher, img, assets_dir, ocr_texts=frame_texts))
         launch_task._is_game_ready = _ready_or_relocated
 
     try:
@@ -719,14 +754,15 @@ def _launch_and_wait_ready(
             if _is_logout_screen(matcher, frame, assets_dir):
                 print('[!] [alt] Logout dialog detected during launch — aborting cycle.')
                 return False
-            if _is_maintenance_screen(ocr_engine, frame):
+            frame_texts: list = []
+            if _is_maintenance_screen(ocr_engine, frame, texts_out=frame_texts):
                 if maintenance_out is not None:
                     maintenance_out['detected'] = True
                     maintenance_out['screen'] = frame
                 return False
             is_ready = (
                 (callable(orig_ready) and bool(orig_ready(frame)))
-                or _is_base_relocated_popup(matcher, frame, assets_dir)
+                or _is_base_relocated_popup(matcher, frame, assets_dir, ocr_texts=frame_texts)
             )
             if maintenance_out is not None and maintenance_out.get('detected'):
                 return False
@@ -1335,7 +1371,7 @@ def _is_join_alliance_screen(ocr_engine, screen, list_entries=None) -> bool:
                 return True
         return False
     return _find_any_ocr_target_center(
-        ocr_engine, screen, ('加入', '搜索同盟', '搜索'), scan_area=ALLIANCE_HEADER_AREA
+        ocr_engine, screen, ('加入', '搜索同盟', '搜尋同盟', '搜索', '搜尋'), scan_area=ALLIANCE_HEADER_AREA
     ) is not None
 
 
@@ -1758,18 +1794,25 @@ def _attack_crystal_boss(
         return g_pos, ev_screen
 
     def _dismiss_record_popup_if_present() -> bool:
-        confirm_path = os.path.join(assets_dir, CRYSTAL_BOSS_RECORD_CONFIRM_TEMPLATE)
-        if not os.path.isfile(confirm_path):
-            return False
         cur = driver.screenshot()
         if cur is None:
             return False
-        confirm_pos = matcher.find_template(
-            cur,
-            confirm_path,
-            threshold=0.80,
-            scan_area=CRYSTAL_BOSS_RECORD_CONFIRM_SCAN_AREA,
-        )
+        confirm_pos = None
+        confirm_path = os.path.join(assets_dir, CRYSTAL_BOSS_RECORD_CONFIRM_TEMPLATE)
+        if os.path.isfile(confirm_path):
+            confirm_pos = matcher.find_template(
+                cur,
+                confirm_path,
+                threshold=0.80,
+                scan_area=CRYSTAL_BOSS_RECORD_CONFIRM_SCAN_AREA,
+            )
+        if confirm_pos is None and ocr_engine is not None:
+            confirm_pos = _find_any_ocr_target_center(
+                ocr_engine,
+                cur,
+                CRYSTAL_BOSS_RECORD_CONFIRM_OCR_KEYWORDS,
+                scan_area=CRYSTAL_BOSS_RECORD_CONFIRM_SCAN_AREA,
+            )
         if confirm_pos is None:
             return False
         print(
@@ -4344,8 +4387,8 @@ def run_cycle(
                     summary['error_msg'] = 'Server maintenance/update detected'
                     break
 
-            # Handle "base relocated" popup on startup if present (zero OCR overhead otherwise).
-            if _is_base_relocated_popup(tm, reloc_screen, assets_dir):
+            # Handle "base relocated" popup on startup if present (template first, OCR fallback).
+            if _is_base_relocated_popup(tm, reloc_screen, assets_dir, ocr_engine=ocr):
                 summary['relocated'] = True
                 share_outcome = {}
                 _handle_base_relocated(

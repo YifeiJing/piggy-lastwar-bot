@@ -117,6 +117,9 @@ WEEKDAY_TAB_OCR_ALIASES = {
 }
 
 DAILY_RANK_TAB_OCR_ALIASES = ('当日排名', '当目排名', '當日排名')
+WEEKLY_RANK_TAB_OCR_ALIASES = ('本周排名', '本週排名')
+CONTRIBUTE_TAB_OCR_ALIASES = ('捐献', '捐獻')
+WEEKLY_PERIOD_OCR_ALIASES = ('每周', '每週')
 
 WEEKDAY_SLUGS = {
     1: 'mon',
@@ -175,7 +178,7 @@ TEMPLATE_VS_MY_ALLIANCE_UNCHECKED = 'vs_my_alliance_unchecked.png'
 TEMPLATE_ALLIANCE_ENTRY = 'alliance_entry.png'
 TEMPLATE_CHAT_PLUS_BTN = 'chat_plus_btn.png'
 TEMPLATE_CHAT_ALBUM_BTN = 'chat_album_btn.png'
-TEMPLATE_CHAT_ALBUM_SEND_BTN = 'chat_album_send_btn.png'
+TEMPLATE_CHAT_ALBUM_SEND_BTN = 'chat_send_confirm_btn.png'
 TEMPLATE_CHAT_INPUT_BOX = 'chat_input_box.png'
 TEMPLATE_SEND_MSG_BTN = 'send_msg_btn.png'
 TEMPLATE_BASE_RELOCATED_POPUP = 'base_relocated_popup.png'
@@ -1220,7 +1223,10 @@ class VSRecordsTask:
         img_loader: Optional[Callable[[], Optional[np.ndarray]]] = None,
     ) -> List[Tuple[str, float, str]]:
         """Extract [(name, score_num, raw_score_str), ...] from DAILY_LIST_AREA (excludes alliance sub-lines & My Rank)."""
-        header_words = {'排名', '指挥官', '积分', '贡献', '未上榜', '我的同盟', '当日排名', '本周排名'}
+        header_words = {
+            '排名', '指挥官', '指揮官', '积分', '積分', '贡献', '貢獻',
+            '未上榜', '我的同盟', '当日排名', '當日排名', '本周排名', '本週排名',
+        }
         if precomputed_items is not None:
             items = list(precomputed_items)
         else:
@@ -1296,7 +1302,10 @@ class VSRecordsTask:
         rescan_contrib_badge: bool = False,
     ) -> List[Tuple[int, str, Optional[float], Optional[str]]]:
         """Extract [(rank, name, score_val, raw_score_str), ...] from WEEKLY/CONTRIBUTE_LIST_AREA."""
-        header_words = {'排名', '指挥官', '积分', '贡献', '未上榜', '我的同盟', '当日排名', '本周排名'}
+        header_words = {
+            '排名', '指挥官', '指揮官', '积分', '積分', '贡献', '貢獻',
+            '未上榜', '我的同盟', '当日排名', '當日排名', '本周排名', '本週排名',
+        }
         if precomputed_items is not None:
             items = list(precomputed_items)
         else:
@@ -1421,8 +1430,9 @@ class VSRecordsTask:
     ) -> List[Tuple[Optional[int], str, float, str]]:
         """Extract [(rank_or_none, name, score_val, raw_score_str), ...] from CONTRIBUTE_LIST_AREA."""
         header_words = {
-            '排名', '排行', '指挥官', '积分', '贡献', '捐献积分',
-            '未上榜', '我的同盟', '当日排名', '本周排名', '每日', '每周',
+            '排名', '排行', '指挥官', '指揮官', '积分', '積分', '贡献', '貢獻',
+            '捐献积分', '捐獻積分', '未上榜', '我的同盟',
+            '当日排名', '當日排名', '本周排名', '本週排名', '每日', '每周', '每週',
         }
         if precomputed_items is not None:
             items = list(precomputed_items)
@@ -1854,7 +1864,7 @@ class VSRecordsTask:
                 self.driver.tap(daily_tab_pos[0], daily_tab_pos[1])
                 self._sleep(0.9)
                 break
-            if rank_attempt < 2 and self._find_target_in_boxes(top_tab_boxes, '本周排名') is None:
+            if rank_attempt < 2 and self._find_target_in_boxes(top_tab_boxes, WEEKLY_RANK_TAB_OCR_ALIASES) is None:
                 rank_btn_pos = self.matcher.find_template(
                     screen, self._tpl(TEMPLATE_VS_RANK_ENTRY), threshold=0.8
                 )
@@ -2002,10 +2012,10 @@ class VSRecordsTask:
         self._reset_stage_partial_captures(slot_state, stage)
         self._log('info', '[VS] Step 2: Entering Weekly VS ranking')
         screen = self._check_safety(None, cutoff_dt, check_cutoff=True)
-        if not self._find_ocr_center(screen, '本周排名', VS_TOP_TABS_AREA):
+        if not self._find_ocr_center(screen, WEEKLY_RANK_TAB_OCR_ALIASES, VS_TOP_TABS_AREA):
             self._open_vs_ranking(cutoff_dt)
 
-        self._tap_ocr('本周排名', VS_TOP_TABS_AREA, cutoff_dt, settle=0.9)
+        self._tap_ocr(WEEKLY_RANK_TAB_OCR_ALIASES, VS_TOP_TABS_AREA, cutoff_dt, settle=0.9)
         slot_state['stages'][stage]['captured_at'] = self._now_jst().isoformat()
         self._persist_slot(root_state, slot_state)
 
@@ -2057,8 +2067,8 @@ class VSRecordsTask:
         self._return_to_world_map(cutoff_dt, check_cutoff=True)
         self._tap_template([TEMPLATE_ALLIANCE_ENTRY], cutoff_dt, settle=0.9)
         self._tap_alliance_power_rank(cutoff_dt)
-        self._tap_ocr('捐献', None, cutoff_dt, settle=0.9)
-        self._tap_ocr('每周', None, cutoff_dt, settle=0.9)
+        self._tap_ocr(CONTRIBUTE_TAB_OCR_ALIASES, None, cutoff_dt, settle=0.9)
+        self._tap_ocr(WEEKLY_PERIOD_OCR_ALIASES, None, cutoff_dt, settle=0.9)
         self._on_weekly_contribute_screen = True
 
     def _capture_contribute_stage(

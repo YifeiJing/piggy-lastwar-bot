@@ -64,7 +64,7 @@ class TestVSRecordsParsingAndSchedule(unittest.TestCase):
         self.assertIsNotNone(tm.find_template(d_checked, os.path.join(assets_dir, 'vs_my_alliance_checked.png'), threshold=0.85))
         self.assertIsNone(tm.find_template(d_unchecked, os.path.join(assets_dir, 'vs_my_alliance_checked.png'), threshold=0.80))
         self.assertIsNotNone(tm.find_template(chat_drawer, os.path.join(assets_dir, 'chat_album_btn.png'), threshold=0.90))
-        self.assertIsNotNone(tm.find_template(album_confirm, os.path.join(assets_dir, 'chat_album_send_btn.png'), threshold=0.90))
+        self.assertIsNotNone(tm.find_template(album_confirm, os.path.join(assets_dir, 'chat_send_confirm_btn.png'), threshold=0.90))
         self.assertIsNotNone(tm.find_template(chat_focused, os.path.join(assets_dir, 'chat_input_box.png'), threshold=0.85))
 
     def test_jst_slot_resolution_and_guard(self):
@@ -339,7 +339,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     return (810, 1290)
                 if code == 8 and tpl == 'chat_album_btn.png':
                     return (140, 1440)
-                if code == 10 and tpl == 'chat_album_send_btn.png':
+                if code == 10 and tpl == 'chat_send_confirm_btn.png':
                     return (600, 890)
                 return None
 
@@ -458,7 +458,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     return (810, 1290)
                 if code == 6 and tpl == 'chat_album_btn.png':
                     return (140, 1440)
-                if code == 8 and tpl == 'chat_album_send_btn.png':
+                if code == 8 and tpl == 'chat_send_confirm_btn.png':
                     return (600, 890)
                 return None
 
@@ -593,7 +593,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     return (810, 1290)
                 if code == 10 and tpl == 'chat_album_btn.png':
                     return (140, 1440)
-                if code == 12 and tpl == 'chat_album_send_btn.png':
+                if code == 12 and tpl == 'chat_send_confirm_btn.png':
                     return (600, 890)
                 return None
 
@@ -758,7 +758,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     return (810, 1290)
                 if code == 11 and tpl == 'chat_album_btn.png':
                     return (140, 1440)
-                if code == 13 and tpl == 'chat_album_send_btn.png':
+                if code == 13 and tpl == 'chat_send_confirm_btn.png':
                     return (600, 890)
                 return None
 
@@ -1168,7 +1168,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     return (810, 1290)
                 if code == 3 and tpl == 'chat_album_btn.png':
                     return (140, 1440)
-                if code == 5 and tpl == 'chat_album_send_btn.png':
+                if code == 5 and tpl == 'chat_send_confirm_btn.png':
                     return (600, 890)
                 return None
 
@@ -1450,7 +1450,7 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
                     return (810, 1290)
                 if code == 3 and tpl == 'chat_album_btn.png':
                     return (140, 1440)
-                if code == 5 and tpl == 'chat_album_send_btn.png':
+                if code == 5 and tpl == 'chat_send_confirm_btn.png':
                     return (600, 890)
                 return None
 
@@ -2394,7 +2394,7 @@ class TestVSSafeYieldAndPhaseProtection(unittest.TestCase):
                 return (60, 1500)
             if code == 4 and tpl == 'chat_album_btn.png':
                 return (140, 1440)
-            if code == 6 and tpl == 'chat_album_send_btn.png':
+            if code == 6 and tpl == 'chat_send_confirm_btn.png':
                 return (600, 890)
             return None
 
@@ -2632,7 +2632,7 @@ class TestSunContributeUnqualified(unittest.TestCase):
                 return (815, 1290)
             if code == 9 and tpl == 'chat_album_btn.png':
                 return (140, 1440)
-            if code == 11 and tpl == 'chat_album_send_btn.png':
+            if code == 11 and tpl == 'chat_send_confirm_btn.png':
                 return (600, 890)
             return None
 
