@@ -2598,6 +2598,9 @@ class VSRecordsTask:
         saw_any_contrib_unq_ocr_row = False
         to_upload: List[dict] = []
         for img in stage_unsent:
+            if img.get('parsed'):
+                to_upload.append(img)
+                continue
             if self.ocr_engine is None:
                 to_upload.append(img)
                 continue
@@ -2741,6 +2744,7 @@ class VSRecordsTask:
                     seen_names.add(name)
                     seen_ranks.add(int(rank))
 
+            img['parsed'] = True
             self._persist_slot(root_state, slot_state)
             to_upload.append(img)
 

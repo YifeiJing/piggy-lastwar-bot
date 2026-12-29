@@ -2352,6 +2352,94 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             self.assertEqual(pruned, 1)
             self.assertEqual(load_count[0], 1)
 
+    def test_filter_and_parse_retry_after_failed_upload_keeps_unsent_images(self):
+        """Regression: if upload fails after OCR parses rows into state, retry must not skip unsent images as duplicates."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, 'vs_records')
+            os.makedirs(out_dir, exist_ok=True)
+            state_path = os.path.join(tmp, 'vs_state.json')
+
+            d1 = os.path.join(out_dir, 'daily_mon_01.png')
+            d2_dup = os.path.join(out_dir, 'daily_mon_02.png')
+            d3 = os.path.join(out_dir, 'daily_mon_03.png')
+            for idx, p in enumerate((d1, d2_dup, d3), start=1):
+                img = np.full((1600, 900, 3), idx * 30, dtype=np.uint8)
+                cv2.imwrite(p, img)
+
+            ocr_calls = [0]
+
+            def boxes_fn(img):
+                ocr_calls[0] += 1
+                val = int(img[0, 0, 0])
+                if val in (30, 60):  # d1 and d2_dup have the same player
+                    return (
+                        [_box(150, 60, 320, 95), _box(540, 60, 700, 95)],
+                        ['PlayerA', '3,191,250'],
+                    )
+                if val == 90:  # d3 has a distinct player
+                    return (
+                        [_box(150, 60, 320, 95), _box(540, 60, 700, 95)],
+                        ['PlayerB', '1,719,508'],
+                    )
+                return ([], [])
+
+            cfg = normalize_vs_config({'enabled': True, 'alliance_score_max': 7_200_000})
+            task = VSRecordsTask(
+                driver=_DummyVSDriver({'init': np.zeros((1600, 900, 3), dtype=np.uint8)}),
+                vs_cfg=cfg,
+                assets_dir=tmp,
+                vs_output_dir=out_dir,
+                state_path=state_path,
+                matcher=_StubMatcher(lambda _img, _name, _th: None),
+                ocr_engine=_StubOCR(boxes_fn),
+                sleep_fn=lambda _s: False,
+                now_fn=lambda: datetime(2026, 12, 29, 12, 4, tzinfo=JST),
+                user_id='alt1',
+            )
+            store = VSRecordsStateStore(state_path)
+            root_s = store.load()
+            slot_s = {
+                'slot_key': 'daily:2026-12-29',
+                'slot_name': 'daily',
+                'is_test': False,
+                'slot_weekday': 2,
+                'target_weekday': 1,
+                'week': '2026-12-28',
+                'stages': {'daily': {'status': 'done', 'count': 3}},
+                'images': [
+                    {'index': 1, 'stage': 'daily', 'path': d1, 'sent': False, 'sent_at': None},
+                    {'index': 2, 'stage': 'daily', 'path': d2_dup, 'sent': False, 'sent_at': None},
+                    {'index': 3, 'stage': 'daily', 'path': d3, 'sent': False, 'sent_at': None},
+                ],
+                'parsed_rows': {},
+                'text_messages': {'capture_start_sent': True},
+            }
+            root_s['active_slot'] = slot_s
+            store.save(root_s)
+
+            # Attempt 1: d1 and d3 are kept for upload, d2_dup is skipped as duplicate
+            first_pass = task._filter_and_parse_stage_images(root_s, slot_s, 'daily', list(slot_s['images']))
+            self.assertEqual([img['path'] for img in first_pass], [d1, d3])
+            self.assertTrue(slot_s['images'][0].get('parsed'))
+            self.assertTrue(slot_s['images'][1].get('skipped_duplicate'))
+            self.assertTrue(slot_s['images'][1].get('sent'))
+            self.assertTrue(slot_s['images'][2].get('parsed'))
+            self.assertEqual(len(slot_s['parsed_rows']['daily']), 2)
+            calls_after_first = ocr_calls[0]
+
+            # Attempt 2 (retry after failed upload): reload persisted state and filter remaining unsent images
+            reloaded_root = store.load()
+            reloaded_slot = reloaded_root['active_slot']
+            unsent = [img for img in reloaded_slot['images'] if not img.get('sent')]
+            self.assertEqual([img['path'] for img in unsent], [d1, d3])
+
+            retry_pass = task._filter_and_parse_stage_images(reloaded_root, reloaded_slot, 'daily', unsent)
+            self.assertEqual([img['path'] for img in retry_pass], [d1, d3])
+            self.assertFalse(any(img.get('skipped_duplicate') for img in retry_pass))
+            self.assertFalse(any(img.get('sent') for img in retry_pass))
+            # Already-parsed images should not trigger redundant OCR on retry
+            self.assertEqual(ocr_calls[0], calls_after_first)
+
 
 class TestVSSafeYieldAndPhaseProtection(unittest.TestCase):
     def _make_upload_env(self, tmp):
