@@ -126,6 +126,11 @@ ACCOUNTS = [
     #     'gold_mine_pos': (115, 456),       # Base-view Gold Mine coordinate (900x1600)
     #     'purple_mine_pos': (227, 326),     # Optional base-view Purple Crystal Mine coordinate (900x1600)
     #     'relocate_notify_target': '',      # Optional private-chat recipient to share new coords if base relocated
+    #     'donate': {
+    #         'enabled': True,               # Toggle alt Alliance Tech donation (/set alt donate <on|off>); gifts still claimed
+    #         'rmd_count': 20,               # Max RMD donate attempts after normal donate (0 = do not donate rmd; /set alt rmd <0-100|off>)
+    #         'rmd_interval': 0.8,           # Extra delay (seconds) after each RMD tap (plus ~0.4s tap settle ≈ 1.2s/tap)
+    #     },
     #     'auto_shield': {
     #         'enabled': False,              # Automated weekly Base Shield activation (JST)
     #         'weekdays': [6],               # ISO Saturday (6)

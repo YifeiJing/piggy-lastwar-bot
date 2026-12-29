@@ -391,6 +391,81 @@ class TestWave5CoreModules(unittest.TestCase):
         self.assertEqual(format_gather_level_range([10]), 'Lv.10')
         self.assertEqual(format_gather_level_range([]), '')
 
+    def test_alt_donate_and_rmd_settings_override_baseline_and_status(self):
+        from core.alt_schedule import (
+            normalize_alt_donate_config,
+            normalize_alt_feature_name,
+            normalize_alt_rmd_setting_name,
+            set_alt_donate_rmd_count_pure,
+        )
+
+        self.assertEqual(normalize_alt_feature_name('donate'), 'donate')
+        self.assertEqual(normalize_alt_feature_name('donation'), 'donate')
+        self.assertEqual(normalize_alt_rmd_setting_name('rmd'), 'rmd')
+        self.assertEqual(normalize_alt_rmd_setting_name('rdm'), 'rmd')
+        self.assertIsNone(normalize_alt_rmd_setting_name('vs'))
+
+        self.assertEqual(
+            normalize_alt_donate_config({'enabled': True, 'rdm_count': 0, 'rmd_interval': 1.2}),
+            {'enabled': True, 'rmd_count': 0, 'rmd_interval': 1.2},
+        )
+        self.assertEqual(
+            normalize_alt_donate_config(None),
+            {'enabled': True, 'rmd_count': 20, 'rmd_interval': 0.8},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now_ep = datetime(2026, 12, 24, 10, 0, 0, tzinfo=JST).timestamp()
+            cfg = types.SimpleNamespace(
+                BASE_DIR=tmp,
+                ALT_LOG_DIR=os.path.join(tmp, 'logs_alt'),
+                ACCOUNTS=[
+                    {
+                        'user_id': 'alt1',
+                        'mode': 'alt',
+                        'driver': 'mumu',
+                        'simulator_index': 0,
+                        'interval_hours': 2,
+                        'donate': {'enabled': True, 'rmd_count': 15, 'rmd_interval': 0.9},
+                    }
+                ],
+            )
+            status_init = format_alt_status_report_pure(cfg=cfg, now_epoch=now_ep)
+            self.assertIn('Alliance Tech Donate: ON | rmd: 15', status_init)
+            self.assertNotIn('(override)', status_init)
+
+            # Set rmd=0 via Telegram
+            res_rmd0 = set_alt_donate_rmd_count_pure(0, cfg=cfg, now_epoch=now_ep)
+            self.assertEqual(res_rmd0['status'], 'updated')
+            self.assertEqual(res_rmd0['rmd_count'], 0)
+            self.assertFalse(res_rmd0['schedule_updated'])
+            self.assertIn('set to 0 (OFF) (was 15)', res_rmd0['message'])
+
+            # Disable donate via Telegram
+            res_don_off = set_alt_feature_enabled_pure('donate', False, cfg=cfg, now_epoch=now_ep)
+            self.assertEqual(res_don_off['status'], 'updated')
+            self.assertFalse(res_don_off['enabled'])
+            self.assertFalse(res_don_off['schedule_updated'])
+            self.assertIn('Alt Alliance Tech Donate set to OFF (was ON)', res_don_off['message'])
+
+            status_after = format_alt_status_report_pure(cfg=cfg, now_epoch=now_ep)
+            self.assertIn('Alliance Tech Donate: OFF (override) | rmd: OFF (0) (override)', status_after)
+
+            eff = apply_alt_settings_to_account(
+                cfg.ACCOUNTS[0], settings_path=os.path.join(tmp, 'logs_alt', 'alt_settings.json')
+            )
+            self.assertEqual(eff['donate'], {'enabled': False, 'rmd_count': 0, 'rmd_interval': 0.9})
+
+            # Re-enabling rmd with None restores config value (15) and warns that donate is OFF
+            res_rmd_on = set_alt_donate_rmd_count_pure(None, cfg=cfg, now_epoch=now_ep)
+            self.assertEqual(res_rmd_on['rmd_count'], 15)
+            self.assertIn('/set alt donate on', res_rmd_on['message'])
+
+            # Editing config.py clears stale Telegram override on baseline reconciliation
+            cfg.ACCOUNTS[0]['donate']['enabled'] = False
+            reconciled = reconcile_alt_settings_baseline(cfg=cfg)
+            self.assertNotIn('donate_enabled', reconciled)
+
 
 if __name__ == '__main__':
     unittest.main()

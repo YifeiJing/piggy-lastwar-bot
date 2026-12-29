@@ -17,9 +17,12 @@ from telegram.ext import Application, MessageHandler, filters
 
 from config import TELEGRAM_ALLOWED_CHATS, TELEGRAM_BOT_TOKEN
 from core.alt_schedule import (
+    MAX_ALT_DONATE_RMD_COUNT,
     format_alt_stats_report_pure,
     format_alt_status_report_pure,
     normalize_alt_feature_name,
+    normalize_alt_rmd_setting_name,
+    set_alt_donate_rmd_count_pure,
     set_alt_feature_enabled_pure,
     skip_next_alt_cycle_pure,
 )
@@ -106,7 +109,7 @@ _BASE_BOT_COMMANDS = (
 _ADMIN_BOT_COMMANDS = (
     ('reboot', 'Restart main or alt bot (/reboot [start|alt])'),
     ('logs', 'Last N lines from bot log (/logs [n])'),
-    ('set', 'Configure alt settings (/set alt <vs|dsb> <on|off>)'),
+    ('set', 'Configure alt settings (/set alt <vs|dsb|donate|rmd> ...)'),
     ('skip_alt_cycle', 'Skip next non-VS alt cycle'),
     ('join_dget', 'Run alt bot to apply to DGET'),
     ('record_vs_daily', 'Run VS daily capture/upload on alt bot'),
@@ -752,7 +755,7 @@ class TelegramController:
             '🤖 Alt Bot (alt_main.py):\n'
             '/status alt — AltBot settings & switches\n'
             '/stats alt — AltBot cycles & next schedule (no /setuser needed)\n'
-            '/set alt <vs|dsb> <on|off> — toggle AltBot VS/DSB (admin)\n'
+            '/set alt <vs|dsb|donate> <on|off> | rmd <0-100|off> — AltBot switches (admin)\n'
             '/reboot alt — restart alt_main.py without stopping main.py (admin, supervised)\n'
             '/skip_alt_cycle — skip next non-VS alt cycle, keeping VS slots (admin, supervised)\n'
             '/join_DGET — run alt_main.py to apply to DGET, then resume cycle (admin, supervised)\n'
@@ -774,6 +777,9 @@ class TelegramController:
 
     def _set_alt_feature(self, feature: str, enabled: bool) -> dict:
         return set_alt_feature_enabled_pure(feature, enabled)
+
+    def _set_alt_rmd_count(self, rmd_count: Optional[int]) -> dict:
+        return set_alt_donate_rmd_count_pure(rmd_count)
 
     def _skip_alt_cycle(self) -> dict:
         return skip_next_alt_cycle_pure()
@@ -953,7 +959,9 @@ class TelegramController:
             usage = (
                 'Usage:\n'
                 '/set alt vs <on|off>\n'
-                '/set alt dsb <on|off>'
+                '/set alt dsb <on|off>\n'
+                '/set alt donate <on|off>\n'
+                f'/set alt rmd <0-{MAX_ALT_DONATE_RMD_COUNT}|off>'
             )
             if self._get_accessible_users(chat_id) is not None:
                 await msg.reply_text('⛔ Admin access required for /set.')
@@ -968,6 +976,66 @@ class TelegramController:
                 except Exception as e:
                     await msg.reply_text(f'❌ Failed to load alt status: {e}')
                 return
+
+            rmd_setting = normalize_alt_rmd_setting_name(args[1])
+            rmd_raw_arg = None
+            is_rmd_cmd = False
+            if rmd_setting is not None:
+                is_rmd_cmd = True
+                if len(args) == 2:
+                    await msg.reply_text(f'Usage: /set alt rmd <0-{MAX_ALT_DONATE_RMD_COUNT}|off>')
+                    return
+                if len(args) > 3:
+                    await msg.reply_text(usage)
+                    return
+                rmd_raw_arg = args[2]
+            elif (
+                normalize_alt_feature_name(args[1]) == 'donate'
+                and len(args) >= 3
+                and normalize_alt_rmd_setting_name(args[2]) is not None
+            ):
+                is_rmd_cmd = True
+                if len(args) == 3:
+                    await msg.reply_text(f'Usage: /set alt donate rmd <0-{MAX_ALT_DONATE_RMD_COUNT}|off>')
+                    return
+                if len(args) > 4:
+                    await msg.reply_text(usage)
+                    return
+                rmd_raw_arg = args[3]
+
+            if is_rmd_cmd:
+                raw_tok = str(rmd_raw_arg).strip()
+                parsed_rmd: Optional[int]
+                try:
+                    int_val = int(raw_tok)
+                except ValueError:
+                    bool_val = _parse_bool_arg(raw_tok)
+                    if bool_val is False:
+                        parsed_rmd = 0
+                    elif bool_val is True:
+                        parsed_rmd = None
+                    else:
+                        await msg.reply_text(
+                            f"❌ Invalid RMD count '{rmd_raw_arg}'. "
+                            f"Use 0-{MAX_ALT_DONATE_RMD_COUNT} or off.\n{usage}"
+                        )
+                        return
+                else:
+                    if int_val < 0 or int_val > MAX_ALT_DONATE_RMD_COUNT:
+                        await msg.reply_text(
+                            f"❌ Invalid RMD count '{rmd_raw_arg}'. "
+                            f"Use 0-{MAX_ALT_DONATE_RMD_COUNT} (0 = off).\n{usage}"
+                        )
+                        return
+                    parsed_rmd = int_val
+                try:
+                    result = await asyncio.to_thread(self._set_alt_rmd_count, parsed_rmd)
+                except Exception as e:
+                    await msg.reply_text(f'❌ Failed to update alt rmd setting: {e}')
+                    return
+                await msg.reply_text(result.get('message') or '✅ Alt RMD setting updated.')
+                return
+
             feature = normalize_alt_feature_name(args[1])
             if feature is None:
                 await msg.reply_text(f"❌ Unknown alt setting '{args[1]}'.\n{usage}")

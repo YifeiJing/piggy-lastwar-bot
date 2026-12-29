@@ -2076,10 +2076,62 @@ class TestStatsAltCommand(unittest.TestCase):
             mock_reload.assert_not_called()
             self.assertEqual(msg_dsb.replies, ['✅ Alt DSB Records set to ON (was OFF).'])
 
-            # help_text documents both commands and stays under Telegram's 4096-char limit
+            # `/set alt donate off` toggles alt donate without reload trigger
+            msg_don = FakeMessage()
+            with unittest.mock.patch.dict(os.environ, {'BOT_SUPERVISED': '1'}), \
+                 unittest.mock.patch.object(tg_mod, '_write_reload_alt_schedule_trigger') as mock_reload, \
+                 unittest.mock.patch.object(
+                     ctrl,
+                     '_set_alt_feature',
+                     return_value={
+                         'status': 'updated',
+                         'feature': 'donate',
+                         'enabled': False,
+                         'schedule_updated': False,
+                         'message': '✅ Alt Alliance Tech Donate set to OFF (was ON).',
+                     },
+                 ) as mock_set_don:
+                self._run(ctrl._dispatch('/set', ['alt', 'donate', 'off'], msg_don, 100))
+            mock_set_don.assert_called_once_with('donate', False)
+            mock_reload.assert_not_called()
+            self.assertEqual(msg_don.replies, ['✅ Alt Alliance Tech Donate set to OFF (was ON).'])
+
+            # `/set alt rmd 0`, `/set alt rdm 10`, `/set alt donate rmd off`, `/set alt rmd on`
+            for raw_args, expected_val in (
+                (['alt', 'rmd', '0'], 0),
+                (['alt', 'rdm', '10'], 10),
+                (['alt', 'donate', 'rmd', 'off'], 0),
+                (['alt', 'rmd', 'on'], None),
+            ):
+                msg_rmd = FakeMessage()
+                with unittest.mock.patch.object(
+                    ctrl,
+                    '_set_alt_rmd_count',
+                    return_value={'status': 'updated', 'message': '✅ RMD updated'},
+                ) as mock_set_rmd:
+                    self._run(ctrl._dispatch('/set', raw_args, msg_rmd, 100))
+                mock_set_rmd.assert_called_once_with(expected_val)
+                self.assertEqual(msg_rmd.replies, ['✅ RMD updated'])
+
+            # Invalid rmd args rejected
+            for bad_rmd in (
+                ['alt', 'rmd'],
+                ['alt', 'rmd', '-1'],
+                ['alt', 'rmd', '101'],
+                ['alt', 'rmd', 'abc'],
+                ['alt', 'donate', 'rmd'],
+                ['alt', 'donate', 'rmd', '5', 'extra'],
+            ):
+                m_bad = FakeMessage()
+                self._run(ctrl._dispatch('/set', bad_rmd, m_bad, 100))
+                self.assertTrue(m_bad.replies)
+                self.assertIn('/set alt', m_bad.replies[0])
+
+            # help_text documents alt commands and stays under Telegram's 4096-char limit
             help_txt = ctrl.help_text(100)
             self.assertIn('/status alt', help_txt)
-            self.assertIn('/set alt <vs|dsb> <on|off>', help_txt)
+            self.assertIn('/set alt <vs|dsb|donate> <on|off>', help_txt)
+            self.assertIn('rmd <0-100|off>', help_txt)
             self.assertLessEqual(len(help_txt), 4096)
         finally:
             tg_mod.TELEGRAM_CHAT_ACCESS = orig_access

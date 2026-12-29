@@ -38,6 +38,8 @@ import config
 from core.adb_driver import AdbDriver
 from core.alt_schedule import (
     ALT_SETTINGS_FILENAME,
+    DEFAULT_ALT_DONATE_RMD_COUNT,
+    DEFAULT_ALT_DONATE_RMD_INTERVAL,
     apply_alt_settings_to_account as _shared_apply_alt_settings_to_account,
     collapse_merged_entries as _shared_collapse_merged_entries,
     combine_schedule_reasons as _shared_combine_schedule_reasons,
@@ -46,6 +48,7 @@ from core.alt_schedule import (
     is_vs_schedule_entry as _shared_is_vs_schedule_entry,
     load_scheduled_entries_and_gap as _shared_load_scheduled_entries_and_gap,
     merge_scheduled_entries as _shared_merge_scheduled_entries,
+    normalize_alt_donate_config as _shared_normalize_alt_donate_config,
     normalize_schedule_entries as _shared_normalize_schedule_entries,
     reconcile_alt_settings_baseline as _shared_reconcile_alt_settings_baseline,
     skip_next_alt_cycle_pure as _shared_skip_next_alt_cycle,
@@ -228,7 +231,9 @@ ALLIANCE_GIFT_ADVANCED_CLAIM_AREA = (520, 1400, 900, 1580)
 ALLIANCE_GIFT_ADVANCED_TAB_AREA = (450, 330, 880, 445)
 ALLIANCE_GIFT_CENTER_TAP_POS = (450, 800)
 ALLIANCE_TECH_MAX_DONATIONS = 50
-ALLIANCE_TECH_RMD_MATCH_ATTEMPTS = 20
+ALLIANCE_TECH_RMD_MATCH_ATTEMPTS = DEFAULT_ALT_DONATE_RMD_COUNT
+ALLIANCE_TECH_RMD_TAP_INTERVAL = DEFAULT_ALT_DONATE_RMD_INTERVAL
+ALLIANCE_TECH_RMD_IDLE_INTERVAL = 0.35
 HELP_BTN_TEMPLATE = 'help_btn.png'
 HELP_BTN_SCAN_AREA = (645, 1060, 960, 1190)
 ALT_LOG_FILENAME = 'alt_bot.log'
@@ -356,6 +361,10 @@ def resolve_alt_account(raw_acc: Optional[dict], cfg=config) -> dict:
     acc['vs_records'] = normalize_vs_config(acc.get('vs_records'))
     acc['dsb_records'] = normalize_dsb_config(acc.get('dsb_records'))
     acc['auto_shield'] = extract_account_shield_config(acc)
+    raw_donate = dict(acc['donate']) if isinstance(acc.get('donate'), dict) else {}
+    if isinstance(tasks_cfg, dict) and isinstance(tasks_cfg.get('donate'), dict):
+        raw_donate.update(tasks_cfg['donate'])
+    acc['donate'] = _shared_normalize_alt_donate_config(raw_donate)
     return acc
 
 
@@ -374,6 +383,7 @@ def get_alt_accounts(cfg=config) -> List[dict]:
                 eff = _shared_apply_alt_settings_to_account(resolved, settings_data=settings_data)
                 resolved['vs_records'] = normalize_vs_config(eff.get('vs_records'))
                 resolved['dsb_records'] = normalize_dsb_config(eff.get('dsb_records'))
+                resolved['donate'] = _shared_normalize_alt_donate_config(eff.get('donate'))
             result.append(resolved)
     return result
 
@@ -2197,6 +2207,10 @@ def _parse_alliance_tech_donations(texts) -> Tuple[Optional[int], Optional[int]]
             rem = int(m.group(1))
             if 0 <= rem <= ALLIANCE_TECH_MAX_DONATIONS:
                 return rem, None
+    # When remaining donations == 0, the game replaces '捐獻次數:X/30' with a cooldown timer
+    # such as ['00:14:11', '可捐獻'] / ['00:15:54', '可捐献'].
+    if ('可捐献' in joined or '可捐獻' in joined) and re.search(r'\d{1,2}:\d{2}:\d{2}', joined):
+        return 0, None
     return None, None
 
 
@@ -2235,14 +2249,21 @@ def _run_alliance_tech_and_gifts(
     matcher: TemplateMatcher,
     ocr_engine,
     stop_event: Optional[threading.Event],
+    donate_enabled: bool = True,
+    rmd_count: int = ALLIANCE_TECH_RMD_MATCH_ATTEMPTS,
+    rmd_interval: float = ALLIANCE_TECH_RMD_TAP_INTERVAL,
 ) -> dict:
     """Open alliance menu before closing game: donate recommended Alliance Tech, then claim Alliance Gifts.
 
-    If '同盟科技' is not found via OCR (e.g. account is not in an alliance), exits immediately.
+    If ``donate_enabled`` is False, skips Alliance Tech donation and proceeds directly to Alliance Gifts.
+    If ``rmd_count <= 0``, skips ``contribute_btn_rmd`` donations completely.
+    If '同盟科技' is not found via OCR when donations are enabled (e.g. account is not in an alliance),
+    exits immediately.
     """
     result = {
         'entered': False,
         'tech_found': False,
+        'tech_disabled': False,
         'tech_donated': 0,
         'tech_rmd_tapped': 0,
         'tech_remaining_before': None,
@@ -2251,6 +2272,18 @@ def _run_alliance_tech_and_gifts(
         'gifts_normal_claimed': False,
         'gifts_advanced_claimed': False,
     }
+
+    rmd_attempts = (
+        ALLIANCE_TECH_RMD_MATCH_ATTEMPTS
+        if rmd_count is None
+        else max(0, int(rmd_count))
+    )
+    tap_wait = (
+        ALLIANCE_TECH_RMD_TAP_INTERVAL
+        if rmd_interval is None
+        else max(0.0, float(rmd_interval))
+    )
+    idle_wait = min(tap_wait, ALLIANCE_TECH_RMD_IDLE_INTERVAL) if tap_wait > 0 else 0.0
 
     entry_path = os.path.join(assets_dir, ALLIANCE_ENTRY_TEMPLATE)
     if not os.path.isfile(entry_path):
@@ -2271,161 +2304,170 @@ def _run_alliance_tech_and_gifts(
         if _interruptible_sleep(1.5, stop_event):
             raise TaskKilled('alt cycle stopped opening alliance menu')
 
-        tech_pos = _poll_ocr_any_target_center(
-            driver,
-            ocr_engine,
-            ('同盟科技',),
-            scan_area=ALLIANCE_MENU_BUTTONS_AREA,
-            timeout=4.0,
-            interval=0.4,
-            stop_event=stop_event,
-        )
-        if tech_pos is None:
-            print('[*] [alt] Alliance routine: 同盟科技 not found via OCR — exiting game.')
-            return result
-
-        result['tech_found'] = True
-        print(f"[*] [alt] Alliance routine: tapping 同盟科技 at {tech_pos}...")
-        driver.tap(tech_pos[0], tech_pos[1])
-        if _interruptible_sleep(1.2, stop_event):
-            raise TaskKilled('alt cycle stopped opening alliance tech')
-
-        like_path = os.path.join(assets_dir, ALLIANCE_TECH_LIKE_ICON_TEMPLATE)
-        contribute_path = os.path.join(assets_dir, CONTRIBUTE_BTN_TEMPLATE)
-        contribute_rmd_path = os.path.join(assets_dir, CONTRIBUTE_BTN_RMD_TEMPLATE)
-        close_path = os.path.join(assets_dir, GENERAL_CLOSE_BTN_TEMPLATE)
-
-        like_pos = _poll_template_pos(
-            driver,
-            matcher,
-            like_path,
-            timeout=3.5,
-            threshold=0.82,
-            scan_area=ALLIANCE_TECH_TREE_AREA,
-            interval=0.4,
-            stop_event=stop_event,
-        )
-        if like_pos is not None:
-            print(f"[*] [alt] Alliance Tech: tapping recommended thumbs-up icon at {like_pos}...")
-            driver.tap(like_pos[0], like_pos[1])
-            if _interruptible_sleep(1.0, stop_event):
-                raise TaskKilled('alt cycle stopped opening alliance tech detail')
-
-            contribute_pos, detail_screen = _poll_template_with_screen(
+        if not donate_enabled:
+            result['tech_disabled'] = True
+            print('[*] [alt] Alliance Tech donate disabled — skipping 同盟科技, checking 同盟礼物...')
+        else:
+            tech_pos = _poll_ocr_any_target_center(
                 driver,
-                matcher,
-                contribute_path,
-                timeout=3.0,
-                threshold=0.85,
-                scan_area=ALLIANCE_TECH_CONTRIBUTE_BTN_AREA,
+                ocr_engine,
+                ('同盟科技',),
+                scan_area=ALLIANCE_MENU_BUTTONS_AREA,
+                timeout=4.0,
                 interval=0.4,
                 stop_event=stop_event,
             )
-            txts = []
-            if detail_screen is not None and ocr_engine is not None and hasattr(ocr_engine, 'extract_texts'):
-                try:
-                    txts = ocr_engine.extract_texts(detail_screen, ALLIANCE_TECH_COUNT_OCR_AREA) or []
-                except Exception as e:
-                    print(f"[-] [alt] Alliance Tech donation count OCR error: {e}")
+            if tech_pos is None:
+                print('[*] [alt] Alliance routine: 同盟科技 not found via OCR — exiting game.')
+                return result
 
-            remaining, total = _parse_alliance_tech_donations(txts)
-            result['tech_remaining_before'] = remaining
-            result['tech_total'] = total
-            print(
-                f"[*] [alt] Alliance Tech donations OCR={txts!r} -> "
-                f"{remaining}/{total if total is not None else '?'}"
+            result['tech_found'] = True
+            print(f"[*] [alt] Alliance routine: tapping 同盟科技 at {tech_pos}...")
+            driver.tap(tech_pos[0], tech_pos[1])
+            if _interruptible_sleep(1.2, stop_event):
+                raise TaskKilled('alt cycle stopped opening alliance tech')
+
+            like_path = os.path.join(assets_dir, ALLIANCE_TECH_LIKE_ICON_TEMPLATE)
+            contribute_path = os.path.join(assets_dir, CONTRIBUTE_BTN_TEMPLATE)
+            contribute_rmd_path = os.path.join(assets_dir, CONTRIBUTE_BTN_RMD_TEMPLATE)
+            close_path = os.path.join(assets_dir, GENERAL_CLOSE_BTN_TEMPLATE)
+
+            like_pos = _poll_template_pos(
+                driver,
+                matcher,
+                like_path,
+                timeout=3.5,
+                threshold=0.82,
+                scan_area=ALLIANCE_TECH_TREE_AREA,
+                interval=0.4,
+                stop_event=stop_event,
             )
+            if like_pos is not None:
+                print(f"[*] [alt] Alliance Tech: tapping recommended thumbs-up icon at {like_pos}...")
+                driver.tap(like_pos[0], like_pos[1])
+                if _interruptible_sleep(1.0, stop_event):
+                    raise TaskKilled('alt cycle stopped opening alliance tech detail')
 
-            if remaining is not None and remaining > 0 and contribute_pos is not None:
-                print(
-                    f"[*] [alt] Alliance Tech: tapping contribute_btn at {contribute_pos} "
-                    f"x{remaining}..."
+                contribute_pos, detail_screen = _poll_template_with_screen(
+                    driver,
+                    matcher,
+                    contribute_path,
+                    timeout=3.0,
+                    threshold=0.85,
+                    scan_area=ALLIANCE_TECH_CONTRIBUTE_BTN_AREA,
+                    interval=0.4,
+                    stop_event=stop_event,
                 )
-                for _ in range(remaining):
-                    if stop_event is not None and stop_event.is_set():
-                        raise TaskKilled('alt cycle stopped during alliance tech donations')
-                    driver.tap(contribute_pos[0], contribute_pos[1])
-                    result['tech_donated'] += 1
-                    if _interruptible_sleep(0.15, stop_event):
-                        raise TaskKilled('alt cycle stopped during alliance tech donations')
-                if _interruptible_sleep(0.5, stop_event):
-                    raise TaskKilled('alt cycle stopped after alliance tech donations')
+                txts = []
+                if detail_screen is not None and ocr_engine is not None and hasattr(ocr_engine, 'extract_texts'):
+                    try:
+                        txts = ocr_engine.extract_texts(detail_screen, ALLIANCE_TECH_COUNT_OCR_AREA) or []
+                    except Exception as e:
+                        print(f"[-] [alt] Alliance Tech donation count OCR error: {e}")
 
-                if os.path.isfile(contribute_rmd_path):
-                    rmd_taps = 0
-                    for _ in range(ALLIANCE_TECH_RMD_MATCH_ATTEMPTS):
+                remaining, total = _parse_alliance_tech_donations(txts)
+                result['tech_remaining_before'] = remaining
+                result['tech_total'] = total
+                print(
+                    f"[*] [alt] Alliance Tech donations OCR={txts!r} -> "
+                    f"{remaining}/{total if total is not None else '?'}"
+                )
+
+                if remaining is not None and remaining > 0 and contribute_pos is not None:
+                    print(
+                        f"[*] [alt] Alliance Tech: tapping contribute_btn at {contribute_pos} "
+                        f"x{remaining}..."
+                    )
+                    for _ in range(remaining):
                         if stop_event is not None and stop_event.is_set():
-                            raise TaskKilled('alt cycle stopped during alliance tech rmd donations')
-                        rmd_screen = driver.screenshot()
-                        if rmd_screen is not None:
-                            if hasattr(matcher, 'find_template_color'):
-                                rmd_pos = matcher.find_template_color(
-                                    rmd_screen,
-                                    contribute_rmd_path,
-                                    threshold=0.85,
-                                )
-                            else:
-                                rmd_pos = matcher.find_template(
-                                    rmd_screen,
-                                    contribute_rmd_path,
-                                    threshold=0.85,
-                                )
-                            if rmd_pos is not None:
-                                driver.tap(rmd_pos[0], rmd_pos[1])
-                                rmd_taps += 1
+                            raise TaskKilled('alt cycle stopped during alliance tech donations')
+                        driver.tap(contribute_pos[0], contribute_pos[1])
+                        result['tech_donated'] += 1
                         if _interruptible_sleep(0.15, stop_event):
-                            raise TaskKilled('alt cycle stopped during alliance tech rmd donations')
-                    result['tech_rmd_tapped'] = rmd_taps
-                    if rmd_taps > 0:
-                        print(
-                            f"[*] [alt] Alliance Tech: matched & tapped contribute_btn_rmd "
-                            f"x{rmd_taps}/{ALLIANCE_TECH_RMD_MATCH_ATTEMPTS}."
-                        )
-                        if _interruptible_sleep(0.5, stop_event):
-                            raise TaskKilled('alt cycle stopped after alliance tech rmd donations')
-            elif remaining is not None and remaining > 0 and contribute_pos is None:
-                print('[-] [alt] Alliance Tech: contribute_btn.png not matched — skipping donations.')
+                            raise TaskKilled('alt cycle stopped during alliance tech donations')
+                    if _interruptible_sleep(0.5, stop_event):
+                        raise TaskKilled('alt cycle stopped after alliance tech donations')
 
-            # Close #1: exit donation detail modal
-            detail_close_pos = _poll_template_pos(
+                    if rmd_attempts <= 0:
+                        print('[*] [alt] Alliance Tech: rmd_count=0 — skipping rmd donations.')
+                    elif os.path.isfile(contribute_rmd_path):
+                        rmd_taps = 0
+                        for _ in range(rmd_attempts):
+                            if stop_event is not None and stop_event.is_set():
+                                raise TaskKilled('alt cycle stopped during alliance tech rmd donations')
+                            rmd_screen = driver.screenshot()
+                            tapped_this_round = False
+                            if rmd_screen is not None:
+                                if hasattr(matcher, 'find_template_color'):
+                                    rmd_pos = matcher.find_template_color(
+                                        rmd_screen,
+                                        contribute_rmd_path,
+                                        threshold=0.85,
+                                    )
+                                else:
+                                    rmd_pos = matcher.find_template(
+                                        rmd_screen,
+                                        contribute_rmd_path,
+                                        threshold=0.85,
+                                    )
+                                if rmd_pos is not None:
+                                    driver.tap(rmd_pos[0], rmd_pos[1])
+                                    rmd_taps += 1
+                                    tapped_this_round = True
+                            sleep_s = tap_wait if tapped_this_round else idle_wait
+                            if _interruptible_sleep(sleep_s, stop_event):
+                                raise TaskKilled('alt cycle stopped during alliance tech rmd donations')
+                        result['tech_rmd_tapped'] = rmd_taps
+                        if rmd_taps > 0:
+                            print(
+                                f"[*] [alt] Alliance Tech: matched & tapped contribute_btn_rmd "
+                                f"x{rmd_taps}/{rmd_attempts}."
+                            )
+                            if _interruptible_sleep(0.5, stop_event):
+                                raise TaskKilled('alt cycle stopped after alliance tech rmd donations')
+                elif remaining is not None and remaining > 0 and contribute_pos is None:
+                    print('[-] [alt] Alliance Tech: contribute_btn.png not matched — skipping donations.')
+
+                # Close #1: exit donation detail modal
+                detail_close_pos = _poll_template_pos(
+                    driver,
+                    matcher,
+                    close_path,
+                    timeout=3.0,
+                    threshold=0.80,
+                    scan_area=ALLIANCE_TECH_DETAIL_CLOSE_AREA,
+                    interval=0.4,
+                    stop_event=stop_event,
+                )
+                if detail_close_pos is not None:
+                    print(f"[*] [alt] Alliance Tech: closing donation modal at {detail_close_pos}...")
+                    driver.tap(detail_close_pos[0], detail_close_pos[1])
+                    if _interruptible_sleep(0.8, stop_event):
+                        raise TaskKilled('alt cycle stopped closing alliance tech detail')
+                else:
+                    print('[-] [alt] Alliance Tech: donation modal general_close_btn not found.')
+            else:
+                print('[*] [alt] Alliance Tech: thumbs-up icon not found — skipping donations.')
+
+            # Close #2: exit alliance tech page back to alliance menu
+            page_close_pos = _poll_template_pos(
                 driver,
                 matcher,
                 close_path,
                 timeout=3.0,
                 threshold=0.80,
-                scan_area=ALLIANCE_TECH_DETAIL_CLOSE_AREA,
+                scan_area=ALLIANCE_TECH_PAGE_CLOSE_AREA,
                 interval=0.4,
                 stop_event=stop_event,
             )
-            if detail_close_pos is not None:
-                print(f"[*] [alt] Alliance Tech: closing donation modal at {detail_close_pos}...")
-                driver.tap(detail_close_pos[0], detail_close_pos[1])
-                if _interruptible_sleep(0.8, stop_event):
-                    raise TaskKilled('alt cycle stopped closing alliance tech detail')
-            else:
-                print('[-] [alt] Alliance Tech: donation modal general_close_btn not found.')
-        else:
-            print('[*] [alt] Alliance Tech: thumbs-up icon not found — skipping donations.')
+            if page_close_pos is None:
+                print('[-] [alt] Alliance Tech: page general_close_btn not found — skipping gifts.')
+                return result
 
-        # Close #2: exit alliance tech page back to alliance menu
-        page_close_pos = _poll_template_pos(
-            driver,
-            matcher,
-            close_path,
-            timeout=3.0,
-            threshold=0.80,
-            scan_area=ALLIANCE_TECH_PAGE_CLOSE_AREA,
-            interval=0.4,
-            stop_event=stop_event,
-        )
-        if page_close_pos is None:
-            print('[-] [alt] Alliance Tech: page general_close_btn not found — skipping gifts.')
-            return result
-
-        print(f"[*] [alt] Alliance Tech: closing tech page at {page_close_pos}...")
-        driver.tap(page_close_pos[0], page_close_pos[1])
-        if _interruptible_sleep(1.0, stop_event):
-            raise TaskKilled('alt cycle stopped closing alliance tech page')
+            print(f"[*] [alt] Alliance Tech: closing tech page at {page_close_pos}...")
+            driver.tap(page_close_pos[0], page_close_pos[1])
+            if _interruptible_sleep(1.0, stop_event):
+                raise TaskKilled('alt cycle stopped closing alliance tech page')
 
         # Search and open 同盟礼物 via OCR
         gift_pos = _poll_ocr_any_target_center(
@@ -3742,7 +3784,9 @@ def format_cycle_report(summary: dict) -> str:
     else:
         lines.append('Base Gold Mine: Skipped')
 
-    if summary.get('alliance_tech_found'):
+    if summary.get('alliance_tech_disabled'):
+        lines.append('Alliance Tech: disabled')
+    elif summary.get('alliance_tech_found'):
         donated = int(summary.get('alliance_tech_donated', 0) or 0)
         rmd_tapped = int(summary.get('alliance_tech_rmd_tapped', 0) or 0)
         rem_before = summary.get('alliance_tech_remaining_before')
@@ -3759,6 +3803,7 @@ def format_cycle_report(summary: dict) -> str:
         else:
             lines.append('Alliance Tech: skipped')
 
+    if summary.get('alliance_tech_found') or summary.get('alliance_gifts_opened'):
         gift_parts = []
         if summary.get('alliance_gifts_normal_claimed'):
             gift_parts.append('normal')
@@ -4140,6 +4185,7 @@ def run_cycle(
         'gold_mine_pos': acc.get('gold_mine_pos'),
         'purple_mine_pos': acc.get('purple_mine_pos'),
         'alliance_tech_found': False,
+        'alliance_tech_disabled': False,
         'alliance_tech_donated': 0,
         'alliance_tech_rmd_tapped': 0,
         'alliance_tech_remaining_before': None,
@@ -5404,14 +5450,19 @@ def run_cycle(
             )
 
             # Step 5: Alliance Tech donate & Alliance Gifts claim before exiting game.
+            donate_cfg = _shared_normalize_alt_donate_config(acc.get('donate'))
             alliance_res = _run_alliance_tech_and_gifts(
                 driver=driver,
                 assets_dir=assets_dir,
                 matcher=tm,
                 ocr_engine=ocr,
                 stop_event=stop_ev,
+                donate_enabled=donate_cfg['enabled'],
+                rmd_count=donate_cfg['rmd_count'],
+                rmd_interval=donate_cfg['rmd_interval'],
             )
             summary['alliance_tech_found'] = bool(alliance_res.get('tech_found', False))
+            summary['alliance_tech_disabled'] = bool(alliance_res.get('tech_disabled', False))
             summary['alliance_tech_donated'] = int(alliance_res.get('tech_donated', 0) or 0)
             summary['alliance_tech_rmd_tapped'] = int(alliance_res.get('tech_rmd_tapped', 0) or 0)
             summary['alliance_tech_remaining_before'] = alliance_res.get('tech_remaining_before')
@@ -5425,14 +5476,18 @@ def run_cycle(
             )
 
             # Step 6: Return to Base/World (if inside alliance menu) and tap help_btn if present.
-            if alliance_res.get('tech_found'):
+            if alliance_res.get('tech_found') or alliance_res.get('gifts_opened'):
                 _return_to_home_or_world(
                     driver=driver,
                     assets_dir=assets_dir,
                     matcher=tm,
                     stop_event=stop_ev,
                 )
-            if not alliance_res.get('entered') or alliance_res.get('tech_found'):
+            if (
+                not alliance_res.get('entered')
+                or alliance_res.get('tech_found')
+                or alliance_res.get('gifts_opened')
+            ):
                 summary['help_btn_tapped'] = bool(
                     _tap_help_btn_if_present(
                         driver=driver,

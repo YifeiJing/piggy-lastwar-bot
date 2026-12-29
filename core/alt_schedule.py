@@ -35,21 +35,40 @@ ALT_NEXT_RUN_FILENAME = '.next_run'
 ALT_STATS_FILENAME = 'alt_stats.json'
 ALT_SETTINGS_FILENAME = 'alt_settings.json'
 ALT_SETTINGS_VERSION = 1
+DEFAULT_ALT_DONATE_ENABLED = True
+DEFAULT_ALT_DONATE_RMD_COUNT = 20
+MAX_ALT_DONATE_RMD_COUNT = 100
+DEFAULT_ALT_DONATE_RMD_INTERVAL = 0.8
 
 _ALT_FEATURE_ALIASES = {
     'vs': 'vs',
     'vs_records': 'vs',
     'dsb': 'dsb',
     'dsb_records': 'dsb',
+    'donate': 'donate',
+    'donation': 'donate',
+    'tech': 'donate',
+    'alliance_tech': 'donate',
 }
 _ALT_FEATURE_KEY_MAP = {
     'vs': 'vs_records_enabled',
     'dsb': 'dsb_records_enabled',
+    'donate': 'donate_enabled',
 }
 _ALT_FEATURE_LABELS = {
     'vs': 'VS Records',
     'dsb': 'DSB Records',
+    'donate': 'Alliance Tech Donate',
 }
+_ALT_RMD_SETTING_ALIASES = frozenset({
+    'rmd',
+    'rdm',
+    'rmd_count',
+    'rdm_count',
+    'donate_rmd',
+    'donate_rdm',
+})
+ALT_DONATE_RMD_SETTING_KEY = 'donate_rmd_count'
 _WEEKDAY_SHORT = {
     1: 'Mon',
     2: 'Tue',
@@ -451,10 +470,19 @@ def resolve_alt_paths_pure(cfg) -> dict:
 
 
 def normalize_alt_feature_name(raw_feature: str) -> Optional[str]:
-    """Normalize an alt toggle feature token ('vs'/'vs_records' -> 'vs', 'dsb'/'dsb_records' -> 'dsb')."""
+    """Normalize an alt toggle feature token ('vs', 'dsb', 'donate' + aliases)."""
     if raw_feature is None:
         return None
     return _ALT_FEATURE_ALIASES.get(str(raw_feature).strip().lower())
+
+
+def normalize_alt_rmd_setting_name(raw_setting: str) -> Optional[str]:
+    """Return 'rmd' if ``raw_setting`` refers to alt RMD donation attempts (accepts 'rdm' typo)."""
+    if raw_setting is None:
+        return None
+    if str(raw_setting).strip().lower() in _ALT_RMD_SETTING_ALIASES:
+        return 'rmd'
+    return None
 
 
 def load_alt_settings(settings_path: Optional[str]) -> dict:
@@ -505,6 +533,81 @@ def _extract_raw_account_dsb_dict(acc: Optional[dict]) -> dict:
     return raw
 
 
+def _extract_raw_account_donate_dict(acc: Optional[dict]) -> dict:
+    if not isinstance(acc, dict):
+        return {}
+    raw: dict = {}
+    if isinstance(acc.get('donate'), dict):
+        raw.update(acc['donate'])
+    tasks_cfg = acc.get('tasks')
+    if isinstance(tasks_cfg, dict) and isinstance(tasks_cfg.get('donate'), dict):
+        raw.update(tasks_cfg['donate'])
+    return raw
+
+
+def normalize_alt_donate_config(raw_donate: Optional[dict]) -> dict:
+    """Normalize alt Alliance Tech donation config into ``{'enabled': bool, 'rmd_count': int}``."""
+    src = raw_donate if isinstance(raw_donate, dict) else {}
+    raw_enabled = src.get('enabled', DEFAULT_ALT_DONATE_ENABLED)
+    enabled = DEFAULT_ALT_DONATE_ENABLED if raw_enabled is None else bool(raw_enabled)
+
+    raw_rmd = src.get('rmd_count')
+    if raw_rmd is None and 'rdm_count' in src:
+        raw_rmd = src.get('rdm_count')
+    if raw_rmd is None:
+        rmd_count = DEFAULT_ALT_DONATE_RMD_COUNT
+    elif isinstance(raw_rmd, bool):
+        rmd_count = DEFAULT_ALT_DONATE_RMD_COUNT if raw_rmd else 0
+    else:
+        try:
+            rmd_count = int(raw_rmd)
+        except (TypeError, ValueError):
+            rmd_count = DEFAULT_ALT_DONATE_RMD_COUNT
+    rmd_count = max(0, min(MAX_ALT_DONATE_RMD_COUNT, rmd_count))
+
+    raw_interval = src.get('rmd_interval')
+    if raw_interval is None and 'rdm_interval' in src:
+        raw_interval = src.get('rdm_interval')
+    if raw_interval is None or isinstance(raw_interval, bool):
+        rmd_interval = DEFAULT_ALT_DONATE_RMD_INTERVAL
+    else:
+        try:
+            rmd_interval = float(raw_interval)
+        except (TypeError, ValueError):
+            rmd_interval = DEFAULT_ALT_DONATE_RMD_INTERVAL
+        if not is_finite_number(rmd_interval) or rmd_interval < 0.0:
+            rmd_interval = DEFAULT_ALT_DONATE_RMD_INTERVAL
+    rmd_interval = min(10.0, rmd_interval)
+    return {
+        'enabled': enabled,
+        'rmd_count': rmd_count,
+        'rmd_interval': rmd_interval,
+    }
+
+
+def resolve_alt_donate_rmd_count(
+    raw_cfg_count: int,
+    settings_data: Optional[dict] = None,
+) -> Tuple[int, str]:
+    """Resolve effective alt RMD donation attempt count (0 = do not donate rmd).
+
+    Returns ``(count, source)`` where ``source`` is ``'telegram'`` when a
+    persisted Telegram override is active, or ``'config'`` otherwise.
+    """
+    cfg_val = max(0, min(MAX_ALT_DONATE_RMD_COUNT, int(raw_cfg_count)))
+    if isinstance(settings_data, dict):
+        saved_val = settings_data.get(ALT_DONATE_RMD_SETTING_KEY)
+        if isinstance(saved_val, int) and not isinstance(saved_val, bool):
+            baseline = settings_data.get('config_baseline')
+            if isinstance(baseline, dict):
+                base_val = baseline.get(ALT_DONATE_RMD_SETTING_KEY)
+                if isinstance(base_val, int) and not isinstance(base_val, bool):
+                    if cfg_val != base_val:
+                        return cfg_val, 'config'
+            return max(0, min(MAX_ALT_DONATE_RMD_COUNT, saved_val)), 'telegram'
+    return cfg_val, 'config'
+
+
 def resolve_alt_feature_enabled(
     feature: str,
     raw_cfg_enabled: bool,
@@ -538,7 +641,7 @@ def apply_alt_settings_to_account(
     settings_path: Optional[str] = None,
     settings_data: Optional[dict] = None,
 ) -> dict:
-    """Return a shallow copy of ``acc`` with persisted VS/DSB enabled overrides applied."""
+    """Return a shallow copy of ``acc`` with persisted VS/DSB/Donate overrides applied."""
     base = dict(acc) if isinstance(acc, dict) else {}
     data = settings_data if isinstance(settings_data, dict) else load_alt_settings(settings_path)
 
@@ -553,6 +656,15 @@ def apply_alt_settings_to_account(
     dsb_copy = dict(raw_dsb)
     dsb_copy['enabled'] = dsb_enabled
     base['dsb_records'] = dsb_copy
+
+    raw_donate = normalize_alt_donate_config(_extract_raw_account_donate_dict(base))
+    donate_enabled, _ = resolve_alt_feature_enabled('donate', raw_donate['enabled'], data)
+    donate_rmd_count, _ = resolve_alt_donate_rmd_count(raw_donate['rmd_count'], data)
+    base['donate'] = {
+        'enabled': donate_enabled,
+        'rmd_count': donate_rmd_count,
+        'rmd_interval': raw_donate['rmd_interval'],
+    }
     return base
 
 
@@ -573,6 +685,9 @@ def reconcile_alt_settings_baseline(
     if not isinstance(baseline, dict):
         return data
     alt_accounts = _get_alt_accounts_raw(cfg)
+    donate_cfgs = [
+        normalize_alt_donate_config(_extract_raw_account_donate_dict(a)) for a in alt_accounts
+    ]
     cfg_vals = {
         'vs_records_enabled': any(
             bool(_extract_raw_account_vs_dict(a).get('enabled', False)) for a in alt_accounts
@@ -580,15 +695,28 @@ def reconcile_alt_settings_baseline(
         'dsb_records_enabled': any(
             bool(_extract_raw_account_dsb_dict(a).get('enabled', False)) for a in alt_accounts
         ),
+        'donate_enabled': (
+            any(d['enabled'] for d in donate_cfgs) if donate_cfgs else DEFAULT_ALT_DONATE_ENABLED
+        ),
+        ALT_DONATE_RMD_SETTING_KEY: (
+            donate_cfgs[0]['rmd_count'] if donate_cfgs else DEFAULT_ALT_DONATE_RMD_COUNT
+        ),
     }
     dirty = False
     new_data = dict(data)
     new_baseline = dict(baseline)
     for key, cfg_val in cfg_vals.items():
-        if isinstance(new_baseline.get(key), bool) and cfg_val != new_baseline[key]:
-            new_baseline[key] = cfg_val
-            new_data.pop(key, None)
-            dirty = True
+        base_val = new_baseline.get(key)
+        if isinstance(cfg_val, bool):
+            if isinstance(base_val, bool) and cfg_val != base_val:
+                new_baseline[key] = cfg_val
+                new_data.pop(key, None)
+                dirty = True
+        elif isinstance(cfg_val, int):
+            if isinstance(base_val, int) and not isinstance(base_val, bool) and cfg_val != base_val:
+                new_baseline[key] = cfg_val
+                new_data.pop(key, None)
+                dirty = True
     if dirty:
         new_data['config_baseline'] = new_baseline
         try:
@@ -1332,6 +1460,30 @@ def format_alt_status_report_pure(
         if relocate_target:
             lines.append(f"• Relocate notify: {relocate_target}")
 
+        # Alliance Tech Donate
+        raw_donate = normalize_alt_donate_config(_extract_raw_account_donate_dict(raw_acc))
+        donate_cfg_enabled = raw_donate['enabled']
+        donate_enabled, donate_src = resolve_alt_feature_enabled(
+            'donate', donate_cfg_enabled, settings_data
+        )
+        donate_src_tag = (
+            ' (override)'
+            if (donate_src == 'telegram' and donate_enabled != donate_cfg_enabled)
+            else ''
+        )
+        rmd_cfg_count = raw_donate['rmd_count']
+        rmd_count, rmd_src = resolve_alt_donate_rmd_count(rmd_cfg_count, settings_data)
+        rmd_src_tag = (
+            ' (override)'
+            if (rmd_src == 'telegram' and rmd_count != rmd_cfg_count)
+            else ''
+        )
+        rmd_label = 'OFF (0)' if rmd_count == 0 else str(rmd_count)
+        lines.append(
+            f"• Alliance Tech Donate: {'ON' if donate_enabled else 'OFF'}{donate_src_tag} | "
+            f"rmd: {rmd_label}{rmd_src_tag}"
+        )
+
         # Auto Shield
         sh_cfg = extract_account_shield_config(raw_acc)
         sh_enabled = bool(sh_cfg.get('enabled', False))
@@ -1458,7 +1610,7 @@ def format_alt_status_report_pure(
                 lines.append(f"  ... and {len(remaining) - 5} more")
 
     lines.append('')
-    lines.append('💡 Toggle: /set alt vs <on|off> | /set alt dsb <on|off>')
+    lines.append('💡 Toggle: /set alt <vs|dsb|donate> <on|off> | /set alt rmd <0-100|off>')
     return '\n'.join(lines)
 
 
@@ -1470,7 +1622,7 @@ def set_alt_feature_enabled_pure(
     next_run_path: Optional[str] = None,
     settings_path: Optional[str] = None,
 ) -> dict:
-    """Persist ``vs`` / ``dsb`` enabled override in ``logs_alt/alt_settings.json`` and sync ``.next_run``."""
+    """Persist ``vs`` / ``dsb`` / ``donate`` enabled override in ``logs_alt/alt_settings.json`` and sync ``.next_run``."""
     norm = normalize_alt_feature_name(feature)
     if norm is None:
         raise ValueError(f'Unknown alt feature: {feature!r}')
@@ -1506,9 +1658,14 @@ def set_alt_feature_enabled_pure(
         raw_cfg_enabled = any(
             bool(_extract_raw_account_vs_dict(a).get('enabled', False)) for a in alt_accounts
         )
-    else:
+    elif norm == 'dsb':
         raw_cfg_enabled = any(
             bool(_extract_raw_account_dsb_dict(a).get('enabled', False)) for a in alt_accounts
+        )
+    else:
+        raw_cfg_enabled = any(
+            normalize_alt_donate_config(_extract_raw_account_donate_dict(a))['enabled']
+            for a in alt_accounts
         )
 
     existing_settings = load_alt_settings(resolved_settings_path)
@@ -1526,6 +1683,35 @@ def set_alt_feature_enabled_pure(
     updated_settings['config_baseline'] = baseline
     updated_settings['updated_at'] = now_jst.strftime('%Y-%m-%d %H:%M:%S JST')
     save_alt_settings(resolved_settings_path, updated_settings)
+
+    if norm == 'donate':
+        state_word = 'ON' if target_val else 'OFF'
+        prev_word = 'ON' if previous_enabled else 'OFF'
+        if target_val != previous_enabled:
+            header = f"✅ Alt {label} set to {state_word} (was {prev_word})."
+        else:
+            header = f"✅ Alt {label} is already {state_word}."
+        cfg_rmd = normalize_alt_donate_config(
+            _extract_raw_account_donate_dict(alt_accounts[0])
+        )['rmd_count']
+        eff_rmd, _ = resolve_alt_donate_rmd_count(cfg_rmd, updated_settings)
+        rmd_desc = 'OFF (0)' if eff_rmd == 0 else str(eff_rmd)
+        msg_lines = [
+            header,
+            f"• RMD attempts: {rmd_desc} (change via /set alt rmd <0-{MAX_ALT_DONATE_RMD_COUNT}|off>)",
+            'ℹ️ Takes effect on the next alt cycle.',
+        ]
+        return {
+            'status': 'updated',
+            'feature': norm,
+            'label': label,
+            'enabled': target_val,
+            'previous': previous_enabled,
+            'changed': target_val != previous_enabled,
+            'schedule_updated': False,
+            'next_entry': None,
+            'message': '\n'.join(msg_lines),
+        }
 
     # Sync logs_alt/.next_run so upcoming VS/DSB slots are added or stripped immediately.
     status_next, _ = read_next_run_json_once(resolved_next_run_path)
@@ -1663,5 +1849,104 @@ def set_alt_feature_enabled_pure(
         'changed': target_val != previous_enabled,
         'schedule_updated': schedule_updated,
         'next_entry': next_entry,
+        'message': '\n'.join(msg_lines),
+    }
+
+
+def set_alt_donate_rmd_count_pure(
+    rmd_count: Optional[int],
+    cfg=None,
+    now_epoch: Optional[float] = None,
+    settings_path: Optional[str] = None,
+) -> dict:
+    """Persist alt RMD donation attempt count (0 = do not donate rmd) in ``logs_alt/alt_settings.json``."""
+    if cfg is None:
+        import config as _cfg
+        cfg = _cfg
+
+    paths = resolve_alt_paths_pure(cfg)
+    resolved_settings_path = settings_path or paths['settings_path']
+    now = time.time() if now_epoch is None else float(now_epoch)
+    now_jst = datetime.fromtimestamp(now, tz=JST)
+
+    alt_accounts = _get_alt_accounts_raw(cfg)
+    if not alt_accounts:
+        return {
+            'status': 'no_alt',
+            'feature': 'rmd',
+            'label': 'Alliance Tech RMD Donate',
+            'rmd_count': 0 if rmd_count is None else max(0, int(rmd_count)),
+            'previous': None,
+            'changed': False,
+            'schedule_updated': False,
+            'message': '⚠️ No alt account configured in config.py.',
+        }
+
+    raw_donate = normalize_alt_donate_config(_extract_raw_account_donate_dict(alt_accounts[0]))
+    raw_cfg_count = raw_donate['rmd_count']
+    if rmd_count is None:
+        target_val = raw_cfg_count if raw_cfg_count > 0 else DEFAULT_ALT_DONATE_RMD_COUNT
+    else:
+        if isinstance(rmd_count, bool):
+            raise ValueError('rmd_count must be an integer, not bool')
+        target_val = int(rmd_count)
+        if target_val < 0 or target_val > MAX_ALT_DONATE_RMD_COUNT:
+            raise ValueError(
+                f'rmd_count must be between 0 and {MAX_ALT_DONATE_RMD_COUNT}'
+            )
+
+    existing_settings = load_alt_settings(resolved_settings_path)
+    previous_val, _ = resolve_alt_donate_rmd_count(raw_cfg_count, existing_settings)
+
+    updated_settings = dict(existing_settings)
+    updated_settings['version'] = ALT_SETTINGS_VERSION
+    updated_settings[ALT_DONATE_RMD_SETTING_KEY] = target_val
+    baseline = (
+        dict(updated_settings.get('config_baseline'))
+        if isinstance(updated_settings.get('config_baseline'), dict)
+        else {}
+    )
+    baseline[ALT_DONATE_RMD_SETTING_KEY] = raw_cfg_count
+    updated_settings['config_baseline'] = baseline
+    updated_settings['updated_at'] = now_jst.strftime('%Y-%m-%d %H:%M:%S JST')
+    save_alt_settings(resolved_settings_path, updated_settings)
+
+    def _fmt_rmd(val: int) -> str:
+        return '0 (OFF)' if val == 0 else str(val)
+
+    label = 'Alliance Tech RMD Donate'
+    if target_val != previous_val:
+        header = (
+            f"✅ Alt {label} set to {_fmt_rmd(target_val)} "
+            f"(was {_fmt_rmd(previous_val)})."
+        )
+    else:
+        header = f"✅ Alt {label} is already {_fmt_rmd(target_val)}."
+
+    msg_lines = [header]
+    if target_val == 0:
+        msg_lines.append('ℹ️ RMD donations are disabled (normal Alliance Tech donations unchanged).')
+    else:
+        donate_cfg_enabled = any(
+            normalize_alt_donate_config(_extract_raw_account_donate_dict(a))['enabled']
+            for a in alt_accounts
+        )
+        eff_donate_enabled, _ = resolve_alt_feature_enabled(
+            'donate', donate_cfg_enabled, updated_settings
+        )
+        if not eff_donate_enabled:
+            msg_lines.append(
+                '⚠️ Alt Alliance Tech Donate is currently OFF — run /set alt donate on to enable donations.'
+            )
+    msg_lines.append('ℹ️ Takes effect on the next alt cycle.')
+
+    return {
+        'status': 'updated',
+        'feature': 'rmd',
+        'label': label,
+        'rmd_count': target_val,
+        'previous': previous_val,
+        'changed': target_val != previous_val,
+        'schedule_updated': False,
         'message': '\n'.join(msg_lines),
     }
