@@ -5525,6 +5525,44 @@ class TestAllianceDonateTask(unittest.TestCase):
         t_donate.ocr_engine = DonateExtractItemsOCR()
         self.assertEqual(t_donate._find_ocr_center(frame, '同盟科技', scan_area=(10, 20, 300, 400)), (450, 900))
 
+    def test_search_btn_template_invariant_to_surrounding_background_and_logs_best_score(self):
+        import io
+        from contextlib import redirect_stdout
+        import cv2
+        from vision.matcher import TemplateMatcher
+
+        tpl_path = os.path.join(dt_mod.ASSETS_DIR, 'search_btn.png')
+        tpl = cv2.imread(tpl_path, cv2.IMREAD_COLOR)
+        self.assertIsNotNone(tpl)
+        th, tw = tpl.shape[:2]
+        # Cropped strictly inside circular button interior (no corner map background)
+        self.assertLessEqual(th, 52)
+        self.assertLessEqual(tw, 52)
+
+        # Even on pure white (snow/bright UI) or pure black backgrounds, match stays high
+        for bg_val in (0, 255):
+            screen = np.full((1600, 900, 3), bg_val, dtype=np.uint8)
+            cy, cx = 1246, 60
+            y1, x1 = cy - th // 2, cx - tw // 2
+            screen[y1:y1 + th, x1:x1 + tw] = tpl
+            pos = TemplateMatcher.find_template(
+                screen, tpl_path, threshold=0.80, scan_area=dt_mod.SEARCH_BTN_AREA
+            )
+            self.assertEqual(pos, (cx, cy))
+
+        # On failure, GatherGoldTask logs diagnostic best_score
+        noise_frame = np.zeros((1600, 900, 3), dtype=np.uint8)
+        noise_frame[1180:1310, 0:130] = np.arange(130, dtype=np.uint8)[None, :, None]
+        task = dt_mod.GatherGoldTask(FakeDriver(screen=noise_frame), gather_squads=[2], gather_levels=[10])
+        task._sleep = lambda _s: None
+        orig_ensure = task._ensure_world_map
+        task._ensure_world_map = lambda: orig_ensure(timeout=0.0)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertFalse(task.run())
+        self.assertEqual(task.last_failure_reason, 'search_btn_not_found')
+        self.assertIn('best_score=', buf.getvalue())
+
 
 if __name__ == '__main__':
     unittest.main()

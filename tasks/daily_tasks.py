@@ -2440,6 +2440,7 @@ class GatherGoldTask(BaseTask):
         self.last_badge_diag = {}
         self.last_failure_reason = None
         self._current_search_level = None
+        self._last_world_map_screen = None
 
     @property
     def gather_levels(self):
@@ -2526,6 +2527,41 @@ class GatherGoldTask(BaseTask):
                 return None
             self._sleep(min(interval, remaining))
 
+    def _best_search_btn_score(self, screen):
+        """Return best TM_CCOEFF_NORMED score for search_btn.png in SEARCH_BTN_AREA, or None."""
+        if screen is None or not hasattr(screen, 'shape') or getattr(screen, 'size', 0) == 0:
+            return None
+        try:
+            tpl_path = os.path.join(ASSETS_DIR, 'search_btn.png')
+            loader = getattr(self.matcher, '_load_template', None)
+            tpl = loader(tpl_path, grayscale=True) if callable(loader) else None
+            if tpl is None or getattr(tpl, 'size', 0) == 0:
+                return None
+            x1, y1, x2, y2 = SEARCH_BTN_AREA
+            h, w = screen.shape[:2]
+            x1 = max(0, min(w, int(x1)))
+            y1 = max(0, min(h, int(y1)))
+            x2 = max(0, min(w, int(x2)))
+            y2 = max(0, min(h, int(y2)))
+            if x2 <= x1 or y2 <= y1:
+                return None
+            crop = screen[y1:y2, x1:x2]
+            if crop.ndim == 3:
+                crop_gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            elif crop.ndim == 2:
+                crop_gray = crop
+            else:
+                return None
+            if crop_gray.shape[0] < tpl.shape[0] or crop_gray.shape[1] < tpl.shape[1]:
+                return None
+            res = cv2.matchTemplate(crop_gray, tpl, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, _ = cv2.minMaxLoc(res)
+            if np.isfinite(max_val):
+                return float(max_val)
+        except Exception:
+            return None
+        return None
+
     def _ensure_world_map(self, timeout: float = 3.0, interval: float = 0.5):
         """Ensure World Map is open and return search_btn position, else None.
 
@@ -2534,11 +2570,13 @@ class GatherGoldTask(BaseTask):
         """
         search_btn_path = os.path.join(ASSETS_DIR, 'search_btn.png')
         world_btn_path = os.path.join(ASSETS_DIR, 'world_btn.png')
+        self._last_world_map_screen = None
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
             self._raise_if_killed()
             screen = self.driver.screenshot()
             if screen is not None:
+                self._last_world_map_screen = screen
                 pos = self.matcher.find_template(
                     screen, search_btn_path, threshold=0.80, scan_area=SEARCH_BTN_AREA
                 )
@@ -2897,11 +2935,19 @@ class GatherGoldTask(BaseTask):
         self.last_badge_diag = {}
         self.last_failure_reason = None
         self._current_search_level = None
+        self._last_world_map_screen = None
 
         search_pos = self._ensure_world_map()
         if search_pos is None:
             self.last_failure_reason = 'search_btn_not_found'
-            print('[-] [Gather] World map search_btn not found — aborting gather')
+            best_score = self._best_search_btn_score(self._last_world_map_screen)
+            if best_score is not None:
+                print(
+                    f'[-] [Gather] World map search_btn not found '
+                    f'(best_score={best_score:.3f}, threshold=0.80) — aborting gather'
+                )
+            else:
+                print('[-] [Gather] World map search_btn not found — aborting gather')
             return False
 
         navigated = False
