@@ -1095,14 +1095,14 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self._run(ctrl._dispatch('/enable', [], msg_en_usage, 100))
         self.assertEqual(
             msg_en_usage.replies,
-            ['Usage: /enable <dig|help|lucky_gift|congratulations|gather|de|ds|dw|zb>'],
+            ['Usage: /enable <dig|help|lucky_gift|congratulations|gather|alli_gather|de|ds|dw|zb>'],
         )
 
         msg_dis_usage = FakeMessage()
         self._run(ctrl._dispatch('/disable', [], msg_dis_usage, 100))
         self.assertEqual(
             msg_dis_usage.replies,
-            ['Usage: /disable <dig|help|lucky_gift|congratulations|gather|rally|de|ds|dw|zb>'],
+            ['Usage: /disable <dig|help|lucky_gift|congratulations|gather|alli_gather|rally|de|ds|dw|zb>'],
         )
 
         # Forwarded lowercase arguments

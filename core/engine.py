@@ -36,8 +36,12 @@ from core.shield_schedule import (
     parse_shield_result,
 )
 from tasks.daily_tasks import (
+    ALLIANCE_GATHER_BTN_AREA,
+    ALLIANCE_GATHER_BTN_THRESHOLD,
+    AllianceGatherTask,
     AllianceDonateTask,
     AllianceHelpTask,
+    DEFAULT_ALLIANCE_GATHER_SQUADS,
     DEFAULT_RALLY_SQUADS,
     DigTask,
     ExitStuckStateTask,
@@ -89,16 +93,21 @@ TASK_MAP = {
     'rally': JoinRallyTask,
     'congratulations': CongratulationsTask,
     'gather': GatherGoldTask,
+    'alliance_gather': AllianceGatherTask,
     'learn_squads': LearnSquadsTask,
     'donate': AllianceDonateTask,
     'shield': ActivateShieldTask,
     'dsb_records': DSBRecordsTask,
 }
 
+TASK_ALIASES = {
+    'alli_gather': 'alliance_gather',
+}
+
 # Tasks that participate in the automatic cycle and can be toggled on/off.
 # 'launch' and 'learn_squads' are not included — 'launch' runs automatically,
 # and 'learn_squads' is manual/on-demand only.
-CYCLE_TASKS = frozenset({'help', 'dig', 'lucky_gift', 'rally', 'congratulations', 'gather'})
+CYCLE_TASKS = frozenset({'help', 'dig', 'lucky_gift', 'rally', 'congratulations', 'gather', 'alliance_gather'})
 SIMPLE_CYCLE_TASKS = ('help', 'dig', 'lucky_gift', 'congratulations')
 PROTECTED_SUPERVISOR_TASKS = frozenset({'dig', 'learn_squads'})
 RALLY_SUBTASKS = ('de', 'ds', 'dw', 'zb')
@@ -327,6 +336,21 @@ def normalize_account_tasks_config(acc: Optional[dict]) -> dict:
     else:
         daily_alliance_donate_count = None
 
+    # ---- Alliance dig (S2) ----
+    raw_adig = tasks_cfg.get('alliance_gather') if has_tasks_dict else None
+    raw_adig_squads = (
+        raw_adig.get('squads')
+        if (isinstance(raw_adig, dict) and raw_adig.get('squads') is not None)
+        else acc.get('alliance_gather_squads')
+    )
+    alliance_gather_squads = []
+    if isinstance(raw_adig_squads, (list, tuple)):
+        for s in raw_adig_squads:
+            if not isinstance(s, bool) and isinstance(s, int) and s in (1, 2, 3, 4) and s not in alliance_gather_squads:
+                alliance_gather_squads.append(s)
+    if not alliance_gather_squads:
+        alliance_gather_squads = list(DEFAULT_ALLIANCE_GATHER_SQUADS)
+
     # ---- Enabled cycle tasks ----
     def _is_cycle_task_enabled(name: str, default: bool = True) -> bool:
         if has_tasks_dict and name in tasks_cfg:
@@ -347,6 +371,8 @@ def normalize_account_tasks_config(acc: Optional[dict]) -> dict:
     for tname in SIMPLE_CYCLE_TASKS + ('gather',):
         if _is_cycle_task_enabled(tname, True):
             enabled_set.add(tname)
+    if _is_cycle_task_enabled('alliance_gather', False):
+        enabled_set.add('alliance_gather')
 
     if has_tasks_dict:
         if any(isinstance(p, dict) and bool(p.get('enabled', False)) for p in rally_preference):
@@ -367,6 +393,7 @@ def normalize_account_tasks_config(acc: Optional[dict]) -> dict:
         'dig_strategy': dig_strategy,
         'gather_squads': gather_squads,
         'gather_levels': gather_levels,
+        'alliance_gather_squads': alliance_gather_squads,
         'monday_gather': monday_gather,
         'pause_gather_sat': pause_gather_sat,
         'daily_gather_recall': daily_gather_recall,
@@ -390,6 +417,7 @@ CYCLE_DETECTORS = (
     ('rally',     'party_notification_btn.png',    0.8, (770, 966, 872, 1072)),
     ('congratulations', 'congrats_notification.png', 0.8, (600,1300,750,1480)),
     ('help',       'help_btn.png',                  0.82, (645,1060,960,1190)),  # scan area for help notification
+    ('alliance_gather', 'alliance_gather_btn.png',        ALLIANCE_GATHER_BTN_THRESHOLD, ALLIANCE_GATHER_BTN_AREA),
 )
 
 def _persist_settings_after(method):
@@ -479,6 +507,12 @@ class TeamState(Enum):
     DEAD = 8
 
 
+class GatherKind(Enum):
+    NORMAL = 'normal'
+    ALLIANCE_GATHER = 'alliance_gather'
+    DIG = 'dig'
+
+
 class Stats:
     DAILY_RESET_HOUR = 11
 
@@ -490,6 +524,7 @@ class Stats:
         self.lucky_gift_count = 0
         self.congratulations_count = 0
         self.gather_count = 0
+        self.alliance_gather_count = 0
         self.alliance_donate_count = 0
         self.rally_de_count = 0
         self.rally_ds_count = 0
@@ -500,6 +535,7 @@ class Stats:
         self.today_lucky_gift_count = 0
         self.today_congratulations_count = 0
         self.today_gather_count = 0
+        self.today_alliance_gather_count = 0
         self.today_alliance_donate_count = 0
         self.today_rally_de_count = 0
         self.today_rally_ds_count = 0
@@ -517,6 +553,7 @@ class Stats:
         self.today_lucky_gift_count = 0
         self.today_congratulations_count = 0
         self.today_gather_count = 0
+        self.today_alliance_gather_count = 0
         self.today_alliance_donate_count = 0
         self.today_rally_de_count = 0
         self.today_rally_ds_count = 0
@@ -559,6 +596,12 @@ class Stats:
             self._rollover_if_new_day()
             self.gather_count += 1
             self.today_gather_count += 1
+
+    def record_alliance_gather(self):
+        with self._lock:
+            self._rollover_if_new_day()
+            self.alliance_gather_count += 1
+            self.today_alliance_gather_count += 1
 
     def record_donate(self, count: int = 1):
         with self._lock:
@@ -614,6 +657,7 @@ class Stats:
                 f"Lucky Gift Collected: {self.today_lucky_gift_count} | Total: {self.lucky_gift_count}\n"
                 f"Congratulations Gifts Collected: {self.today_congratulations_count} | Total: {self.congratulations_count}\n"
                 f"Gold Mines Gathered: {self.today_gather_count} | Total: {self.gather_count}\n"
+                f"Alliance Gather Dispatched: {self.today_alliance_gather_count} | Total: {self.alliance_gather_count}\n"
                 f"Alliance Tech Donated (Normal): {self.today_alliance_donate_count} | Total: {self.alliance_donate_count}\n"
                 f"Rallies Joined (Today): {today_rallies} (DE: {self.today_rally_de_count}, DS: {self.today_rally_ds_count}, DW: {self.today_rally_dw_count}, ZB: {self.today_rally_zb_count})\n"
                 f"Rallies Joined (Total): {total_rallies} (DE: {self.rally_de_count}, DS: {self.rally_ds_count}, DW: {self.rally_dw_count}, ZB: {self.rally_zb_count})"
@@ -635,6 +679,7 @@ class Stats:
                 self.lucky_gift_count = 0
                 self.congratulations_count = 0
                 self.gather_count = 0
+                self.alliance_gather_count = 0
                 self.alliance_donate_count = 0
                 self.rally_de_count = 0
                 self.rally_ds_count = 0
@@ -670,6 +715,8 @@ class BotEngine:
     CAPTURE_CLEANUP_INTERVAL_SECONDS = 86400.0
     GATHER_SUCCESS_COOLDOWN = 15.0
     GATHER_FAIL_COOLDOWN = 600.0
+    ALLIANCE_GATHER_SUCCESS_COOLDOWN = 15.0
+    ALLIANCE_GATHER_FAIL_COOLDOWN = 60.0
     SAT_GATHER_PAUSE_START_WEEKDAY = 5  # Saturday
     SAT_GATHER_PAUSE_START_HOUR = 11
     SAT_GATHER_PAUSE_END_WEEKDAY = 6    # Sunday
@@ -728,6 +775,7 @@ class BotEngine:
                  game_package: str = None,
                  frozen_screen_timeout: float = DEFAULT_FROZEN_SCREEN_TIMEOUT,
                  gather_squads=None, gather_levels=None,
+                 alliance_gather_squads=None,
                  pause_gather_sat: Optional[bool] = None,
                  daily_gather_recall: Optional[bool] = None,
                  daily_dw_enabled: Optional[bool] = None,
@@ -772,6 +820,7 @@ class BotEngine:
         self._image_notifier = None
         self._thread = None
         self.squad_states = {sid: TeamState.IDLE for sid in self.SQUAD_IDS}
+        self.squad_gather_kinds = {sid: None for sid in self.SQUAD_IDS}
         self.squad_positions = {sid: None for sid in self.SQUAD_IDS}
         self.squad_status_details = {sid: '' for sid in self.SQUAD_IDS}
         self._squad_ocr_checked_at = {sid: 0.0 for sid in self.SQUAD_IDS}
@@ -784,6 +833,7 @@ class BotEngine:
         self._pending_squad_confirm = False
         self._squad_confirm_base_attempts = 0
         self._gather_cooldown_until = 0.0
+        self._alliance_gather_cooldown_until = 0.0
         self._pause_gather_sat = True
         self._sat_pause_notified_key: Optional[str] = None
         self._sat_resume_notified_key: Optional[str] = None
@@ -889,6 +939,10 @@ class BotEngine:
 
         self._gather_squads = (
             list(gather_squads) if gather_squads else list(norm_cfg['gather_squads'])
+        )
+        cleaned_adig_squads = self._clean_int_list(list(alliance_gather_squads), (1, 2, 3, 4)) if alliance_gather_squads else []
+        self._alliance_gather_squads = (
+            cleaned_adig_squads if cleaned_adig_squads else list(norm_cfg['alliance_gather_squads'])
         )
         parsed_init_levels = (
             expand_gather_levels(gather_levels, default=None)
@@ -1003,6 +1057,7 @@ class BotEngine:
             'cycle_interval': float(self.cycle_interval),
             'gather_squads': list(self._gather_squads),
             'gather_levels': list(self._gather_levels),
+            'alliance_gather_squads': list(self._alliance_gather_squads),
             'monday_gather': bool(self._monday_gather_enabled),
             'pause_gather_sat': bool(self._pause_gather_sat),
             'daily_gather_recall': bool(self._daily_gather_recall),
@@ -1300,7 +1355,7 @@ class BotEngine:
                     t for t in saved_base_tasks_raw if isinstance(t, str) and t in CYCLE_TASKS
                 }
                 gather_enabled_by_config = False
-                for tname in SIMPLE_CYCLE_TASKS + ('gather',):
+                for tname in SIMPLE_CYCLE_TASKS + ('gather', 'alliance_gather'):
                     in_cfg = tname in current_cfg_tasks
                     in_base = tname in saved_base_tasks
                     if in_cfg != in_base:
@@ -1392,6 +1447,14 @@ class BotEngine:
             if squads:
                 self._gather_squads = squads
                 applied.append('gather_squads')
+
+        if _config_changed('alliance_gather_squads'):
+            config_overridden.append('alliance_gather_squads')
+        else:
+            adig_squads = self._clean_int_list(data.get('alliance_gather_squads'), (1, 2, 3, 4))
+            if adig_squads:
+                self._alliance_gather_squads = adig_squads
+                applied.append('alliance_gather_squads')
 
         if _config_changed('gather_levels'):
             config_overridden.append('gather_levels')
@@ -1549,6 +1612,15 @@ class BotEngine:
                     self.driver,
                     gather_squads=list(self._gather_squads),
                     gather_levels=list(self._gather_levels),
+                    on_avatar_learned=self.set_squad_template,
+                )
+            except TypeError:
+                return cls(self.driver)
+        if name == 'alliance_gather':
+            try:
+                return cls(
+                    self.driver,
+                    alliance_gather_squads=list(self._alliance_gather_squads),
                     on_avatar_learned=self.set_squad_template,
                 )
             except TypeError:
@@ -2270,6 +2342,28 @@ class BotEngine:
                 self._task_instances['dig'].dig_strategy = strategy
         self._notify(f"✅ Dig strategy updated to: {strategy}")
 
+    @_persist_settings_after
+    def set_alliance_gather_squads(self, squads) -> bool:
+        """Set independent squad IDs (1..4) allowed for S2 alliance_gather."""
+        cleaned = self._clean_int_list(list(squads) if squads is not None else [], (1, 2, 3, 4))
+        if not cleaned:
+            self._notify('❌ Invalid alliance_gather squads. Specify squad numbers in 1..4 (e.g. [2, 3]).')
+            return False
+        with self._config_lock:
+            self._alliance_gather_squads = cleaned
+            if 'alliance_gather' in self._task_instances:
+                self._task_instances['alliance_gather'].alliance_gather_squads = list(cleaned)
+        self._notify(f"✅ Alliance Gather squads updated to: {', '.join(str(s) for s in cleaned)}")
+        return True
+
+    def format_alliance_gather_status(self) -> str:
+        with self._config_lock:
+            enabled = 'alliance_gather' in self.enabled_tasks
+            squads = list(self._alliance_gather_squads)
+        icon = '✅' if enabled else '❌'
+        sq_str = ','.join(str(s) for s in squads)
+        return f"{icon} Alliance Gather (alli_gather): {'ON' if enabled else 'OFF'} — Squads {sq_str}"
+
     def format_squads(self, refresh: bool = False) -> str:
         if refresh:
             try:
@@ -2287,6 +2381,7 @@ class BotEngine:
         with self._squad_lock:
             states = dict(self.squad_states)
             details = dict(self.squad_status_details)
+            gather_kinds = dict(self.squad_gather_kinds)
         rally_squads_map = {name: tuple(DEFAULT_RALLY_SQUADS[name]) for name in ('DW', 'ZB', 'DE', 'DS')}
         rally_prefs_by_name = {}
         for pref in rally_snapshot:
@@ -2305,7 +2400,13 @@ class BotEngine:
             avatar = 'tracked' if sid in templates else 'untracked'
             detail = details.get(sid, '')
             detail_str = f' ({detail})' if (st is not TeamState.IDLE and detail) else ''
-            lines.append(f'{icon} Squad {sid} ({role}): {st.name}{detail_str} [{avatar}]')
+            gkind = gather_kinds.get(sid)
+            kind_str = ''
+            if st in (TeamState.GATHERING, TeamState.MOVING) and gkind is GatherKind.ALLIANCE_GATHER:
+                kind_str = ' [alliance_gather]'
+            elif st is TeamState.MOVING and gkind is GatherKind.DIG:
+                kind_str = ' [dig]'
+            lines.append(f'{icon} Squad {sid} ({role}): {st.name}{detail_str} [{avatar}]{kind_str}')
         lines.append('')
         if gather_levels:
             gather_on = 'gather' in enabled_snapshot and bool(gather_squads)
@@ -2882,7 +2983,13 @@ class BotEngine:
         now_fmt = self._now_fn()
         today_fmt = now_fmt.date().isoformat()
         lines = []
-        for name in sorted(CYCLE_TASKS):
+        ordered_tasks = [t for t in sorted(CYCLE_TASKS) if t != 'alliance_gather']
+        if 'alliance_gather' in CYCLE_TASKS:
+            if 'gather' in ordered_tasks:
+                ordered_tasks.insert(ordered_tasks.index('gather') + 1, 'alliance_gather')
+            else:
+                ordered_tasks.append('alliance_gather')
+        for name in ordered_tasks:
             icon = '✅' if name in enabled_snapshot else '❌'
             desc = ''
             if name == 'rally':
@@ -2938,6 +3045,11 @@ class BotEngine:
             elif name == 'dig':
                 # print the dig strategy if enabled
                 desc = f" - Strategy: {dig_strategy}"
+            elif name == 'alliance_gather':
+                with self._config_lock:
+                    adig_sq = list(self._alliance_gather_squads)
+                sq_str = ','.join(str(s) for s in adig_sq)
+                desc = f" - Squads {sq_str}"
             elif name == 'gather':
                 any_gather_active = bool(gather_squads and gather_levels) or bool(mg_enabled)
                 if name in enabled_snapshot and not any_gather_active:
@@ -3037,6 +3149,7 @@ class BotEngine:
         self._pending_squad_confirm = True
         self._squad_confirm_base_attempts = 0
         self._gather_cooldown_until = 0.0
+        self._alliance_gather_cooldown_until = 0.0
         self._monday_gather_cooldown_until = 0.0
         self._tuesday_recall_cooldown_until = 0.0
         self._daily_recall_cooldown_until = 0.0
@@ -3078,9 +3191,11 @@ class BotEngine:
         self._notify('▶️ Resumed.')
 
     def run_task(self, name: str, **kwargs):
-        if name not in TASK_MAP:
+        resolved = TASK_ALIASES.get(str(name).strip().lower(), name)
+        if resolved not in TASK_MAP:
             self._notify(f"❓ Unknown task '{name}'. Available: {', '.join(TASK_MAP)}")
             return
+        name = resolved
         if kwargs:
             self.command_queue.put(('run', name, dict(kwargs)))
         else:
@@ -3107,6 +3222,7 @@ class BotEngine:
     @_persist_settings_after
     def enable_task(self, name: str):
         key = str(name).strip().lower()
+        key = TASK_ALIASES.get(key, key)
         if key in ('donate', 'daily_donate'):
             self.set_daily_alliance_donate(True)
             return
@@ -3215,11 +3331,14 @@ class BotEngine:
 
         with self._config_lock:
             self.enabled_tasks.add(key)
+            if key == 'alliance_gather':
+                self._alliance_gather_cooldown_until = 0.0
         self._notify(f"✅ Cycle task '{key}' enabled.")
 
     @_persist_settings_after
     def disable_task(self, name: str):
         key = str(name).strip().lower()
+        key = TASK_ALIASES.get(key, key)
         if key in ('donate', 'daily_donate'):
             self.set_daily_alliance_donate(False)
             return
@@ -3569,6 +3688,55 @@ class BotEngine:
                     return (True, idle_squads)
         return (False, idle_squads)
 
+    def _get_preemptable_squad_tiers(
+        self,
+        target_kind: GatherKind,
+        allowed_squads=None,
+    ) -> Tuple[list, list]:
+        """Return (idle_squads, preempt_tiers) for priority-ordered squad dispatch.
+
+        Priority: dig > alliance_gather > normal gather; RETURNING squads can be
+        dispatched to ANY gather/dig task ahead of interrupting gathering squads.
+        - target_kind == NORMAL: [returning_squads]
+        - target_kind == ALLIANCE_GATHER: [returning_squads, normal_gathering_squads]
+        - target_kind == DIG: [returning_squads, normal_and_alliance_gather_squads]
+        Never preempts MOVING (marching), RALLYING, DIGGING, DEAD, or BUSY squads.
+        """
+        sids = list(allowed_squads) if allowed_squads is not None else list(self.SQUAD_IDS)
+        idle_squads = []
+        returning_squads = []
+        normal_squads = []
+        adig_squads = []
+        with self._squad_lock:
+            for sid in sids:
+                st = self.squad_states.get(sid, TeamState.IDLE)
+                if st is TeamState.IDLE:
+                    idle_squads.append(sid)
+                elif st is TeamState.RETURNING:
+                    returning_squads.append(sid)
+                elif st is TeamState.GATHERING:
+                    kind = self.squad_gather_kinds.get(sid)
+                    eff_kind = (
+                        kind
+                        if kind in (GatherKind.NORMAL, GatherKind.ALLIANCE_GATHER)
+                        else GatherKind.NORMAL
+                    )
+                    if eff_kind is GatherKind.NORMAL:
+                        normal_squads.append(sid)
+                    elif eff_kind is GatherKind.ALLIANCE_GATHER:
+                        adig_squads.append(sid)
+
+        if target_kind is GatherKind.NORMAL:
+            tiers = [returning_squads] if returning_squads else []
+        elif target_kind is GatherKind.ALLIANCE_GATHER:
+            tiers = [t for t in (returning_squads, normal_squads) if t]
+        elif target_kind is GatherKind.DIG:
+            gathering_all = [sid for sid in sids if sid in normal_squads or sid in adig_squads]
+            tiers = [t for t in (returning_squads, gathering_all) if t]
+        else:
+            tiers = []
+        return idle_squads, tiers
+
     def _run_task_once(
         self,
         name: str,
@@ -3582,7 +3750,7 @@ class BotEngine:
             dig_strategy = self._dig_strategy
         if name == 'rally':
             task = TASK_MAP[name](self.driver, rally_pref)
-        elif name in ('gather', 'learn_squads', 'shield', 'dsb_records'):
+        elif name in ('gather', 'alliance_gather', 'learn_squads', 'shield', 'dsb_records'):
             task = self._build_task_instance(name)
         else:
             task = TASK_MAP[name](self.driver)
@@ -3653,6 +3821,36 @@ class BotEngine:
                         result = task.run(available_squads=idle_squads)
                     except TypeError:
                         result = task.run()
+            elif name == 'gather':
+                with self._config_lock:
+                    gather_squads = list(self._gather_squads)
+                _, gather_tiers = self._get_preemptable_squad_tiers(
+                    GatherKind.NORMAL, allowed_squads=gather_squads
+                )
+                ret_gather = gather_tiers[0] if gather_tiers else []
+                try:
+                    result = task.run(returning_squads=ret_gather)
+                except TypeError:
+                    result = task.run()
+            elif name == 'alliance_gather':
+                with self._config_lock:
+                    adig_squads = list(self._alliance_gather_squads)
+                _, adig_tiers = self._get_preemptable_squad_tiers(
+                    GatherKind.ALLIANCE_GATHER, allowed_squads=adig_squads
+                )
+                try:
+                    result = task.run(preempt_tiers=adig_tiers)
+                except TypeError:
+                    result = task.run()
+            elif name == 'dig':
+                idle_dig, dig_tiers = self._get_preemptable_squad_tiers(GatherKind.DIG)
+                try:
+                    result = task.run(
+                        has_idle_squad=bool(idle_dig),
+                        preempt_tiers=dig_tiers,
+                    )
+                except TypeError:
+                    result = task.run()
             else:
                 result = task.run()
             if result:
@@ -3660,6 +3858,16 @@ class BotEngine:
                     self.stats.record_help()
                 elif name == 'dig':
                     self.stats.record_dig()
+                    dispatched = getattr(task, 'dispatched_squad', None)
+                    with self._squad_lock:
+                        if dispatched in self.squad_states:
+                            self.squad_states[dispatched] = TeamState.DIGGING
+                            self.squad_gather_kinds[dispatched] = GatherKind.DIG
+                            self.squad_status_details[dispatched] = ''
+                            self._squad_ocr_checked_at[dispatched] = time.monotonic()
+                            self._squad_miss_counts[dispatched] = 0
+                            self._squad_state_epoch[dispatched] = self._squad_state_epoch.get(dispatched, 0) + 1
+                        self.team_state = self.squad_states[1]
                 elif name == 'lucky_gift':
                     self.stats.record_lucky_gift()
                 elif name == 'congratulations':
@@ -3672,6 +3880,19 @@ class BotEngine:
                     with self._squad_lock:
                         if dispatched in self.squad_states:
                             self.squad_states[dispatched] = TeamState.MOVING
+                            self.squad_gather_kinds[dispatched] = GatherKind.NORMAL
+                            self.squad_status_details[dispatched] = ''
+                            self._squad_ocr_checked_at[dispatched] = time.monotonic()
+                            self._squad_miss_counts[dispatched] = 0
+                            self._squad_state_epoch[dispatched] = self._squad_state_epoch.get(dispatched, 0) + 1
+                        self.team_state = self.squad_states[1]
+                elif name == 'alliance_gather':
+                    self.stats.record_alliance_gather()
+                    dispatched = getattr(task, 'dispatched_squad', None)
+                    with self._squad_lock:
+                        if dispatched in self.squad_states:
+                            self.squad_states[dispatched] = TeamState.MOVING
+                            self.squad_gather_kinds[dispatched] = GatherKind.ALLIANCE_GATHER
                             self.squad_status_details[dispatched] = ''
                             self._squad_ocr_checked_at[dispatched] = time.monotonic()
                             self._squad_miss_counts[dispatched] = 0
@@ -3682,6 +3903,7 @@ class BotEngine:
                     with self._squad_lock:
                         if dispatched in self.squad_states:
                             self.squad_states[dispatched] = TeamState.RALLYING
+                            self.squad_gather_kinds[dispatched] = None
                             self.squad_status_details[dispatched] = ''
                             self._squad_ocr_checked_at[dispatched] = time.monotonic()
                             self._squad_miss_counts[dispatched] = 0
@@ -3725,6 +3947,8 @@ class BotEngine:
             self.logger.log_congratulations(getattr(task, 'last_capture_id', None))
         elif name == 'gather':
             self.logger.log_gather(getattr(task, 'last_gather_info', None))
+        elif name == 'alliance_gather':
+            self.logger.log_alliance_gather(getattr(task, 'last_gather_info', None))
         elif name == 'donate':
             self.logger.log_donate(getattr(task, 'last_donate_info', None))
         elif name == 'launch':
@@ -3971,7 +4195,12 @@ class BotEngine:
                             force_ocr
                             or prev in (TeamState.IDLE, TeamState.DEAD)
                             or (
-                                prev in (TeamState.MOVING, TeamState.RALLYING, TeamState.BUSY)
+                                prev in (
+                                    TeamState.MOVING,
+                                    TeamState.RALLYING,
+                                    TeamState.DIGGING,
+                                    TeamState.BUSY,
+                                )
                                 and age >= self.SQUAD_MOVING_RECHECK_SECONDS
                             )
                             or (
@@ -4000,6 +4229,15 @@ class BotEngine:
                     prev, new_state, pos, detail, ocr_checked_at, miss_count = updates[sid]
                     self.squad_positions[sid] = pos
                     self.squad_states[sid] = new_state
+                    if new_state is TeamState.DIGGING:
+                        self.squad_gather_kinds[sid] = GatherKind.DIG
+                    elif new_state is TeamState.GATHERING:
+                        if self.squad_gather_kinds.get(sid) not in (
+                            GatherKind.NORMAL, GatherKind.ALLIANCE_GATHER
+                        ):
+                            self.squad_gather_kinds[sid] = GatherKind.NORMAL
+                    elif new_state is not TeamState.MOVING:
+                        self.squad_gather_kinds[sid] = None
                     self.squad_status_details[sid] = detail
                     self._squad_ocr_checked_at[sid] = ocr_checked_at
                     self._squad_miss_counts[sid] = miss_count
@@ -4384,6 +4622,7 @@ class BotEngine:
                 with self._squad_lock:
                     if target_sid in self.squad_states:
                         self.squad_states[target_sid] = TeamState.MOVING
+                        self.squad_gather_kinds[target_sid] = GatherKind.NORMAL
                         self.squad_status_details[target_sid] = ''
                         self._squad_ocr_checked_at[target_sid] = time.monotonic()
                         self._squad_miss_counts[target_sid] = 0
@@ -5554,9 +5793,20 @@ class BotEngine:
                 if name not in enabled_snapshot:
                     continue
                 idle_squads = None
+                adig_preempt_tiers = None
                 if name == 'rally':
                     can_rally, idle_squads = self._eligible_rally_check()
                     if not can_rally:
+                        continue
+                elif name == 'alliance_gather':
+                    if time.monotonic() < self._alliance_gather_cooldown_until:
+                        continue
+                    with self._config_lock:
+                        adig_squads = list(self._alliance_gather_squads)
+                    idle_adig, adig_preempt_tiers = self._get_preemptable_squad_tiers(
+                        GatherKind.ALLIANCE_GATHER, allowed_squads=adig_squads
+                    )
+                    if not idle_adig and not adig_preempt_tiers:
                         continue
                 pos = self.matcher.find_template(
                     detector_img, os.path.join(ASSETS_DIR, asset), threshold=threshold, scan_area=scan_area
@@ -5585,6 +5835,31 @@ class BotEngine:
                                 task_result = task.run(trigger_pos=pos, available_squads=idle_squads)
                             except TypeError:
                                 task_result = task.run(trigger_pos=pos)
+                    elif name == 'alliance_gather':
+                        try:
+                            task_result = task.run(
+                                trigger_pos=pos,
+                                preempt_tiers=adig_preempt_tiers,
+                            )
+                        except TypeError:
+                            try:
+                                first_tier = adig_preempt_tiers[0] if adig_preempt_tiers else []
+                                task_result = task.run(
+                                    trigger_pos=pos,
+                                    gathering_squads=first_tier,
+                                )
+                            except TypeError:
+                                task_result = task.run(trigger_pos=pos)
+                    elif name == 'dig':
+                        idle_dig, dig_tiers = self._get_preemptable_squad_tiers(GatherKind.DIG)
+                        try:
+                            task_result = task.run(
+                                trigger_pos=pos,
+                                has_idle_squad=bool(idle_dig),
+                                preempt_tiers=dig_tiers,
+                            )
+                        except TypeError:
+                            task_result = task.run(trigger_pos=pos)
                     else:
                         task_result = task.run(trigger_pos=pos)
                 finally:
@@ -5595,6 +5870,16 @@ class BotEngine:
                         self.stats.record_help()
                     elif name == 'dig':
                         self.stats.record_dig()
+                        dispatched = getattr(task, 'dispatched_squad', None)
+                        with self._squad_lock:
+                            if dispatched in self.squad_states:
+                                self.squad_states[dispatched] = TeamState.DIGGING
+                                self.squad_gather_kinds[dispatched] = GatherKind.DIG
+                                self.squad_status_details[dispatched] = ''
+                                self._squad_ocr_checked_at[dispatched] = time.monotonic()
+                                self._squad_miss_counts[dispatched] = 0
+                                self._squad_state_epoch[dispatched] = self._squad_state_epoch.get(dispatched, 0) + 1
+                            self.team_state = self.squad_states[1]
                     elif name == 'lucky_gift':
                         self.stats.record_lucky_gift()
                     elif name == 'rally':
@@ -5603,6 +5888,7 @@ class BotEngine:
                             prev = self.squad_states.get(dispatched, TeamState.IDLE)
                             if dispatched in self.squad_states:
                                 self.squad_states[dispatched] = TeamState.RALLYING
+                                self.squad_gather_kinds[dispatched] = None
                                 self.squad_status_details[dispatched] = ''
                                 self._squad_ocr_checked_at[dispatched] = time.monotonic()
                                 self._squad_miss_counts[dispatched] = 0
@@ -5618,8 +5904,23 @@ class BotEngine:
                         self._on_rally_joined_for_daily_dw(joined_type, getattr(task, 'last_join_info', None))
                     elif name == 'congratulations':
                         self.stats.record_congratulations()
+                    elif name == 'alliance_gather':
+                        self.stats.record_alliance_gather()
+                        dispatched = getattr(task, 'dispatched_squad', None)
+                        with self._squad_lock:
+                            if dispatched in self.squad_states:
+                                self.squad_states[dispatched] = TeamState.MOVING
+                                self.squad_gather_kinds[dispatched] = GatherKind.ALLIANCE_GATHER
+                                self.squad_status_details[dispatched] = ''
+                                self._squad_ocr_checked_at[dispatched] = time.monotonic()
+                                self._squad_miss_counts[dispatched] = 0
+                                self._squad_state_epoch[dispatched] = self._squad_state_epoch.get(dispatched, 0) + 1
+                            self.team_state = self.squad_states[1]
+                        self._alliance_gather_cooldown_until = time.monotonic() + self.ALLIANCE_GATHER_SUCCESS_COOLDOWN
                     self._record_task(name, task)
                     self._notify_capture(name, task)
+                elif name == 'alliance_gather':
+                    self._alliance_gather_cooldown_until = time.monotonic() + self.ALLIANCE_GATHER_FAIL_COOLDOWN
                 self._reset_frozen_watchdog()
                 return  # one action per cycle; next cycle rescans
 
@@ -5691,24 +5992,31 @@ class BotEngine:
                     if on_world_map:
                         with self._config_lock:
                             gather_squads = list(self._gather_squads)
-                        with self._squad_lock:
-                            idle_squads = [
-                                sid for sid in gather_squads
-                                if self.squad_states.get(sid, TeamState.IDLE) is TeamState.IDLE
-                            ]
-                        if idle_squads:
+                        idle_squads, gather_tiers = self._get_preemptable_squad_tiers(
+                            GatherKind.NORMAL, allowed_squads=gather_squads
+                        )
+                        returning_gather = gather_tiers[0] if gather_tiers else []
+                        if idle_squads or returning_gather:
                             if self.exit_event.is_set():
                                 return True
-                            print(f"[Engine] Triggering gather (idle squads: {idle_squads})")
+                            print(
+                                f"[Engine] Triggering gather "
+                                f"(idle squads: {idle_squads}, returning: {returning_gather})"
+                            )
                             self._reset_frozen_watchdog()
                             task = self._task_instances['gather']
-                            if task.run():
+                            try:
+                                gather_ok = task.run(returning_squads=returning_gather)
+                            except TypeError:
+                                gather_ok = task.run()
+                            if gather_ok:
                                 self._consecutive_stuck = 0
                                 self.stats.record_gather()
                                 dispatched = getattr(task, 'dispatched_squad', None)
                                 with self._squad_lock:
                                     if dispatched in self.squad_states:
                                         self.squad_states[dispatched] = TeamState.MOVING
+                                        self.squad_gather_kinds[dispatched] = GatherKind.NORMAL
                                         self.squad_status_details[dispatched] = ''
                                         self._squad_ocr_checked_at[dispatched] = time.monotonic()
                                         self._squad_miss_counts[dispatched] = 0

@@ -32,6 +32,10 @@ ACCOUNTS = [
                 'enabled': True,
                 'strategy': 'check_and_tap',  # 'check_and_tap' (default) or 'pre_tap'
             },
+            'alliance_gather': {
+                'enabled': False,             # S2 Alliance resource gather point (bottom-left blue pickaxe)
+                'squads': [2, 3, 4],          # Independent squad list (1..4) allowed to gather
+            },
             'lucky_gift': {'enabled': True},
             'congratulations': {'enabled': True},
             'donate': {

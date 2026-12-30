@@ -540,6 +540,7 @@ class DigTask(BaseTask):
         self.dig_strategy = dig_strategy
         self.capture_dump_dir = DUMP_DIR
         self.dig_site_present = False
+        self.dispatched_squad = None
         self._pre_tap_result_img = None
         self._last_gift_pos = None
         self._last_counter_snap_ts = None
@@ -638,16 +639,131 @@ class DigTask(BaseTask):
         self.gather_captures()
         return False
 
+    def _dispatch_dig_with_preemption(
+        self,
+        send_out_path: str,
+        deadline: float,
+        preempt_tiers,
+    ) -> bool:
+        """Open-Dispatch preemption flow for DigTask when no squad is IDLE.
+
+        Inspects priority-ordered tiers (e.g. [normal_gather_squads, alliance_gather_squads]):
+        1. If any squad shows IDLE on Dispatch, dispatch it immediately.
+        2. Otherwise, for the first non-empty tier, tap each candidate squad, OCR its
+           march time from DISPATCH_TIME_OCR_AREA, and dispatch the one with the
+           shortest march time.
+        """
+        idle_path = os.path.join(ASSETS_DIR, 'squad_idle_zz.png')
+        busy_path = os.path.join(ASSETS_DIR, 'squad_busy_arrow.png')
+
+        # Wait briefly for Dispatch screen (send_out_btn or squad badges)
+        disp = None
+        wait_end = min(deadline, time.monotonic() + 4.0)
+        while True:
+            self._raise_if_killed()
+            scr = self.driver.screenshot()
+            if scr is not None and (
+                self.matcher.find_template(scr, send_out_path, threshold=0.80) is not None
+                or self.matcher.find_template(
+                    scr, idle_path, threshold=0.78, scan_area=DISPATCH_BADGES_AREA
+                ) is not None
+                or self.matcher.find_template(
+                    scr, busy_path, threshold=0.78, scan_area=DISPATCH_BADGES_AREA
+                ) is not None
+            ):
+                disp = scr
+                break
+            rem = wait_end - time.monotonic()
+            if rem <= 0:
+                return False
+            self._sleep(min(0.25, rem))
+
+        # 1. Opportunistic check: if any squad just became IDLE, use it immediately
+        for sid in (1, 2, 3, 4):
+            sx1, sq_cx = DISPATCH_SQUAD_SLOTS[sid]
+            badge_roi = (sx1 - 6, 1388, sx1 + 56, 1452)
+            is_idle = self.matcher.find_template(disp, idle_path, threshold=0.78, scan_area=badge_roi) is not None
+            is_busy = self.matcher.find_template(disp, busy_path, threshold=0.78, scan_area=badge_roi) is not None
+            if is_idle and not is_busy:
+                self.driver.tap(sq_cx, 1445, jitter=2, sleep_time=0.2)
+                self._sleep(0.3)
+                if self.wait_and_click(send_out_path, timeout=min(3.0, max(0.5, deadline - time.monotonic()))):
+                    self.dispatched_squad = sid
+                    print(f"[Dig Task] Dispatched newly-idle Squad {sid}")
+                    return True
+                break
+
+        # 2. Priority-ordered preemption tiers: normal gather first, then alliance_gather
+        for tier_idx, raw_tier in enumerate(preempt_tiers or ()):
+            candidates = []
+            for sid in (raw_tier or ()):
+                if sid in DISPATCH_SQUAD_SLOTS and sid not in candidates:
+                    candidates.append(sid)
+            if not candidates:
+                continue
+
+            march_times = {}
+            last_tapped_sid = None
+            for sid in candidates:
+                self._raise_if_killed()
+                if time.monotonic() >= deadline:
+                    return False
+                _, sq_cx = DISPATCH_SQUAD_SLOTS[sid]
+                self.driver.tap(sq_cx, 1445, jitter=2, sleep_time=0.2)
+                self._sleep(0.35)
+                last_tapped_sid = sid
+                after = self.driver.screenshot()
+                if after is None:
+                    continue
+                txts = self.ocr_engine.extract_texts(after, DISPATCH_TIME_OCR_AREA)
+                m_sec = extract_dispatch_march_seconds(txts)
+                march_times[sid] = m_sec
+                print(
+                    f"[Dig Task] Inspecting tier-{tier_idx + 1} Squad {sid}: "
+                    f"march={m_sec}s (OCR={txts})"
+                )
+
+            valid_candidates = [
+                (m_sec, idx, sid)
+                for idx, sid in enumerate(candidates)
+                if (m_sec := march_times.get(sid)) is not None
+            ]
+            if valid_candidates:
+                best_march, _, best_sid = min(valid_candidates)
+            else:
+                best_march = None
+                best_sid = candidates[0]
+                print(
+                    f"[Dig Task] Warning: could not OCR march time for tier-{tier_idx + 1} "
+                    f"squads {candidates} — falling back to Squad {best_sid}"
+                )
+
+            if best_sid != last_tapped_sid:
+                _, sq_cx = DISPATCH_SQUAD_SLOTS[best_sid]
+                self.driver.tap(sq_cx, 1445, jitter=2, sleep_time=0.2)
+                self._sleep(0.35)
+
+            if self.wait_and_click(send_out_path, timeout=min(3.0, max(0.5, deadline - time.monotonic()))):
+                self.dispatched_squad = best_sid
+                march_note = f' (march {best_march}s)' if best_march is not None else ''
+                self._notify(f'[Dig Task] Redirected Squad {best_sid} to dig{march_note}')
+                return True
+
+        return False
+
     def go_to_dig(
         self,
         max_attempts: int = 3,
         timeout: float = 45.0,
         detect_timeout: float = 6.0,
+        has_idle_squad: bool = True,
+        preempt_tiers=None,
     ) -> bool:
         """
         This function is expected to call after navigation to the excavator
         """
         self.dig_site_present = False
+        self.dispatched_squad = None
         deadline = time.monotonic() + timeout
         share_btn_path = os.path.join(ASSETS_DIR, 'share_btn.png')
 
@@ -726,11 +842,10 @@ class DigTask(BaseTask):
             # (button still visible), re-tap once in-place without re-entering
             # the outer YOLO loop. If no squad is available, stay at the dig site.
             send_out_path = os.path.join(ASSETS_DIR, 'send_out_btn.png')
-            first_wait = min(1.5, max(0.0, deadline - time.monotonic()))
-            sent_out = self.wait_and_click(send_out_path, timeout=first_wait)
-            if not sent_out:
-                rem_after_first = max(0.0, deadline - time.monotonic())
-                if rem_after_first > 0:
+            use_preempt = (not has_idle_squad) and bool(preempt_tiers)
+            if use_preempt:
+                sent_out = self._dispatch_dig_with_preemption(send_out_path, deadline, preempt_tiers)
+                if not sent_out and time.monotonic() < deadline:
                     retry_screen = self.driver.screenshot()
                     retry_btn_pos = (
                         self.matcher.find_template(
@@ -739,23 +854,41 @@ class DigTask(BaseTask):
                         if retry_screen is not None
                         else None
                     )
-                    gift_already_up = (
-                        retry_btn_pos is None
-                        and retry_screen is not None
-                        and self.matcher.find_template(
-                            retry_screen,
-                            os.path.join(ASSETS_DIR, 'gift_available.png'),
-                            threshold=DIG_GIFT_MATCH_THRESHOLD,
-                            scan_area=(370, 600, 510, 770),
-                        ) is not None
-                    )
                     if retry_btn_pos is not None:
                         print('[Dig Task] dig/fix button still visible after tap — retrying once in-place')
                         self.driver.tap(retry_btn_pos[0], retry_btn_pos[1])
-                    if not gift_already_up:
-                        sent_out = self.wait_and_click(
-                            send_out_path, timeout=min(5.5, max(0.0, deadline - time.monotonic()))
+                        sent_out = self._dispatch_dig_with_preemption(send_out_path, deadline, preempt_tiers)
+            else:
+                first_wait = min(1.5, max(0.0, deadline - time.monotonic()))
+                sent_out = self.wait_and_click(send_out_path, timeout=first_wait)
+                if not sent_out:
+                    rem_after_first = max(0.0, deadline - time.monotonic())
+                    if rem_after_first > 0:
+                        retry_screen = self.driver.screenshot()
+                        retry_btn_pos = (
+                            self.matcher.find_template(
+                                retry_screen, btn_template, threshold=0.85, scan_area=(200, 800, 700, 1500)
+                            )
+                            if retry_screen is not None
+                            else None
                         )
+                        gift_already_up = (
+                            retry_btn_pos is None
+                            and retry_screen is not None
+                            and self.matcher.find_template(
+                                retry_screen,
+                                os.path.join(ASSETS_DIR, 'gift_available.png'),
+                                threshold=DIG_GIFT_MATCH_THRESHOLD,
+                                scan_area=(370, 600, 510, 770),
+                            ) is not None
+                        )
+                        if retry_btn_pos is not None:
+                            print('[Dig Task] dig/fix button still visible after tap — retrying once in-place')
+                            self.driver.tap(retry_btn_pos[0], retry_btn_pos[1])
+                        if not gift_already_up:
+                            sent_out = self.wait_and_click(
+                                send_out_path, timeout=min(5.5, max(0.0, deadline - time.monotonic()))
+                            )
             if not sent_out:
                 screen = self.driver.screenshot()
                 if screen is not None:
@@ -1511,9 +1644,10 @@ class DigTask(BaseTask):
             return nums[0]
         return -1
 
-    def run_new(self, trigger_pos=None):
+    def run_new(self, trigger_pos=None, has_idle_squad: bool = True, preempt_tiers=None):
         self._raise_if_killed()
         self.dig_site_present = False
+        self.dispatched_squad = None
         self._pre_tap_result_img = None
         self._last_gift_pos = None
         icon_dig = os.path.join(ASSETS_DIR, 'extravacator_notification.png')
@@ -1530,7 +1664,10 @@ class DigTask(BaseTask):
 
             if not self.navigate_to_dig_location():
                 return False
-            sent = self.go_to_dig()
+            try:
+                sent = self.go_to_dig(has_idle_squad=has_idle_squad, preempt_tiers=preempt_tiers)
+            except TypeError:
+                sent = self.go_to_dig()
             if not sent and not getattr(self, 'dig_site_present', False):
                 return False
             if not self.wait_and_collect_gift():
@@ -1551,8 +1688,8 @@ class DigTask(BaseTask):
             if navigated and not succeeded:
                 self.return_to_home()
 
-    def run(self, trigger_pos=None):
-        return self.run_new(trigger_pos)
+    def run(self, trigger_pos=None, has_idle_squad: bool = True, preempt_tiers=None):
+        return self.run_new(trigger_pos, has_idle_squad=has_idle_squad, preempt_tiers=preempt_tiers)
 
 class LuckyGiftTask(BaseTask):
     def __init__(self, driver, kill_event=None):
@@ -2262,6 +2399,9 @@ SEARCH_LEVEL_OCR_AREA = (350, 1300, 550, 1350)
 SEARCH_MINUS_POS = (180, 1381)
 SEARCH_PLUS_POS = (720, 1381)
 GATHER_MINE_BTN_AREA = (150, 450, 750, 1300)
+ALLIANCE_GATHER_BTN_AREA = (100, 1150, 520, 1360)
+ALLIANCE_GATHER_BTN_THRESHOLD = 0.82
+DEFAULT_ALLIANCE_GATHER_SQUADS = (2, 3, 4)
 GATHER_CONFLICT_CANCEL_AREA = (140, 1030, 460, 1180)
 GATHER_CONFLICT_CONFIRM_POS = (602, 1103)
 GATHER_MODAL_TEXT_AREA = (60, 560, 840, 860)
@@ -2928,7 +3068,7 @@ class GatherGoldTask(BaseTask):
                 break
         return selected_squad, badge_diag
 
-    def run(self, trigger_pos=None) -> bool:
+    def run(self, trigger_pos=None, returning_squads=None) -> bool:
         self._raise_if_killed()
         self.last_gather_info = None
         self.dispatched_squad = None
@@ -3000,6 +3140,13 @@ class GatherGoldTask(BaseTask):
                                 fresh_disp, idle_path, busy_path
                             )
                             self.last_badge_diag = dict(badge_diag)
+
+                    if selected_squad is None and returning_squads:
+                        for ret_sid in returning_squads:
+                            if ret_sid in self.gather_squads and ret_sid in DISPATCH_SQUAD_SLOTS:
+                                selected_squad = (ret_sid, DISPATCH_SQUAD_SLOTS[ret_sid][1])
+                                print(f"[Gather] No IDLE squad — redirecting returning Squad {ret_sid}")
+                                break
 
                     if selected_squad is None:
                         self.last_failure_reason = 'all_busy'
@@ -3241,6 +3388,31 @@ def extract_dispatch_durations(txts):
         )
         march_sec = 0
     return gather_sec, march_sec
+
+
+def extract_dispatch_march_seconds(txts):
+    """Parse march duration (seconds) from Dispatch screen OCR texts, or return None.
+
+    On standard gather Dispatch screens, OCR yields [gather_hms, march_hms] where
+    the march timer is the final HH:MM:SS (on the '出征' button). If only a single
+    HH:MM:SS is visible and within MAX_DISPATCH_MARCH_SECONDS, return it as fallback."""
+    durations = []
+    for txt in (txts or []):
+        for m in re.finditer(r'(\d{1,2})\s*:\s*(\d{2})\s*:\s*(\d{2})', str(txt)):
+            h, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if mm >= 60 or ss >= 60:
+                continue
+            durations.append(h * 3600 + mm * 60 + ss)
+    if not durations:
+        return None
+    if len(durations) >= 2:
+        march_sec = durations[-1]
+        if march_sec <= MAX_DISPATCH_MARCH_SECONDS:
+            return march_sec
+        return None
+    if durations[0] <= MAX_DISPATCH_MARCH_SECONDS:
+        return durations[0]
+    return None
 
 
 def read_sidebar_status_and_remaining(screen, avatar_pos, ocr_engine):
@@ -3861,3 +4033,247 @@ class AllianceDonateTask(BaseTask):
             return True
         finally:
             self._cleanup_to_home(opened_detail, opened_tech, opened_alliance)
+
+
+class AllianceGatherTask(GatherGoldTask):
+    """S2 Alliance resource dig point: tap the bottom-left blue pickaxe shortcut,
+    tap the centered resource tile, tap the green gather_mine_btn, and dispatch an
+    idle squad from the independently configured alliance_gather_squads list."""
+
+    def __init__(
+        self,
+        driver,
+        alliance_gather_squads=None,
+        on_avatar_learned=None,
+        kill_event=None,
+    ):
+        squads = (
+            list(alliance_gather_squads)
+            if alliance_gather_squads is not None
+            else list(DEFAULT_ALLIANCE_GATHER_SQUADS)
+        )
+        super().__init__(
+            driver,
+            gather_squads=squads,
+            on_avatar_learned=on_avatar_learned,
+            kill_event=kill_event,
+        )
+
+    @property
+    def alliance_gather_squads(self):
+        return self.gather_squads
+
+    @alliance_gather_squads.setter
+    def alliance_gather_squads(self, value):
+        self.gather_squads = list(value) if value is not None else list(DEFAULT_ALLIANCE_GATHER_SQUADS)
+
+    @staticmethod
+    def _screen_center(screen=None):
+        if screen is not None and hasattr(screen, 'shape') and len(screen.shape) >= 2:
+            h, w = int(screen.shape[0]), int(screen.shape[1])
+            if w > 0 and h > 0:
+                return (w // 2, h // 2)
+        w = int(getattr(_config, 'SCREEN_WIDTH', 900) or 900)
+        h = int(getattr(_config, 'SCREEN_HEIGHT', 1600) or 1600)
+        return (w // 2, h // 2)
+
+    def run(self, trigger_pos=None, gathering_squads=None, preempt_tiers=None) -> bool:
+        self._raise_if_killed()
+        self.last_gather_info = None
+        self.dispatched_squad = None
+        self.last_badge_diag = {}
+        self.last_failure_reason = None
+
+        if not self.gather_squads:
+            self.last_failure_reason = 'no_squads_configured'
+            print('[-] [AllianceGather] No squads configured — aborting')
+            return False
+
+        btn_path = os.path.join(ASSETS_DIR, 'alliance_gather_btn.png')
+        if trigger_pos is None:
+            trigger_pos = self.check_exists(
+                btn_path,
+                threshold=ALLIANCE_GATHER_BTN_THRESHOLD,
+                scan_area=ALLIANCE_GATHER_BTN_AREA,
+            )
+            if trigger_pos is None:
+                self.last_failure_reason = 'icon_not_found'
+                print('[-] [AllianceGather] Bottom-left pickaxe shortcut not found')
+                return False
+
+        gather_btn_path = os.path.join(ASSETS_DIR, 'gather_mine_btn.png')
+        idle_path = os.path.join(ASSETS_DIR, 'squad_idle_zz.png')
+        busy_path = os.path.join(ASSETS_DIR, 'squad_busy_arrow.png')
+        send_out_path = os.path.join(ASSETS_DIR, 'send_out_btn.png')
+
+        navigated = False
+        succeeded = False
+        try:
+            self.driver.tap(trigger_pos[0], trigger_pos[1], jitter=2, sleep_time=0.5)
+            navigated = True
+            self._sleep(0.7)
+
+            # Jump camera settles on the alliance resource point at screen center;
+            # tap center (up to 2 attempts) until the green pickaxe button appears.
+            gather_pos = None
+            for attempt in range(2):
+                self._raise_if_killed()
+                screen = self.driver.screenshot()
+                if screen is not None:
+                    gather_pos = self.matcher.find_template(
+                        screen,
+                        gather_btn_path,
+                        threshold=0.78,
+                        scan_area=GATHER_MINE_BTN_AREA,
+                    )
+                    if gather_pos is not None:
+                        break
+                cx, cy = self._screen_center(screen)
+                self.driver.tap(cx, cy, jitter=2, sleep_time=0.3)
+                gather_pos = self._poll_template(
+                    gather_btn_path,
+                    timeout=2.0,
+                    threshold=0.78,
+                    scan_area=GATHER_MINE_BTN_AREA,
+                    interval=0.25,
+                )
+                if gather_pos is not None:
+                    break
+                if attempt == 0:
+                    self._sleep(0.4)
+
+            if gather_pos is None:
+                self.last_failure_reason = 'gather_btn_not_found'
+                print('[-] [AllianceGather] Green gather button did not appear after tapping center')
+                return False
+
+            self.driver.tap(gather_pos[0], gather_pos[1], jitter=2, sleep_time=0.3)
+            disp = self._wait_for_dispatch_screen(timeout=4.0)
+            if disp is None:
+                self.last_failure_reason = 'dispatch_not_opened'
+                print('[-] [AllianceGather] Dispatch screen did not open')
+                return False
+
+            selected_squad, badge_diag = self._scan_dispatch_badges(disp, idle_path, busy_path)
+            self.last_badge_diag = dict(badge_diag)
+
+            if selected_squad is None and any(
+                not idle and not busy for idle, busy in badge_diag.values()
+            ):
+                self._sleep(0.4)
+                fresh_disp = self.driver.screenshot()
+                if fresh_disp is not None:
+                    selected_squad, badge_diag = self._scan_dispatch_badges(
+                        fresh_disp, idle_path, busy_path
+                    )
+                    self.last_badge_diag = dict(badge_diag)
+
+            redirected_from_gather = False
+            selected_march_sec = None
+
+            if selected_squad is not None:
+                squad_id, sq_cx = selected_squad
+                self.driver.tap(sq_cx, 1445, jitter=2, sleep_time=0.2)
+                self._sleep(0.4)
+                disp_after = self.driver.screenshot()
+                self._notify_avatar_learned(
+                    squad_id, extract_hero_leader_template(disp_after, squad_id=squad_id)
+                )
+            else:
+                # No IDLE squad: inspect priority-ordered preempt tiers
+                # (e.g. [returning_squads, normal_gathering_squads]) and redirect
+                # the squad with the shortest march time from the first non-empty tier.
+                raw_tiers = (
+                    list(preempt_tiers)
+                    if preempt_tiers is not None
+                    else ([list(gathering_squads)] if gathering_squads else [])
+                )
+                candidates = []
+                for tier in raw_tiers:
+                    tier_cands = []
+                    for sid in (tier or ()):
+                        if sid in self.gather_squads and sid in DISPATCH_SQUAD_SLOTS and sid not in tier_cands:
+                            tier_cands.append(sid)
+                    if tier_cands:
+                        candidates = tier_cands
+                        break
+                if not candidates:
+                    self.last_failure_reason = 'all_busy'
+                    diag_str = ', '.join(
+                        f'sq{sid}:(idle={idle},busy={busy})'
+                        for sid, (idle, busy) in badge_diag.items()
+                    )
+                    print(
+                        f"[AllianceGather] Configured squads {self.gather_squads} are all busy [{diag_str}]"
+                    )
+                    return False
+
+                march_times = {}
+                last_tapped_sid = None
+                for sid in candidates:
+                    self._raise_if_killed()
+                    _, sq_cx = DISPATCH_SQUAD_SLOTS[sid]
+                    self.driver.tap(sq_cx, 1445, jitter=2, sleep_time=0.2)
+                    self._sleep(0.4)
+                    last_tapped_sid = sid
+                    disp_after = self.driver.screenshot()
+                    self._notify_avatar_learned(
+                        sid, extract_hero_leader_template(disp_after, squad_id=sid)
+                    )
+                    if disp_after is None:
+                        continue
+                    txts = self.ocr_engine.extract_texts(disp_after, DISPATCH_TIME_OCR_AREA)
+                    m_sec = extract_dispatch_march_seconds(txts)
+                    march_times[sid] = m_sec
+                    print(
+                        f"[AllianceGather] Inspecting gathering Squad {sid}: "
+                        f"march={m_sec}s (OCR={txts})"
+                    )
+
+                valid_candidates = [
+                    (m_sec, idx, sid)
+                    for idx, sid in enumerate(candidates)
+                    if (m_sec := march_times.get(sid)) is not None
+                ]
+                if valid_candidates:
+                    selected_march_sec, _, squad_id = min(valid_candidates)
+                else:
+                    squad_id = candidates[0]
+                    print(
+                        f"[AllianceGather] Warning: could not OCR march time for any gathering squad "
+                        f"{candidates} — falling back to Squad {squad_id}"
+                    )
+
+                if squad_id != last_tapped_sid:
+                    _, sq_cx = DISPATCH_SQUAD_SLOTS[squad_id]
+                    self.driver.tap(sq_cx, 1445, jitter=2, sleep_time=0.2)
+                    self._sleep(0.4)
+                redirected_from_gather = True
+
+            if not self.wait_and_click(send_out_path, timeout=3):
+                self.last_failure_reason = 'send_out_btn_not_found'
+                print(f"[AllianceGather] Failed to tap send_out_btn for Squad {squad_id}")
+                return False
+
+            if self._dismiss_march_conflict():
+                self.last_failure_reason = 'march_conflict'
+                print('[AllianceGather] March conflict modal detected — aborted')
+                return False
+
+            self.dispatched_squad = squad_id
+            if redirected_from_gather:
+                march_note = f', march {selected_march_sec}s' if selected_march_sec is not None else ''
+                self.last_gather_info = f'Squad {squad_id} -> Alliance Gather (redirected{march_note})'
+                self._notify(
+                    f'⛏️ Squad {squad_id} redirected from gather to Alliance Gather point'
+                    f'{f" (march {selected_march_sec}s)" if selected_march_sec is not None else ""}'
+                )
+            else:
+                self.last_gather_info = f'Squad {squad_id} -> Alliance Gather'
+                self._notify(f'⛏️ Squad {squad_id} sent to Alliance Gather point')
+            print(f"[AllianceGather] Dispatched {self.last_gather_info}")
+            succeeded = True
+            return True
+        finally:
+            if navigated and not succeeded:
+                self._cleanup_gather_ui()

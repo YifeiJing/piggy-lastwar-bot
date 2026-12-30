@@ -316,6 +316,9 @@ class ActivityLogger:
     def log_gather(self, info: Optional[str] = None) -> int:
         return self._insert('gather', None, info)
 
+    def log_alliance_gather(self, info: Optional[str] = None) -> int:
+        return self._insert('alliance_gather', None, info)
+
     def log_donate(self, info: Optional[str] = None) -> int:
         return self._insert('donate', None, info)
 

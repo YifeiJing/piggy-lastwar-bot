@@ -93,6 +93,7 @@ _BASE_BOT_COMMANDS = (
     ('setdw', 'Configure Doom Walker rally & daily auto-DW'),
     ('setzb', 'Configure Zombie Boss rally, leads & whitelist'),
     ('setgather', 'View or configure gold gathering options'),
+    ('setalli_gather', 'View or configure S2 alliance gather squads'),
     ('monday_gather', 'Toggle Monday Gather schedule'),
     ('setdig', 'Set dig strategy (check_and_tap / pre_tap)'),
     ('setinterval', 'Set cycle interval in seconds'),
@@ -724,7 +725,7 @@ class TelegramController:
             '/report — stats + settings (text)\n'
             '/stats [alt] — today (11:00–10:59) & total counters (alt = AltBot cycles & next schedule)\n'
             '/resetstats [today] (or /clearstats) — reset stats counters (all, or today only)\n'
-            '/tasks — show enabled cycle tasks (dig, lucky_gift, rally, congratulations, help, gather)\n'
+            '/tasks — show enabled cycle tasks (dig, alli_gather, lucky_gift, rally, congratulations, help, gather)\n'
             '/squads — show Squad 1-4 live state + gather/rally squad config + leader avatar preview\n'
             '/learnsquads — re-capture Squad 1-4 leader avatars from Dispatch screen\n'
             '/history [n] — last N records (text only)\n'
@@ -732,13 +733,14 @@ class TelegramController:
             '/logs [n] — last N lines from bot log (1-100, default 30)\n'
             '\n'
             '⚔️ Tasks, Rally & Gather Config (Main Bot):\n'
-            '/enable <task> — enable cycle task (dig, help, lucky_gift, congratulations, gather), daily_donate (05:00), or rally sub-task (de, ds, dw, zb; disables gather & recalls squads; direct /enable rally is disabled; gather disables rally)\n'
+            '/enable <task> — enable task (dig, alli_gather, help, lucky_gift, congratulations, gather), daily_donate, or rally (de, ds, dw, zb; direct /enable rally is disabled)\n'
             '/disable <task> — disable a cycle task (rally disables all DE/DS/DW/ZB sub-tasks), daily_donate (donate, 05:00), or rally sub-task (de, ds, dw, zb)\n'
             '/setde <enabled> <min,max> | squads <2,3> | daily <on|off|count> — view or configure Doom Elite preference & daily auto-DE (default Squads 2/3, e.g. /setde yes 15,30, /setde daily 40)\n'
             f'/setds <enabled> <min,max> | squads <2,3> | daily <count|off> — view or configure DS ({get_rally_ds_name()}) preference & daily limit (default Squads 2/3, e.g. /setds yes 15,30, /setds daily 20)\n'
             '/setdw <enabled> <min,max> | squads <1> | daily <on|off> — view or configure Doom Walker preference & daily 11:00 auto-DW (e.g. /setdw yes 210,220)\n'
             '/setzb <enabled> <level> | squads <1> | any <60> | lead [<name> <level>] | whitelist <on|off|add|remove> <name> — configure Zombie Boss rally, per-lead any-squad levels & whitelist\n'
-            '/setgather [monday|satpause|dailyrecall|squads|levels] ... — view or configure all gold gathering options\n'
+            '/setgather [monday|satpause|dailyrecall|squads|levels] ... — gold gather config\n'
+            '/setalli_gather [on|off|squads <2,3,4>] — S2 alliance gather config\n'
             '/monday_gather [on|off] — shortcut for /setgather monday (Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall)\n'
             '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
             '/setinterval <value> — set the cycle interval seconds\n'
@@ -881,6 +883,7 @@ class TelegramController:
             '/tasks', '/enable', '/disable', '/ocr',
             '/resetstats', '/clearstats', '/setde', '/setds', '/setdw', '/setzb', '/setzbwhitelist',
             '/setdig', '/setinterval', '/recover', '/squads', '/learnsquads', '/setgather', '/monday_gather',
+            '/setalli_gather', '/setalligather', '/setalliance_gather',
         }
         _driver_cmds = {'/status', '/screenshot', '/capture', '/ocr', '/tap', '/swipe', '/back'}
 
@@ -1139,12 +1142,12 @@ class TelegramController:
             await msg.reply_text(engine.format_tasks())
         elif cmd == '/enable':
             if not args:
-                await msg.reply_text('Usage: /enable <dig|help|lucky_gift|congratulations|gather|de|ds|dw|zb>')
+                await msg.reply_text('Usage: /enable <dig|help|lucky_gift|congratulations|gather|alli_gather|de|ds|dw|zb>')
                 return
             engine.enable_task(args[0].lower())
         elif cmd == '/disable':
             if not args:
-                await msg.reply_text('Usage: /disable <dig|help|lucky_gift|congratulations|gather|rally|de|ds|dw|zb>')
+                await msg.reply_text('Usage: /disable <dig|help|lucky_gift|congratulations|gather|alli_gather|rally|de|ds|dw|zb>')
                 return
             engine.disable_task(args[0].lower())
         elif cmd == '/kill':
@@ -1521,6 +1524,53 @@ class TelegramController:
                 await msg.reply_text(
                     '🔍 Queued squad avatar learning (will capture Squad 1-4 portraits from Dispatch screen)...'
                 )
+        elif cmd in ('/setalli_gather', '/setalligather', '/setalliance_gather'):
+            usage = (
+                'Usage:\n'
+                '/setalli_gather <on|off>\n'
+                '/setalli_gather squads <2,3,4>'
+            )
+            if not args:
+                status_fn = getattr(engine, 'format_alliance_gather_status', None)
+                status_txt = status_fn() if callable(status_fn) else ''
+                await msg.reply_text(f'{status_txt}\n{usage}'.strip())
+                return
+            sub = args[0].lower()
+            if sub in ('on', 'yes', 'enable', 'true', '1'):
+                engine.enable_task('alliance_gather')
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text('✅ Alliance Gather enabled.')
+            elif sub in ('off', 'no', 'disable', 'false', '0'):
+                engine.disable_task('alliance_gather')
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text('⏸️ Alliance Gather disabled.')
+            elif sub == 'squads':
+                if len(args) < 2:
+                    await msg.reply_text('Usage: /setalli_gather squads <2,3,4>')
+                    return
+                squads = _parse_int_list_args(args[1:])
+                if squads is None:
+                    await msg.reply_text('Usage: /setalli_gather squads <2,3,4>')
+                    return
+                if not engine.set_alliance_gather_squads(squads):
+                    if not getattr(engine, '_notifier', None):
+                        await msg.reply_text('❌ Invalid squads. Specify squad IDs in 1..4 (e.g. 2,3,4).')
+                elif not getattr(engine, '_notifier', None):
+                    await msg.reply_text(
+                        f"✅ Alliance Gather squads set to: {', '.join(str(s) for s in squads)}"
+                    )
+            else:
+                squads = _parse_int_list_args(args)
+                if squads is None:
+                    await msg.reply_text(usage)
+                    return
+                if not engine.set_alliance_gather_squads(squads):
+                    if not getattr(engine, '_notifier', None):
+                        await msg.reply_text('❌ Invalid squads. Specify squad IDs in 1..4 (e.g. 2,3,4).')
+                elif not getattr(engine, '_notifier', None):
+                    await msg.reply_text(
+                        f"✅ Alliance Gather squads set to: {', '.join(str(s) for s in squads)}"
+                    )
         elif cmd == '/setgather':
             usage = (
                 'Usage:\n'
