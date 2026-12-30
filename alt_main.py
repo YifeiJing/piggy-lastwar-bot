@@ -160,11 +160,6 @@ CHAT_BAR_POS = (400, 1500)
 CHAT_TOP_TAB_AREA = (0, 115, 900, 205)
 CHAT_PRIVATE_LIST_AREA = (150, 300, 880, 1430)
 BASE_RELOCATED_POPUP_TEMPLATE = 'base_relocated_popup.png'
-BASE_RELOCATED_OCR_KEYWORDS = (
-    '基地已被擊飛', '基地已被击飞', '已被擊飛', '已被击飞',
-    '重新選擇世界座標', '重新选择世界坐标',
-)
-BASE_RELOCATED_OCR_SCAN_AREA = ALT_MAINTENANCE_OCR_SCAN_AREA
 CHAT_PLUS_BTN_TEMPLATE = 'chat_plus_btn.png'
 CHAT_SHARE_LOCATION_BTN_TEMPLATE = 'chat_share_location_btn.png'
 CHAT_SEND_CONFIRM_BTN_TEMPLATE = 'chat_send_confirm_btn.png'
@@ -202,10 +197,15 @@ CRYSTAL_BOSS_ENTRY_TEMPLATE = 'crystal_boss_entry.png'
 CRYSTAL_BOSS_GOTO_TEMPLATE = 'crystal_boss_goto_btn.png'
 CRYSTAL_BOSS_ATTACK_TEMPLATE = 'crystal_boss_attack_btn.png'
 CRYSTAL_BOSS_CHEST_TEMPLATE = 'crystal_boss_chest_btn.png'
+CRYSTAL_BOSS_ACHIEVEMENT_TEMPLATE = 'crystal_boss_achievement_btn.png'
+CRYSTAL_BOSS_ACHIEVEMENT_CLAIM_ALL_TEMPLATE = 'crystal_boss_achievement_claim_all_btn.png'
 CRYSTAL_BOSS_RECORD_CONFIRM_TEMPLATE = 'crystal_boss_record_confirm_btn.png'
 CRYSTAL_BOSS_ENTRY_SCAN_AREA = (50, 1170, 820, 1350)
 CRYSTAL_BOSS_GOTO_SCAN_AREA = (250, 1380, 650, 1540)
 CRYSTAL_BOSS_CHEST_SCAN_AREA = (720, 560, 900, 740)
+CRYSTAL_BOSS_ACHIEVEMENT_SCAN_AREA = (720, 390, 900, 580)
+CRYSTAL_BOSS_ACHIEVEMENT_CLAIM_AREA = (250, 1280, 650, 1480)
+CRYSTAL_BOSS_ACHIEVEMENT_CLOSE_AREA = (740, 100, 900, 260)
 CRYSTAL_BOSS_RECORD_CONFIRM_SCAN_AREA = (240, 1020, 660, 1280)
 CRYSTAL_BOSS_RECORD_CONFIRM_OCR_KEYWORDS = ('確定', '确定', '確認', '确认')
 CRYSTAL_BOSS_TAB_OCR_AREA = (520, 180, 820, 290)
@@ -564,37 +564,16 @@ def _is_logout_screen(matcher: TemplateMatcher, screen, assets_dir: str) -> bool
     return matcher.find_template(screen, logout_path) is not None
 
 
-def _is_base_relocated_popup(
-    matcher: TemplateMatcher,
-    screen,
-    assets_dir: str,
-    ocr_engine=None,
-    ocr_texts=None,
-) -> bool:
+def _is_base_relocated_popup(matcher: TemplateMatcher, screen, assets_dir: str) -> bool:
     if screen is None:
         return False
     popup_path = os.path.join(assets_dir, BASE_RELOCATED_POPUP_TEMPLATE)
-    if os.path.isfile(popup_path) and matcher.find_template(screen, popup_path, threshold=0.82) is not None:
-        return True
-    if ocr_texts is not None:
-        texts = ocr_texts
-    else:
-        if ocr_engine is None or not hasattr(ocr_engine, 'extract_texts'):
-            return False
-        try:
-            texts = ocr_engine.extract_texts(screen, scan_area=BASE_RELOCATED_OCR_SCAN_AREA)
-        except Exception as e:
-            print(f"[-] [alt] Base-relocated OCR fallback error: {e}")
-            return False
-    for text in texts or ():
-        s = str(text)
-        if any(kw in s for kw in BASE_RELOCATED_OCR_KEYWORDS):
-            print(f"[!] [alt] Base relocated popup detected via OCR fallback in {s!r}")
-            return True
-    return False
+    if not os.path.isfile(popup_path):
+        return False
+    return matcher.find_template(screen, popup_path, threshold=0.82) is not None
 
 
-def _is_maintenance_screen(ocr_engine, screen, texts_out: Optional[list] = None) -> bool:
+def _is_maintenance_screen(ocr_engine, screen) -> bool:
     """Return True if center-screen OCR contains server maintenance/update keywords."""
     if ocr_engine is None or screen is None or not hasattr(ocr_engine, 'extract_texts'):
         return False
@@ -603,8 +582,6 @@ def _is_maintenance_screen(ocr_engine, screen, texts_out: Optional[list] = None)
     except Exception as e:
         print(f"[-] [alt] Maintenance OCR check error: {e}")
         return False
-    if texts_out is not None and texts:
-        texts_out.extend(texts)
     for text in texts or ():
         lower = str(text).lower()
         for kw in ALT_MAINTENANCE_OCR_KEYWORDS:
@@ -662,8 +639,7 @@ def _try_recover_from_maintenance(
     if _is_logout_screen(matcher, after, assets_dir):
         print('[!] [alt] Logout dialog detected after maintenance wait — aborting.')
         return False
-    after_texts: list = []
-    if _is_maintenance_screen(ocr_engine, after, texts_out=after_texts):
+    if _is_maintenance_screen(ocr_engine, after):
         print('[!] [alt] Maintenance/update popup still present after 2m wait — deferring cycle by 30m.')
         return False
 
@@ -678,7 +654,7 @@ def _try_recover_from_maintenance(
             matcher.find_template(after, os.path.join(assets_dir, 'base_btn.png'), threshold=0.8) is not None
             or matcher.find_template(after, os.path.join(assets_dir, 'world_btn.png'), threshold=0.8) is not None
         )
-    if ready or _is_base_relocated_popup(matcher, after, assets_dir, ocr_texts=after_texts):
+    if ready or _is_base_relocated_popup(matcher, after, assets_dir):
         print('[+] [alt] Game is ready after 2m maintenance wait — continuing cycle.')
         return True
 
@@ -700,14 +676,13 @@ def _launch_and_wait_ready(
     maintenance_out: Optional[dict] = None,
 ) -> bool:
     """Launch Last War (if not already ready) and wait until home/world screen is ready."""
-    initial_texts: list = []
-    if _is_maintenance_screen(ocr_engine, screen, texts_out=initial_texts):
+    if _is_maintenance_screen(ocr_engine, screen):
         if maintenance_out is not None:
             maintenance_out['detected'] = True
             maintenance_out['screen'] = screen
         return False
 
-    if _is_base_relocated_popup(matcher, screen, assets_dir, ocr_texts=initial_texts):
+    if _is_base_relocated_popup(matcher, screen, assets_dir):
         return True
 
     try:
@@ -720,16 +695,12 @@ def _launch_and_wait_ready(
     orig_ready = getattr(launch_task, '_is_game_ready', None)
     if callable(orig_ready):
         def _ready_or_relocated(img):
-            if img is screen:
-                frame_texts = initial_texts
-            else:
-                frame_texts = []
-                if _is_maintenance_screen(ocr_engine, img, texts_out=frame_texts):
-                    if maintenance_out is not None:
-                        maintenance_out['detected'] = True
-                        maintenance_out['screen'] = img
-                    return True
-            return bool(orig_ready(img) or _is_base_relocated_popup(matcher, img, assets_dir, ocr_texts=frame_texts))
+            if img is not screen and _is_maintenance_screen(ocr_engine, img):
+                if maintenance_out is not None:
+                    maintenance_out['detected'] = True
+                    maintenance_out['screen'] = img
+                return True
+            return bool(orig_ready(img) or _is_base_relocated_popup(matcher, img, assets_dir))
         launch_task._is_game_ready = _ready_or_relocated
 
     try:
@@ -764,15 +735,14 @@ def _launch_and_wait_ready(
             if _is_logout_screen(matcher, frame, assets_dir):
                 print('[!] [alt] Logout dialog detected during launch — aborting cycle.')
                 return False
-            frame_texts: list = []
-            if _is_maintenance_screen(ocr_engine, frame, texts_out=frame_texts):
+            if _is_maintenance_screen(ocr_engine, frame):
                 if maintenance_out is not None:
                     maintenance_out['detected'] = True
                     maintenance_out['screen'] = frame
                 return False
             is_ready = (
                 (callable(orig_ready) and bool(orig_ready(frame)))
-                or _is_base_relocated_popup(matcher, frame, assets_dir, ocr_texts=frame_texts)
+                or _is_base_relocated_popup(matcher, frame, assets_dir)
             )
             if maintenance_out is not None and maintenance_out.get('detected'):
                 return False
@@ -1718,6 +1688,27 @@ def _dispatch_idle_squad_to_crystal_boss(
     return 'dispatched'
 
 
+def _achievement_icon_has_red_dot(
+    screen,
+    center_xy: Tuple[int, int],
+    min_red_pixels: int = 40,
+) -> bool:
+    """Return True if the top-right corner of the matched achievement icon has a red dot."""
+    if screen is None or not hasattr(screen, 'shape') or len(screen.shape) < 3 or screen.shape[2] < 3:
+        return False
+    h, w = screen.shape[:2]
+    cx, cy = int(center_xy[0]), int(center_xy[1])
+    x1 = max(0, min(w, cx + 5))
+    x2 = max(0, min(w, cx + 55))
+    y1 = max(0, min(h, cy - 52))
+    y2 = max(0, min(h, cy - 5))
+    if x2 <= x1 or y2 <= y1:
+        return False
+    roi = screen[y1:y2, x1:x2]
+    red_mask = (roi[:, :, 2] > 180) & (roi[:, :, 1] < 65) & (roi[:, :, 0] < 65)
+    return int(np.count_nonzero(red_mask)) >= int(min_red_pixels)
+
+
 def _attack_crystal_boss(
     driver,
     acc: dict,
@@ -1739,6 +1730,7 @@ def _attack_crystal_boss(
         'remaining_before': None,
         'total': None,
         'chest_tapped': False,
+        'achievement_claimed': False,
         'status': 'not_found',
         'error_detail': '',
         'error_screenshot': None,
@@ -1825,6 +1817,22 @@ def _attack_crystal_boss(
             )
         if confirm_pos is None:
             return False
+        # TODO(temp): remove this dump + CRYSTAL_BOSS_RECORD_CONFIRM_OCR_KEYWORDS fallback
+        # once Traditional crystal_boss_record_confirm_btn.png is cropped from the saved screenshot.
+        try:
+            if (
+                isinstance(cur, np.ndarray)
+                and cur.ndim == 3
+                and cur.shape[:2] == (1600, 900)
+                and float(cur.std()) > 5.0
+            ):
+                dump_dir = resolve_alt_paths()['dump_dir']
+                os.makedirs(dump_dir, exist_ok=True)
+                snap_path = os.path.join(dump_dir, 'crystal_boss_record_popup.png')
+                if _write_image_unicode(snap_path, cur):
+                    print(f"[*] [alt] Crystal Boss: saved record popup screenshot to {snap_path}")
+        except Exception:
+            pass
         print(
             f"[*] [alt] Crystal Boss: new record popup detected — "
             f"tapping 确定 at {confirm_pos}..."
@@ -1892,6 +1900,87 @@ def _attack_crystal_boss(
                     )
         return None
 
+    def _claim_achievement_rewards_on_event_screen(ev_screen) -> bool:
+        if ev_screen is None:
+            return False
+        ach_path = os.path.join(assets_dir, CRYSTAL_BOSS_ACHIEVEMENT_TEMPLATE)
+        if not os.path.isfile(ach_path):
+            return False
+        if hasattr(matcher, 'find_template_color'):
+            ach_pos = matcher.find_template_color(
+                ev_screen,
+                ach_path,
+                threshold=0.80,
+                scan_area=CRYSTAL_BOSS_ACHIEVEMENT_SCAN_AREA,
+            )
+        else:
+            ach_pos = matcher.find_template(
+                ev_screen,
+                ach_path,
+                threshold=0.80,
+                scan_area=CRYSTAL_BOSS_ACHIEVEMENT_SCAN_AREA,
+            )
+        if ach_pos is None or not _achievement_icon_has_red_dot(ev_screen, ach_pos):
+            return False
+
+        print(f"[*] [alt] Crystal Boss: achievement red dot detected at {ach_pos} — opening...")
+        driver.tap(ach_pos[0], ach_pos[1])
+        if _interruptible_sleep(0.9, stop_event):
+            raise TaskKilled('alt cycle stopped opening crystal boss achievements')
+
+        popup_screen = driver.screenshot()
+        claim_pos = None
+        claim_path = os.path.join(assets_dir, CRYSTAL_BOSS_ACHIEVEMENT_CLAIM_ALL_TEMPLATE)
+        if popup_screen is not None and os.path.isfile(claim_path):
+            claim_pos = matcher.find_template(
+                popup_screen,
+                claim_path,
+                threshold=0.80,
+                scan_area=CRYSTAL_BOSS_ACHIEVEMENT_CLAIM_AREA,
+            )
+
+        close_path = os.path.join(assets_dir, GENERAL_CLOSE_BTN_TEMPLATE)
+        if claim_pos is not None:
+            print(f"[*] [alt] Crystal Boss: tapping achievement 一鍵領取 at {claim_pos}...")
+            driver.tap(claim_pos[0], claim_pos[1])
+            result['achievement_claimed'] = True
+            if _interruptible_sleep(1.0, stop_event):
+                raise TaskKilled('alt cycle stopped claiming crystal boss achievements')
+            post_claim = driver.screenshot()
+            if post_claim is not None and (
+                not os.path.isfile(close_path)
+                or matcher.find_template(
+                    post_claim,
+                    close_path,
+                    threshold=0.80,
+                    scan_area=CRYSTAL_BOSS_ACHIEVEMENT_CLOSE_AREA,
+                )
+                is None
+            ):
+                driver.tap(450, 200)
+                if _interruptible_sleep(0.6, stop_event):
+                    raise TaskKilled('alt cycle stopped dismissing achievement reward banner')
+        else:
+            print('[*] [alt] Crystal Boss: achievement 一鍵領取 button not found — closing popup.')
+
+        after_screen = driver.screenshot()
+        close_pos = (
+            matcher.find_template(
+                after_screen,
+                close_path,
+                threshold=0.80,
+                scan_area=CRYSTAL_BOSS_ACHIEVEMENT_CLOSE_AREA,
+            )
+            if (after_screen is not None and os.path.isfile(close_path))
+            else None
+        )
+        if close_pos is not None:
+            print(f"[*] [alt] Crystal Boss: closing achievement popup at {close_pos}...")
+            driver.tap(close_pos[0], close_pos[1])
+            if _interruptible_sleep(0.6, stop_event):
+                raise TaskKilled('alt cycle stopped closing crystal boss achievements')
+        return bool(result['achievement_claimed'])
+
     def _tap_blue_chest_on_event_screen(ev_screen) -> bool:
         if ev_screen is None:
             return False
@@ -1957,6 +2046,10 @@ def _attack_crystal_boss(
         )
 
         if remaining is not None and remaining <= 0:
+            if _claim_achievement_rewards_on_event_screen(event_screen):
+                refreshed = driver.screenshot()
+                if refreshed is not None:
+                    event_screen = refreshed
             if not _tap_blue_chest_on_event_screen(event_screen):
                 print(
                     '[*] [alt] Crystal Boss has 0 attacks remaining today '
@@ -2060,6 +2153,10 @@ def _attack_crystal_boss(
                 )
                 driver.tap(post_entry_pos[0], post_entry_pos[1])
                 _, post_event_screen = _open_event_and_find_goto()
+                if _claim_achievement_rewards_on_event_screen(post_event_screen):
+                    refreshed = driver.screenshot()
+                    if refreshed is not None:
+                        post_event_screen = refreshed
                 if not _tap_blue_chest_on_event_screen(post_event_screen):
                     print('[*] [alt] Crystal Boss: blue chest not matched after attacks.')
             else:
@@ -4433,8 +4530,8 @@ def run_cycle(
                     summary['error_msg'] = 'Server maintenance/update detected'
                     break
 
-            # Handle "base relocated" popup on startup if present (template first, OCR fallback).
-            if _is_base_relocated_popup(tm, reloc_screen, assets_dir, ocr_engine=ocr):
+            # Handle "base relocated" popup on startup if present (zero OCR overhead otherwise).
+            if _is_base_relocated_popup(tm, reloc_screen, assets_dir):
                 summary['relocated'] = True
                 share_outcome = {}
                 _handle_base_relocated(
