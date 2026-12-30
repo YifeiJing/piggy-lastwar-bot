@@ -7412,6 +7412,108 @@ class TestMainShieldIntegration(EngineTestCase):
             self.assertEqual(drv_off.taps, [])
             self.assertEqual(drv_off.backs, 0)
 
+    def test_format_squads_shows_alliance_gather_config_and_role_when_enabled(self):
+        e = BotEngine(FakeDriver(), cycle_interval=0.1, logger=self.logger, enabled_tasks={'gather'})
+        e.set_alliance_gather_squads([2, 4])
+        txt_off = e.format_squads(refresh=False)
+        self.assertIn('Alliance Gather config (❌): Squads 2,4', txt_off)
+        self.assertNotIn('AlliGather', txt_off)
+
+        e.enable_task('alliance_gather')
+        txt_on = e.format_squads(refresh=False)
+        self.assertIn('Alliance Gather config (✅): Squads 2,4', txt_on)
+        self.assertIn('Squad 2 (DE/DS/Gather/AlliGather):', txt_on)
+        self.assertIn('Squad 4 (AlliGather):', txt_on)
+
+    def test_logout_in_rally_ocr_and_return_to_home_aborts_without_tapping_and_hard_stops_engine(self):
+        from unittest import mock
+        from tasks.base_task import BaseTask
+        from tasks.daily_tasks import JoinRallyTask
+
+        frame = np.full((1600, 900, 3), 50, dtype=np.uint8)
+
+        # 1. BaseTask.return_to_home() never taps go_back_btn if logout_notification.png is visible
+        taps = []
+
+        class TapRecDriver:
+            def screenshot(self):
+                return frame
+
+            def tap(self, x, y, *a, **kw):
+                taps.append((x, y))
+
+        bt = BaseTask(TapRecDriver())
+        bt.matcher = type('M', (), {
+            'find_template': staticmethod(
+                lambda _img, path, **kw: (450, 800) if os.path.basename(path) in ('logout_notification.png', 'go_back_btn.png') else None
+            )
+        })()
+        self.assertFalse(bt.return_to_home())
+        self.assertTrue(bt.logout_detected)
+        self.assertEqual(taps, [])
+
+        # 2. JoinRallyTask detects Traditional Chinese logout OCR mid-scan, skips return_to_home()
+        rally_taps = []
+
+        class RallyDriver:
+            def screenshot(self):
+                return frame
+
+            def tap(self, x, y, *a, **kw):
+                rally_taps.append((x, y))
+
+        rt = JoinRallyTask(
+            RallyDriver(),
+            rally_preference=[{'name': 'DE', 'enabled': True, 'level': [1, 30], 'squads': [1], 'whitelist': []}],
+        )
+        rt._sleep = lambda _s: None
+        rt.matcher = type('RM', (), {
+            'find_template': staticmethod(
+                lambda _img, path, **kw: (70, 1513) if os.path.basename(path) == 'go_back_btn.png' else None
+            )
+        })()
+        rt.ocr_engine = type('RO', (), {
+            'extract_texts': staticmethod(lambda _img, _area=None: ['此帳號已在其他裝置上登入！', '確定'])
+        })()
+        res = rt.run(trigger_pos=(819, 1010))
+        self.assertFalse(res)
+        self.assertTrue(rt.logout_detected)
+        # Only initial trigger tap occurred — NEVER tapped go_back_btn at (70, 1513)
+        self.assertEqual(rally_taps, [(819, 1010)])
+
+        # 3. BotEngine hard-stops immediately when a cycle task sets logout_detected=True
+        e = BotEngine(
+            RecoverDriver(frames=[frame]),
+            cycle_interval=0.1,
+            logger=self.logger,
+            enabled_tasks={'rally'},
+            recover_mode='full',
+        )
+        e.set_rally_preference([{'name': 'DE', 'enabled': True, 'level': [1, 30], 'squads': [1], 'whitelist': []}])
+        e.enabled_tasks.add('rally')
+        e.is_fresh_start = False
+        e.stop_event.clear()
+        e._task_instances['rally'] = rt
+        notes = []
+        e.set_notifier(notes.append)
+        with mock.patch.object(e, '_check_logout', return_value=False), \
+             mock.patch.object(engine_mod, 'GameLaunchTask') as mock_glt:
+            mock_glt.return_value.run.return_value = True
+            mock_glt.return_value.just_launched = False
+            e._pending_world_nav = False
+            e._pending_squad_confirm = False
+            with mock.patch.object(
+                e.matcher,
+                'find_template',
+                side_effect=lambda _img, path, **kw: (819, 1010) if os.path.basename(path) == 'party_notification_btn.png' else None,
+            ), \
+                 mock.patch.object(e, '_update_squad_state'), \
+                 mock.patch.object(e, '_run_daily_dw_check'):
+                e._cycle_tasks()
+        self.assertTrue(e._logout_locked)
+        self.assertTrue(e.stop_event.is_set())
+        self.assertTrue(any('hard-stopped' in n for n in notes), notes)
+
 
 if __name__ == '__main__':
     unittest.main()

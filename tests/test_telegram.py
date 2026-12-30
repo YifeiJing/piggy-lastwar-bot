@@ -2938,6 +2938,60 @@ class TestTelegramScreenshotGuardAndStop(unittest.TestCase):
         self.assertTrue(stop_events_seen[0].is_set())
         self.assertTrue(stop_events_seen[1])
 
+    def test_transient_telegram_send_and_reply_retries_and_does_not_retry_permanent(self):
+        from telegram.error import TimedOut
+
+        # 1. Transient TimedOut recovers on attempt 3
+        calls = []
+
+        async def _flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise TimedOut('transient timeout')
+            return 'sent_ok'
+
+        res = asyncio.run(tg_mod._call_tg_with_retry(_flaky, label='test', max_attempts=3, base_delay=0.0))
+        self.assertEqual(res, 'sent_ok')
+        self.assertEqual(len(calls), 3)
+
+        # 2. Permanent ValueError is not retried
+        perm_calls = []
+
+        async def _permanent():
+            perm_calls.append(1)
+            raise ValueError('bad request')
+
+        with self.assertRaises(ValueError):
+            asyncio.run(tg_mod._call_tg_with_retry(_permanent, label='perm', max_attempts=3, base_delay=0.0))
+        self.assertEqual(len(perm_calls), 1)
+
+        # 3. _RetryingMessageProxy retries reply_text on transient ConnectError
+        class ConnectError(Exception):
+            pass
+
+        class FlakyMsg:
+            def __init__(self):
+                self.attempts = 0
+                self.replies = []
+
+            async def reply_text(self, text):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise ConnectError('connection reset')
+                self.replies.append(text)
+                return 'ok'
+
+        raw_msg = FlakyMsg()
+        proxy = tg_mod._RetryingMessageProxy(raw_msg)
+
+        async def _no_sleep(_s):
+            return None
+
+        with unittest.mock.patch('telegram_controller.asyncio.sleep', side_effect=_no_sleep):
+            asyncio.run(proxy.reply_text('hello'))
+        self.assertEqual(raw_msg.attempts, 2)
+        self.assertEqual(raw_msg.replies, ['hello'])
+
 
 if __name__ == '__main__':
     unittest.main()

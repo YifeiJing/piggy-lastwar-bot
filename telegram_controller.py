@@ -13,6 +13,7 @@ from typing import Optional
 import cv2
 import numpy as np
 from telegram import BotCommand, BotCommandScopeChat, Update
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import Application, MessageHandler, filters
 
 from config import TELEGRAM_ALLOWED_CHATS, TELEGRAM_BOT_TOKEN
@@ -64,6 +65,67 @@ DEFAULT_LOGS_LINES = 30
 MAX_LOGS_LINES = 100
 EXIT_REBOOT = 42
 EXIT_REBOOT_START = 43
+TG_SEND_MAX_RETRIES = 3
+TG_SEND_RETRY_BASE_DELAY = 1.0
+
+_TRANSIENT_TG_ERROR_NAMES = frozenset({
+    'TimedOut',
+    'NetworkError',
+    'ConnectError',
+    'ConnectTimeout',
+    'ReadTimeout',
+    'WriteTimeout',
+    'PoolTimeout',
+    'RemoteProtocolError',
+    'ReadError',
+    'WriteError',
+})
+
+
+def _is_transient_tg_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimedOut, NetworkError, TimeoutError, ConnectionError)):
+        return True
+    return type(exc).__name__ in _TRANSIENT_TG_ERROR_NAMES
+
+
+async def _call_tg_with_retry(
+    coro_factory,
+    *,
+    label: str = '',
+    max_attempts: int = TG_SEND_MAX_RETRIES,
+    base_delay: float = TG_SEND_RETRY_BASE_DELAY,
+):
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        try:
+            return await coro_factory()
+        except Exception as exc:
+            if attempt >= attempts or not _is_transient_tg_error(exc):
+                raise
+            delay = max(0.0, float(base_delay)) * attempt
+            tag = f' ({label})' if label else ''
+            print(
+                f'[!] Transient Telegram error{tag}: {exc} — '
+                f'retrying ({attempt}/{attempts - 1}) in {delay:.1f}s...'
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+
+class _RetryingMessageProxy:
+    """Wraps a Telegram Message so reply_text automatically retries transient network drops."""
+
+    def __init__(self, msg):
+        self._msg = msg
+
+    def __getattr__(self, name):
+        return getattr(self._msg, name)
+
+    async def reply_text(self, *args, **kwargs):
+        return await _call_tg_with_retry(
+            lambda: self._msg.reply_text(*args, **kwargs),
+            label='reply_text',
+        )
 
 _BASE_BOT_COMMANDS = (
     # Control
@@ -571,8 +633,9 @@ class TelegramController:
         full_text = prefix + text
         for chat_id in self._route_to_chats(user_id):
             self._submit_coro(
-                lambda bot, cid=chat_id, msg_text=full_text: bot.send_message(
-                    chat_id=cid, text=msg_text
+                lambda bot, cid=chat_id, msg_text=full_text: _call_tg_with_retry(
+                    lambda: bot.send_message(chat_id=cid, text=msg_text),
+                    label='send_message',
                 ),
                 label=text,
             )
@@ -617,8 +680,11 @@ class TelegramController:
 
         for chat_id in targets:
             self._submit_coro(
-                lambda bot, cid=chat_id, payload=img_bytes, cap=caption: bot.send_photo(
-                    chat_id=cid, photo=BytesIO(payload), caption=cap
+                lambda bot, cid=chat_id, payload=img_bytes, cap=caption: _call_tg_with_retry(
+                    lambda: bot.send_photo(
+                        chat_id=cid, photo=BytesIO(payload), caption=cap
+                    ),
+                    label='send_photo',
                 ),
             )
         return True
@@ -658,10 +724,13 @@ class TelegramController:
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {capture_name} failed to re-encode.")
             return
         try:
-            await bot.send_photo(
-                chat_id=chat_id,
-                photo=BytesIO(data),
-                caption=caption,
+            await _call_tg_with_retry(
+                lambda: bot.send_photo(
+                    chat_id=chat_id,
+                    photo=BytesIO(data),
+                    caption=caption,
+                ),
+                label='send_capture',
             )
         except Exception as e:
             await bot.send_message(chat_id=chat_id, text=f"⚠️ Couldn't send capture {capture_name}: {e}")
@@ -859,6 +928,7 @@ class TelegramController:
         chat = update.effective_chat
         if chat is None:
             return
+        msg = _RetryingMessageProxy(msg)
 
         if not self._is_authorized(chat.id):
             await msg.reply_text(

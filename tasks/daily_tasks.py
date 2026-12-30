@@ -229,7 +229,7 @@ class SendChatFlowerTask(BaseTask):
                         return True
             return False
         finally:
-            if navigated and not succeeded:
+            if navigated and not succeeded and not self.logout_detected:
                 self.return_to_home()
 
 # Minimum patch/template grayscale brightness ratio required to treat a HUD
@@ -630,6 +630,7 @@ class DigTask(BaseTask):
                     return False
 
         # Step 1 (Fast 1s match right after tapping notification)
+        share_frame_tapped = False
         remaining = deadline - time.monotonic()
         if remaining > 0 and _poll_and_click_any(
             self,
@@ -638,6 +639,7 @@ class DigTask(BaseTask):
             interval=0.1,
             scan_area=CHAT_SHARE_SCAN_AREA,
         ):
+            share_frame_tapped = True
             if _wait_for_dig_object_loaded():
                 self._notify('[Dig task] Navigated to the dig location')
                 return True
@@ -653,7 +655,13 @@ class DigTask(BaseTask):
                 break
 
             if not _open_alliance_chat_with_recovery(self, open_chat_task, deadline):
-                self._notify('[Dig Task] Could not open chat page')
+                if share_frame_tapped:
+                    self._notify(
+                        '[Dig Task] Navigated via share frame, but no excavator/drone detected '
+                        '(already finished/expired?)'
+                    )
+                else:
+                    self._notify('[Dig Task] Could not open chat page')
                 self.gather_captures()
                 return False
 
@@ -665,13 +673,20 @@ class DigTask(BaseTask):
                 deadline=deadline,
                 scan_area=CHAT_SHARE_SCAN_AREA,
             ):
+                share_frame_tapped = True
                 if _wait_for_dig_object_loaded():
                     self._notify('[Dig task] Navigated to the dig location')
                     return True
 
         # Clean up chat screen if still open before returning failure
         self.wait_and_click(os.path.join(ASSETS_DIR, 'go_back_btn.png'), timeout=1)
-        self._notify('[Dig Task] failed to find location share frame')
+        if share_frame_tapped:
+            self._notify(
+                '[Dig Task] Navigated via share frame, but no excavator/drone detected '
+                '(already finished/expired?)'
+            )
+        else:
+            self._notify('[Dig Task] failed to find location share frame')
         self.gather_captures()
         return False
 
@@ -1798,7 +1813,7 @@ class LuckyGiftTask(BaseTask):
                     return True
             return False
         finally:
-            if navigated and not succeeded:
+            if navigated and not succeeded and not self.logout_detected:
                 self.return_to_home()
 
 DEFAULT_RALLY_SQUADS = {
@@ -2053,6 +2068,12 @@ class JoinRallyTask(BaseTask):
 
                 # ['攻擊', '[DGET]东方虎3', '集結中...', '00:00:59', 'Lv.26', '末日精英', '單位/上限[1/5]', '距離12公里']
                 ocr_res = self.ocr_engine.extract_texts(screen, scan_area)
+                if self._check_logout_overlay(screen, ocr_texts=ocr_res):
+                    print(
+                        f"[Rally] Logout / other-device login detected during Slot {i} scan "
+                        f"(ocr={ocr_res}) — aborting rally scan!"
+                    )
+                    return []
                 if len(ocr_res) == 0:
                     print(f"[Rally] Slot {i}: empty OCR")
                     break
@@ -2099,8 +2120,13 @@ class JoinRallyTask(BaseTask):
         deadline = time.monotonic() + timeout
         while True:
             self._raise_if_killed()
-            if self.check_exists(go_back_path, threshold=0.8) is not None:
-                return True
+            screen = self.driver.screenshot()
+            if screen is not None:
+                if self._check_logout_overlay(screen):
+                    print('[Rally] Logout modal detected while opening war page — aborting!')
+                    return False
+                if self.matcher.find_template(screen, go_back_path, threshold=0.8) is not None:
+                    return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
@@ -2108,6 +2134,8 @@ class JoinRallyTask(BaseTask):
 
     def run(self, trigger_pos=None, available_squads=None, returning_squads=None):
         self._raise_if_killed()
+        self.logout_detected = False
+        self.logout_screen = None
         self.last_joined_type = None
         self.dispatched_squad = None
         ret_squads = set(returning_squads) if returning_squads else set()
@@ -2139,6 +2167,8 @@ class JoinRallyTask(BaseTask):
                 print(f"[Rally] War page did not open after tapping {trigger_pos}")
                 return False
             analyze_rally_res = self.analyze_rally_info()
+            if self.logout_detected:
+                return False
             prefs = self._rally_preference or []
             current_target = -1
             target_squads = (1,)
@@ -2395,7 +2425,7 @@ class JoinRallyTask(BaseTask):
             print(f"[Rally] No matching joinable rally found (parsed {len(analyze_rally_res)} slot(s))")
             return False
         finally:
-            if navigated and not succeeded:
+            if navigated and not succeeded and not self.logout_detected:
                 self.return_to_home()
 
 class CongratulationsTask(BaseTask):
@@ -2425,7 +2455,7 @@ class CongratulationsTask(BaseTask):
                 return True
             return False
         finally:
-            if navigated and not succeeded:
+            if navigated and not succeeded and not self.logout_detected:
                 self.return_to_home()
 
 

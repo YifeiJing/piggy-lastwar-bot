@@ -2423,6 +2423,7 @@ class BotEngine:
             templates = dict(self._squad_templates)
             gather_squads = list(self._gather_squads)
             gather_levels = list(self._gather_levels)
+            alliance_gather_squads = list(self._alliance_gather_squads)
             rally_snapshot = copy.deepcopy(self._rally_preference)
         with self._squad_lock:
             states = dict(self.squad_states)
@@ -2435,6 +2436,7 @@ class BotEngine:
             if pname in rally_squads_map:
                 rally_squads_map[pname] = parse_rally_squads(pref, pname)
                 rally_prefs_by_name[pname] = pref
+        alli_gather_on = 'alliance_gather' in enabled_snapshot and bool(alliance_gather_squads)
         lines = ['Squad status:']
         for sid in self.SQUAD_IDS:
             st = states.get(sid, TeamState.IDLE)
@@ -2442,6 +2444,8 @@ class BotEngine:
             roles = [rname for rname in ('DW', 'ZB', 'DE', 'DS') if sid in rally_squads_map[rname]]
             if sid in gather_squads:
                 roles.append('Gather')
+            if alli_gather_on and sid in alliance_gather_squads:
+                roles.append('AlliGather')
             role = '/'.join(roles) if roles else 'Reserve'
             avatar = 'tracked' if sid in templates else 'untracked'
             detail = details.get(sid, '')
@@ -2464,6 +2468,10 @@ class BotEngine:
             )
             sq_str = ','.join(str(s) for s in gather_squads)
             lines.append(f'Gather config ({gather_icon}): Gold {lv_str}, Squads {sq_str}')
+        if alliance_gather_squads:
+            alli_icon = '✅' if alli_gather_on else '❌'
+            alli_sq_str = ','.join(str(s) for s in alliance_gather_squads)
+            lines.append(f'Alliance Gather config ({alli_icon}): Squads {alli_sq_str}')
         rally_master_on = (
             'rally' in enabled_snapshot
             and any(p.get('enabled', False) for p in rally_snapshot)
@@ -5955,6 +5963,12 @@ class BotEngine:
                         task_result = task.run(trigger_pos=pos)
                 finally:
                     self.current_task = prev_task
+                if getattr(task, 'logout_detected', False):
+                    logout_scr = getattr(task, 'logout_screen', None)
+                    task.logout_detected = False
+                    task.logout_screen = None
+                    self._handle_logout_detected(logout_scr, force_hard_stop=True)
+                    return
                 if task_result:
                     self._consecutive_stuck = 0
                     if name == 'help':

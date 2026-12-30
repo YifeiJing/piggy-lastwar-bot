@@ -942,6 +942,8 @@ class TestDigTaskRegressions(unittest.TestCase):
         task2.matcher = FakeMatcherByTemplate({'dig_excavator_share_frame.png': (450, 700)})
         task2._sleep = lambda sec: now2.__setitem__(0, now2[0] + sec)
 
+        notes2 = []
+        task2.set_notifier(notes2.append)
         with (
             mock.patch.object(dt_mod, 'GoToChatTask', FailingChat),
             mock.patch.object(dt_mod.time, 'monotonic', side_effect=lambda: now2[0]),
@@ -950,6 +952,30 @@ class TestDigTaskRegressions(unittest.TestCase):
 
         self.assertFalse(ok2)
         self.assertAlmostEqual(detect_times2[-1] - 200.0, 6.0, places=5)
+        self.assertTrue(any('no excavator/drone detected' in m for m in notes2), notes2)
+
+        # When no share frame is ever found in chat, still reports 'failed to find location share frame'
+        class OkChatNoMatch:
+            def __init__(self, driver):
+                pass
+
+            def run(self):
+                return True
+
+            def scrollUp(self):
+                return False
+
+        notes3 = []
+        task3 = self._make_dig(driver=FakeDriver())
+        task3.dig_detector = EmptyDigDetector()
+        task3.gather_captures = lambda: None
+        task3.matcher = FakeMatcherByTemplate({})
+        task3._sleep = lambda _s: None
+        task3.set_notifier(notes3.append)
+        with mock.patch.object(dt_mod, 'GoToChatTask', OkChatNoMatch):
+            ok3 = task3.navigate_to_dig_location(max_nav_attempts=1, timeout=0.05)
+        self.assertFalse(ok3)
+        self.assertTrue(any('failed to find location share frame' in m for m in notes3), notes3)
 
     def test_dig_zero_sleep_notification_fast_match_and_alliance_chat_fallback(self):
         from unittest import mock

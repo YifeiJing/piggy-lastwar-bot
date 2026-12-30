@@ -10,6 +10,12 @@ from vision.matcher import TemplateMatcher
 from vision.ocr import OCREngine
 
 
+LOGOUT_OCR_KEYWORDS = (
+    '其他裝置', '其他設備', '其他设备', '在其他', '異地', '异地',
+    'other device', 'another device', 'logged in elsewhere', 'log in elsewhere',
+)
+
+
 class BaseTask:
     def __init__(self, driver: DriverProtocol, kill_event: Optional[threading.Event] = None):
         self.driver = driver
@@ -19,6 +25,31 @@ class BaseTask:
         self._photo_notifier = None
         self._image_notifier = None
         self._kill_event = kill_event
+        self.logout_detected = False
+        self.logout_screen = None
+
+    @staticmethod
+    def _is_logout_text(texts) -> bool:
+        for raw in (texts or ()):
+            low = str(raw).lower()
+            for kw in LOGOUT_OCR_KEYWORDS:
+                if kw in low:
+                    return True
+        return False
+
+    def _check_logout_overlay(self, screen, ocr_texts=None) -> bool:
+        """Detect logout/other-device login modal by template or already-extracted OCR text."""
+        if screen is not None:
+            logout_path = os.path.join(ASSETS_DIR, 'logout_notification.png')
+            if self.matcher.find_template(screen, logout_path, threshold=0.8) is not None:
+                self.logout_detected = True
+                self.logout_screen = screen
+                return True
+        if ocr_texts is not None and self._is_logout_text(ocr_texts):
+            self.logout_detected = True
+            self.logout_screen = screen
+            return True
+        return False
 
     def _notify(self, text: str):
         # print(f"[TG] {text}")
@@ -76,7 +107,10 @@ class BaseTask:
         """Best-effort unwind back to base/world for finally: cleanup blocks.
 
         Never checks kill_event and never raises, so it cannot mask an upstream
-        exception or TaskKilled."""
+        exception or TaskKilled. Aborts immediately without tapping if a logout /
+        other-device login modal is detected."""
+        if getattr(self, 'logout_detected', False):
+            return False
         try:
             base_path = os.path.join(ASSETS_DIR, 'base_btn.png')
             world_path = os.path.join(ASSETS_DIR, 'world_btn.png')
@@ -85,6 +119,9 @@ class BaseTask:
             for _ in range(max_clicks):
                 screen = self.driver.screenshot()
                 if screen is None:
+                    return False
+                if self._check_logout_overlay(screen):
+                    print('[Task] Logout modal detected during return_to_home — aborting unwind without tapping.')
                     return False
                 pos = self.matcher.find_template(
                     screen, lucky_exit_path, threshold=0.8, scan_area=(775, 135, 885, 245)
