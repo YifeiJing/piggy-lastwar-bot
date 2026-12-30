@@ -495,16 +495,29 @@ class _CycleFrameCache:
                 return gray
         return self.screen
 
-    def find_template(self, matcher, asset_name: str, threshold: float = 0.82, scan_area=None):
-        key = (asset_name, threshold, scan_area)
+    def find_template(
+        self,
+        matcher,
+        asset_name: str,
+        threshold: float = 0.82,
+        scan_area=None,
+        min_brightness_ratio=None,
+    ):
+        key = (asset_name, threshold, scan_area, min_brightness_ratio)
         if key in self._templates:
             return self._templates[key]
         img = self.match_image(matcher)
         path = os.path.join(ASSETS_DIR, asset_name)
-        if scan_area is None:
-            pos = matcher.find_template(img, path, threshold=threshold)
-        else:
-            pos = matcher.find_template(img, path, threshold=threshold, scan_area=scan_area)
+        kwargs = {'threshold': threshold}
+        if scan_area is not None:
+            kwargs['scan_area'] = scan_area
+        if min_brightness_ratio is not None:
+            kwargs['min_brightness_ratio'] = min_brightness_ratio
+        try:
+            pos = matcher.find_template(img, path, **kwargs)
+        except TypeError:
+            kwargs.pop('min_brightness_ratio', None)
+            pos = matcher.find_template(img, path, **kwargs)
         self._templates[key] = pos
         return pos
 
@@ -714,6 +727,7 @@ class BotEngine:
     BLACK_FRAME_MAX_THRESHOLD = 15.0
     MAX_CONSECUTIVE_BLACK_FRAMES = 3
     DEFAULT_FROZEN_SCREEN_TIMEOUT = 600.0
+    DEFAULT_IDLE_LIVENESS_TIMEOUT = 1200.0
     FROZEN_CHAT_PROBE_POS = (400, 1500)
     FROZEN_CHAT_PROBE_WAIT_SECONDS = 1.2
     MAINTENANCE_RETRY_INTERVAL_SECONDS = 600.0
@@ -788,6 +802,7 @@ class BotEngine:
                  enabled_tasks=None, recover_mode: str = None,
                  game_package: str = None,
                  frozen_screen_timeout: float = DEFAULT_FROZEN_SCREEN_TIMEOUT,
+                 idle_liveness_timeout: float = DEFAULT_IDLE_LIVENESS_TIMEOUT,
                  gather_squads=None, gather_levels=None,
                  alliance_gather_squads=None,
                  pause_gather_sat: Optional[bool] = None,
@@ -886,8 +901,10 @@ class BotEngine:
         self._consecutive_stuck = 0
         self._consecutive_black_frames = 0
         self._frozen_screen_timeout = float(frozen_screen_timeout)
+        self._idle_liveness_timeout = float(idle_liveness_timeout)
         self._last_frame_thumb = None
         self._last_frame_change_ts = time.monotonic()
+        self._last_liveness_ts = time.monotonic()
         self._last_capture_cleanup_ts = time.monotonic()
         self._restart_timestamps = []
         self._logout_locked = False
@@ -3209,6 +3226,7 @@ class BotEngine:
         self._consecutive_black_frames = 0
         self._last_frame_thumb = None
         self._last_frame_change_ts = time.monotonic()
+        self._last_liveness_ts = time.monotonic()
         self._logout_locked = False
         self._driver_disconnected_notified = False
         self._pending_world_nav = True
@@ -4421,8 +4439,10 @@ class BotEngine:
         return cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA)
 
     def _reset_frozen_watchdog(self):
+        now = time.monotonic()
         self._last_frame_thumb = None
-        self._last_frame_change_ts = time.monotonic()
+        self._last_frame_change_ts = now
+        self._last_liveness_ts = now
 
     def _update_frozen_watchdog(self, screen) -> bool:
         thumb = self._make_frame_thumb(screen)
@@ -4473,8 +4493,12 @@ class BotEngine:
         if 2 <= attempt <= 1 + self.MAX_STUCK_BACK_ATTEMPTS:
             fresh = self.driver.screenshot()
             check_frame = fresh if fresh is not None else screen
-            if self._check_logout(check_frame, check_ocr=True):
+            is_logout, center_texts = self._check_logout_and_center_ocr(check_frame)
+            if is_logout:
                 self._handle_logout_detected(check_frame, force_hard_stop=True)
+                return
+            if self._check_maintenance(check_frame, ocr_texts=center_texts):
+                self._handle_maintenance_retry(check_frame)
                 return
             if attempt == 2:
                 self._notify('⚠️ Stuck state detected — attempting recovery (press_back)...')
@@ -6132,8 +6156,21 @@ class BotEngine:
         if exit_stuck_task.run(screen=screen):
             self._consecutive_stuck = 0
             thumb_frame = frame_cache.get_gray() if frame_cache.screen is screen else None
-            if launch_ok and self._update_frozen_watchdog(thumb_frame if thumb_frame is not None else screen):
-                self._last_frame_change_ts = time.monotonic()
+            is_frozen = launch_ok and self._update_frozen_watchdog(
+                thumb_frame if thumb_frame is not None else screen
+            )
+            is_idle_probe_due = (
+                launch_ok
+                and not is_frozen
+                and mode != 'off'
+                and self._idle_liveness_timeout > 0
+                and (time.monotonic() - self._last_liveness_ts) >= self._idle_liveness_timeout
+            )
+            if is_frozen or is_idle_probe_due:
+                now = time.monotonic()
+                if is_frozen:
+                    self._last_frame_change_ts = now
+                self._last_liveness_ts = now
                 if self._check_logout(screen, check_ocr=True):
                     self._handle_logout_detected(screen, force_hard_stop=True)
                     return
@@ -6149,12 +6186,22 @@ class BotEngine:
                     self._handle_maintenance_retry(check_frame)
                     return
                 if mode == 'full':
-                    self._notify('⚠️ Frozen screen detected — initiating recovery...')
+                    msg = (
+                        '⚠️ Frozen screen detected — initiating recovery...'
+                        if is_frozen
+                        else '⚠️ Unresponsive screen detected (liveness probe failed) — initiating recovery...'
+                    )
+                    self._notify(msg)
                     self._image_notify('frozen', check_frame)
                     self._consecutive_stuck = max(self._consecutive_stuck, 1)
                     self._handle_stuck_recovery(check_frame)
                 else:
-                    self._notify('⚠️ Frozen screen detected (screen unchanged) — please check emulator.')
+                    msg = (
+                        '⚠️ Frozen screen detected (screen unchanged) — please check emulator.'
+                        if is_frozen
+                        else '⚠️ Unresponsive screen detected (liveness probe failed) — please check emulator.'
+                    )
+                    self._notify(msg)
                     self._image_notify('frozen', check_frame)
             return
         self._handle_stuck_recovery(screen)

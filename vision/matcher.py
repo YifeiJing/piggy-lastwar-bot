@@ -134,6 +134,7 @@ class TemplateMatcher:
         threshold: float = 0.82,
         scan_area: Optional[Tuple[int, int, int, int]] = None,
         scale: float = 1.0,
+        min_brightness_ratio: Optional[float] = None,
     ) -> Optional[Tuple[int, int]]:
         if screen is None or getattr(screen, 'size', 0) == 0 or scale <= 0:
             return None
@@ -175,6 +176,13 @@ class TemplateMatcher:
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
 
         if np.isfinite(max_val) and max_val >= threshold:
+            if min_brightness_ratio is not None and min_brightness_ratio > 0:
+                tpl_mean = float(template.mean())
+                if tpl_mean > 0:
+                    x0, y0 = max_loc
+                    patch = screen_gray[y0:y0 + t_h, x0:x0 + t_w]
+                    if float(patch.mean()) / tpl_mean < float(min_brightness_ratio):
+                        return None
             center_x = max_loc[0] + t_w // 2 + offset_x
             center_y = max_loc[1] + t_h // 2 + offset_y
             return center_x, center_y
@@ -187,6 +195,7 @@ class TemplateMatcher:
         threshold: float = 0.82,
         scan_area: Optional[Tuple[int, int, int, int]] = None,
         scale: float = 1.0,
+        min_brightness_ratio: Optional[float] = None,
     ) -> Optional[Tuple[int, int]]:
         if screen is None or getattr(screen, 'size', 0) == 0 or scale <= 0:
             return None
@@ -201,6 +210,7 @@ class TemplateMatcher:
             threshold=threshold,
             scan_area=scan_area,
             scale=scale,
+            min_brightness_ratio=min_brightness_ratio,
         )
 
     @staticmethod

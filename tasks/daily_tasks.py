@@ -232,6 +232,35 @@ class SendChatFlowerTask(BaseTask):
             if navigated and not succeeded:
                 self.return_to_home()
 
+# Minimum patch/template grayscale brightness ratio required to treat a HUD
+# anchor button (base_btn/world_btn/shop_btn) as unobstructed. Semi-transparent
+# modal scrims preserve TM_CCOEFF_NORMED (>0.98) while dimming HUD buttons to
+# ~0.35-0.40 of template brightness.
+UNOBSTRUCTED_HUD_MIN_BRIGHTNESS_RATIO = 0.65
+
+
+def _find_unobstructed_template(
+    matcher,
+    screen,
+    template_path: str,
+    threshold: float = 0.82,
+    scan_area=None,
+):
+    """Match a HUD template while rejecting matches dimmed behind modal scrims."""
+    kwargs = {
+        'threshold': threshold,
+        'min_brightness_ratio': UNOBSTRUCTED_HUD_MIN_BRIGHTNESS_RATIO,
+    }
+    if scan_area is not None:
+        kwargs['scan_area'] = scan_area
+    try:
+        return matcher.find_template(screen, template_path, **kwargs)
+    except TypeError:
+        if scan_area is not None:
+            return matcher.find_template(screen, template_path, threshold=threshold, scan_area=scan_area)
+        return matcher.find_template(screen, template_path, threshold=threshold)
+
+
 class ExitStuckStateTask(BaseTask):
     """Exit any stuck screen state.
 
@@ -302,9 +331,15 @@ class ExitStuckStateTask(BaseTask):
             self.driver.tap(lucky_exit_pos[0], lucky_exit_pos[1])
             return True
 
-        # Healthy home/world screen check BEFORE running expensive OCR checks
-        if (self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82) is not None
-                or self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82) is not None):
+        # Healthy home/world screen check BEFORE running expensive OCR checks.
+        # Reject dimmed matches behind semi-transparent modal scrims so unexpected
+        # dialogs (e.g. disconnect/maintenance modals) trigger stuck recovery.
+        if (
+            _find_unobstructed_template(self.matcher, screen, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82)
+            is not None
+            or _find_unobstructed_template(self.matcher, screen, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82)
+            is not None
+        ):
             return True
 
         pos_skip_button = self.ocr_engine.get_text_position(screen, '跳過')
@@ -322,7 +357,7 @@ class ExitStuckStateTask(BaseTask):
             return True
 
         print("[*] Starting: Exit stuck state... [base]")
-        pos_shop = self.matcher.find_template(screen, os.path.join(ASSETS_DIR, 'shop_btn.png'))
+        pos_shop = _find_unobstructed_template(self.matcher, screen, os.path.join(ASSETS_DIR, 'shop_btn.png'))
         if pos_shop:
             self.driver.tap(pos_shop[0], pos_shop[1])
             return self.wait_and_click(os.path.join(ASSETS_DIR, 'shop_exit_btn.png'), 1)
@@ -339,8 +374,8 @@ class GameLaunchTask(BaseTask):
         if img is None:
             return False
         return (
-            self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'world_btn.png')) is not None
-            or self.matcher.find_template(img, os.path.join(ASSETS_DIR, 'base_btn.png')) is not None
+            _find_unobstructed_template(self.matcher, img, os.path.join(ASSETS_DIR, 'world_btn.png')) is not None
+            or _find_unobstructed_template(self.matcher, img, os.path.join(ASSETS_DIR, 'base_btn.png')) is not None
         )
 
     def _find_game_icon(self, img):

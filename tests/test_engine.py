@@ -7306,6 +7306,112 @@ class TestMainShieldIntegration(EngineTestCase):
             eng_a3 = BotEngine(FakeDriver(), user_id='acc_a', logger=self.logger, settings_path=settings_a)
             self.assertEqual(eng_a3.rally_ds_name, '配置新怪')
 
+    def test_stuck_attempt2_maintenance_shortcut_and_idle_liveness_probe(self):
+        from unittest import mock
+
+        # 1. Stuck attempt 2 detects disconnect/maintenance dialog directly via shared OCR pass
+        #    and calls _handle_maintenance_retry without pressing back or burning restart quota.
+        frame = np.full((200, 120, 3), 80, dtype=np.uint8)
+        for mode in ('safe', 'full'):
+            with self.subTest(recover_mode=mode):
+                drv = RecoverDriver(frames=[frame] * 6)
+                eng = BotEngine(
+                    drv, cycle_interval=0.1, logger=self.logger,
+                    recover_mode=mode, game_package='com.fun.lastwar.gp',
+                )
+                eng.MAINTENANCE_CONFIRM_WAIT_SECONDS = 0.0
+                eng.MAINTENANCE_RETRY_INTERVAL_SECONDS = 0.01
+                eng._sleep = lambda _s: None
+                msgs = []
+                eng.set_notifier(msgs.append)
+                # Step 0 logout OCR -> []; Attempt 2 shared OCR -> disconnect text;
+                # (full mode) pre-restart -> [], post-restart -> []
+                eng.ocr_engine = FakeOCRTexts([
+                    [], ['已與伺服器斷開連接，請重新啟動遊戲'], [], [],
+                ])
+                eng.stop_event.clear()
+                eng._consecutive_stuck = 1  # next call is attempt 2
+
+                class ReadyAfterReload:
+                    def __init__(self, driver):
+                        self.driver = driver
+                    def _is_game_ready(self, f):
+                        return True
+
+                with mock.patch.object(engine_mod, 'GameLaunchTask', ReadyAfterReload):
+                    eng._handle_stuck_recovery(frame)
+
+                self.assertEqual(drv.backs, 0)
+                self.assertIn(BotEngine.MAINTENANCE_CONFIRM_FALLBACK_POS, drv.taps)
+                self.assertTrue(any('Server maintenance/update detected' in m for m in msgs))
+                self.assertEqual(len(eng._restart_timestamps), 0)
+
+        # 2. Idle liveness probe fires even when background animations keep pixel diff >= 1.0
+        anim_a = np.full((200, 120, 3), 60, dtype=np.uint8)
+        anim_b = np.full((200, 120, 3), 90, dtype=np.uint8)
+        with (
+            mock.patch.object(engine_mod, 'GameLaunchTask', make_task_class(True)),
+            mock.patch.object(engine_mod, 'ExitStuckStateTask', make_task_class(True)),
+        ):
+            # 2a. Healthy quiet screen: chat probe opens & closes chat cleanly, no alert/back/restart
+            drv_ok = RecoverDriver(frames=[anim_a, anim_b, anim_a, anim_b])
+            eng_ok = BotEngine(
+                drv_ok, cycle_interval=0.1, logger=self.logger,
+                recover_mode='full', frozen_screen_timeout=600.0,
+                idle_liveness_timeout=0.05,
+            )
+            eng_ok._sleep = lambda _s: None
+            ok_msgs = []
+            eng_ok.set_notifier(ok_msgs.append)
+            eng_ok.ocr_engine = FakeOCRTexts([[]])
+            eng_ok.matcher = type('ChatAliveMatcher', (), {
+                'find_template': lambda self, scr, path, **kw: (70, 1510)
+                if os.path.basename(path) == 'go_back_btn.png' else None,
+            })()
+            eng_ok.enabled_tasks = set()
+            eng_ok.stop_event.clear()
+            eng_ok._cycle_tasks()
+            time.sleep(0.06)
+            eng_ok._cycle_tasks()
+            self.assertEqual(drv_ok.taps, [BotEngine.FROZEN_CHAT_PROBE_POS, (70, 1510)])
+            self.assertEqual(drv_ok.backs, 0)
+            self.assertEqual(ok_msgs, [])
+
+            # 2b. Unresponsive screen with live background animation: chat fails -> escalates
+            drv_dead = RecoverDriver(frames=[anim_a, anim_b, anim_a, anim_b, anim_a])
+            eng_dead = BotEngine(
+                drv_dead, cycle_interval=0.1, logger=self.logger,
+                recover_mode='full', frozen_screen_timeout=600.0,
+                idle_liveness_timeout=0.05,
+            )
+            eng_dead._sleep = lambda _s: None
+            dead_msgs = []
+            eng_dead.set_notifier(dead_msgs.append)
+            eng_dead.ocr_engine = FakeOCRTexts([[], [], [], []])
+            eng_dead.enabled_tasks = set()
+            eng_dead.stop_event.clear()
+            eng_dead._cycle_tasks()
+            time.sleep(0.06)
+            eng_dead._cycle_tasks()
+            self.assertEqual(drv_dead.backs, 1)
+            self.assertTrue(any('Unresponsive screen detected' in m for m in dead_msgs))
+
+            # 2c. recover_mode='off' never runs idle chat probe
+            drv_off = RecoverDriver(frames=[anim_a, anim_b])
+            eng_off = BotEngine(
+                drv_off, cycle_interval=0.1, logger=self.logger,
+                recover_mode='off', frozen_screen_timeout=600.0,
+                idle_liveness_timeout=0.05,
+            )
+            eng_off._sleep = lambda _s: None
+            eng_off.enabled_tasks = set()
+            eng_off.stop_event.clear()
+            eng_off._cycle_tasks()
+            time.sleep(0.06)
+            eng_off._cycle_tasks()
+            self.assertEqual(drv_off.taps, [])
+            self.assertEqual(drv_off.backs, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

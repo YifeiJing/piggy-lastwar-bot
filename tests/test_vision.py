@@ -182,6 +182,30 @@ class TestTemplateMatcher(unittest.TestCase):
 
         self.assertEqual(len(TemplateMatcher._template_cache), 2)
 
+    def test_min_brightness_ratio_rejects_dimmed_modal_scrim_match(self):
+        # Normal-brightness match passes both default and min_brightness_ratio=0.65
+        bright_screen = np.zeros((200, 200, 3), dtype=np.uint8)
+        bright_screen[60:100, 70:130] = self.tpl
+        self.assertEqual(
+            TemplateMatcher.find_template(bright_screen, self.tpl_path, threshold=0.9, min_brightness_ratio=0.65),
+            (100, 80),
+        )
+
+        # Simulated semi-transparent modal scrim (40% brightness): TM_CCOEFF_NORMED
+        # still matches near 1.0, but min_brightness_ratio=0.65 rejects it.
+        dimmed_screen = np.zeros((200, 200, 3), dtype=np.uint8)
+        dimmed_screen[60:100, 70:130] = np.clip(self.tpl.astype(np.float32) * 0.4, 0, 255).astype(np.uint8)
+        self.assertEqual(
+            TemplateMatcher.find_template(dimmed_screen, self.tpl_path, threshold=0.9),
+            (100, 80),
+        )
+        self.assertIsNone(
+            TemplateMatcher.find_template(dimmed_screen, self.tpl_path, threshold=0.9, min_brightness_ratio=0.65)
+        )
+        self.assertIsNone(
+            TemplateMatcher.find_template_img(dimmed_screen, self.tpl, threshold=0.9, min_brightness_ratio=0.65)
+        )
+
 
 class _FakeSession:
     def __init__(self, output):

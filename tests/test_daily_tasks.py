@@ -331,6 +331,48 @@ class TestExitStuckStateTask(unittest.TestCase):
         with self.assertRaises(TaskKilled):
             task.run()
 
+    def test_dimmed_scrim_base_and_shop_btn_rejected_as_stuck(self):
+        import cv2
+        from config import ASSETS_DIR
+        from vision.matcher import TemplateMatcher
+
+        base_tpl = cv2.imread(os.path.join(ASSETS_DIR, 'base_btn.png'))
+        shop_tpl = cv2.imread(os.path.join(ASSETS_DIR, 'shop_btn.png'))
+        self.assertIsNotNone(base_tpl)
+        self.assertIsNotNone(shop_tpl)
+
+        def _make_canvas(scale_brightness: float):
+            canvas = np.zeros((1600, 900, 3), dtype=np.uint8)
+            bh, bw = base_tpl.shape[:2]
+            sh, sw = shop_tpl.shape[:2]
+            canvas[1450:1450 + bh, 680:680 + bw] = np.clip(
+                base_tpl.astype(np.float32) * scale_brightness, 0, 255
+            ).astype(np.uint8)
+            canvas[10:10 + sh, 700:700 + sw] = np.clip(
+                shop_tpl.astype(np.float32) * scale_brightness, 0, 255
+            ).astype(np.uint8)
+            return canvas
+
+        # Unobstructed HUD buttons -> healthy (returns True without tapping)
+        bright_drv = FakeDriver(screen=_make_canvas(1.0))
+        bright_task = ExitStuckStateTask(bright_drv)
+        bright_task.matcher = TemplateMatcher()
+        bright_task.ocr_engine = type(
+            'StubOCR', (), {'get_text_position': lambda *a, **k: None, 'check_text_exists': lambda *a, **k: False}
+        )()
+        self.assertTrue(bright_task.run())
+        self.assertEqual(bright_drv.taps, [])
+
+        # Dimmed behind 40% modal scrim -> rejected as stuck (returns False, never blind-taps shop_btn)
+        dim_drv = FakeDriver(screen=_make_canvas(0.4))
+        dim_task = ExitStuckStateTask(dim_drv)
+        dim_task.matcher = TemplateMatcher()
+        dim_task.ocr_engine = type(
+            'StubOCR', (), {'get_text_position': lambda *a, **k: None, 'check_text_exists': lambda *a, **k: False}
+        )()
+        self.assertFalse(dim_task.run())
+        self.assertEqual(dim_drv.taps, [])
+
 
 class TestGameLaunchTask(unittest.TestCase):
     def setUp(self):
@@ -409,6 +451,29 @@ class TestGameLaunchTask(unittest.TestCase):
         self.assertTrue(task.run(screen=frame, allow_launch=False))
         self.assertFalse(task.just_launched)
         self.assertEqual(driver.taps, [])
+
+    def test_is_game_ready_rejects_dimmed_modal_scrim_buttons(self):
+        import cv2
+        from config import ASSETS_DIR
+        from vision.matcher import TemplateMatcher
+
+        for asset in ('base_btn.png', 'world_btn.png'):
+            tpl = cv2.imread(os.path.join(ASSETS_DIR, asset))
+            self.assertIsNotNone(tpl)
+            th, tw = tpl.shape[:2]
+
+            bright = np.zeros((1600, 900, 3), dtype=np.uint8)
+            bright[1450:1450 + th, 680:680 + tw] = tpl
+
+            dimmed = np.zeros((1600, 900, 3), dtype=np.uint8)
+            dimmed[1450:1450 + th, 680:680 + tw] = np.clip(
+                tpl.astype(np.float32) * 0.4, 0, 255
+            ).astype(np.uint8)
+
+            task = GameLaunchTask(FakeDriver(screen=bright))
+            task.matcher = TemplateMatcher()
+            self.assertTrue(task._is_game_ready(bright), msg=f'{asset} should be ready when bright')
+            self.assertFalse(task._is_game_ready(dimmed), msg=f'{asset} should NOT be ready behind modal scrim')
 
 
 class TestPreDetectedInputs(unittest.TestCase):
