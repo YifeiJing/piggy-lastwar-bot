@@ -20,6 +20,7 @@ param(
     [switch]$Background,
     [switch]$StopOnly,
     [switch]$NoAutoStart,
+    [switch]$NoSync,
     [string]$Reason = 'manual'
 )
 
@@ -166,6 +167,24 @@ try {
 
     if ($StopOnly) {
         return
+    }
+
+    $SyncScript = Join-Path $RepoRoot 'tools\sync_settings_to_config.py'
+    if (-not $NoSync -and (Test-Path $SyncScript)) {
+        Write-RebootLog 'Syncing runtime settings JSON changes into config.py (unchanged config fields only)...'
+        $syncOutput = & $PythonExe $SyncScript 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $errText = ($syncOutput | Out-String).Trim()
+            Write-RebootLog "WARNING: settings-to-config sync failed (exit=$LASTEXITCODE): $errText"
+            Write-Warning "settings-to-config sync failed (continuing restart): $errText"
+        } else {
+            foreach ($syncLine in $syncOutput) {
+                $trimmed = "$syncLine".TrimEnd()
+                if ($trimmed) {
+                    Write-RebootLog $trimmed
+                }
+            }
+        }
     }
 
     $supArgs = @('supervisor.py')

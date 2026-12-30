@@ -32,7 +32,15 @@ Run the workspace script with `-StopOnly -Reason "agent reboot_lastwar_bot"` (wr
 .\reboot_lastwar_bot.ps1 -StopOnly -Reason "agent reboot_lastwar_bot"
 ```
 
-### 3. Start `supervisor.py -s` as a daemon
+### 3. Sync runtime settings JSON changes into `config.py`
+
+After stopping old processes (so no running bot writes `settings_*.json` concurrently), run the 3-way config sync script. It checks each field in `logs/settings_<user_id>.json` and `logs_alt/alt_settings.json` against `config_baseline`: if `config.py` has **not** changed from baseline while the settings JSON **has** changed (e.g., via Telegram), it surgically syncs that field into `config.py` (preserving comments and formatting) and refreshes `config_baseline`; any field manually edited in `config.py` is left untouched:
+
+```powershell
+.\venv\Scripts\python.exe tools\sync_settings_to_config.py
+```
+
+### 4. Start `supervisor.py -s` as a daemon
 
 Invoke `run_command` with `IsDaemon: true` and `WaitMsBeforeAsync: 6000`:
 
@@ -40,7 +48,7 @@ Invoke `run_command` with `IsDaemon: true` and `WaitMsBeforeAsync: 6000`:
 .\venv\Scripts\python.exe supervisor.py -s
 ```
 
-### 4. Verify processes and startup logs
+### 5. Verify processes and startup logs
 
 Run a verification check to confirm child processes are alive and inspect the latest UTF-8 log lines:
 
@@ -54,10 +62,11 @@ Write-Output "--- logs_alt/alt_bot.log ---"
 if (Test-Path logs_alt\alt_bot.log) { Get-Content logs_alt\alt_bot.log -Tail 12 -Encoding UTF8 }
 ```
 
-### 5. Report to the user
+### 6. Report to the user
 
 Summarize concisely:
 - Whether old processes were cleanly stopped with no leftovers.
+- Which settings fields (if any) were synced from `logs/settings_*.json` / `logs_alt/alt_settings.json` into `config.py`.
 - That `supervisor.py -s` is running as a background daemon, with `main.py -s` (and `alt_main.py` if configured) active.
 - Key startup status observed in `logs/supervisor.log`, `logs/bot.log` (and `logs_alt/alt_bot.log` if present), highlighting any connection or startup errors immediately.
 
