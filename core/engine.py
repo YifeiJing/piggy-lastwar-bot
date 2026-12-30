@@ -313,6 +313,19 @@ def normalize_account_tasks_config(acc: Optional[dict]) -> dict:
     else:
         daily_ds_target = DEFAULT_DAILY_DS_TARGET
 
+    raw_ds_name = None
+    if ds_cfg is not None:
+        if ds_cfg.get('monster_name') is not None:
+            raw_ds_name = ds_cfg.get('monster_name')
+        elif ds_cfg.get('ds_name') is not None:
+            raw_ds_name = ds_cfg.get('ds_name')
+    if raw_ds_name is None and acc.get('rally_ds_name') is not None:
+        raw_ds_name = acc.get('rally_ds_name')
+    if isinstance(raw_ds_name, str) and raw_ds_name.strip():
+        rally_ds_name = raw_ds_name.strip()
+    else:
+        rally_ds_name = None
+
     # ---- Daily alliance donate ----
     raw_donate = tasks_cfg.get('donate') if has_tasks_dict else None
     if isinstance(raw_donate, bool):
@@ -401,6 +414,7 @@ def normalize_account_tasks_config(acc: Optional[dict]) -> dict:
         'daily_de_enabled': daily_de_enabled,
         'daily_de_target': daily_de_target,
         'daily_ds_target': daily_ds_target,
+        'rally_ds_name': rally_ds_name,
         'daily_alliance_donate': daily_alliance_donate,
         'daily_alliance_donate_count': daily_alliance_donate_count,
         'shield_config': shield_config,
@@ -1010,6 +1024,8 @@ class BotEngine:
             if game_package is not None
             else (matched_acc.get('game_package', 'com.fun.lastwar.gp') if matched_acc else 'com.fun.lastwar.gp')
         )
+        self._account_ds_name_default: Optional[str] = norm_cfg['rally_ds_name']
+        self._rally_ds_name_override: Optional[str] = None
 
         with self._config_lock:
             self._config_baseline = json.loads(
@@ -1041,6 +1057,7 @@ class BotEngine:
             self._task_instances[name] = self._build_task_instance(name)
         if 'rally' in self._task_instances:
             self._task_instances['rally']._rally_preference = self._rally_preference
+            self._task_instances['rally']._ds_name = self._rally_ds_name_override or self._account_ds_name_default
         if 'dig' in self._task_instances:
             self._task_instances['dig'].dig_strategy = self._dig_strategy
         for task in self._task_instances.values():
@@ -1065,6 +1082,7 @@ class BotEngine:
             'daily_de_enabled': bool(self._daily_de_enabled),
             'daily_de_target': int(self._daily_de_target),
             'daily_ds_target': int(self._daily_ds_target),
+            'rally_ds_name': self._rally_ds_name_override or self._account_ds_name_default or get_rally_ds_name(),
             'daily_alliance_donate': bool(self._daily_alliance_donate),
         }
 
@@ -1518,6 +1536,16 @@ class BotEngine:
                 self._daily_ds_target = raw_saved_ds_target
                 applied.append('daily_ds_target')
 
+        if _config_changed('rally_ds_name'):
+            config_overridden.append('rally_ds_name')
+        else:
+            raw_saved_ds_name = data.get('rally_ds_name')
+            if isinstance(raw_saved_ds_name, str) and raw_saved_ds_name.strip():
+                cleaned_ds_name = raw_saved_ds_name.strip()
+                if cleaned_ds_name != self._config_baseline['rally_ds_name']:
+                    self._rally_ds_name_override = cleaned_ds_name
+                    applied.append('rally_ds_name')
+
         if _config_changed('daily_alliance_donate'):
             config_overridden.append('daily_alliance_donate')
         elif isinstance(data.get('daily_alliance_donate'), bool):
@@ -1851,6 +1879,7 @@ class BotEngine:
             pref['enabled'] = False
         if 'rally' in self._task_instances:
             self._task_instances['rally']._rally_preference = self._rally_preference
+            self._task_instances['rally']._ds_name = self._rally_ds_name_override or self._account_ds_name_default
 
     @_persist_settings_after
     def set_DE_preference(self, enabled: bool, level, max_level=None) -> bool:
@@ -2728,6 +2757,42 @@ class BotEngine:
             self._notify('⏸️ Daily DS limit disabled (unlimited).')
         return True
 
+    @property
+    def rally_ds_name(self) -> str:
+        with self._config_lock:
+            override = self._rally_ds_name_override
+            acc_default = self._account_ds_name_default
+        return override or acc_default or get_rally_ds_name()
+
+    @_persist_settings_after
+    def set_rally_ds_name(self, name: Optional[str]) -> bool:
+        """Set or reset (None) the OCR/display monster name for DS rallies (per-account)."""
+        if name is None:
+            with self._config_lock:
+                self._rally_ds_name_override = None
+                acc_default = self._account_ds_name_default
+                if 'rally' in self._task_instances:
+                    self._task_instances['rally']._ds_name = acc_default
+            default_name = acc_default or get_rally_ds_name()
+            self._notify(f'🏷️ DS monster name reset to config default: {default_name}')
+            return True
+        if not isinstance(name, str):
+            self._notify('❌ Invalid DS monster name.')
+            return False
+        if '\n' in name or '\r' in name:
+            self._notify('❌ DS monster name cannot contain line breaks.')
+            return False
+        cleaned = name.strip()
+        if not cleaned or len(cleaned) > 64:
+            self._notify('❌ DS monster name must be 1–64 characters.')
+            return False
+        with self._config_lock:
+            self._rally_ds_name_override = cleaned
+            if 'rally' in self._task_instances:
+                self._task_instances['rally']._ds_name = cleaned
+        self._notify(f'🏷️ DS monster name set to: {cleaned}')
+        return True
+
     def _get_today_ds_count(self) -> int:
         """Return today's (11:00–10:59) DS rally join count after checking rollover."""
         return self.stats.get_today_rally_count('DS')
@@ -2741,6 +2806,7 @@ class BotEngine:
             )
             target = self._daily_ds_target
             rally_on = 'rally' in self.enabled_tasks
+            ds_name = self._rally_ds_name_override or self._account_ds_name_default or get_rally_ds_name()
         ds_on = bool(rally_on and ds_pref and ds_pref.get('enabled', False))
         icon = '✅' if ds_on else '❌'
         lv_str = self._format_rally_level(ds_pref) if ds_pref else self._format_rally_level({'level': _DEFAULT_RALLY_LEVELS['DS']})
@@ -2750,7 +2816,7 @@ class BotEngine:
         wl_str = ', '.join(wl) if wl else 'none'
         limit_str = f'{joined}/{target} (11:00–10:59)' if target > 0 else f'OFF (today {joined})'
         return (
-            f"{icon} DS ({get_rally_ds_name()}): {'enabled' if ds_on else 'disabled'}\n"
+            f"{icon} DS ({ds_name}): {'enabled' if ds_on else 'disabled'}\n"
             f"Level: {lv_str} | Squads: {sq_str} | Whitelist: {wl_str}\n"
             f"Daily limit: {limit_str}"
         )
@@ -4893,6 +4959,7 @@ class BotEngine:
             de_pref['enabled'] = True
         if 'rally' in self._task_instances:
             self._task_instances['rally']._rally_preference = self._rally_preference
+            self._task_instances['rally']._ds_name = self._rally_ds_name_override or self._account_ds_name_default
         self.enabled_tasks.add('rally')
         self.enabled_tasks.discard('gather')
         self._daily_de_triggered_date = today_key

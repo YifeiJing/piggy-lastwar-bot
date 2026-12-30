@@ -74,8 +74,9 @@ ACCOUNTS = [
                     'daily_target': 40, # Target DE joins before closing DE and resuming gather
                     'whitelist': [],
                 },
-                'DS': {  # 鐵血戰車 (name configured via RALLY_DS_NAME)
+                'DS': {  # 鐵血戰車 (default name via RALLY_DS_NAME; optional per-account 'monster_name')
                     'enabled': False,
+                    # 'monster_name': '鐵血戰車',  # Optional per-account override (/setds name <text|reset>)
                     'level': [30, 30],  # [min_level, max_level]
                     'squads': [2, 3],   # Squad IDs (1..4) allowed to join DS rallies (same as DE, lower priority than DE)
                     'daily_target': 0,  # Optional daily DS join limit (0 = unlimited, 11:00-10:59)

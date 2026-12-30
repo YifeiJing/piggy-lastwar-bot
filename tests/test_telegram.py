@@ -1178,6 +1178,36 @@ class TestDispatchGuardsAndBounds(unittest.TestCase):
         self.assertEqual(len(ds_daily_calls), before)
 
         self.assertIn('/setds <enabled> <min,max> | squads <2,3> | daily <count|off>', ctrl.help_text())
+        self.assertIn('| name <text|reset>', ctrl.help_text())
+
+        # /setds name [<name>|reset]
+        ds_name_calls = []
+
+        def _fake_set_ds_name(val):
+            ds_name_calls.append(val)
+            eng.rally_ds_name = val or '鐵血戰車'
+            return True
+
+        eng.rally_ds_name = '鐵血戰車'
+        eng.set_rally_ds_name = _fake_set_ds_name
+
+        msg_name_view = FakeMessage()
+        self._run(ctrl._dispatch('/setds', ['name'], msg_name_view, 100))
+        self.assertTrue(any('鐵血戰車' in r and 'Usage: /setds name' in r for r in msg_name_view.replies), msg_name_view.replies)
+
+        msg_name_set = FakeMessage()
+        self._run(ctrl._dispatch('/setds', ['name', '暴虐', '戰車'], msg_name_set, 100))
+        self.assertEqual(ds_name_calls[-1], '暴虐 戰車')
+        self.assertTrue(any('暴虐 戰車' in r for r in msg_name_set.replies), msg_name_set.replies)
+
+        msg_name_view2 = FakeMessage()
+        self._run(ctrl._dispatch('/setds', ['name'], msg_name_view2, 100))
+        self.assertTrue(any('暴虐 戰車' in r and 'default:' in r for r in msg_name_view2.replies), msg_name_view2.replies)
+
+        msg_name_reset = FakeMessage()
+        self._run(ctrl._dispatch('/setds', ['name', 'reset'], msg_name_reset, 100))
+        self.assertIsNone(ds_name_calls[-1])
+        self.assertTrue(any('reset to config default' in r for r in msg_name_reset.replies), msg_name_reset.replies)
 
     def test_setde_setdw_setzb_squads_subcommand_dedup_and_help_text(self):
         squad_calls = []

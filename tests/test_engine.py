@@ -7248,6 +7248,64 @@ class TestMainShieldIntegration(EngineTestCase):
         finally:
             engine_mod.TASK_MAP['shield'] = orig_shield_cls
 
+    def test_per_account_rally_ds_name_persistence_isolation_and_config_override(self):
+        from unittest import mock
+        settings_a = os.path.join(self._tmp.name, 'settings_acc_a.json')
+        settings_b = os.path.join(self._tmp.name, 'settings_acc_b.json')
+        accounts = [
+            {
+                'user_id': 'acc_a',
+                'tasks': {
+                    'rally': {
+                        'DS': {'enabled': True, 'monster_name': '原始A怪', 'level': [1, 30]},
+                    }
+                },
+            },
+            {
+                'user_id': 'acc_b',
+                'tasks': {
+                    'rally': {
+                        'DS': {'enabled': True, 'level': [1, 30]},
+                    }
+                },
+            },
+        ]
+        with mock.patch.object(engine_mod, 'ACCOUNTS', accounts):
+            eng_a = BotEngine(FakeDriver(), user_id='acc_a', logger=self.logger, settings_path=settings_a)
+            eng_b = BotEngine(FakeDriver(), user_id='acc_b', logger=self.logger, settings_path=settings_b)
+
+            self.assertEqual(eng_a.rally_ds_name, '原始A怪')
+            self.assertEqual(eng_a._task_instances['rally']._get_ds_name(), '原始A怪')
+            self.assertEqual(eng_b.rally_ds_name, engine_mod.get_rally_ds_name())
+
+            # Updating acc_a does NOT affect acc_b
+            self.assertTrue(eng_a.set_rally_ds_name('暴虐戰車'))
+            self.assertEqual(eng_a.rally_ds_name, '暴虐戰車')
+            self.assertEqual(eng_a._task_instances['rally']._get_ds_name(), '暴虐戰車')
+            self.assertIn('DS (暴虐戰車)', eng_a.format_ds_status())
+            self.assertEqual(eng_b.rally_ds_name, engine_mod.get_rally_ds_name())
+
+            # Rejects invalid values
+            self.assertFalse(eng_a.set_rally_ds_name('   '))
+            self.assertFalse(eng_a.set_rally_ds_name('bad\nname'))
+            self.assertFalse(eng_a.set_rally_ds_name('x' * 65))
+            self.assertEqual(eng_a.rally_ds_name, '暴虐戰車')
+
+            # Restart preserves saved per-account DS name
+            eng_a2 = BotEngine(FakeDriver(), user_id='acc_a', logger=self.logger, settings_path=settings_a)
+            self.assertEqual(eng_a2.rally_ds_name, '暴虐戰車')
+            self.assertEqual(eng_a2._task_instances['rally']._get_ds_name(), '暴虐戰車')
+
+            # Reset restores account config default
+            self.assertTrue(eng_a2.set_rally_ds_name(None))
+            self.assertEqual(eng_a2.rally_ds_name, '原始A怪')
+
+            # Manual config.py edit wins over saved override
+            self.assertTrue(eng_a2.set_rally_ds_name('手動臨時名'))
+            accounts[0]['tasks']['rally']['DS']['monster_name'] = '配置新怪'
+            eng_a3 = BotEngine(FakeDriver(), user_id='acc_a', logger=self.logger, settings_path=settings_a)
+            self.assertEqual(eng_a3.rally_ds_name, '配置新怪')
+
 
 if __name__ == '__main__':
     unittest.main()

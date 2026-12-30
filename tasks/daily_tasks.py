@@ -38,10 +38,11 @@ class MonsterType(Enum):
     UN = 'UNKNOWN'
 
 
-def get_monster_display_name(monster_type) -> str:
+def get_monster_display_name(monster_type, ds_name: Optional[str] = None) -> str:
     """Return the user-facing display name for a MonsterType (dynamic for DS)."""
     if monster_type is MonsterType.DS:
-        return get_rally_ds_name()
+        override = str(ds_name).strip() if ds_name is not None else ''
+        return override or get_rally_ds_name()
     if isinstance(monster_type, MonsterType):
         return monster_type.value
     return str(monster_type)
@@ -1928,13 +1929,19 @@ def parse_rally_level_range(pref):
 
 
 class JoinRallyTask(BaseTask):
-    def __init__(self, driver, rally_preference=None, kill_event=None):
+    def __init__(self, driver, rally_preference=None, kill_event=None, ds_name: Optional[str] = None):
         super().__init__(driver, kill_event=kill_event)
         self._rally_preference = rally_preference if rally_preference is not None else []
+        cleaned_ds = str(ds_name).strip() if ds_name is not None else ''
+        self._ds_name: Optional[str] = cleaned_ds or None
         self.last_join_info = None
         self.last_joined_type = None
         self.dispatched_squad = None
         self._last_join_positions = []
+
+    def _get_ds_name(self) -> str:
+        override = str(self._ds_name).strip() if self._ds_name is not None else ''
+        return override or get_rally_ds_name()
 
     def _has_enabled_preference(self) -> bool:
         return any(pref.get('enabled') for pref in (self._rally_preference or []))
@@ -2014,7 +2021,7 @@ class JoinRallyTask(BaseTask):
                 if len(ocr_res) == 0:
                     print(f"[Rally] Slot {i}: empty OCR")
                     break
-                ds_name = get_rally_ds_name()
+                ds_name = self._get_ds_name()
                 for txt in ocr_res:
                     if '末日精英' in txt:
                         monster_type = MonsterType.DE
@@ -2239,7 +2246,7 @@ class JoinRallyTask(BaseTask):
                     if current_target < len(self._last_join_positions) and self._last_join_positions[current_target] is not None
                     else rally_join_btns[current_target]
                 )
-                monster_label = get_monster_display_name(monster[0])
+                monster_label = get_monster_display_name(monster[0], ds_name=self._ds_name)
                 print(
                     f"[Rally] Tapping join at {join_pos} for {monster_label} "
                     f"Lv.{monster[1]} (lead={monster[3]!r})"

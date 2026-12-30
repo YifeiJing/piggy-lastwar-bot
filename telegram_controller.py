@@ -736,7 +736,7 @@ class TelegramController:
             '/enable <task> — enable task (dig, alli_gather, help, lucky_gift, congratulations, gather), daily_donate, or rally (de, ds, dw, zb; direct /enable rally is disabled)\n'
             '/disable <task> — disable a cycle task (rally disables all DE/DS/DW/ZB sub-tasks), daily_donate (donate, 05:00), or rally sub-task (de, ds, dw, zb)\n'
             '/setde <enabled> <min,max> | squads <2,3> | daily <on|off|count> — view or configure Doom Elite preference & daily auto-DE (default Squads 2/3, e.g. /setde yes 15,30, /setde daily 40)\n'
-            f'/setds <enabled> <min,max> | squads <2,3> | daily <count|off> — view or configure DS ({get_rally_ds_name()}) preference & daily limit (default Squads 2/3, e.g. /setds yes 15,30, /setds daily 20)\n'
+            f'/setds <enabled> <min,max> | squads <2,3> | daily <count|off> | name <text|reset> — DS ({get_rally_ds_name()}) settings (e.g. /setds yes 15,30, /setds name 鐵血戰車)\n'
             '/setdw <enabled> <min,max> | squads <1> | daily <on|off> — view or configure Doom Walker preference & daily 11:00 auto-DW (e.g. /setdw yes 210,220)\n'
             '/setzb <enabled> <level> | squads <1> | any <60> | lead [<name> <level>] | whitelist <on|off|add|remove> <name> — configure Zombie Boss rally, per-lead any-squad levels & whitelist\n'
             '/setgather [monday|satpause|dailyrecall|squads|levels] ... — gold gather config\n'
@@ -1194,9 +1194,10 @@ class TelegramController:
                 engine.reset_stats()
                 await msg.reply_text('✅ Stats reset (today & total).')
         elif cmd in ('/setde', '/setds', '/setdw', '/setzb') and args and args[0].lower() == 'squads':
+            ds_label = getattr(engine, 'rally_ds_name', None) or get_rally_ds_name()
             rally_meta = {
                 '/setde': ('DE', 'Doom Elite', '2,3'),
-                '/setds': ('DS', get_rally_ds_name(), '2,3'),
+                '/setds': ('DS', ds_label, '2,3'),
                 '/setdw': ('DW', 'Doom Walker', '1'),
                 '/setzb': ('ZB', 'Zombie Boss', '1'),
             }
@@ -1253,6 +1254,29 @@ class TelegramController:
                     )
                 else:
                     await msg.reply_text(f"✅ Daily auto-DE set to {'on' if enabled_arg else 'off'}.")
+        elif cmd == '/setds' and args and args[0].lower() == 'name':
+            ds_name_usage = 'Usage: /setds name <name|reset> (e.g. /setds name 鐵血戰車)'
+            default_name = getattr(engine, '_account_ds_name_default', None) or get_rally_ds_name()
+            cur_name = getattr(engine, 'rally_ds_name', None) or default_name
+            if len(args) == 1:
+                suffix = f' (default: {default_name})' if cur_name != default_name else ' (config default)'
+                await msg.reply_text(f'🏷️ DS monster name: {cur_name}{suffix}\n{ds_name_usage}')
+                return
+            raw_new_name = ' '.join(args[1:]).strip()
+            if not raw_new_name:
+                await msg.reply_text(ds_name_usage)
+                return
+            is_reset = raw_new_name.lower() in ('reset', 'default')
+            target_name = None if is_reset else raw_new_name
+            ok = engine.set_rally_ds_name(target_name)
+            if ok is False:
+                if not getattr(engine, '_notifier', None):
+                    await msg.reply_text(f'❌ Invalid DS monster name. {ds_name_usage}')
+            elif not getattr(engine, '_notifier', None):
+                if is_reset:
+                    await msg.reply_text(f'✅ DS monster name reset to config default: {default_name}')
+                else:
+                    await msg.reply_text(f'✅ DS monster name set to: {raw_new_name}')
         elif cmd == '/setds' and args and args[0].lower() in ('daily', 'limit'):
             ds_daily_usage = 'Usage: /setds daily <count|off> (0 = off, e.g. /setds daily 20, /setds daily off)'
             if len(args) != 2:
@@ -1301,10 +1325,10 @@ class TelegramController:
                     'Also: /setde squads <2,3> | /setde daily <on|off|40>'
                 )
             elif is_ds:
-                label = get_rally_ds_name()
+                label = getattr(engine, 'rally_ds_name', None) or get_rally_ds_name()
                 usage = (
                     'Usage: /setds <enabled> <min,max>\nExample: /setds yes 15,30\n'
-                    'Also: /setds squads <2,3> | /setds daily <count|off>'
+                    'Also: /setds squads <2,3> | /setds daily <count|off> | /setds name <text|reset>'
                 )
             else:
                 label = 'Doom Walker'
