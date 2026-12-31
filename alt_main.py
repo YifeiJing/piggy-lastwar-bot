@@ -6402,7 +6402,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         nargs='?',
         const='auto',
         default='',
-        help='Run DSB Records capture & OCR on the first cycle (optional slot: auto, thu_members, fri_results, sat_results).',
+        help='Run DSB Records capture & OCR on the first cycle (optional slot: auto, signup, members, fri_results, sat_results).',
     )
     parser.add_argument(
         '--dsb-test',

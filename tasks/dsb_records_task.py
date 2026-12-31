@@ -41,6 +41,7 @@ DEFAULT_MAIN_MAIL_LOOKBACK_HOURS = 20.0
 DEFAULT_MAIL_LOOKAHEAD_HOURS = 24.0
 DEFAULT_SIGNUP_TIME_SLOTS = {'A': 1, 'B': 3}
 DEFAULT_SIGNUP_TAB_MAX_SWIPES = 4
+DEFAULT_RESULTS_MAX_PAGES = 20
 DEFAULT_SIGNUP_MAX_PAGES = 35
 DEFAULT_SIGNUP_MAX_RANK_EXPANDS = 12
 DEFAULT_SIGNUP_SCROLL_SWIPE = (450, 1100, 450, 750, 450)
@@ -60,19 +61,19 @@ DEFAULT_DSB_SCHEDULE = {
         'valid_until': '23:59',
         'once_per': 'week',
     },
-    'thu_members': {
+    'members': {
         'weekdays': [4],  # ISO Thursday
         'time': '12:00',
         'kind': 'members',
         'teams': ['A', 'B'],
-        'valid_until_next_day': '20:00',  # Window: Thu 11:00 ~ Fri 20:00 JST
+        'valid_until_next_day': '20:20',  # Window: Thu 11:00 ~ Fri 20:20 JST
     },
     'fri_results': {
         'weekdays': [5],  # ISO Friday
         'time': '20:30',
         'kind': 'results',
         'teams': ['A'],
-        'valid_until_next_day': '10:30',
+        'valid_until_next_day': '10:20',  # Window: Fri 20:30 ~ Sat 10:20 JST
     },
     'sat_results': {
         'weekdays': [6],  # ISO Saturday
@@ -93,20 +94,20 @@ DEFAULT_MAIN_DSB_SCHEDULE = {
         'valid_until': '23:59',
         'once_per': 'week',
     },
-    'thu_members': {
-        'weekdays': [5],  # ISO Friday 04:30 JST (inside Thu 11:00 ~ Fri 20:00 window)
+    'members': {
+        'weekdays': [5],  # ISO Friday 04:30 JST (inside Thu 11:00 ~ Fri 20:20 window)
         'time': '04:30',
         'kind': 'members',
         'teams': ['A', 'B'],
-        'valid_until': '20:00',
+        'valid_until': '20:20',
         'valid_until_next_day': None,
     },
     'fri_results': {
-        'weekdays': [6],  # ISO Saturday 04:30 JST (after Friday evening Team A battle)
+        'weekdays': [6],  # ISO Saturday 04:30 JST (inside Fri 20:30 ~ Sat 10:20 window)
         'time': '04:30',
         'kind': 'results',
         'teams': ['A'],
-        'valid_until': '10:30',
+        'valid_until': '10:20',
         'valid_until_next_day': None,
     },
     'sat_results': {
@@ -313,10 +314,16 @@ def normalize_dsb_config(raw_cfg: Optional[dict], *, mode: str = 'alt') -> dict:
     base_schedule = DEFAULT_MAIN_DSB_SCHEDULE if is_main else DEFAULT_DSB_SCHEDULE
     default_lookback = DEFAULT_MAIN_MAIL_LOOKBACK_HOURS if is_main else DEFAULT_MAIL_LOOKBACK_HOURS
     schedule: Dict[str, dict] = {}
+    # Backward compat: map legacy 'thu_members' key -> 'members'
+    norm_sched_raw: Dict[str, dict] = {}
+    for k, v in sched_raw.items():
+        if isinstance(v, dict):
+            canon_k = 'members' if str(k).strip() == 'thu_members' else str(k).strip()
+            norm_sched_raw[canon_k] = v
 
     for name, defaults in base_schedule.items():
         merged = deepcopy(defaults)
-        user_slot = sched_raw.get(name)
+        user_slot = norm_sched_raw.get(name)
         if isinstance(user_slot, dict):
             # If user explicitly supplied 'team' without 'teams', clear default 'teams' first
             if 'team' in user_slot and 'teams' not in user_slot:
@@ -346,7 +353,7 @@ def normalize_dsb_config(raw_cfg: Optional[dict], *, mode: str = 'alt') -> dict:
             )
         schedule[name] = merged
 
-    for extra_name, extra_val in sched_raw.items():
+    for extra_name, extra_val in norm_sched_raw.items():
         if extra_name in schedule or not isinstance(extra_val, dict):
             continue
         merged = deepcopy(extra_val)
@@ -391,6 +398,10 @@ def normalize_dsb_config(raw_cfg: Optional[dict], *, mode: str = 'alt') -> dict:
     except (TypeError, ValueError):
         signup_tab_max_swipes = DEFAULT_SIGNUP_TAB_MAX_SWIPES
     try:
+        results_max_pages = max(1, int(cfg.get('results_max_pages', DEFAULT_RESULTS_MAX_PAGES)))
+    except (TypeError, ValueError):
+        results_max_pages = DEFAULT_RESULTS_MAX_PAGES
+    try:
         signup_max_pages = max(1, int(cfg.get('signup_max_pages', DEFAULT_SIGNUP_MAX_PAGES)))
     except (TypeError, ValueError):
         signup_max_pages = DEFAULT_SIGNUP_MAX_PAGES
@@ -412,6 +423,7 @@ def normalize_dsb_config(raw_cfg: Optional[dict], *, mode: str = 'alt') -> dict:
         'mail_lookahead_hours': lookahead_h,
         'signup_time_slots': _normalize_signup_time_slots(cfg.get('signup_time_slots')),
         'signup_tab_max_swipes': signup_tab_max_swipes,
+        'results_max_pages': results_max_pages,
         'signup_max_pages': signup_max_pages,
         'signup_max_rank_expands': signup_max_rank_expands,
         'signup_scroll_swipe': _normalize_scroll_swipe(
@@ -792,6 +804,17 @@ def build_dsb_slot_instances_around(now_jst: datetime, dsb_cfg: dict) -> List[di
     return instances
 
 
+def resolve_results_slot_for_time(now_jst: datetime) -> str:
+    """Resolve 'results' task to 'fri_results' (Team A) or 'sat_results' (Team B).
+
+    Friday 20:30 JST to Saturday 10:20 JST -> 'fri_results' (Team A).
+    All other times -> 'sat_results' (Team B).
+    """
+    from core.alt_schedule import resolve_dsb_results_slot_for_time
+    slot = resolve_dsb_results_slot_for_time(to_jst(now_jst))
+    return slot if slot is not None else 'sat_results'
+
+
 def build_forced_dsb_slot(
     now_jst: datetime,
     dsb_cfg: dict,
@@ -803,6 +826,10 @@ def build_forced_dsb_slot(
     jst = to_jst(now_jst)
     cfg = normalize_dsb_config(dsb_cfg)
     slot_name = str(forced_slot or 'auto').strip()
+    if slot_name == 'thu_members':
+        slot_name = 'members'
+    if slot_name == 'results':
+        slot_name = resolve_results_slot_for_time(jst)
 
     norm_override: Optional[List[str]] = None
     if teams_override is not None:
@@ -925,10 +952,15 @@ def resolve_due_dsb_slot(
     completed = state_store.load().get('completed_slots', {}) if state_store else {}
     instances = build_dsb_slot_instances_around(jst, cfg)
 
+    from core.alt_schedule import is_dsb_datetime_in_window
     for inst in instances:
         if _is_dsb_slot_done(completed, inst):
             continue
+        if not is_dsb_datetime_in_window(inst['slot_name'], inst['start_dt']):
+            continue
         if inst['start_dt'] <= jst < inst['end_dt']:
+            if not is_dsb_datetime_in_window(inst['slot_name'], jst):
+                continue
             inst['wait_seconds'] = 0.0
             return inst
 
@@ -956,8 +988,11 @@ def compute_next_dsb_entries(
     completed = state_store.load().get('completed_slots', {}) if state_store else {}
     horizon_end = jst + timedelta(hours=max(1.0, float(horizon_hours)))
     entries: List[dict] = []
+    from core.alt_schedule import is_dsb_datetime_in_window
     for inst in build_dsb_slot_instances_around(jst, cfg):
         if _is_dsb_slot_done(completed, inst):
+            continue
+        if not is_dsb_datetime_in_window(inst['slot_name'], inst['start_dt']):
             continue
         if jst < inst['start_dt'] <= horizon_end:
             entries.append({
@@ -1771,8 +1806,10 @@ class DSBRecordsTask:
         team: str,
         out_dir: str,
         *,
-        max_pages: int = 15,
+        max_pages: Optional[int] = None,
     ) -> dict:
+        if max_pages is None:
+            max_pages = int(self.cfg.get('results_max_pages', DEFAULT_RESULTS_MAX_PAGES))
         self._open_activity_mail_list()
         self._find_and_open_latest_result_mail()
 

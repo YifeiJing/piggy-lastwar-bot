@@ -70,9 +70,9 @@ class TestDSBConfigAndHelpers(unittest.TestCase):
     def test_normalize_dsb_config_defaults_and_overrides(self):
         cfg = normalize_dsb_config({'enabled': True})
         self.assertTrue(cfg['enabled'])
-        self.assertEqual(cfg['schedule']['thu_members']['weekdays'], [4])
-        self.assertEqual(cfg['schedule']['thu_members']['time'], '12:00')
-        self.assertEqual(cfg['schedule']['thu_members']['teams'], ['A', 'B'])
+        self.assertEqual(cfg['schedule']['members']['weekdays'], [4])
+        self.assertEqual(cfg['schedule']['members']['time'], '12:00')
+        self.assertEqual(cfg['schedule']['members']['teams'], ['A', 'B'])
         self.assertEqual(cfg['schedule']['fri_results']['weekdays'], [5])
         self.assertEqual(cfg['schedule']['fri_results']['time'], '20:30')
         self.assertEqual(cfg['schedule']['fri_results']['teams'], ['A'])
@@ -198,7 +198,7 @@ class TestDSBScheduleMergingAndGuard(unittest.TestCase):
         collapsed = collapse_merged_entries(merged, merge_gap_seconds=900.0, pin_tie_window=0.0)
         self.assertEqual(len(collapsed), 1)
         self.assertTrue(collapsed[0]['pin'])
-        self.assertEqual(collapsed[0]['reason'], 'VS daily + DSB thu_members')
+        self.assertEqual(collapsed[0]['reason'], 'VS daily + DSB members')
         self.assertTrue(is_vs_schedule_entry(collapsed[0]))
 
     def test_skip_next_alt_cycle_blocks_dsb_slot_and_preserves_after_skipping_gather(self):
@@ -777,18 +777,20 @@ class TestDSBTelegramMainAndSupervisor(unittest.TestCase):
         ctrl._get_accessible_users = lambda _cid: None
         ctrl._can_access_user = lambda _cid, _uid: True
 
-        # 1) /record_dsb main B test -> queues one-shot dsb_records on main engine
-        msg_main = _FakeMsg('/record_dsb main B test')
+        # 1) /record_dsb main members test -> queues one-shot members on main engine (inside Thu 11:00~Fri 20:20)
+        ctrl._dsb_now_jst = lambda: datetime(2027, 1, 1, 12, 0, tzinfo=JST)  # Fri 12:00
+        msg_main = _FakeMsg('/record_dsb main members test')
         update_main = types.SimpleNamespace(
             effective_chat=types.SimpleNamespace(id=123),
             effective_message=msg_main,
             message=msg_main,
         )
         asyncio.run(ctrl._on_message(update_main, None))
-        self.assertEqual(eng.queued, [('dsb_records', {'dsb_slot': 'sat_results', 'dsb_test': True})])
-        self.assertTrue(any('sat_results' in r and 'TEST' in r for r in msg_main.replies))
+        self.assertEqual(eng.queued, [('dsb_records', {'dsb_slot': 'members', 'dsb_test': True})])
+        self.assertTrue(any('members' in r and 'TEST' in r for r in msg_main.replies))
 
-        # 2) /record_dsb alt A test -> writes .run_dsb_records trigger file
+        # 2) /record_dsb alt signup test -> writes .run_dsb_records trigger file (inside Tue 11:00~Thu 10:50)
+        ctrl._dsb_now_jst = lambda: datetime(2026, 12, 30, 20, 0, tzinfo=JST)  # Wed 20:00
         with tempfile.TemporaryDirectory() as tmp:
             trig = os.path.join(tmp, '.run_dsb_records')
             orig_fn = tc._run_dsb_records_trigger_path
@@ -796,7 +798,7 @@ class TestDSBTelegramMainAndSupervisor(unittest.TestCase):
             try:
                 tc._run_dsb_records_trigger_path = lambda: trig
                 os.environ['BOT_SUPERVISED'] = '1'
-                msg_alt = _FakeMsg('/record_dsb alt A test')
+                msg_alt = _FakeMsg('/record_dsb alt signup test')
                 update_alt = types.SimpleNamespace(
                     effective_chat=types.SimpleNamespace(id=123),
                     effective_message=msg_alt,
@@ -806,7 +808,7 @@ class TestDSBTelegramMainAndSupervisor(unittest.TestCase):
                 self.assertTrue(os.path.isfile(trig))
                 with open(trig, 'r', encoding='utf-8') as f:
                     payload = json.load(f)
-                self.assertEqual(payload, {'slot': 'fri_results', 'test': True})
+                self.assertEqual(payload, {'slot': 'signup', 'test': True})
                 self.assertTrue(any('Launching alt_main.py for DSB Records' in r for r in msg_alt.replies))
             finally:
                 tc._run_dsb_records_trigger_path = orig_fn
@@ -829,8 +831,8 @@ class TestDSBTelegramMainAndSupervisor(unittest.TestCase):
         main_cfg = extract_account_dsb_config(main_acc, mode='main')
         self.assertTrue(main_cfg['enabled'])
         self.assertEqual(main_cfg['mail_lookback_hours'], 20.0)
-        self.assertEqual(main_cfg['schedule']['thu_members']['weekdays'], [5])
-        self.assertEqual(main_cfg['schedule']['thu_members']['time'], '04:30')
+        self.assertEqual(main_cfg['schedule']['members']['weekdays'], [5])
+        self.assertEqual(main_cfg['schedule']['members']['time'], '04:30')
         self.assertEqual(main_cfg['schedule']['fri_results']['weekdays'], [6])
         self.assertEqual(main_cfg['schedule']['fri_results']['time'], '04:30')
         self.assertEqual(main_cfg['schedule']['sat_results']['weekdays'], [7])
@@ -919,14 +921,14 @@ class TestDSBSignupUnitAndOfflineOCR(unittest.TestCase):
         self.assertEqual(cfg['signup_time_slots'], {'A': 1, 'B': 3})
         self.assertFalse(cfg['schedule']['signup']['enabled'])
 
-        # Enable signup on Wed & Fri with once_per='day' and custom time slots
+        # Enable signup on Tue & Wed with once_per='day' and custom time slots (inside Tue 11:00 ~ Thu 10:50)
         cfg2 = normalize_dsb_config({
             'enabled': True,
             'signup_time_slots': {'A': 2, 'B': 1},
             'schedule': {
                 'signup': {
                     'enabled': True,
-                    'weekdays': [3, 5],
+                    'weekdays': [2, 3],
                     'time': '20:00',
                     'once_per': 'day',
                 },
@@ -946,24 +948,24 @@ class TestDSBSignupUnitAndOfflineOCR(unittest.TestCase):
         forced_ab = build_forced_dsb_slot(now_wed, cfg2, forced_slot='signup', is_test=False, teams_override=['A', 'B'])
         self.assertFalse(forced_ab['skip_completed_mark'])
 
-        # once_per='day' allows Friday after Wednesday completed
+        # once_per='day' allows Wednesday after Tuesday completed
         with tempfile.TemporaryDirectory() as tmp:
             store = DSBRecordsStateStore(os.path.join(tmp, 'dsb_state.json'))
             store.save({
                 'version': 1,
                 'active_slot': None,
                 'completed_slots': {
-                    'signup:2026-12-30': {
+                    'signup:2026-12-29': {
                         'slot_name': 'signup',
                         'week': '2026-12-28',
                         'kind': 'signup',
                     },
                 },
             })
-            fri_2005 = datetime(2027, 1, 1, 20, 5, 0, tzinfo=JST)
-            due_fri = resolve_due_dsb_slot(fri_2005, cfg2, state_store=store)
-            self.assertIsNotNone(due_fri)
-            self.assertEqual(due_fri['slot_name'], 'signup')
+            wed_2005 = datetime(2026, 12, 30, 20, 5, 0, tzinfo=JST)
+            due_wed = resolve_due_dsb_slot(wed_2005, cfg2, state_store=store)
+            self.assertIsNotNone(due_wed)
+            self.assertEqual(due_wed['slot_name'], 'signup')
 
     def test_signup_merge_dedup_and_rank_order(self):
         p1 = [
@@ -1127,9 +1129,67 @@ class TestDSBSignupUnitAndOfflineOCR(unittest.TestCase):
             self.assertEqual([r['role'] for r in rows], ['main', 'main', 'main'])
             self.assertEqual([r['power'] for r in rows], ['101.3', '86.8', '86.2'])
 
-    def test_telegram_record_dsb_signup_routes_to_main_and_alt(self):
+    def test_telegram_record_dsb_unified_tasks_and_results_time_window(self):
         import asyncio
         import telegram_controller as tc
+        from tasks.dsb_records_task import DEFAULT_RESULTS_MAX_PAGES, resolve_results_slot_for_time
+
+        # Verify 20-page results limit default
+        self.assertEqual(DEFAULT_RESULTS_MAX_PAGES, 20)
+        self.assertEqual(normalize_dsb_config({'enabled': True})['results_max_pages'], 20)
+
+        # Verify strict weekly JST windows for all 4 slots:
+        # signup: Tue 11:00 ~ Thu 10:50 | members: Thu 11:00 ~ Fri 20:20
+        # fri_results: Fri 20:30 ~ Sat 10:20 | sat_results: Sat 10:30 ~ Mon 11:00
+        from core.alt_schedule import (
+            is_dsb_datetime_in_window,
+            resolve_dsb_results_slot_for_time,
+            validate_dsb_schedule_windows,
+        )
+        # 2026-12-29=Tue, 12-30=Wed, 12-31=Thu, 2027-01-01=Fri, 01-02=Sat, 01-03=Sun, 01-04=Mon
+        self.assertFalse(is_dsb_datetime_in_window('signup', datetime(2026, 12, 29, 10, 59, tzinfo=JST)))
+        self.assertTrue(is_dsb_datetime_in_window('signup', datetime(2026, 12, 29, 11, 0, tzinfo=JST)))
+        self.assertTrue(is_dsb_datetime_in_window('signup', datetime(2026, 12, 31, 10, 50, tzinfo=JST)))
+        self.assertFalse(is_dsb_datetime_in_window('signup', datetime(2026, 12, 31, 10, 51, tzinfo=JST)))
+
+        self.assertFalse(is_dsb_datetime_in_window('members', datetime(2026, 12, 31, 10, 59, tzinfo=JST)))
+        self.assertTrue(is_dsb_datetime_in_window('members', datetime(2026, 12, 31, 11, 0, tzinfo=JST)))
+        self.assertTrue(is_dsb_datetime_in_window('members', datetime(2027, 1, 1, 20, 20, tzinfo=JST)))
+        self.assertFalse(is_dsb_datetime_in_window('members', datetime(2027, 1, 1, 20, 21, tzinfo=JST)))
+
+        self.assertIsNone(resolve_dsb_results_slot_for_time(datetime(2027, 1, 1, 20, 29, tzinfo=JST)))
+        self.assertEqual(resolve_dsb_results_slot_for_time(datetime(2027, 1, 1, 20, 30, tzinfo=JST)), 'fri_results')
+        self.assertEqual(resolve_dsb_results_slot_for_time(datetime(2027, 1, 2, 10, 20, tzinfo=JST)), 'fri_results')
+        self.assertIsNone(resolve_dsb_results_slot_for_time(datetime(2027, 1, 2, 10, 25, tzinfo=JST)))
+        self.assertEqual(resolve_dsb_results_slot_for_time(datetime(2027, 1, 2, 10, 30, tzinfo=JST)), 'sat_results')
+        self.assertEqual(resolve_dsb_results_slot_for_time(datetime(2027, 1, 4, 11, 0, tzinfo=JST)), 'sat_results')
+        self.assertIsNone(resolve_dsb_results_slot_for_time(datetime(2027, 1, 4, 11, 1, tzinfo=JST)))
+
+        # Schedule config validation catches out-of-window schedules
+        bad_errs = validate_dsb_schedule_windows(
+            {
+                'enabled': True,
+                'schedule': {
+                    'members': {'weekdays': [4], 'time': '04:30'},  # before Thu 11:00!
+                },
+            },
+            mode='alt',
+            account_label='alt1',
+        )
+        self.assertEqual(len(bad_errs), 1)
+        self.assertIn('members', bad_errs[0])
+        # Default alt & main schedules are all valid
+        self.assertEqual(validate_dsb_schedule_windows({'enabled': True}, mode='alt'), [])
+        self.assertEqual(validate_dsb_schedule_windows({'enabled': True}, mode='main'), [])
+
+        # build_forced_dsb_slot with forced_slot='results' resolves Team A vs Team B cleanly
+        cfg = normalize_dsb_config({'enabled': True})
+        slot_a = build_forced_dsb_slot(datetime(2027, 1, 1, 21, 0, tzinfo=JST), cfg, forced_slot='results')
+        self.assertEqual(slot_a['slot_name'], 'fri_results')
+        self.assertEqual(slot_a['teams'], ['A'])
+        slot_b = build_forced_dsb_slot(datetime(2027, 1, 2, 10, 30, tzinfo=JST), cfg, forced_slot='results')
+        self.assertEqual(slot_b['slot_name'], 'sat_results')
+        self.assertEqual(slot_b['teams'], ['B'])
 
         class _FakeMsg:
             def __init__(self, text):
@@ -1154,17 +1214,42 @@ class TestDSBSignupUnitAndOfflineOCR(unittest.TestCase):
         ctrl._get_accessible_users = lambda _cid: None
         ctrl._can_access_user = lambda _cid, _uid: True
 
-        # main A test
-        msg_m = _FakeMsg('/record_dsb_signup main A test')
+        # Missing task -> prints usage
+        msg_missing = _FakeMsg('/record_dsb main')
+        upd_missing = types.SimpleNamespace(
+            effective_chat=types.SimpleNamespace(id=123),
+            effective_message=msg_missing,
+            message=msg_missing,
+        )
+        asyncio.run(ctrl._on_message(upd_missing, None))
+        self.assertEqual(eng.queued, [])
+        self.assertTrue(any('signup|members|results' in r for r in msg_missing.replies))
+
+        # Out-of-window one-off /record_dsb signup on Friday -> immediate error, nothing queued
+        ctrl._dsb_now_jst = lambda: datetime(2027, 1, 1, 12, 0, tzinfo=JST)  # Fri 12:00
+        msg_oow = _FakeMsg('/record_dsb main signup test')
+        upd_oow = types.SimpleNamespace(
+            effective_chat=types.SimpleNamespace(id=123),
+            effective_message=msg_oow,
+            message=msg_oow,
+        )
+        asyncio.run(ctrl._on_message(upd_oow, None))
+        self.assertEqual(eng.queued, [])
+        self.assertTrue(any('Cannot run /record_dsb signup' in r for r in msg_oow.replies))
+
+        # main signup test (inside Tue 11:00 ~ Thu 10:50)
+        ctrl._dsb_now_jst = lambda: datetime(2026, 12, 30, 20, 0, tzinfo=JST)  # Wed 20:00
+        msg_m = _FakeMsg('/record_dsb main signup test')
         upd_m = types.SimpleNamespace(
             effective_chat=types.SimpleNamespace(id=123),
             effective_message=msg_m,
             message=msg_m,
         )
         asyncio.run(ctrl._on_message(upd_m, None))
-        self.assertEqual(eng.queued, [('dsb_records', {'dsb_slot': 'signup', 'dsb_test': True, 'dsb_teams': ['A']})])
+        self.assertEqual(eng.queued, [('dsb_records', {'dsb_slot': 'signup', 'dsb_test': True})])
 
-        # alt B test
+        # alt members test (inside Thu 11:00 ~ Fri 20:20)
+        ctrl._dsb_now_jst = lambda: datetime(2027, 1, 1, 12, 0, tzinfo=JST)  # Fri 12:00
         with tempfile.TemporaryDirectory() as tmp:
             trig = os.path.join(tmp, '.run_dsb_records')
             orig_fn = tc._run_dsb_records_trigger_path
@@ -1172,7 +1257,7 @@ class TestDSBSignupUnitAndOfflineOCR(unittest.TestCase):
             try:
                 tc._run_dsb_records_trigger_path = lambda: trig
                 os.environ['BOT_SUPERVISED'] = '1'
-                msg_a = _FakeMsg('/record_dsb_signup alt B test')
+                msg_a = _FakeMsg('/record_dsb alt members test')
                 upd_a = types.SimpleNamespace(
                     effective_chat=types.SimpleNamespace(id=123),
                     effective_message=msg_a,
@@ -1181,7 +1266,7 @@ class TestDSBSignupUnitAndOfflineOCR(unittest.TestCase):
                 asyncio.run(ctrl._on_message(upd_a, None))
                 with open(trig, 'r', encoding='utf-8') as f:
                     payload = json.load(f)
-                self.assertEqual(payload, {'slot': 'signup', 'teams': ['B'], 'test': True})
+                self.assertEqual(payload, {'slot': 'members', 'test': True})
             finally:
                 tc._run_dsb_records_trigger_path = orig_fn
                 if orig_sup is None:

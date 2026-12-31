@@ -154,8 +154,7 @@ COMMAND_SPECS: Tuple[CommandSpec, ...] = (
     CommandSpec('run', 'Run a single task once (/run <task>)', 'main_ipc'),
     CommandSpec('shield', 'Activate Base Shield (/shield main|alt)', 'hybrid'),
     CommandSpec('shield_alt', 'Activate Base Shield on alt bot', 'supervisor_ipc', admin_only=True, requires_supervised=True, in_menu=False),
-    CommandSpec('record_dsb', 'Run DSB capture/OCR (/record_dsb main|alt [A|B] [test])', 'hybrid'),
-    CommandSpec('record_dsb_signup', 'Run DSB signup capture/OCR (/record_dsb_signup main|alt [A|B|all] [test])', 'hybrid'),
+    CommandSpec('record_dsb', 'Run DSB capture/OCR (/record_dsb uid signup|members|results [test])', 'hybrid'),
     # Status & Logs
     CommandSpec('status', 'Engine state & screenshot (/status [alt])', 'hybrid'),
     CommandSpec('report', 'Stats and settings (text)', 'main_ipc'),
@@ -835,6 +834,26 @@ class TelegramGateway:
             except Exception as exc:
                 print(f'[-] Failed to register Telegram commands for chat {chat_id}: {exc}')
 
+        # Validate configured DSB schedules across main & alt accounts on startup/reboot
+        try:
+            import config as _cfg
+            from core.alt_schedule import validate_dsb_accounts_schedules
+            dsb_errs = validate_dsb_accounts_schedules(getattr(_cfg, 'ACCOUNTS', []) or [])
+            if dsb_errs:
+                err_msg = '❌ DSB schedule config error:\n' + '\n'.join(f'• {e}' for e in dsb_errs)
+                for cid in sorted(self._all_authorized_chat_ids()):
+                    if self._get_accessible_users(cid) is not None:
+                        continue
+                    try:
+                        await _call_tg_with_retry(
+                            lambda c=cid, t=err_msg: bot.send_message(chat_id=c, text=t),
+                            label='dsb_schedule_validation',
+                        )
+                    except Exception as exc:
+                        print(f'[-] Failed to send DSB schedule error to chat {cid}: {exc}')
+        except Exception as exc:
+            print(f'[-] DSB schedule startup validation failed: {exc}')
+
     def help_text(self, chat_id: int = 0) -> str:
         accessible = self._accessible_main_uids(chat_id) if chat_id else self._main_uids
         user_cmds = ''
@@ -854,8 +873,7 @@ class TelegramGateway:
             '/kill — abort the running task (dead-loop rescue)\n'
             f"/run <task> — run once: {', '.join(self._task_names)}\n"
             '/shield <main|alt|user_id> [12,8,24] — activate Base Shield now (optional priority)\n'
-            '/record_dsb <main|alt|uid> [A|B] [test] — DSB results\n'
-            '/record_dsb_signup <main|alt|uid> [A|B|all] [test] — DSB signup\n'
+            '/record_dsb <main|alt|uid> <signup|members|results> [test] — DSB capture/OCR\n'
             '/reboot [start|alt|tg] — restart main, alt, or tg gateway\n'
             '\n'
             '📊 Status & Logs (Main Bot):\n'
@@ -1226,10 +1244,6 @@ class TelegramGateway:
 
         if cmd == '/record_dsb':
             await self._handle_record_dsb(args, msg, chat_id)
-            return
-
-        if cmd == '/record_dsb_signup':
-            await self._handle_record_dsb_signup(args, msg, chat_id)
             return
 
         if cmd == '/reboot':
@@ -1605,34 +1619,58 @@ class TelegramGateway:
         return None
 
     async def _handle_record_dsb(self, args: list, msg, chat_id: int):
-        usage = 'Usage: /record_dsb <main|alt|user_id> [A|B|members|auto] [test]'
-        if not args or not str(args[0]).strip():
+        usage = 'Usage: /record_dsb <main|alt|user_id> <signup|members|results> [test]'
+        if len(args) < 2 or not str(args[0]).strip() or not str(args[1]).strip():
             await msg.reply_text(usage)
             return
         target = str(args[0]).strip()
         target_low = target.lower()
         extra_tokens = [str(a).strip().lower() for a in args[1:] if str(a).strip()]
         is_test = False
-        slot_token = None
-        slot_aliases = {
-            'a': 'fri_results',
-            'teama': 'fri_results',
-            'team_a': 'fri_results',
-            'b': 'sat_results',
-            'teamb': 'sat_results',
-            'team_b': 'sat_results',
-            'members': 'thu_members',
-            'auto': 'auto',
+        task_token = None
+        task_aliases = {
+            'signup': 'signup',
+            'members': 'members',
+            'results': 'results',
         }
         for tok in extra_tokens:
-            if tok == 'test':
+            if tok == 'test' and not is_test:
                 is_test = True
-            elif tok in slot_aliases and slot_token is None:
-                slot_token = slot_aliases[tok]
+            elif tok in task_aliases and task_token is None:
+                task_token = task_aliases[tok]
             else:
                 await msg.reply_text(f"❌ Invalid argument '{tok}'. {usage}")
                 return
-        slot = slot_token or 'auto'
+        if task_token is None:
+            await msg.reply_text(usage)
+            return
+
+        from datetime import datetime, timedelta, timezone
+        from core.alt_schedule import (
+            DSB_SLOT_WINDOW_LABELS,
+            is_dsb_datetime_in_window,
+            resolve_dsb_results_slot_for_time,
+        )
+        now_fn = getattr(self, '_dsb_now_jst', None)
+        now_jst = now_fn() if callable(now_fn) else datetime.now(timezone(timedelta(hours=9)))
+        now_lbl = now_jst.strftime('%a %H:%M JST')
+        if task_token == 'results':
+            slot = resolve_dsb_results_slot_for_time(now_jst)
+            if slot is None:
+                await msg.reply_text(
+                    f"❌ Cannot run /record_dsb results right now ({now_lbl}).\n"
+                    f"Valid windows: fri_results ({DSB_SLOT_WINDOW_LABELS['fri_results']}) "
+                    f"or sat_results ({DSB_SLOT_WINDOW_LABELS['sat_results']})."
+                )
+                return
+        else:
+            if not is_dsb_datetime_in_window(task_token, now_jst):
+                await msg.reply_text(
+                    f"❌ Cannot run /record_dsb {task_token} right now ({now_lbl}).\n"
+                    f"Valid window: {DSB_SLOT_WINDOW_LABELS[task_token]}."
+                )
+                return
+            slot = task_token
         test_suffix = ' (TEST mode)' if is_test else ''
 
         if target_low == 'alt' or target_low in self._get_alt_user_ids():
@@ -1680,101 +1718,6 @@ class TelegramGateway:
             if not res.get('has_notifier'):
                 await msg.reply_text(
                     f'📊 Queued DSB Records ({slot}{test_suffix}) for {uid} (will run after the current task finishes).'
-                )
-            return
-
-        await msg.reply_text(f"❌ Unknown DSB target '{args[0]}'. {usage}")
-
-    async def _handle_record_dsb_signup(self, args: list, msg, chat_id: int):
-        usage = 'Usage: /record_dsb_signup <main|alt|user_id> [A|B|all] [test]'
-        if not args or not str(args[0]).strip():
-            await msg.reply_text(usage)
-            return
-        target = str(args[0]).strip()
-        target_low = target.lower()
-        extra_tokens = [str(a).strip().lower() for a in args[1:] if str(a).strip()]
-        is_test = False
-        teams_choice = None
-        team_aliases = {
-            'a': ['A'],
-            'teama': ['A'],
-            'team_a': ['A'],
-            'b': ['B'],
-            'teamb': ['B'],
-            'team_b': ['B'],
-            'ab': ['A', 'B'],
-            'all': ['A', 'B'],
-            'both': ['A', 'B'],
-        }
-        for tok in extra_tokens:
-            if tok == 'test' and not is_test:
-                is_test = True
-            elif tok in team_aliases and teams_choice is None:
-                teams_choice = list(team_aliases[tok])
-            else:
-                await msg.reply_text(f"❌ Invalid argument '{tok}'. {usage}")
-                return
-        teams = teams_choice or ['A', 'B']
-        teams_label = ','.join(teams)
-        test_suffix = ' (TEST mode)' if is_test else ''
-
-        if target_low == 'alt' or target_low in self._get_alt_user_ids():
-            if self._get_accessible_users(chat_id) is not None:
-                await msg.reply_text('⛔ Admin access required for /record_dsb_signup alt.')
-                return
-            if os.environ.get('BOT_SUPERVISED') != '1':
-                await msg.reply_text('⚠️ /record_dsb_signup alt requires running under supervisor.py (BOT_SUPERVISED=1).')
-                return
-            try:
-                await asyncio.to_thread(
-                    _write_run_dsb_records_trigger, _run_dsb_records_trigger_path(), 'signup', is_test, teams
-                )
-            except Exception as exc:
-                await msg.reply_text(f'❌ Failed to request DSB Signup run: {exc}')
-                return
-            await msg.reply_text(
-                f'📊 Launching alt_main.py for DSB Signup ({teams_label}{test_suffix}) without stopping main.py.'
-            )
-            return
-
-        matched_uid = self._match_main_uid(target)
-        if matched_uid is not None:
-            if not self._can_access_user(chat_id, matched_uid):
-                await msg.reply_text(f"⛔ You don't have access to '{matched_uid}'.")
-                return
-            res = await self._call_main(
-                'engine.run',
-                {
-                    'uid': matched_uid,
-                    'task': 'dsb_records',
-                    'queue': True,
-                    'kwargs': {'dsb_slot': 'signup', 'dsb_test': is_test, 'dsb_teams': teams},
-                },
-                timeout=IPC_FAST_TIMEOUT,
-            )
-            if not res.get('has_notifier'):
-                await msg.reply_text(
-                    f"📊 Queued DSB Signup ({teams_label}{test_suffix}) for '{matched_uid}' (will run after the current task finishes)."
-                )
-            return
-
-        if target_low == 'main':
-            uid = await self._require_uid_for_chat(msg, chat_id)
-            if uid is None:
-                return
-            res = await self._call_main(
-                'engine.run',
-                {
-                    'uid': uid,
-                    'task': 'dsb_records',
-                    'queue': True,
-                    'kwargs': {'dsb_slot': 'signup', 'dsb_test': is_test, 'dsb_teams': teams},
-                },
-                timeout=IPC_FAST_TIMEOUT,
-            )
-            if not res.get('has_notifier'):
-                await msg.reply_text(
-                    f'📊 Queued DSB Signup ({teams_label}{test_suffix}) for {uid} (will run after the current task finishes).'
                 )
             return
 

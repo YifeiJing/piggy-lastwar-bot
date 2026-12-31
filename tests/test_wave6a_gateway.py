@@ -516,8 +516,12 @@ class TestGatewayAndBridgeIntegration(unittest.TestCase):
                 await gw._dispatch('/setgather', ['levels', '6,10'], msg, 100)
                 await gw._dispatch('/setds', ['name', '鐵血戰車'], msg, 100)
                 await gw._dispatch('/shield', ['main', '12,8'], msg, 100)
-                await gw._dispatch('/record_dsb', ['acct2', 'A', 'test'], msg, 100)
-                await gw._dispatch('/record_dsb_signup', ['acct1', 'B'], msg, 100)
+                from datetime import datetime, timedelta, timezone
+                _jst = timezone(timedelta(hours=9))
+                gw._dsb_now_jst = lambda: datetime(2027, 1, 1, 12, 0, tzinfo=_jst)  # Fri 12:00 (members valid)
+                await gw._dispatch('/record_dsb', ['acct2', 'members', 'test'], msg, 100)
+                gw._dsb_now_jst = lambda: datetime(2026, 12, 30, 20, 0, tzinfo=_jst)  # Wed 20:00 (signup valid)
+                await gw._dispatch('/record_dsb', ['acct1', 'signup'], msg, 100)
                 await gw._dispatch('/squads', [], msg, 100)
 
                 self.assertIn(('start_loop',), self.eng1.calls)
@@ -525,8 +529,8 @@ class TestGatewayAndBridgeIntegration(unittest.TestCase):
                 self.assertIn(('set_gather_levels', [10, 9, 8, 7, 6]), self.eng1.calls)
                 self.assertIn(('set_rally_ds_name', '鐵血戰車'), self.eng1.calls)
                 self.assertIn(('queue_task', 'shield', {'shield_priority': [12, 8]}), self.eng1.calls)
-                self.assertIn(('queue_task', 'dsb_records', {'dsb_slot': 'fri_results', 'dsb_test': True}), self.eng2.calls)
-                self.assertIn(('queue_task', 'dsb_records', {'dsb_slot': 'signup', 'dsb_test': False, 'dsb_teams': ['B']}), self.eng1.calls)
+                self.assertIn(('queue_task', 'dsb_records', {'dsb_slot': 'members', 'dsb_test': True}), self.eng2.calls)
+                self.assertIn(('queue_task', 'dsb_records', {'dsb_slot': 'signup', 'dsb_test': False}), self.eng1.calls)
 
                 # Non-blocking /kill while slow screenshot holds _screenshot_guard()
                 ss_entered = threading.Event()

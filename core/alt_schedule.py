@@ -87,10 +87,144 @@ _DEFAULT_VS_SCHEDULE = {
 
 _DEFAULT_DSB_SCHEDULE = {
     'signup': {'weekdays': [], 'time': '20:00', 'kind': 'signup', 'teams': ['A', 'B'], 'enabled': False, 'once_per': 'week'},
-    'thu_members': {'weekdays': [4], 'time': '12:00', 'kind': 'members', 'teams': ['A', 'B']},
+    'members': {'weekdays': [4], 'time': '12:00', 'kind': 'members', 'teams': ['A', 'B']},
     'fri_results': {'weekdays': [5], 'time': '20:30', 'kind': 'results', 'teams': ['A']},
     'sat_results': {'weekdays': [6], 'time': '10:30', 'kind': 'results', 'teams': ['B']},
 }
+
+_DEFAULT_MAIN_DSB_SCHEDULE = {
+    'signup': {'weekdays': [], 'time': '20:00', 'kind': 'signup', 'teams': ['A', 'B'], 'enabled': False, 'once_per': 'week'},
+    'members': {'weekdays': [5], 'time': '04:30', 'kind': 'members', 'teams': ['A', 'B']},
+    'fri_results': {'weekdays': [6], 'time': '04:30', 'kind': 'results', 'teams': ['A']},
+    'sat_results': {'weekdays': [7], 'time': '04:30', 'kind': 'results', 'teams': ['B']},
+}
+
+# Strict weekly valid windows (JST, inclusive): (start_wd, start_h, start_m, end_wd, end_h, end_m)
+# ISO weekday: 1=Mon .. 7=Sun. Windows where start > end wrap across Sunday -> Monday.
+DSB_SLOT_VALID_WINDOWS = {
+    'signup': (2, 11, 0, 4, 10, 50),        # Tue 11:00 ~ Thu 10:50 JST
+    'members': (4, 11, 0, 5, 20, 20),       # Thu 11:00 ~ Fri 20:20 JST
+    'fri_results': (5, 20, 30, 6, 10, 20),  # Fri 20:30 ~ Sat 10:20 JST
+    'sat_results': (6, 10, 30, 1, 11, 0),   # Sat 10:30 ~ Mon 11:00 JST
+}
+
+DSB_SLOT_WINDOW_LABELS = {
+    'signup': 'Tue 11:00 ~ Thu 10:50 JST',
+    'members': 'Thu 11:00 ~ Fri 20:20 JST',
+    'fri_results': 'Fri 20:30 ~ Sat 10:20 JST',
+    'sat_results': 'Sat 10:30 ~ Mon 11:00 JST',
+}
+
+_DSB_WD_NAMES = {1: 'Mon', 2: 'Tue', 3: 'Wed', 4: 'Thu', 5: 'Fri', 6: 'Sat', 7: 'Sun'}
+
+
+def canonicalize_dsb_slot_name(slot_name: str) -> str:
+    """Map legacy 'thu_members' alias to canonical 'members'."""
+    s = str(slot_name or '').strip()
+    return 'members' if s == 'thu_members' else s
+
+
+def is_dsb_weekday_time_in_window(slot_name: str, iso_weekday: int, hour: int, minute: int) -> bool:
+    """Return True if (iso_weekday, hour, minute) JST falls within the slot's valid weekly window."""
+    canon = canonicalize_dsb_slot_name(slot_name)
+    win = DSB_SLOT_VALID_WINDOWS.get(canon)
+    if win is None:
+        return True
+    s_wd, s_h, s_m, e_wd, e_h, e_m = win
+    t = (int(iso_weekday) - 1) * 1440 + int(hour) * 60 + int(minute)
+    start = (s_wd - 1) * 1440 + s_h * 60 + s_m
+    end = (e_wd - 1) * 1440 + e_h * 60 + e_m
+    if start <= end:
+        return start <= t <= end
+    return t >= start or t <= end
+
+
+def is_dsb_datetime_in_window(slot_name: str, dt_jst: datetime) -> bool:
+    """Return True if dt_jst falls within slot_name's valid weekly JST window."""
+    jst = dt_jst.astimezone(JST) if dt_jst.tzinfo is not None else dt_jst.replace(tzinfo=JST)
+    return is_dsb_weekday_time_in_window(slot_name, jst.isoweekday(), jst.hour, jst.minute)
+
+
+def resolve_dsb_results_slot_for_time(dt_jst: datetime) -> Optional[str]:
+    """Resolve 'results' at dt_jst -> 'fri_results' (Team A), 'sat_results' (Team B), or None if out of window."""
+    if is_dsb_datetime_in_window('fri_results', dt_jst):
+        return 'fri_results'
+    if is_dsb_datetime_in_window('sat_results', dt_jst):
+        return 'sat_results'
+    return None
+
+
+def _parse_hhmm_tuple(raw_time: str) -> Optional[Tuple[int, int]]:
+    parts = str(raw_time or '').strip().split(':')
+    if len(parts) < 2:
+        return None
+    try:
+        h, m = int(parts[0]), int(parts[1])
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        return None
+    return h, m
+
+
+def validate_dsb_schedule_windows(dsb_cfg: Optional[dict], *, mode: str = 'alt', account_label: str = '') -> List[str]:
+    """Validate enabled DSB schedule slots against their strict weekly JST windows."""
+    if not isinstance(dsb_cfg, dict) or not bool(dsb_cfg.get('enabled', False)):
+        return []
+    defaults = _DEFAULT_MAIN_DSB_SCHEDULE if str(mode or '').lower() == 'main' else _DEFAULT_DSB_SCHEDULE
+    raw_sched = dsb_cfg.get('schedule') if isinstance(dsb_cfg.get('schedule'), dict) else {}
+    # Normalize legacy 'thu_members' key -> 'members'
+    norm_raw: dict = {}
+    for k, v in raw_sched.items():
+        if isinstance(v, dict):
+            norm_raw[canonicalize_dsb_slot_name(k)] = v
+
+    prefix = f'[{account_label}] ' if account_label else ''
+    errors: List[str] = []
+    for slot_name, base_slot in defaults.items():
+        override = norm_raw.get(slot_name) or {}
+        eff = dict(base_slot)
+        eff.update(override)
+        if not bool(eff.get('enabled', True)):
+            continue
+        wds = eff.get('weekdays') or []
+        t_str = str(eff.get('time') or '').strip()
+        hm = _parse_hhmm_tuple(t_str)
+        if not wds or hm is None:
+            continue
+        h, m = hm
+        for wd in wds:
+            try:
+                wd_i = int(wd)
+            except (TypeError, ValueError):
+                continue
+            if not (1 <= wd_i <= 7):
+                continue
+            if not is_dsb_weekday_time_in_window(slot_name, wd_i, h, m):
+                wd_lbl = _DSB_WD_NAMES.get(wd_i, str(wd_i))
+                win_lbl = DSB_SLOT_WINDOW_LABELS.get(slot_name, '')
+                errors.append(
+                    f"{prefix}DSB schedule '{slot_name}' ({wd_lbl} {h:02d}:{m:02d} JST) "
+                    f"is outside valid window ({win_lbl})."
+                )
+    return errors
+
+
+def validate_dsb_accounts_schedules(accounts: Sequence[dict]) -> List[str]:
+    """Validate DSB schedule windows across all main and alt accounts in config.ACCOUNTS."""
+    errors: List[str] = []
+    for acc in (accounts or ()):
+        if not isinstance(acc, dict):
+            continue
+        uid = str(acc.get('user_id') or '').strip() or 'default'
+        mode = str(acc.get('mode', 'main') or 'main').strip().lower()
+        if mode == 'alt':
+            dsb_cfg = acc.get('dsb_records')
+        else:
+            tasks = acc.get('tasks') if isinstance(acc.get('tasks'), dict) else {}
+            dsb_cfg = tasks.get('dsb_records') if isinstance(tasks.get('dsb_records'), dict) else acc.get('dsb_records')
+        errors.extend(validate_dsb_schedule_windows(dsb_cfg, mode=mode, account_label=uid))
+    return errors
 
 
 def is_finite_number(val) -> bool:

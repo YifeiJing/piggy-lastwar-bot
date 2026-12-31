@@ -3080,6 +3080,7 @@ class BotEngine:
             daily_donate_count = self._daily_alliance_donate_count
             daily_donate_done = self._daily_donate_done_date
             shield_cfg = dict(self._shield_cfg)
+            dsb_cfg = copy.deepcopy(self._dsb_cfg)
         daily_de_joined = self._get_today_de_count()
         daily_ds_joined = self._get_today_ds_count()
 
@@ -3211,6 +3212,23 @@ class BotEngine:
             for d in (shield_cfg.get('priority') or [int(shield_cfg.get('duration_hours', 24))])
         )
         shield_line = f"{shield_icon} shield ({sh_wds} {sh_time}, {sh_prio}): {'ON' if shield_enabled else 'OFF'}"
+        dsb_enabled = bool(dsb_cfg.get('enabled', False))
+        dsb_icon = '✅' if dsb_enabled else '❌'
+        if dsb_enabled:
+            dsb_sched = dsb_cfg.get('schedule') if isinstance(dsb_cfg.get('schedule'), dict) else {}
+            dsb_parts = []
+            for s_name in ('signup', 'members', 'fri_results', 'sat_results'):
+                sc = dsb_sched.get(s_name)
+                if not isinstance(sc, dict) or not bool(sc.get('enabled', True)):
+                    continue
+                s_wds = '/'.join(wd_names.get(int(w), str(w)) for w in (sc.get('weekdays') or []))
+                s_time = str(sc.get('time') or '')
+                if s_wds and s_time:
+                    dsb_parts.append(f"{s_name} {s_wds} {s_time}")
+            dsb_detail = f" ({', '.join(dsb_parts)})" if dsb_parts else ''
+            dsb_line = f"{dsb_icon} dsb_records{dsb_detail}: ON"
+        else:
+            dsb_line = f"{dsb_icon} dsb_records: OFF"
         recover_icon = '✅' if mode != 'off' else '❌'
         recover_line = f"{recover_icon} recover: {mode}"
         if recent > 0:
@@ -3222,6 +3240,8 @@ class BotEngine:
             + donate_line
             + '\n'
             + shield_line
+            + '\n'
+            + dsb_line
             + '\n'
             + recover_line
         )

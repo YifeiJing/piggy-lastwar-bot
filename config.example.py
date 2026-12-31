@@ -54,7 +54,7 @@ ACCOUNTS = [
             },
             'dsb_records': {
                 'enabled': False,             # Automated DSB schedule on main (shares state with alt; enable on only one)
-                # Default main schedule (JST): Thu 04:30 (A+B members), Sat 04:30 (Team A results), Sun 04:30 (Team B results)
+                # Default main schedule (JST): Fri 04:30 (A+B members), Sat 04:30 (Team A results), Sun 04:30 (Team B results)
                 # Override 'schedule' or 'mail_lookback_hours' (default 20h for main) if needed.
             },
             'gather': {
@@ -202,19 +202,19 @@ ACCOUNTS = [
     #                 'valid_until': '23:59',
     #                 'once_per': 'week',    # 'week' or 'day'
     #             },
-    #             'thu_members': {
+    #             'members': {
     #                 'weekdays': [4],       # ISO Thursday
     #                 'time': '12:00',       # JST (merges with VS daily at 12:00; runs right after VS)
     #                 'kind': 'members',
     #                 'teams': ['A', 'B'],
-    #                 'valid_until_next_day': '20:00',  # Window: Thu 11:00 ~ Fri 20:00 JST
+    #                 'valid_until_next_day': '20:20',  # Window: Thu 11:00 ~ Fri 20:20 JST
     #             },
     #             'fri_results': {
     #                 'weekdays': [5],       # ISO Friday
     #                 'time': '20:30',       # JST
     #                 'kind': 'results',
     #                 'teams': ['A'],        # Or 'team': 'A' (configurable)
-    #                 'valid_until_next_day': '10:30',
+    #                 'valid_until_next_day': '10:20',  # Window: Fri 20:30 ~ Sat 10:20 JST
     #             },
     #             'sat_results': {
     #                 'weekdays': [6],       # ISO Saturday
