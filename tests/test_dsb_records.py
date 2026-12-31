@@ -676,14 +676,20 @@ class TestDSBTelegramMainAndSupervisor(unittest.TestCase):
             with open(flag_path, 'w', encoding='utf-8') as f:
                 json.dump({'slot': 'fri_results', 'test': True}, f)
             parsed = supervisor._consume_run_dsb_flag(flag_path)
-            self.assertEqual(parsed, ('fri_results', True))
+            self.assertEqual(parsed, ('fri_results', True, None))
             self.assertFalse(os.path.exists(flag_path))
 
+            # With optional teams list
+            with open(flag_path, 'w', encoding='utf-8') as f:
+                json.dump({'slot': 'signup', 'teams': ['A'], 'test': True}, f)
+            parsed2 = supervisor._consume_run_dsb_flag(flag_path)
+            self.assertEqual(parsed2, ('signup', True, ['A']))
+
         dsb_args, slot = supervisor._extract_dsb_launch_args(
-            ['--share-location', '--run-dsb-records', 'sat_results', '--dsb-test']
+            ['--share-location', '--run-dsb-records', 'signup', '--dsb-teams', 'A', '--dsb-test']
         )
-        self.assertEqual(dsb_args, ['--run-dsb-records', 'sat_results', '--dsb-test'])
-        self.assertEqual(slot, 'sat_results')
+        self.assertEqual(dsb_args, ['--run-dsb-records', 'signup', '--dsb-teams', 'A', '--dsb-test'])
+        self.assertEqual(slot, 'signup')
 
         child = supervisor._ChildState(
             name='alt',
@@ -905,6 +911,208 @@ class TestDSBTelegramMainAndSupervisor(unittest.TestCase):
             self.assertTrue(any('Scheduled DSB Records (sat_results) complete: 20 rows (3 page(s))' in n for n in notices))
             # Second check immediately sees completed state and returns False
             self.assertFalse(eng._run_scheduled_dsb_check())
+
+
+class TestDSBSignupUnitAndOfflineOCR(unittest.TestCase):
+    def test_signup_config_once_per_and_partial_manual_isolation(self):
+        cfg = normalize_dsb_config({'enabled': True})
+        self.assertEqual(cfg['signup_time_slots'], {'A': 1, 'B': 3})
+        self.assertFalse(cfg['schedule']['signup']['enabled'])
+
+        # Enable signup on Wed & Fri with once_per='day' and custom time slots
+        cfg2 = normalize_dsb_config({
+            'enabled': True,
+            'signup_time_slots': {'A': 2, 'B': 1},
+            'schedule': {
+                'signup': {
+                    'enabled': True,
+                    'weekdays': [3, 5],
+                    'time': '20:00',
+                    'once_per': 'day',
+                },
+            },
+        })
+        self.assertEqual(cfg2['signup_time_slots'], {'A': 2, 'B': 1})
+        self.assertTrue(cfg2['schedule']['signup']['enabled'])
+
+        # Partial manual run (only A when default is A,B) uses manual: key & skip_completed_mark=True
+        now_wed = datetime(2026, 12, 30, 20, 5, 0, tzinfo=JST)
+        forced_a = build_forced_dsb_slot(now_wed, cfg2, forced_slot='signup', is_test=False, teams_override=['A'])
+        self.assertEqual(forced_a['teams'], ['A'])
+        self.assertTrue(forced_a['skip_completed_mark'])
+        self.assertTrue(forced_a['slot_key'].startswith('manual:signup:A:'))
+
+        # Full manual run (A,B) does NOT skip completed mark
+        forced_ab = build_forced_dsb_slot(now_wed, cfg2, forced_slot='signup', is_test=False, teams_override=['A', 'B'])
+        self.assertFalse(forced_ab['skip_completed_mark'])
+
+        # once_per='day' allows Friday after Wednesday completed
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DSBRecordsStateStore(os.path.join(tmp, 'dsb_state.json'))
+            store.save({
+                'version': 1,
+                'active_slot': None,
+                'completed_slots': {
+                    'signup:2026-12-30': {
+                        'slot_name': 'signup',
+                        'week': '2026-12-28',
+                        'kind': 'signup',
+                    },
+                },
+            })
+            fri_2005 = datetime(2027, 1, 1, 20, 5, 0, tzinfo=JST)
+            due_fri = resolve_due_dsb_slot(fri_2005, cfg2, state_store=store)
+            self.assertIsNotNone(due_fri)
+            self.assertEqual(due_fri['slot_name'], 'signup')
+
+    def test_signup_merge_dedup_and_rank_order(self):
+        p1 = [
+            {'rank': 'R5', 'name': 'BossOne', 'power': '130.5'},
+            {'rank': 'R4', 'name': 'ψ魔靈Ψ', 'power': '111.5'},
+            {'rank': 'R4', 'name': '随心Mitsui', 'power': '105.2'},
+        ]
+        # Page 2 has overlap + 1-char OCR wobble on 随心Mitsui + new R3
+        p2 = [
+            {'rank': 'R4', 'name': '随心Mitsu1', 'power': '105.2'},
+            {'rank': 'R3', 'name': 'Kryvial', 'power': '98'},
+        ]
+        merged = DSBRecordsTask.merge_signup_pages([p1, p2])
+        self.assertEqual(len(merged), 4)
+        self.assertEqual([r['rank'] for r in merged], ['R5', 'R4', 'R4', 'R3'])
+        self.assertEqual(merged[2]['name'], '随心Mitsui')
+
+        # Unified signup.csv merge across Team A and Team B -> team in {'A', 'B', 'A|B'}
+        team_b = [
+            {'rank': 'R4', 'name': '随心Mitsui', 'power': '105.2'},
+            {'rank': 'R3', 'name': 'OnlyB', 'power': '70.5'},
+        ]
+        unified = DSBRecordsTask.merge_signup_teams({'A': merged, 'B': team_b})
+        by_name = {r['name']: r for r in unified}
+        self.assertEqual(by_name['BossOne']['team'], 'A')
+        self.assertEqual(by_name['随心Mitsui']['team'], 'A|B')
+        self.assertEqual(by_name['OnlyB']['team'], 'B')
+        self.assertEqual(by_name['OnlyB']['power'], '70.5')
+
+    def test_real_signup_screenshots_triangle_dropdown_and_ocr(self):
+        req = (
+            'MuMu-20261226-234926-729.png',
+            'MuMu-20261229-012526-753.png',
+            'MuMu-20261229-012536-883.png',
+            'MuMu-20261229-012551-648.png',
+            'MuMu-20261229-012616-060.png',
+        )
+        for name in req:
+            if not os.path.isfile(os.path.join(ASSETS_TMP_DIR, name)):
+                self.skipTest(f'Reference screenshot missing: {name}')
+
+        ocr = OCREngine.shared()
+        with tempfile.TemporaryDirectory() as tmp:
+            task = DSBRecordsTask(
+                driver=_FakeDriver([_tagged_frame(0)]),
+                dsb_cfg={'enabled': True},
+                assets_dir=ASSETS_DIR,
+                dsb_output_dir=tmp,
+                state_path=os.path.join(tmp, 'state.json'),
+                ocr_engine=ocr,
+            )
+
+            # 1) 729 -> Special Event page with 沙漠戰場 tab
+            img_729 = _read_img(os.path.join(ASSETS_TMP_DIR, 'MuMu-20261226-234926-729.png'))
+            self.assertTrue(task._is_on_special_event_page(img_729))
+            tab_pt = task._find_dsb_tab_in_special_event(img_729)
+            self.assertIsNotNone(tab_pt)
+            self.assertTrue(300 <= tab_pt[0] <= 520 and 120 <= tab_pt[1] <= 200)
+
+            # 2) 753 -> Welcome popup detected
+            img_753 = _read_img(os.path.join(ASSETS_TMP_DIR, 'MuMu-20261229-012526-753.png'))
+            self.assertTrue(task._is_welcome_popup_visible(img_753))
+
+            # 3) 883 -> DSB event page detected
+            img_883 = _read_img(os.path.join(ASSETS_TMP_DIR, 'MuMu-20261229-012536-883.png'))
+            self.assertTrue(task._is_on_dsb_event_page(img_883))
+
+            # 4) 648 -> R5 collapsed (▲) detected, R4 expanded (▼) NOT detected; OCR parses R4 members
+            img_648 = _read_img(os.path.join(ASSETS_TMP_DIR, 'MuMu-20261229-012551-648.png'))
+            self.assertTrue(task._is_on_signup_modal(img_648))
+            collapsed = task._detect_collapsed_triangles(img_648)
+            self.assertEqual(len(collapsed), 1, f'Expected only R5 collapsed ▲, got {collapsed}')
+            self.assertTrue(670 <= collapsed[0][1] <= 725)
+
+            rows, active_rk = DSBRecordsTask.parse_signup_page(img_648, ocr_engine=ocr)
+            self.assertEqual(active_rk, 'R4')
+            self.assertGreaterEqual(len(rows), 2)
+            for r in rows:
+                self.assertEqual(r['rank'], 'R4')
+                self.assertGreater(float(r['power']), 0.0)
+
+            # 5) 060 -> 3 dropdown time slots detected in top-to-bottom order
+            img_060 = _read_img(os.path.join(ASSETS_TMP_DIR, 'MuMu-20261229-012616-060.png'))
+            self.assertTrue(task._is_time_dropdown_open(img_060))
+            opts = task._extract_time_dropdown_options(img_060)
+            self.assertEqual(len(opts), 3, f'Expected 3 time options, got {opts}')
+            self.assertTrue(opts[0][1] < opts[1][1] < opts[2][1])
+
+    def test_telegram_record_dsb_signup_routes_to_main_and_alt(self):
+        import asyncio
+        import telegram_controller as tc
+
+        class _FakeMsg:
+            def __init__(self, text):
+                self.text = text
+                self.replies = []
+
+            async def reply_text(self, text, **kw):
+                self.replies.append(text)
+
+        class _FakeEngine:
+            def __init__(self, uid='player1'):
+                self.user_id = uid
+                self._notifier = None
+                self.queued = []
+
+            def queue_task(self, name, **kwargs):
+                self.queued.append((name, kwargs))
+
+        eng = _FakeEngine('player1')
+        ctrl = tc.TelegramController({'player1': eng})
+        ctrl._is_authorized = lambda _cid: True
+        ctrl._get_accessible_users = lambda _cid: None
+        ctrl._can_access_user = lambda _cid, _uid: True
+
+        # main A test
+        msg_m = _FakeMsg('/record_dsb_signup main A test')
+        upd_m = types.SimpleNamespace(
+            effective_chat=types.SimpleNamespace(id=123),
+            effective_message=msg_m,
+            message=msg_m,
+        )
+        asyncio.run(ctrl._on_message(upd_m, None))
+        self.assertEqual(eng.queued, [('dsb_records', {'dsb_slot': 'signup', 'dsb_test': True, 'dsb_teams': ['A']})])
+
+        # alt B test
+        with tempfile.TemporaryDirectory() as tmp:
+            trig = os.path.join(tmp, '.run_dsb_records')
+            orig_fn = tc._run_dsb_records_trigger_path
+            orig_sup = os.environ.get('BOT_SUPERVISED')
+            try:
+                tc._run_dsb_records_trigger_path = lambda: trig
+                os.environ['BOT_SUPERVISED'] = '1'
+                msg_a = _FakeMsg('/record_dsb_signup alt B test')
+                upd_a = types.SimpleNamespace(
+                    effective_chat=types.SimpleNamespace(id=123),
+                    effective_message=msg_a,
+                    message=msg_a,
+                )
+                asyncio.run(ctrl._on_message(upd_a, None))
+                with open(trig, 'r', encoding='utf-8') as f:
+                    payload = json.load(f)
+                self.assertEqual(payload, {'slot': 'signup', 'teams': ['B'], 'test': True})
+            finally:
+                tc._run_dsb_records_trigger_path = orig_fn
+                if orig_sup is None:
+                    os.environ.pop('BOT_SUPERVISED', None)
+                else:
+                    os.environ['BOT_SUPERVISED'] = orig_sup
 
 
 if __name__ == '__main__':

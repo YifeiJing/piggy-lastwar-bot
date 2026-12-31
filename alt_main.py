@@ -4194,6 +4194,7 @@ def run_cycle(
     vs_task_cls=VSRecordsTask,
     run_dsb_records_slot: str = '',
     dsb_test: bool = False,
+    run_dsb_teams: Optional[Sequence[str]] = None,
     dsb_task_cls=DSBRecordsTask,
     report_fn: Optional[Callable[[str], object]] = None,
     photo_report_fn: Optional[Callable[[object, str], object]] = None,
@@ -4412,6 +4413,12 @@ def run_cycle(
     forced_vs_slot = str(run_vs_records_slot or '').strip() or None
     forced_vs_target_day = str(vs_target_day or '').strip() or None
     forced_dsb_slot = str(run_dsb_records_slot or '').strip() or None
+    if isinstance(run_dsb_teams, str):
+        forced_dsb_teams = [t.strip().upper() for t in run_dsb_teams.split(',') if t.strip()] or None
+    elif isinstance(run_dsb_teams, (list, tuple)):
+        forced_dsb_teams = [str(t).strip().upper() for t in run_dsb_teams if str(t).strip()] or None
+    else:
+        forced_dsb_teams = None
     pre_due_vs = resolve_due_vs_slot(
         to_jst(now_fn() if now_fn else None),
         vs_cfg,
@@ -5134,6 +5141,7 @@ def run_cycle(
                 state_store=dsb_state_store,
                 forced_slot=forced_dsb_slot,
                 is_test=bool(dsb_test),
+                teams_override=forced_dsb_teams,
             )
             if due_dsb is not None and float(due_dsb.get('wait_seconds', 0.0) or 0.0) > 0:
                 dsb_wait_s = float(due_dsb['wait_seconds'])
@@ -5841,6 +5849,7 @@ def run_loop(
     vs_test_first_cycle: bool = False,
     run_dsb_records_first_cycle: str = '',
     dsb_test_first_cycle: bool = False,
+    dsb_teams_first_cycle: Optional[str] = None,
     supervised: Optional[bool] = None,
     now_epoch_fn: Callable[[], float] = time.time,
 ) -> int:
@@ -5912,6 +5921,10 @@ def run_loop(
             'dsb_test' in csig.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
         )
+        accepts_dsb_teams = (
+            'run_dsb_teams' in csig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
+        )
         accepts_supervisor_stop_path = (
             'supervisor_stop_path' in csig.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in csig.parameters.values())
@@ -5931,6 +5944,7 @@ def run_loop(
         accepts_vs_test = False
         accepts_dsb_slot = False
         accepts_dsb_test = False
+        accepts_dsb_teams = False
         accepts_supervisor_stop_path = False
         accepts_supervisor_busy_path = False
 
@@ -5999,6 +6013,11 @@ def run_loop(
                     else ''
                 )
                 target_dsb_test = bool(dsb_test_first_cycle and not dsb_slot_once[idx])
+                target_dsb_teams = (
+                    str(dsb_teams_first_cycle or '').strip() or None
+                    if not dsb_slot_once[idx]
+                    else None
+                )
                 dsb_slot_once[idx] = True
                 extra_kwargs = {}
                 if accepts_force_share:
@@ -6019,6 +6038,8 @@ def run_loop(
                     extra_kwargs['run_dsb_records_slot'] = target_dsb_slot
                 if accepts_dsb_test and target_dsb_test:
                     extra_kwargs['dsb_test'] = True
+                if accepts_dsb_teams and target_dsb_teams:
+                    extra_kwargs['run_dsb_teams'] = target_dsb_teams
                 if accepts_supervisor_stop_path and paths.get('supervisor_stop_path'):
                     extra_kwargs['supervisor_stop_path'] = paths['supervisor_stop_path']
                 if accepts_supervisor_busy_path and paths.get('supervisor_busy_path'):
@@ -6379,6 +6400,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         help='Mark forced DSB Records run as a test (week_*_test dir and isolated test: slot key).',
     )
     parser.add_argument(
+        '--dsb-teams',
+        default='',
+        help='Optional comma-separated DSB teams override (e.g. A, B, or A,B).',
+    )
+    parser.add_argument(
         '--crash-report',
         default='',
         help='Capture crash screenshot, close game app, send Telegram crash alert, and exit 0.',
@@ -6470,6 +6496,7 @@ def main(
             vs_test_first_cycle=bool(getattr(args, 'vs_test', False)),
             run_dsb_records_first_cycle=str(getattr(args, 'run_dsb_records', '') or '').strip(),
             dsb_test_first_cycle=bool(getattr(args, 'dsb_test', False)),
+            dsb_teams_first_cycle=str(getattr(args, 'dsb_teams', '') or '').strip() or None,
         )
     finally:
         _restore_signal_handlers(prev_handlers)

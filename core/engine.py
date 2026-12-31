@@ -3300,9 +3300,11 @@ class BotEngine:
             )
         elif name == 'dsb_records':
             slot_s = str(kwargs.get('dsb_slot') or 'auto')
+            teams_arg = kwargs.get('dsb_teams')
+            teams_s = f" {','.join(teams_arg)}" if isinstance(teams_arg, (list, tuple)) and teams_arg else ''
             test_s = ' [TEST]' if kwargs.get('dsb_test') else ''
             self._notify(
-                f"🕒 Task '{name}' ({slot_s}{test_s}) queued — it will run when the current task finishes."
+                f"🕒 Task '{name}' ({slot_s}{teams_s}{test_s}) queued — it will run when the current task finishes."
             )
         else:
             self._notify(f"🕒 Task '{name}' queued — it will run when the current task finishes.")
@@ -3835,6 +3837,7 @@ class BotEngine:
         shield_priority=None,
         dsb_slot: str = 'auto',
         dsb_test: bool = False,
+        dsb_teams: Optional[List[str]] = None,
     ):
         self.kill_event.clear()
         with self._config_lock:
@@ -3881,6 +3884,7 @@ class BotEngine:
                     getattr(task, 'cfg', normalize_dsb_config({'enabled': True})),
                     forced_slot=str(dsb_slot or 'auto'),
                     is_test=bool(dsb_test),
+                    teams_override=dsb_teams,
                 )
                 if forced_slot is None:
                     self._notify(f"❌ Unknown DSB slot '{dsb_slot}'.")

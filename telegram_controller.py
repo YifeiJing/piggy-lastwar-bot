@@ -137,6 +137,7 @@ _BASE_BOT_COMMANDS = (
     ('run', 'Run a single task once (/run <task>)'),
     ('shield', 'Activate Base Shield (/shield main|alt)'),
     ('record_dsb', 'Run DSB capture/OCR (/record_dsb main|alt [A|B] [test])'),
+    ('record_dsb_signup', 'Run DSB signup capture/OCR (/record_dsb_signup main|alt [A|B|all] [test])'),
     # Status & Logs
     ('status', 'Engine state & screenshot (/status [alt])'),
     ('report', 'Stats and settings (text)'),
@@ -211,8 +212,11 @@ def _write_run_dsb_records_trigger(
     path: str,
     slot: str,
     is_test: bool = False,
+    teams: Optional[Sequence[str]] = None,
 ) -> None:
     payload = {'slot': str(slot)}
+    if teams:
+        payload['teams'] = [str(t).strip().upper() for t in teams if str(t).strip()]
     if is_test:
         payload['test'] = True
     atomic_write_json(
@@ -786,8 +790,9 @@ class TelegramController:
             '/kill — abort the running task (dead-loop rescue)\n'
             f"/run <task> — run once: {', '.join(TASK_MAP)}\n"
             '/shield <main|alt|user_id> [12,8,24] — activate Base Shield now (optional priority)\n'
-            '/record_dsb <main|alt|uid> [A|B] [test] — DSB capture/OCR\n'
-            '/reboot [start|alt] — restart main.py (paused, or start/-s) or alt_main.py (alt)\n'
+            '/record_dsb <main|alt|uid> [A|B] [test] — DSB results\n'
+            '/record_dsb_signup <main|alt|uid> [A|B|all] [test] — DSB signup\n'
+            '/reboot [start|alt] — restart main or alt\n'
             '\n'
             '📊 Status & Logs (Main Bot):\n'
             '/status — engine state + screenshot\n'
@@ -2083,6 +2088,112 @@ class TelegramController:
                     uid_label = getattr(engine, 'user_id', '') or 'main'
                     await msg.reply_text(
                         f"📊 Queued DSB Records ({slot}{test_suffix}) for {uid_label} (will run after the current task finishes)."
+                    )
+                return
+
+            await msg.reply_text(f"❌ Unknown DSB target '{args[0]}'. {usage}")
+        elif cmd == '/record_dsb_signup':
+            usage = 'Usage: /record_dsb_signup <main|alt|user_id> [A|B|all] [test]'
+            if not args or not str(args[0]).strip():
+                await msg.reply_text(usage)
+                return
+            target = str(args[0]).strip()
+            target_low = target.lower()
+            extra_tokens = [str(a).strip().lower() for a in args[1:] if str(a).strip()]
+            is_test = False
+            teams_choice = None
+            team_aliases = {
+                'a': ['A'],
+                'teama': ['A'],
+                'team_a': ['A'],
+                'b': ['B'],
+                'teamb': ['B'],
+                'team_b': ['B'],
+                'ab': ['A', 'B'],
+                'all': ['A', 'B'],
+                'both': ['A', 'B'],
+            }
+            for tok in extra_tokens:
+                if tok == 'test' and not is_test:
+                    is_test = True
+                elif tok in team_aliases and teams_choice is None:
+                    teams_choice = list(team_aliases[tok])
+                else:
+                    await msg.reply_text(f"❌ Invalid argument '{tok}'. {usage}")
+                    return
+            teams = teams_choice or ['A', 'B']
+            teams_label = ','.join(teams)
+            test_suffix = ' (TEST mode)' if is_test else ''
+
+            if target_low == 'alt' or target_low in self._get_alt_user_ids():
+                if self._get_accessible_users(chat_id) is not None:
+                    await msg.reply_text('⛔ Admin access required for /record_dsb_signup alt.')
+                    return
+                if os.environ.get('BOT_SUPERVISED') != '1':
+                    await msg.reply_text(
+                        '⚠️ /record_dsb_signup alt requires running under supervisor.py (BOT_SUPERVISED=1).'
+                    )
+                    return
+                trigger_path = _run_dsb_records_trigger_path()
+                try:
+                    await asyncio.to_thread(
+                        _write_run_dsb_records_trigger,
+                        trigger_path,
+                        'signup',
+                        is_test,
+                        teams,
+                    )
+                except Exception as e:
+                    await msg.reply_text(f'❌ Failed to request DSB Signup run: {e}')
+                    return
+                await msg.reply_text(
+                    f'📊 Launching alt_main.py for DSB Signup ({teams_label}{test_suffix}) without stopping main.py.'
+                )
+                return
+
+            matched_uid = None
+            if target in self.engines:
+                matched_uid = target
+            else:
+                for uid in self.engines:
+                    if str(uid).lower() == target_low:
+                        matched_uid = uid
+                        break
+
+            def _dispatch_engine_dsb_signup(eng):
+                if hasattr(eng, 'queue_task'):
+                    eng.queue_task('dsb_records', dsb_slot='signup', dsb_test=is_test, dsb_teams=teams)
+                else:
+                    eng.run_task('dsb_records', dsb_slot='signup', dsb_test=is_test, dsb_teams=teams)
+
+            if matched_uid is not None:
+                if not self._can_access_user(chat_id, matched_uid):
+                    await msg.reply_text(f"⛔ You don't have access to '{matched_uid}'.")
+                    return
+                target_engine = self.engines[matched_uid]
+                _dispatch_engine_dsb_signup(target_engine)
+                if not getattr(target_engine, '_notifier', None):
+                    await msg.reply_text(
+                        f"📊 Queued DSB Signup ({teams_label}{test_suffix}) for '{matched_uid}' (will run after the current task finishes)."
+                    )
+                return
+
+            if target_low == 'main':
+                if engine is None:
+                    accessible = self._accessible_engine_uids(chat_id)
+                    if not accessible:
+                        await msg.reply_text('⛔ You have no access to any account.')
+                    else:
+                        await msg.reply_text(
+                            f'⚠️ Select an account first.\n'
+                            f'/setuser <user_id>  available: {", ".join(accessible)}'
+                        )
+                    return
+                _dispatch_engine_dsb_signup(engine)
+                if not getattr(engine, '_notifier', None):
+                    uid_label = getattr(engine, 'user_id', '') or 'main'
+                    await msg.reply_text(
+                        f"📊 Queued DSB Signup ({teams_label}{test_suffix}) for {uid_label} (will run after the current task finishes)."
                     )
                 return
 

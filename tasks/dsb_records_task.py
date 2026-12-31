@@ -40,10 +40,26 @@ DEFAULT_MAX_AGE_DAYS = 90
 DEFAULT_MAIL_LOOKBACK_HOURS = 4.0
 DEFAULT_MAIN_MAIL_LOOKBACK_HOURS = 20.0
 DEFAULT_MAIL_LOOKAHEAD_HOURS = 24.0
+DEFAULT_SIGNUP_TIME_SLOTS = {'A': 1, 'B': 3}
+DEFAULT_SIGNUP_TAB_MAX_SWIPES = 4
+DEFAULT_SIGNUP_MAX_PAGES = 35
+DEFAULT_SIGNUP_MAX_RANK_EXPANDS = 12
+DEFAULT_SIGNUP_SCROLL_SWIPE = (450, 1100, 450, 750, 450)
+DEFAULT_SIGNUP_SETTLE_DELAY = 0.6
 
 VALID_TEAMS = ('A', 'B')
+SIGNUP_RANK_ORDER = {'R5': 0, 'R4': 1, 'R3': 2, 'R2': 3, 'R1': 4}
 
 DEFAULT_DSB_SCHEDULE = {
+    'signup': {
+        'enabled': False,
+        'weekdays': [],
+        'time': '20:00',
+        'kind': 'signup',
+        'teams': ['A', 'B'],
+        'valid_until': '23:59',
+        'once_per': 'week',
+    },
     'thu_members': {
         'weekdays': [4],  # ISO Thursday
         'time': '12:00',
@@ -68,6 +84,15 @@ DEFAULT_DSB_SCHEDULE = {
 }
 
 DEFAULT_MAIN_DSB_SCHEDULE = {
+    'signup': {
+        'enabled': False,
+        'weekdays': [],
+        'time': '20:00',
+        'kind': 'signup',
+        'teams': ['A', 'B'],
+        'valid_until': '23:59',
+        'once_per': 'week',
+    },
     'thu_members': {
         'weekdays': [4],  # ISO Thursday 04:30 JST
         'time': '04:30',
@@ -99,16 +124,43 @@ DSB_MAIL_TIMESTAMP_AREA = (220, 1340, 680, 1415)
 DSB_RESULTS_HEADER_AREA = (200, 360, 700, 1330)
 DSB_RESULTS_LIST_AREA = (40, 375, 860, 1345)
 
-# Thursday Flow A regions (special_event_entry verified; event tabs & roster ROIs TODO M5)
+# Verified DSB Special Event & Signup regions (900x1600)
 DSB_SPECIAL_EVENT_SCAN_AREA = (650, 150, 900, 1100)
-DSB_EVENT_TABS_AREA = (40, 120, 860, 420)  # TODO(M5): calibrate from Thursday event screenshot
-DSB_MEMBERS_LIST_AREA = (40, 300, 860, 1400)  # TODO(M5): calibrate from Thursday roster screenshot
+DSB_EVENT_TABS_AREA = (20, 100, 880, 210)
+DSB_SPECIAL_EVENT_HEADER_AREA = (0, 0, 300, 90)
+DSB_SIGNUP_TITLE_AREA = (15, 210, 420, 305)
+DSB_SELECT_MEMBERS_BTN_AREA = (450, 1445, 755, 1575)
+DSB_WELCOME_POPUP_AREA = (140, 540, 800, 1160)
+DSB_SIGNUP_MODAL_TITLE_AREA = (220, 130, 690, 240)
+DSB_SIGNUP_LIST_AREA = (60, 625, 845, 1240)
+DSB_SIGNUP_BADGE_COL_AREA = (70, 625, 140, 1240)
+DSB_SIGNUP_TRIANGLE_COL_AREA = (770, 625, 840, 1240)
+DSB_TIME_DROPDOWN_LIST_AREA = (130, 515, 815, 765)
+DSB_TIME_DROPDOWN_HEADER_AREA = (340, 445, 600, 510)
+DSB_MEMBERS_LIST_AREA = DSB_SIGNUP_LIST_AREA
 
 TEMPLATE_EMAIL_ENTRY = 'email_entry.png'
 TEMPLATE_SPECIAL_EVENT_ENTRY = 'special_event_entry.png'
+TEMPLATE_SPECIAL_EVENT_ENTRIES = ('special_event_entry.png', 'special_event_entry_2.png')
+TEMPLATE_DSB_EVENT_TAB = 'dsb_event_tab.png'
+TEMPLATE_DSB_SELECT_MEMBERS_BTN = 'dsb_select_members_btn.png'
+TEMPLATE_DSB_BACK_BTN = 'dsb_back_btn.png'
+TEMPLATE_DSB_WELCOME_POPUP_STAMP = 'dsb_welcome_popup_stamp.png'
+TEMPLATE_DSB_TIME_DROPDOWN_BTN = 'dsb_time_dropdown_btn.png'
+TEMPLATE_DSB_GROUP_COLLAPSED_TRI = 'dsb_group_collapsed_tri.png'
+TEMPLATE_DSB_GROUP_EXPANDED_TRI = 'dsb_group_expanded_tri.png'
 
 EMAIL_ACTIVITY_KEYWORDS = ('活動', '活动')
 DSB_EVENT_KEYWORDS = ('沙漠風暴', '沙漠风暴', '沙漠戰場', '沙漠战场')
+DSB_SIGNUP_TITLE_KEYWORDS = ('沙漠風暴戰場', '沙漠风暴战场')
+DSB_SIGNUP_MODAL_KEYWORDS = ('選擇參戰人員', '选择参战人员', '選擇成員', '选择成员')
+DSB_SELECT_MEMBERS_KEYWORDS = ('選擇成員', '选择成员')
+DSB_WELCOME_POPUP_KEYWORDS = ('並肩戰鬥', '并肩战斗', '移入')
+DSB_TIME_DROPDOWN_HEADER_KEYWORDS = ('當地時間', '当地时间')
+DSB_SIGNUP_IGNORE_WORDS = (
+    '作戰指揮', '作战指挥', '參戰人員', '参战人员', '替補', '替补',
+    '搜索成員', '搜索成员', '請求出戰', '请求出战', '主力', '後備', '后备',
+)
 DSB_RESULT_MAIL_EVENT_KEYWORDS = ('沙漠風暴', '沙漠风暴')
 DSB_RESULT_MAIL_RESULT_KEYWORDS = ('戰鬥結果', '战斗结果')
 DSB_PERSONAL_SCORE_KEYWORDS = ('個人積分', '个人积分')
@@ -126,6 +178,11 @@ DSB_RESULTS_HEADER_IGNORE_WORDS = (
 _ALLIANCE_TAG_RE = re.compile(r'^\s*(?:\[[^\]]{1,12}\]|【[^】]{1,12}】)\s*')
 _SCORE_TOKEN_RE = re.compile(r'^\d{1,3}(?:,\d{3})*$|^\d+$')
 _TIMESTAMP_RE = re.compile(r'(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})')
+_SIGNUP_POWER_RE = re.compile(
+    r'(?:英雄)?[總总]?[戰战][鬥斗]力[:：\s]*([0-9]+(?:\.[0-9]+)?\s*[KMBkmb]?)'
+)
+_SIGNUP_TIME_RANGE_RE = re.compile(r'\d{1,2}:\d{2}\s*[~～\-]\s*\d{1,2}:\d{2}')
+_SIGNUP_COUNT_RE = re.compile(r'^\d+\s*/\s*\d+$')
 
 
 class DSBRecordsError(RuntimeError):
@@ -196,6 +253,41 @@ def _normalize_time_str(raw_val, default_val: Optional[str]) -> Optional[str]:
         return default_val
 
 
+def _normalize_signup_time_slots(raw_slots) -> Dict[str, int]:
+    """Normalize 1-based signup time slot indices for teams A/B (defaults A=1, B=3)."""
+    out = dict(DEFAULT_SIGNUP_TIME_SLOTS)
+    if not isinstance(raw_slots, dict):
+        return out
+    for team in VALID_TEAMS:
+        raw_val = raw_slots.get(team, raw_slots.get(team.lower()))
+        if raw_val is None:
+            continue
+        if isinstance(raw_val, bool):
+            print(f"[!] [DSB] Invalid signup_time_slots[{team!r}]={raw_val!r} — using default {out[team]}.")
+            continue
+        try:
+            iv = int(raw_val)
+        except (TypeError, ValueError):
+            print(f"[!] [DSB] Invalid signup_time_slots[{team!r}]={raw_val!r} — using default {out[team]}.")
+            continue
+        if iv >= 1:
+            out[team] = iv
+        else:
+            print(f"[!] [DSB] signup_time_slots[{team!r}]={iv} must be >= 1 — using default {out[team]}.")
+    return out
+
+
+def _normalize_scroll_swipe(raw_swipe) -> Tuple[int, int, int, int, int]:
+    if isinstance(raw_swipe, (list, tuple)) and len(raw_swipe) == 5:
+        try:
+            vals = tuple(int(v) for v in raw_swipe)
+            if vals[4] > 0:
+                return vals  # type: ignore[return-value]
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_SIGNUP_SCROLL_SWIPE
+
+
 def normalize_dsb_config(raw_cfg: Optional[dict], *, mode: str = 'alt') -> dict:
     """Merge user account dsb_records config with defaults (mode='alt' or 'main')."""
     cfg = deepcopy(raw_cfg) if isinstance(raw_cfg, dict) else {}
@@ -213,12 +305,16 @@ def normalize_dsb_config(raw_cfg: Optional[dict], *, mode: str = 'alt') -> dict:
             if 'team' in user_slot and 'teams' not in user_slot:
                 merged.pop('teams', None)
             merged.update(deepcopy(user_slot))
+        default_enabled = bool(defaults.get('enabled', True))
+        merged['enabled'] = bool(merged.get('enabled', default_enabled))
         merged['weekdays'] = _normalize_weekdays(merged.get('weekdays'), defaults['weekdays'])
         merged['time'] = _normalize_time_str(merged.get('time'), defaults['time']) or defaults['time']
         kind = str(merged.get('kind', defaults['kind']) or defaults['kind']).strip().lower()
-        merged['kind'] = kind if kind in ('members', 'results') else defaults['kind']
+        merged['kind'] = kind if kind in ('members', 'results', 'signup') else defaults['kind']
         merged['teams'] = _normalize_teams(merged, defaults['teams'])
         merged.pop('team', None)
+        once_per = str(merged.get('once_per', defaults.get('once_per', 'week')) or 'week').strip().lower()
+        merged['once_per'] = once_per if once_per in ('week', 'day') else 'week'
         if 'valid_until' in merged:
             merged['valid_until'] = _normalize_time_str(
                 merged.get('valid_until'), defaults.get('valid_until')
@@ -233,12 +329,15 @@ def normalize_dsb_config(raw_cfg: Optional[dict], *, mode: str = 'alt') -> dict:
         if extra_name in schedule or not isinstance(extra_val, dict):
             continue
         merged = deepcopy(extra_val)
+        merged['enabled'] = bool(merged.get('enabled', True))
         merged['weekdays'] = _normalize_weekdays(merged.get('weekdays'), [5])
         merged['time'] = _normalize_time_str(merged.get('time'), '20:30') or '20:30'
         kind = str(merged.get('kind', 'results') or 'results').strip().lower()
-        merged['kind'] = kind if kind in ('members', 'results') else 'results'
+        merged['kind'] = kind if kind in ('members', 'results', 'signup') else 'results'
         merged['teams'] = _normalize_teams(merged, ['A'])
         merged.pop('team', None)
+        once_per = str(merged.get('once_per', 'week') or 'week').strip().lower()
+        merged['once_per'] = once_per if once_per in ('week', 'day') else 'week'
         if 'valid_until' in merged:
             merged['valid_until'] = _normalize_time_str(merged.get('valid_until'), None)
         if 'valid_until_next_day' in merged:
@@ -266,6 +365,23 @@ def normalize_dsb_config(raw_cfg: Optional[dict], *, mode: str = 'alt') -> dict:
     except (TypeError, ValueError):
         lookahead_h = DEFAULT_MAIL_LOOKAHEAD_HOURS
 
+    try:
+        signup_tab_max_swipes = max(1, int(cfg.get('signup_tab_max_swipes', DEFAULT_SIGNUP_TAB_MAX_SWIPES)))
+    except (TypeError, ValueError):
+        signup_tab_max_swipes = DEFAULT_SIGNUP_TAB_MAX_SWIPES
+    try:
+        signup_max_pages = max(1, int(cfg.get('signup_max_pages', DEFAULT_SIGNUP_MAX_PAGES)))
+    except (TypeError, ValueError):
+        signup_max_pages = DEFAULT_SIGNUP_MAX_PAGES
+    try:
+        signup_max_rank_expands = max(1, int(cfg.get('signup_max_rank_expands', DEFAULT_SIGNUP_MAX_RANK_EXPANDS)))
+    except (TypeError, ValueError):
+        signup_max_rank_expands = DEFAULT_SIGNUP_MAX_RANK_EXPANDS
+    try:
+        signup_settle_delay = max(0.1, float(cfg.get('signup_settle_delay', DEFAULT_SIGNUP_SETTLE_DELAY)))
+    except (TypeError, ValueError):
+        signup_settle_delay = DEFAULT_SIGNUP_SETTLE_DELAY
+
     return {
         'enabled': bool(cfg.get('enabled', False)),
         'guard_minutes': max(0, int(cfg.get('guard_minutes', DEFAULT_GUARD_MINUTES))),
@@ -273,6 +389,12 @@ def normalize_dsb_config(raw_cfg: Optional[dict], *, mode: str = 'alt') -> dict:
         'max_age_days': max_age_days,
         'mail_lookback_hours': lookback_h,
         'mail_lookahead_hours': lookahead_h,
+        'signup_time_slots': _normalize_signup_time_slots(cfg.get('signup_time_slots')),
+        'signup_tab_max_swipes': signup_tab_max_swipes,
+        'signup_max_pages': signup_max_pages,
+        'signup_max_rank_expands': signup_max_rank_expands,
+        'signup_scroll_swipe': _normalize_scroll_swipe(cfg.get('signup_scroll_swipe')),
+        'signup_settle_delay': signup_settle_delay,
         'schedule': schedule,
     }
 
@@ -599,6 +721,17 @@ def cleanup_old_dsb_records(
     return removed
 
 
+def _is_dsb_slot_done(completed: dict, inst: dict) -> bool:
+    """Return True if a scheduled DSB slot instance is already completed respecting once_per."""
+    if inst['slot_key'] in completed:
+        return True
+    if str(inst.get('once_per') or 'week').strip().lower() == 'day':
+        return False
+    return DSBRecordsStateStore._has_completed_week_slot(
+        completed, inst['slot_name'], inst['week_monday']
+    )
+
+
 def build_dsb_slot_instances_around(now_jst: datetime, dsb_cfg: dict) -> List[dict]:
     """Enumerate DSB slot instances from 3 days back through 3 days ahead in JST."""
     jst = to_jst(now_jst)
@@ -613,8 +746,11 @@ def build_dsb_slot_instances_around(now_jst: datetime, dsb_cfg: dict) -> List[di
         d = base_date + timedelta(days=day_offset)
         iso_wd = d.isoweekday()
         for slot_name, slot_cfg in cfg['schedule'].items():
+            default_enabled = False if slot_name == 'signup' else True
+            if not bool(slot_cfg.get('enabled', default_enabled)):
+                continue
             weekdays = [int(w) for w in slot_cfg.get('weekdays', [])]
-            if iso_wd not in weekdays:
+            if not weekdays or iso_wd not in weekdays:
                 continue
             start_t = _parse_hhmmss(slot_cfg.get('time', '12:00'))
             start_dt = datetime.combine(d, start_t, tzinfo=JST)
@@ -636,6 +772,8 @@ def build_dsb_slot_instances_around(now_jst: datetime, dsb_cfg: dict) -> List[di
                 'slot_name': slot_name,
                 'kind': str(slot_cfg.get('kind', 'results')),
                 'teams': list(slot_cfg.get('teams', ['A'])),
+                'once_per': str(slot_cfg.get('once_per', 'week') or 'week'),
+                'signup_time_slots': dict(cfg.get('signup_time_slots', DEFAULT_SIGNUP_TIME_SLOTS)),
                 'date': d,
                 'start_dt': start_dt,
                 'early_dt': start_dt - pre_wait_delta,
@@ -652,11 +790,22 @@ def build_forced_dsb_slot(
     dsb_cfg: dict,
     forced_slot: str = 'auto',
     is_test: bool = False,
+    teams_override: Optional[Sequence[str]] = None,
 ) -> Optional[dict]:
     """Build a DSB slot instance for a manual forced run (ignores completion state)."""
     jst = to_jst(now_jst)
     cfg = normalize_dsb_config(dsb_cfg)
     slot_name = str(forced_slot or 'auto').strip()
+
+    norm_override: Optional[List[str]] = None
+    if teams_override is not None:
+        raw_list = [str(t).strip().upper() for t in teams_override if str(t).strip()]
+        deduped = []
+        for t in raw_list:
+            if t in VALID_TEAMS and t not in deduped:
+                deduped.append(t)
+        if deduped:
+            norm_override = deduped
 
     if slot_name == 'auto':
         instances = build_dsb_slot_instances_around(jst, {**cfg, 'enabled': True})
@@ -671,6 +820,8 @@ def build_forced_dsb_slot(
                     chosen = dict(inst)
                     break
         if chosen is not None:
+            if norm_override:
+                chosen['teams'] = list(norm_override)
             if is_test:
                 chosen['slot_key'] = f"test:{chosen['slot_name']}:{jst.strftime('%Y-%m-%d_%H%M%S')}"
             chosen['wait_seconds'] = 0.0
@@ -683,16 +834,26 @@ def build_forced_dsb_slot(
     if not isinstance(slot_cfg, dict):
         return None
     d = jst.date()
-    slot_key = (
-        f"test:{slot_name}:{jst.strftime('%Y-%m-%d_%H%M%S')}"
-        if is_test
-        else f'{slot_name}:{d.isoformat()}'
+    default_teams = list(slot_cfg.get('teams', ['A']))
+    final_teams = list(norm_override) if norm_override else default_teams
+    is_partial_manual = (
+        not is_test
+        and norm_override is not None
+        and set(final_teams) != set(default_teams)
     )
+    if is_test:
+        slot_key = f"test:{slot_name}:{jst.strftime('%Y-%m-%d_%H%M%S')}"
+    elif is_partial_manual:
+        slot_key = f"manual:{slot_name}:{'_'.join(final_teams)}:{d.isoformat()}"
+    else:
+        slot_key = f'{slot_name}:{d.isoformat()}'
     return {
         'slot_key': slot_key,
         'slot_name': slot_name,
         'kind': str(slot_cfg.get('kind', 'results')),
-        'teams': list(slot_cfg.get('teams', ['A'])),
+        'teams': final_teams,
+        'once_per': str(slot_cfg.get('once_per', 'week') or 'week'),
+        'signup_time_slots': dict(cfg.get('signup_time_slots', DEFAULT_SIGNUP_TIME_SLOTS)),
         'date': d,
         'start_dt': jst,
         'early_dt': jst,
@@ -701,6 +862,7 @@ def build_forced_dsb_slot(
         'wait_seconds': 0.0,
         'forced': True,
         'is_test': bool(is_test),
+        'skip_completed_mark': bool(is_partial_manual),
     }
 
 
@@ -710,6 +872,7 @@ def resolve_due_dsb_slot(
     state_store: Optional[DSBRecordsStateStore] = None,
     forced_slot: Optional[str] = None,
     is_test: bool = False,
+    teams_override: Optional[Sequence[str]] = None,
 ) -> Optional[dict]:
     """Return the currently due/active (or pre-wait) DSB slot instance, or None."""
     jst = to_jst(now_jst)
@@ -717,27 +880,26 @@ def resolve_due_dsb_slot(
     if not cfg.get('enabled') and not forced_slot:
         return None
     if forced_slot:
-        return build_forced_dsb_slot(jst, cfg, forced_slot=forced_slot, is_test=is_test)
+        return build_forced_dsb_slot(
+            jst,
+            cfg,
+            forced_slot=forced_slot,
+            is_test=is_test,
+            teams_override=teams_override,
+        )
 
     completed = state_store.load().get('completed_slots', {}) if state_store else {}
     instances = build_dsb_slot_instances_around(jst, cfg)
 
-    def _is_done(inst: dict) -> bool:
-        if inst['slot_key'] in completed:
-            return True
-        return DSBRecordsStateStore._has_completed_week_slot(
-            completed, inst['slot_name'], inst['week_monday']
-        )
-
     for inst in instances:
-        if _is_done(inst):
+        if _is_dsb_slot_done(completed, inst):
             continue
         if inst['start_dt'] <= jst < inst['end_dt']:
             inst['wait_seconds'] = 0.0
             return inst
 
     for inst in instances:
-        if _is_done(inst):
+        if _is_dsb_slot_done(completed, inst):
             continue
         if inst['early_dt'] <= jst < inst['start_dt']:
             inst['wait_seconds'] = max(0.0, (inst['start_dt'] - jst).total_seconds())
@@ -761,9 +923,7 @@ def compute_next_dsb_entries(
     horizon_end = jst + timedelta(hours=max(1.0, float(horizon_hours)))
     entries: List[dict] = []
     for inst in build_dsb_slot_instances_around(jst, cfg):
-        if inst['slot_key'] in completed or DSBRecordsStateStore._has_completed_week_slot(
-            completed, inst['slot_name'], inst['week_monday']
-        ):
+        if _is_dsb_slot_done(completed, inst):
             continue
         if jst < inst['start_dt'] <= horizon_end:
             entries.append({
@@ -789,7 +949,7 @@ def is_in_dsb_gather_guard(
         return None
     completed = state_store.load().get('completed_slots', {}) if state_store else {}
     for inst in build_dsb_slot_instances_around(jst, cfg):
-        if inst['slot_key'] in completed:
+        if _is_dsb_slot_done(completed, inst):
             continue
         delta = (inst['start_dt'] - jst).total_seconds()
         if 0.0 < delta <= guard_sec:
@@ -1614,7 +1774,8 @@ class DSBRecordsTask:
             if page_idx > 1 and added_count <= 0:
                 break
 
-            img_path = os.path.join(out_dir, f'{prefix}_{page_idx:02d}.png')
+            saved_idx = len(saved_images) + 1
+            img_path = os.path.join(out_dir, f'{prefix}_{saved_idx:02d}.png')
             _write_image_unicode(img_path, screen)
             saved_images.append(img_path)
             pages_rows.append(page_rows)
@@ -1633,6 +1794,861 @@ class DSBRecordsTask:
             'csv_path': csv_path,
             'row_count': len(final_rows),
             'mail_timestamp': mail_ts_str,
+        }
+
+    # ------------------------------------------------------------------
+    # Flow C: DSB Signup Roster Capture, Expansion, OCR & Dedup CSV
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_power_to_m(raw_power: str) -> Tuple[str, str]:
+        """Normalize power token (e.g. '111.5M', '950K', '1.2B') -> (clean_str, power_m_str)."""
+        s = re.sub(r'\s+', '', str(raw_power or '')).upper()
+        m = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)([KMB])?', s)
+        if not m:
+            return s, ''
+        val = float(m.group(1))
+        unit = m.group(2) or ''
+        if unit == 'K':
+            val_m = val / 1000.0
+        elif unit == 'B':
+            val_m = val * 1000.0
+        elif unit == 'M':
+            val_m = val
+        else:
+            val_m = val / 1_000_000.0 if val >= 10_000.0 else val
+        clean_num = f'{val_m:.3f}'.rstrip('0').rstrip('.')
+        return f'{m.group(1)}{unit}', clean_num
+
+    @staticmethod
+    def _classify_triangle_bar_y(crop: np.ndarray) -> Optional[str]:
+        """Signal B: classify hollow triangle button via dark solid base bar row (up vs down)."""
+        if not isinstance(crop, np.ndarray) or crop.size == 0:
+            return None
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+        h, w = gray.shape[:2]
+        if h < 20 or w < 20:
+            return None
+        x1 = int(round(w * 0.26))
+        x2 = int(round(w * 0.74))
+        band = gray[:, x1:x2]
+        if band.size == 0:
+            return None
+        row_counts = np.sum(band < 130, axis=1)
+        max_cnt = int(np.max(row_counts))
+        if max_cnt < max(8, int((x2 - x1) * 0.45)):
+            return None
+        strong_rows = np.where(row_counts >= max(10, int(max_cnt * 0.85)))[0]
+        bar_y = float(np.mean(strong_rows)) if strong_rows.size > 0 else float(np.argmax(row_counts))
+        mid = h / 2.0
+        if bar_y > mid + 1.0:
+            return 'up'
+        if bar_y < mid - 1.0:
+            return 'down'
+        return None
+
+    def _detect_collapsed_triangles(self, screen: np.ndarray) -> List[Tuple[int, int]]:
+        """Dual-signal detector for collapsed (up-pointing ▲) R5..R1 group triangles."""
+        if not isinstance(screen, np.ndarray) or screen.ndim < 2:
+            return []
+        h, w = screen.shape[:2]
+        ax1, ay1, ax2, ay2 = DSB_SIGNUP_TRIANGLE_COL_AREA
+        ax1, ay1 = max(0, ax1), max(0, ay1)
+        ax2, ay2 = min(w, ax2), min(h, ay2)
+        roi = screen[ay1:ay2, ax1:ax2]
+        if roi.size == 0:
+            return []
+        roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
+
+        up_tpl_path = self._tpl(TEMPLATE_DSB_GROUP_COLLAPSED_TRI)
+        down_tpl_path = self._tpl(TEMPLATE_DSB_GROUP_EXPANDED_TRI)
+        candidates: List[Tuple[int, int, float]] = []
+
+        if os.path.isfile(up_tpl_path) and os.path.isfile(down_tpl_path):
+            up_tpl = cv2.imdecode(np.fromfile(up_tpl_path, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+            down_tpl = cv2.imdecode(np.fromfile(down_tpl_path, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+            if (
+                up_tpl is not None and down_tpl is not None
+                and roi_gray.shape[0] >= up_tpl.shape[0] and roi_gray.shape[1] >= up_tpl.shape[1]
+                and roi_gray.shape[0] >= down_tpl.shape[0] and roi_gray.shape[1] >= down_tpl.shape[1]
+            ):
+                res_up = cv2.matchTemplate(roi_gray, up_tpl, cv2.TM_CCOEFF_NORMED)
+                res_down = cv2.matchTemplate(roi_gray, down_tpl, cv2.TM_CCOEFF_NORMED)
+                th, tw = up_tpl.shape[:2]
+                ys, xs = np.where(res_up >= 0.78)
+                pts = sorted(
+                    [(float(res_up[y, x]), int(x), int(y)) for y, x in zip(ys, xs)],
+                    reverse=True,
+                )
+                kept: List[Tuple[int, int, float]] = []
+                for sc_up, lx, ly in pts:
+                    cx = ax1 + lx + tw // 2
+                    cy = ay1 + ly + th // 2
+                    if any(abs(cy - ky) < 45 for _kx, ky, _ks in kept):
+                        continue
+                    # Compare against expanded template score in local neighborhood
+                    dy1 = max(0, ly - 4)
+                    dy2 = min(res_down.shape[0], ly + 5)
+                    dx1 = max(0, lx - 4)
+                    dx2 = min(res_down.shape[1], lx + 5)
+                    sc_down = float(np.max(res_down[dy1:dy2, dx1:dx2])) if dy2 > dy1 and dx2 > dx1 else 0.0
+                    if sc_up > sc_down + 0.03:
+                        kept.append((cx, cy, sc_up))
+                candidates = kept
+
+        # Verify with Signal B (solid base bar geometry) and enforce safe y range [645, 1215]
+        verified: List[Tuple[int, int]] = []
+        for cx, cy, _sc in candidates:
+            if not (645 <= cy <= 1215):
+                continue
+            bx1 = max(0, cx - 25)
+            by1 = max(0, cy - 25)
+            bx2 = min(w, cx + 25)
+            by2 = min(h, cy + 25)
+            direction = self._classify_triangle_bar_y(screen[by1:by2, bx1:bx2])
+            if direction in ('up', None):
+                verified.append((cx, cy))
+
+        verified.sort(key=lambda pt: pt[1])
+        return verified
+
+    @classmethod
+    def _detect_rank_headers(
+        cls,
+        img: Optional[np.ndarray],
+        ocr_engine,
+    ) -> List[Tuple[float, str]]:
+        """Pass 1: locate orange-yellow R5..R1 rank badges via HSV mask + 2x upscaled OCR."""
+        if not isinstance(img, np.ndarray) or img.ndim != 3 or ocr_engine is None:
+            return []
+        h, w = img.shape[:2]
+        ax1, ay1, ax2, ay2 = DSB_SIGNUP_BADGE_COL_AREA
+        ax1, ay1 = max(0, ax1), max(0, ay1)
+        ax2, ay2 = min(w, ax2), min(h, ay2)
+        roi = img[ay1:ay2, ax1:ax2]
+        if roi.size == 0:
+            return []
+
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        mask = (
+            (hsv[:, :, 0] >= 10) & (hsv[:, :, 0] <= 32)
+            & (hsv[:, :, 1] >= 130) & (hsv[:, :, 2] >= 130)
+        ).astype(np.uint8) * 255
+        kernel = np.ones((3, 3), np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        headers: List[Tuple[float, str]] = []
+        for cnt in contours:
+            rx, ry, rw, rh = cv2.boundingRect(cnt)
+            if not (22 <= rw <= 68 and 22 <= rh <= 72):
+                continue
+            bx1 = max(0, ax1 + rx - 10)
+            by1 = max(0, ay1 + ry - 10)
+            bx2 = min(w, ax1 + rx + rw + 10)
+            by2 = min(h, ay1 + ry + rh + 10)
+            crop = img[by1:by2, bx1:bx2]
+            if crop.size == 0:
+                continue
+            upscaled = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            padded = cv2.copyMakeBorder(upscaled, 12, 12, 12, 12, cv2.BORDER_REPLICATE)
+            items = VSRecordsTask._ocr_items_for_engine(padded, None, ocr_engine)
+            matched_rank = None
+            for _xyxy, txt, _sc in items:
+                m = re.search(r'R\s*([1-5])', str(txt or '').upper())
+                if m:
+                    matched_rank = f'R{m.group(1)}'
+                    break
+            if matched_rank:
+                header_cy = ay1 + ry + rh / 2.0
+                headers.append((header_cy, matched_rank))
+
+        headers.sort(key=lambda item: item[0])
+        deduped: List[Tuple[float, str]] = []
+        for cy, rk in headers:
+            if deduped and abs(cy - deduped[-1][0]) < 30.0:
+                continue
+            deduped.append((cy, rk))
+        return deduped
+
+    @classmethod
+    def parse_signup_page(
+        cls,
+        img: Optional[np.ndarray],
+        *,
+        ocr_engine=None,
+        ocr_items: Optional[List[Tuple[List[int], str, float]]] = None,
+        rank_headers: Optional[List[Tuple[float, str]]] = None,
+        active_rank: Optional[str] = None,
+        list_area: Tuple[int, int, int, int] = DSB_SIGNUP_LIST_AREA,
+    ) -> Tuple[List[dict], Optional[str]]:
+        """Parse one signup roster screenshot into (rows, updated_active_rank)."""
+        if rank_headers is None:
+            rank_headers = cls._detect_rank_headers(img, ocr_engine) if (img is not None and ocr_engine is not None) else []
+        else:
+            rank_headers = sorted(list(rank_headers), key=lambda x: x[0])
+
+        if ocr_items is None:
+            if img is None or ocr_engine is None:
+                new_active = rank_headers[-1][1] if rank_headers else active_rank
+                return [], new_active
+            ocr_items = VSRecordsTask._ocr_items_for_engine(img, list_area, ocr_engine)
+
+        new_active_rank = rank_headers[-1][1] if rank_headers else active_rank
+        if not ocr_items:
+            return [], new_active_rank
+
+        # Group items on same horizontal line (<= 18px) in member content column x1 >= 180
+        # to detect split power strings (e.g. '英雄總戰鬥力:' + '111.5M') cleanly.
+        content_items: List[Tuple[List[int], str]] = []
+        for xyxy, txt, _sc in ocr_items:
+            x1, y1, x2, y2 = xyxy
+            ym = (y1 + y2) / 2.0
+            s = str(txt or '').strip()
+            if not s:
+                continue
+            # Exclude any text sitting on a rank header row (prevents '1/1', '3/10', '0' pollution)
+            if any(abs(ym - h_cy) <= 30.0 for h_cy, _rk in rank_headers):
+                continue
+            if x1 < 175 or x1 > 600:
+                continue
+            content_items.append((xyxy, s))
+
+        # Group into horizontal lines
+        line_groups: List[List[Tuple[List[int], str, float]]] = []
+        for xyxy, s in sorted(content_items, key=lambda it: (it[0][1], it[0][0])):
+            ym = (xyxy[1] + xyxy[3]) / 2.0
+            placed = False
+            for grp in line_groups:
+                g_ym = sum(item[2] for item in grp) / len(grp)
+                if abs(ym - g_ym) <= 18.0:
+                    grp.append((xyxy, s, ym))
+                    placed = True
+                    break
+            if not placed:
+                line_groups.append([(xyxy, s, ym)])
+
+        power_lines: List[Tuple[float, str, str]] = []
+        name_raw: List[Tuple[List[int], str]] = []
+        for grp in line_groups:
+            grp.sort(key=lambda item: item[0][0])
+            combined = ' '.join(item[1] for item in grp).strip()
+            m_pow = _SIGNUP_POWER_RE.search(combined)
+            if m_pow:
+                p_ym = sum(item[2] for item in grp) / len(grp)
+                p_clean, p_m = cls._parse_power_to_m(m_pow.group(1))
+                if p_clean:
+                    power_lines.append((p_ym, p_clean, p_m))
+                continue
+            # Otherwise collect valid name fragments
+            for xyxy, s, _ym in grp:
+                cleaned = re.sub(r'\s+', '', s)
+                if not cleaned:
+                    continue
+                if any(w in cleaned for w in DSB_SIGNUP_IGNORE_WORDS):
+                    continue
+                if _SIGNUP_COUNT_RE.fullmatch(cleaned):
+                    continue
+                if re.fullmatch(r'R[1-5]', cleaned.upper()):
+                    continue
+                if xyxy[0] <= 560:
+                    name_raw.append((xyxy, s))
+
+        merged_names = VSRecordsTask._merge_name_fragments(name_raw)
+        used_names = set()
+        rows: List[dict] = []
+
+        for p_ym, p_clean, p_m in sorted(power_lines, key=lambda x: x[0]):
+            best_idx = None
+            best_dy = None
+            for idx, nm in enumerate(merged_names):
+                if idx in used_names:
+                    continue
+                name_ym = float(nm[0])
+                dy = p_ym - name_ym
+                if 18.0 <= dy <= 68.0:
+                    if best_dy is None or abs(dy - 40.0) < abs(best_dy - 40.0):
+                        best_dy = dy
+                        best_idx = idx
+            if best_idx is None:
+                continue
+            used_names.add(best_idx)
+            name_ym = float(merged_names[best_idx][0])
+            raw_name = str(merged_names[best_idx][1]).strip()
+            clean_name = strip_alliance_tag(raw_name)
+            if not clean_name:
+                continue
+            row_y = (name_ym + p_ym) / 2.0
+
+            # Pass 3: resolve rank from nearest header_cy <= row_y, else inherit active_rank
+            assigned_rank = active_rank or 'R1'
+            for h_cy, h_rk in rank_headers:
+                if h_cy <= row_y:
+                    assigned_rank = h_rk
+                else:
+                    break
+
+            rows.append({
+                'rank': assigned_rank,
+                'name': clean_name,
+                'power': p_m or p_clean,
+                'y': row_y,
+            })
+
+        return rows, new_active_rank
+
+    @staticmethod
+    def _signup_power_matches(p1: str, p2: str) -> bool:
+        if p1 and p1 == p2:
+            return True
+        try:
+            v1 = float(p1)
+            v2 = float(p2)
+            return abs(v1 - v2) <= 0.05
+        except (TypeError, ValueError):
+            return False
+
+    @classmethod
+    def merge_signup_pages(cls, pages_rows: Sequence[Sequence[dict]]) -> List[dict]:
+        """Deduplicate and merge paginated signup rows across overlap pages, sorted R5..R1.
+
+        Deduplicates across ranks as well as within the same rank so sticky rank headers
+        (e.g. R5 occluding R4 during scroll) never emit the same player under two ranks;
+        when a player is seen under two ranks, the deeper rank (e.g. R4 over sticky R5) wins.
+        """
+        merged: List[dict] = []
+        by_norm: Dict[str, dict] = {}
+
+        for page in pages_rows:
+            for row in page:
+                rank = str(row.get('rank') or '').strip().upper()
+                name = str(row.get('name') or '').strip()
+                raw_power = str(row.get('power') or '').strip()
+                if raw_power and re.search(r'[KMBkmb]$', raw_power):
+                    _, power = cls._parse_power_to_m(raw_power)
+                else:
+                    power = raw_power
+                if not name or rank not in SIGNUP_RANK_ORDER:
+                    continue
+                norm_name = re.sub(r'\s+', '', name).lower()
+
+                def _merge_into(ex: dict) -> None:
+                    if len(name) > len(ex['name']):
+                        ex['name'] = name
+                    if not ex['power'] and power:
+                        ex['power'] = power
+                    # Prefer deeper rank when sticky header caused higher-rank bleed
+                    if SIGNUP_RANK_ORDER.get(rank, -1) > SIGNUP_RANK_ORDER.get(ex['rank'], -1):
+                        ex['rank'] = rank
+
+                if norm_name in by_norm:
+                    _merge_into(by_norm[norm_name])
+                    continue
+
+                # Fuzzy 1-char OCR wobble / truncated substring dedup when power matches
+                dup_target = None
+                for ex in merged:
+                    if not cls._signup_power_matches(power, ex['power']):
+                        continue
+                    ex_norm = re.sub(r'\s+', '', ex['name']).lower()
+                    min_len = min(len(ex_norm), len(norm_name))
+                    if min_len >= 3 and (
+                        ex_norm == norm_name
+                        or ex_norm in norm_name
+                        or norm_name in ex_norm
+                        or SequenceMatcher(None, ex_norm, norm_name).ratio() >= 0.80
+                    ):
+                        dup_target = ex
+                        break
+
+                if dup_target is not None:
+                    _merge_into(dup_target)
+                    continue
+
+                entry = {
+                    'rank': rank,
+                    'name': name,
+                    'power': power,
+                }
+                merged.append(entry)
+                by_norm[norm_name] = entry
+
+        merged.sort(key=lambda r: SIGNUP_RANK_ORDER.get(r['rank'], 99))
+        return merged
+
+    @classmethod
+    def merge_signup_teams(
+        cls,
+        team_rows_map: Dict[str, Sequence[dict]],
+        existing_csv_path: Optional[str] = None,
+    ) -> List[dict]:
+        """Combine per-team signup rows into unified rows with 'team' in {'A', 'B', 'A|B'}.
+
+        If existing_csv_path exists and only a subset of teams was freshly captured,
+        preserves the other team's memberships from the existing signup.csv.
+        """
+        updated_teams = {str(t).strip().upper() for t in team_rows_map.keys() if str(t).strip()}
+        combined: List[dict] = []
+
+        def _add_member(rank: str, name: str, power: str, team_tag: str) -> None:
+            rk = str(rank or '').strip().upper()
+            nm = str(name or '').strip()
+            pw = str(power or '').strip()
+            if pw and re.search(r'[KMBkmb]$', pw):
+                _, pw = cls._parse_power_to_m(pw)
+            if not nm or rk not in SIGNUP_RANK_ORDER:
+                return
+            norm_nm = re.sub(r'\s+', '', nm).lower()
+            target = None
+            for ex in combined:
+                ex_norm = re.sub(r'\s+', '', ex['name']).lower()
+                if ex_norm == norm_nm:
+                    target = ex
+                    break
+                if cls._signup_power_matches(pw, ex['power']):
+                    min_len = min(len(ex_norm), len(norm_nm))
+                    if min_len >= 3 and (
+                        ex_norm in norm_nm
+                        or norm_nm in ex_norm
+                        or SequenceMatcher(None, ex_norm, norm_nm).ratio() >= 0.80
+                    ):
+                        target = ex
+                        break
+            if target is not None:
+                if len(nm) > len(target['name']):
+                    target['name'] = nm
+                if not target['power'] and pw:
+                    target['power'] = pw
+                if SIGNUP_RANK_ORDER.get(rk, -1) > SIGNUP_RANK_ORDER.get(target['rank'], -1):
+                    target['rank'] = rk
+                target['_teams'].add(team_tag)
+            else:
+                combined.append({
+                    'rank': rk,
+                    'name': nm,
+                    'power': pw,
+                    '_teams': {team_tag},
+                })
+
+        # Load untouched teams from existing signup.csv (e.g. running A first, then B later)
+        if existing_csv_path and os.path.isfile(existing_csv_path):
+            try:
+                with open(existing_csv_path, 'r', encoding='utf-8-sig', newline='') as f:
+                    for row in csv.DictReader(f):
+                        raw_t = str(row.get('team') or '')
+                        old_teams = [t.strip().upper() for t in re.split(r'[|,]', raw_t) if t.strip()]
+                        for ot in old_teams:
+                            if ot in VALID_TEAMS and ot not in updated_teams:
+                                _add_member(row.get('rank', ''), row.get('name', ''), row.get('power', ''), ot)
+            except Exception:
+                pass
+
+        for team_key in VALID_TEAMS:
+            if team_key not in team_rows_map:
+                continue
+            for r in team_rows_map[team_key]:
+                _add_member(r.get('rank', ''), r.get('name', ''), r.get('power', ''), team_key)
+
+        out: List[dict] = []
+        for item in combined:
+            ordered_teams = [t for t in VALID_TEAMS if t in item['_teams']]
+            if not ordered_teams:
+                continue
+            out.append({
+                'rank': item['rank'],
+                'name': item['name'],
+                'power': item['power'],
+                'team': '|'.join(ordered_teams),
+            })
+
+        def _sort_key(r: dict):
+            try:
+                p_val = -float(r['power'])
+            except (TypeError, ValueError):
+                p_val = 0.0
+            return (SIGNUP_RANK_ORDER.get(r['rank'], 99), p_val, r['name'].lower())
+
+        out.sort(key=_sort_key)
+        return out
+
+    def _is_welcome_popup_visible(self, screen: np.ndarray) -> bool:
+        stamp_tpl = self._tpl(TEMPLATE_DSB_WELCOME_POPUP_STAMP)
+        if os.path.isfile(stamp_tpl) and self.matcher.find_template(
+            screen, stamp_tpl, threshold=0.78, scan_area=DSB_WELCOME_POPUP_AREA
+        ):
+            return True
+        items = self._ocr_boxes(screen, DSB_WELCOME_POPUP_AREA)
+        combined = ''.join(txt for _xyxy, txt, _sc in items)
+        return any(kw in combined for kw in DSB_WELCOME_POPUP_KEYWORDS)
+
+    def _dismiss_welcome_popup(self, max_attempts: int = 2) -> None:
+        for _ in range(max_attempts):
+            screen = self._check_safety()
+            if not self._is_welcome_popup_visible(screen):
+                return
+            self._log('Detected DSB welcome/transfer popup — tapping (450, 1410) to dismiss')
+            self.driver.tap(450, 1410)
+            self._sleep(0.6)
+
+    def _is_on_signup_modal(self, screen: np.ndarray) -> bool:
+        items = self._ocr_boxes(screen, DSB_SIGNUP_MODAL_TITLE_AREA)
+        combined = ''.join(txt for _xyxy, txt, _sc in items)
+        return any(kw in combined for kw in ('選擇參戰人員', '选择参战人员'))
+
+    def _is_on_dsb_event_page(self, screen: np.ndarray) -> bool:
+        items = self._ocr_boxes(screen, DSB_SIGNUP_TITLE_AREA)
+        combined = ''.join(txt for _xyxy, txt, _sc in items)
+        return any(kw in combined for kw in DSB_SIGNUP_TITLE_KEYWORDS)
+
+    def _is_on_special_event_page(self, screen: np.ndarray) -> bool:
+        items = self._ocr_boxes(screen, DSB_SPECIAL_EVENT_HEADER_AREA)
+        combined = ''.join(txt for _xyxy, txt, _sc in items)
+        return '特殊事件' in combined
+
+    def _find_dsb_tab_in_special_event(self, screen: np.ndarray) -> Optional[Tuple[int, int]]:
+        tab_tpl = self._tpl(TEMPLATE_DSB_EVENT_TAB)
+        if os.path.isfile(tab_tpl):
+            pt = self.matcher.find_template(screen, tab_tpl, threshold=0.78, scan_area=DSB_EVENT_TABS_AREA)
+            if pt:
+                return pt
+        items = self._ocr_boxes(screen, DSB_EVENT_TABS_AREA)
+        for xyxy, txt, _sc in items:
+            if any(kw in str(txt or '') for kw in DSB_EVENT_KEYWORDS):
+                return (int((xyxy[0] + xyxy[2]) / 2), int((xyxy[1] + xyxy[3]) / 2))
+        return None
+
+    def _open_dsb_signup_page(self) -> None:
+        """Navigate to 選擇參戰人員 modal from home/world or any intermediate DSB screen."""
+        screen = self._check_safety()
+        if self._is_on_signup_modal(screen):
+            return
+
+        self._dismiss_welcome_popup()
+        screen = self._check_safety()
+
+        if not self._is_on_dsb_event_page(screen):
+            if not self._is_on_special_event_page(screen):
+                self._return_to_world_map()
+                screen = self._check_safety()
+                pt = None
+                for tpl_name in TEMPLATE_SPECIAL_EVENT_ENTRIES:
+                    se_tpl = self._tpl(tpl_name)
+                    if not os.path.isfile(se_tpl):
+                        continue
+                    pt = self.matcher.find_template(
+                        screen, se_tpl, threshold=0.80, scan_area=DSB_SPECIAL_EVENT_SCAN_AREA
+                    )
+                    if not pt:
+                        pt = self.matcher.find_template(screen, se_tpl, threshold=0.80)
+                    if pt:
+                        self._log(f'Matched {tpl_name} at {pt}')
+                        break
+                if not pt:
+                    # Fallback: icon artwork changes per featured event; OCR '特殊事件' label directly
+                    se_items = self._ocr_boxes(screen, (650, 90, 900, 1100))
+                    for xyxy, txt, _sc in se_items:
+                        if '特殊事件' in str(txt or ''):
+                            pt = (int((xyxy[0] + xyxy[2]) / 2), max(40, int((xyxy[1] + xyxy[3]) / 2) - 20))
+                            self._log(f'Matched 特殊事件 via OCR fallback at {pt}')
+                            break
+                if not pt:
+                    raise DSBRecordsError('special_event_entry not found on home/world screen')
+                self.driver.tap(pt[0], pt[1])
+                self._sleep(1.0)
+                for _ in range(5):
+                    screen = self._check_safety()
+                    if (
+                        self._is_on_dsb_event_page(screen)
+                        or self._is_on_special_event_page(screen)
+                        or self._is_welcome_popup_visible(screen)
+                    ):
+                        break
+                    self._sleep(0.6)
+
+            self._dismiss_welcome_popup()
+            screen = self._check_safety()
+
+            if not self._is_on_dsb_event_page(screen):
+                max_swipes = int(self.cfg.get('signup_tab_max_swipes', DEFAULT_SIGNUP_TAB_MAX_SWIPES))
+                tab_pt = self._find_dsb_tab_in_special_event(screen)
+                if not tab_pt:
+                    # Swipe right first to reveal left-side hidden tabs, then left if still not found
+                    for direction_label, sx1, sx2 in (('right', 180, 720), ('left', 720, 180)):
+                        for swipe_i in range(max_swipes):
+                            self._log(f'Swiping 特殊事件 tabs {direction_label} ({swipe_i + 1}/{max_swipes})')
+                            self.driver.swipe(sx1, 160, sx2, 160, 350)
+                            self._sleep(0.6)
+                            screen = self._check_safety()
+                            if self._is_on_dsb_event_page(screen):
+                                tab_pt = None
+                                break
+                            tab_pt = self._find_dsb_tab_in_special_event(screen)
+                            if tab_pt:
+                                break
+                        if tab_pt or self._is_on_dsb_event_page(screen):
+                            break
+                if tab_pt:
+                    self._log(f'Found 沙漠戰場 tab at {tab_pt} — tapping')
+                    self.driver.tap(tab_pt[0], tab_pt[1])
+                    self._sleep(0.8)
+                elif not self._is_on_dsb_event_page(screen):
+                    raise DSBRecordsError('DSB tab (沙漠戰場) not found under 特殊事件')
+
+        self._dismiss_welcome_popup()
+        screen = self._check_safety()
+        if not self._is_on_dsb_event_page(screen):
+            raise DSBRecordsError('Not on 沙漠風暴戰場 page before tapping 選擇成員')
+
+        # Tap 選擇成員 button
+        btn_tpl = self._tpl(TEMPLATE_DSB_SELECT_MEMBERS_BTN)
+        btn_pt = None
+        if os.path.isfile(btn_tpl):
+            btn_pt = self.matcher.find_template(
+                screen, btn_tpl, threshold=0.78, scan_area=DSB_SELECT_MEMBERS_BTN_AREA
+            )
+        if not btn_pt:
+            btn_items = self._ocr_boxes(screen, DSB_SELECT_MEMBERS_BTN_AREA)
+            for xyxy, txt, _sc in btn_items:
+                if any(kw in str(txt or '') for kw in DSB_SELECT_MEMBERS_KEYWORDS):
+                    btn_pt = (int((xyxy[0] + xyxy[2]) / 2), int((xyxy[1] + xyxy[3]) / 2))
+                    break
+        if not btn_pt:
+            btn_pt = (600, 1510)
+        self._log(f'Tapping 選擇成員 at {btn_pt}')
+        self.driver.tap(btn_pt[0], btn_pt[1])
+        self._sleep(0.8)
+
+        for _ in range(5):
+            screen = self._check_safety()
+            if self._is_on_signup_modal(screen):
+                return
+            self._sleep(0.6)
+        raise DSBRecordsError('選擇參戰人員 modal did not open after tapping 選擇成員')
+
+    def _is_time_dropdown_open(self, screen: np.ndarray) -> bool:
+        items = self._ocr_boxes(screen, DSB_TIME_DROPDOWN_HEADER_AREA)
+        combined = ''.join(txt for _xyxy, txt, _sc in items)
+        return any(kw in combined for kw in DSB_TIME_DROPDOWN_HEADER_KEYWORDS)
+
+    def _extract_time_dropdown_options(self, screen: np.ndarray) -> List[Tuple[int, int, str]]:
+        """Extract available time slot rows sorted top-to-bottom as [(cx, cy, text), ...]."""
+        items = self._ocr_boxes(screen, DSB_TIME_DROPDOWN_LIST_AREA)
+        lines: List[List[Tuple[List[int], str, float]]] = []
+        for xyxy, txt, _sc in sorted(items, key=lambda it: (it[0][1], it[0][0])):
+            ym = (xyxy[1] + xyxy[3]) / 2.0
+            placed = False
+            for grp in lines:
+                g_ym = sum(item[2] for item in grp) / len(grp)
+                if abs(ym - g_ym) <= 22.0:
+                    grp.append((xyxy, str(txt or ''), ym))
+                    placed = True
+                    break
+            if not placed:
+                lines.append([(xyxy, str(txt or ''), ym)])
+
+        options: List[Tuple[int, int, str]] = []
+        for grp in lines:
+            grp.sort(key=lambda item: item[0][0])
+            combined = ' '.join(item[1] for item in grp).strip()
+            if not _SIGNUP_TIME_RANGE_RE.search(combined):
+                continue
+            y1 = min(item[0][1] for item in grp)
+            y2 = max(item[0][3] for item in grp)
+            options.append((460, int((y1 + y2) / 2), combined))
+        options.sort(key=lambda item: item[1])
+        return options
+
+    def _select_signup_time_slot(self, team: str, slot_num: int) -> None:
+        """Open 選擇時間 dropdown and click the 1-based slot_num option."""
+        options: List[Tuple[int, int, str]] = []
+        for _attempt in range(2):
+            screen = self._check_safety()
+            dd_tpl = self._tpl(TEMPLATE_DSB_TIME_DROPDOWN_BTN)
+            dd_pt = None
+            if os.path.isfile(dd_tpl):
+                dd_pt = self.matcher.find_template(screen, dd_tpl, threshold=0.75, scan_area=(740, 370, 860, 470))
+            if not dd_pt:
+                dd_pt = (800, 421)
+            self.driver.tap(dd_pt[0], dd_pt[1])
+            self._sleep(0.8)
+
+            screen = self._check_safety()
+            options = self._extract_time_dropdown_options(screen)
+            if not options:
+                self._sleep(0.6)
+                screen = self._check_safety()
+                options = self._extract_time_dropdown_options(screen)
+            if options:
+                break
+        if not options:
+            raise DSBRecordsError('Time dropdown options not detected in 選擇參戰人員')
+
+        idx = int(slot_num) - 1
+        if idx < 0 or idx >= len(options):
+            raise DSBRecordsError(
+                f'Signup time slot index {slot_num} (1-based) out of range for {len(options)} detected option(s)'
+            )
+        cx, cy, label = options[idx]
+        self._log(f'Selecting Team {team} time slot #{slot_num} at ({cx}, {cy}): {label!r}')
+        self.driver.tap(cx, cy)
+        self._sleep(0.8)
+
+        screen = self._check_safety()
+        if self._is_time_dropdown_open(screen):
+            self.driver.tap(cx, cy)
+            self._sleep(0.6)
+
+    def _reset_signup_list_to_top(self, max_swipes: int = 8) -> None:
+        """Scroll signup list back to top when switching from Team A to Team B."""
+        prev = None
+        same_cnt = 0
+        for _ in range(max_swipes):
+            screen = self._check_safety()
+            headers = self._detect_rank_headers(screen, self.ocr_engine)
+            if any(rk == 'R5' for _cy, rk in headers):
+                return
+            if prev is not None and self._frames_similar(prev, screen, DSB_SIGNUP_LIST_AREA, threshold=2.0):
+                same_cnt += 1
+                if same_cnt >= 2:
+                    return
+            else:
+                same_cnt = 0
+            prev = screen
+            self.driver.swipe(450, 720, 450, 1180, 350)
+            self._sleep(0.5)
+
+    def _expand_visible_rank_groups(self, screen: np.ndarray) -> np.ndarray:
+        """Expand all visible collapsed (▲) rank groups top-to-bottom on the current viewport."""
+        max_expands = int(self.cfg.get('signup_max_rank_expands', DEFAULT_SIGNUP_MAX_RANK_EXPANDS))
+        tried_keys = set()
+        for _ in range(max_expands):
+            collapsed = self._detect_collapsed_triangles(screen)
+            if not collapsed:
+                break
+            tapped_any = False
+            for cx, cy in collapsed:
+                # Read horizontal count band to skip x/0 empty groups (denominator == 0; NOT 0/1!)
+                count_items = self._ocr_boxes(screen, (120, max(0, cy - 30), 250, min(screen.shape[0], cy + 30)))
+                count_text = ''.join(txt for _xyxy, txt, _sc in count_items).strip()
+                if re.search(r'/\s*0(?:\D|$)', count_text):
+                    self._log(f'Skipping empty group at y={cy} ({count_text!r})')
+                    continue
+                bucket_key = round(cy / 20)
+                if bucket_key in tried_keys:
+                    continue
+                tried_keys.add(bucket_key)
+                self._log(f'Expanding collapsed rank group ▲ at ({cx}, {cy})')
+                before = screen
+                self.driver.tap(cx, cy)
+                self._sleep(0.5)
+                screen = self._check_safety()
+                tapped_any = True
+                if self._frames_similar(before, screen, DSB_SIGNUP_LIST_AREA, threshold=1.5):
+                    # No visual change — leave in tried_keys so we don't infinite-loop
+                    continue
+                # Screen shifted after expanding — reset tried_keys for newly shifted rows
+                tried_keys.clear()
+                break
+            if not tapped_any:
+                break
+        return screen
+
+    def _exit_dsb_signup_page(self) -> None:
+        """Close 選擇參戰人員 modal, exit 沙漠風暴戰場 via dsb_back_btn, and return to home/world."""
+        screen = self._check_safety()
+        close_tpl = self._tpl(TEMPLATE_GENERAL_CLOSE_BTN)
+        if os.path.isfile(close_tpl):
+            pt = self.matcher.find_template(screen, close_tpl, threshold=0.78)
+            if pt:
+                self.driver.tap(pt[0], pt[1])
+                self._sleep(0.8)
+        elif self._is_on_signup_modal(screen):
+            self.driver.tap(832, 190)
+            self._sleep(0.8)
+
+        screen = self._check_safety()
+        if self._is_on_dsb_event_page(screen):
+            back_tpl = self._tpl(TEMPLATE_DSB_BACK_BTN)
+            b_pt = self.matcher.find_template(screen, back_tpl, threshold=0.78) if os.path.isfile(back_tpl) else None
+            if b_pt:
+                self.driver.tap(b_pt[0], b_pt[1])
+            else:
+                self.driver.tap(72, 1490)
+            self._sleep(0.8)
+
+        self._return_to_world_map()
+
+    def _capture_signup_for_team(
+        self,
+        slot: dict,
+        team: str,
+        out_dir: str,
+        *,
+        is_first_team: bool = True,
+    ) -> dict:
+        time_slots = slot.get('signup_time_slots') or self.cfg.get('signup_time_slots') or DEFAULT_SIGNUP_TIME_SLOTS
+        slot_num = int(time_slots.get(team, DEFAULT_SIGNUP_TIME_SLOTS.get(team, 1)))
+        self._select_signup_time_slot(team, slot_num)
+        if not is_first_team:
+            self._reset_signup_list_to_top()
+
+        prefix = f'team{team}_signup'
+        self._clean_stale_page_pngs(out_dir, prefix)
+
+        max_pages = int(self.cfg.get('signup_max_pages', DEFAULT_SIGNUP_MAX_PAGES))
+        scroll_swipe = self.cfg.get('signup_scroll_swipe', DEFAULT_SIGNUP_SCROLL_SWIPE)
+        settle_delay = float(self.cfg.get('signup_settle_delay', DEFAULT_SIGNUP_SETTLE_DELAY))
+
+        saved_images: List[str] = []
+        pages_rows: List[List[dict]] = []
+        active_rank: Optional[str] = None
+        prev_screen = None
+        same_count = 0
+
+        for page_idx in range(1, max_pages + 1):
+            screen = self._check_safety()
+            if not self._is_on_signup_modal(screen):
+                self._log('選擇參戰人員 modal closed unexpectedly during scroll — stopping current team capture')
+                break
+            screen = self._expand_visible_rank_groups(screen)
+
+            if page_idx > 1 and prev_screen is not None and self._frames_similar(
+                prev_screen, screen, DSB_SIGNUP_LIST_AREA, threshold=2.0
+            ):
+                same_count += 1
+                if same_count >= 3:
+                    break
+                # Retry scroll with slightly deeper drag in case of transient dropped swipe
+                self.driver.swipe(450, 1120, 450, 720, 500)
+                self._sleep(settle_delay)
+                continue
+            else:
+                same_count = 0
+
+            saved_idx = len(saved_images) + 1
+            img_path = os.path.join(out_dir, f'{prefix}_{saved_idx:02d}.png')
+            _write_image_unicode(img_path, screen)
+            saved_images.append(img_path)
+
+            page_rows, active_rank = self.parse_signup_page(
+                screen,
+                ocr_engine=self.ocr_engine,
+                active_rank=active_rank,
+            )
+            pages_rows.append(page_rows)
+            prev_screen = screen
+
+            if page_idx < max_pages:
+                self.driver.swipe(*scroll_swipe)
+                self._sleep(settle_delay)
+
+        final_rows = self.merge_signup_pages(pages_rows)
+
+        return {
+            'team': team,
+            'images': saved_images,
+            'rows': final_rows,
+            'row_count': len(final_rows),
         }
 
     # ------------------------------------------------------------------
@@ -1668,6 +2684,7 @@ class DSBRecordsTask:
             return self._run_members_slot(slot)
 
         self._set_phase('dsb_capture')
+        opened_signup_modal = False
         try:
             out_dir = self._week_output_dir(slot)
             state = self.state_store.load()
@@ -1691,11 +2708,16 @@ class DSBRecordsTask:
                 self.state_store.save(state)
 
             team_summaries: Dict[str, dict] = {}
+            signup_team_rows: Dict[str, List[dict]] = {}
             total_images = 0
             total_rows = 0
             latest_mail_ts: Optional[str] = None
 
-            for team in slot.get('teams', ['A']):
+            if kind == 'signup':
+                self._open_dsb_signup_page()
+                opened_signup_modal = True
+
+            for team_idx, team in enumerate(slot.get('teams', ['A'])):
                 t_state = active['team_states'].get(team) or {}
                 if t_state.get('status') == 'done' and not slot.get('forced', False):
                     img_cnt = len(t_state.get('images') or [])
@@ -1709,14 +2731,22 @@ class DSBRecordsTask:
                     }
                     continue
 
-                res = self._capture_results_for_team(slot, team, out_dir)
+                if kind == 'signup':
+                    res = self._capture_signup_for_team(
+                        slot, team, out_dir, is_first_team=(team_idx == 0)
+                    )
+                    signup_team_rows[team] = list(res.get('rows') or [])
+                    csv_path_for_state = os.path.join(out_dir, 'signup.csv')
+                else:
+                    res = self._capture_results_for_team(slot, team, out_dir)
+                    csv_path_for_state = res['csv_path']
                 if res.get('mail_timestamp'):
                     latest_mail_ts = res['mail_timestamp']
                 active['team_states'][team] = {
                     'status': 'done',
                     'captured_at': self._now_jst().isoformat(),
                     'images': res['images'],
-                    'csv_path': res['csv_path'],
+                    'csv_path': csv_path_for_state,
                     'row_count': res['row_count'],
                 }
                 state['active_slot'] = active
@@ -1727,11 +2757,28 @@ class DSBRecordsTask:
                 team_summaries[team] = {
                     'images': len(res['images']),
                     'rows': res['row_count'],
-                    'csv': os.path.basename(res['csv_path']),
+                    'csv': os.path.basename(csv_path_for_state),
                 }
 
+            if kind == 'signup' and signup_team_rows:
+                unified_csv_path = os.path.join(out_dir, 'signup.csv')
+                unified_rows = self.merge_signup_teams(
+                    signup_team_rows,
+                    existing_csv_path=unified_csv_path,
+                )
+                write_dsb_csv_atomic(
+                    unified_csv_path,
+                    ['rank', 'name', 'power', 'team'],
+                    unified_rows,
+                )
+                total_rows = len(unified_rows)
+
+            if opened_signup_modal:
+                self._exit_dsb_signup_page()
+                opened_signup_modal = False
+
             completed_at = self._now_jst().isoformat()
-            if not slot.get('is_test', False):
+            if not slot.get('is_test', False) and not slot.get('skip_completed_mark', False):
                 state.setdefault('completed_slots', {})[slot['slot_key']] = {
                     'slot_name': slot['slot_name'],
                     'completed_at': completed_at,
@@ -1755,4 +2802,9 @@ class DSBRecordsTask:
                 'mail_timestamp': latest_mail_ts,
             }
         finally:
+            if opened_signup_modal:
+                try:
+                    self._exit_dsb_signup_page()
+                except Exception:
+                    pass
             self._set_phase(None)

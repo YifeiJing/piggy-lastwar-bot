@@ -86,6 +86,7 @@ _DEFAULT_VS_SCHEDULE = {
 }
 
 _DEFAULT_DSB_SCHEDULE = {
+    'signup': {'weekdays': [], 'time': '20:00', 'kind': 'signup', 'teams': ['A', 'B'], 'enabled': False, 'once_per': 'week'},
     'thu_members': {'weekdays': [4], 'time': '12:00', 'kind': 'members', 'teams': ['A', 'B']},
     'fri_results': {'weekdays': [5], 'time': '20:30', 'kind': 'results', 'teams': ['A']},
     'sat_results': {'weekdays': [6], 'time': '10:30', 'kind': 'results', 'teams': ['B']},
@@ -1114,8 +1115,11 @@ def _compute_next_dsb_entries_pure(
         iso_wd = d.isoweekday()
         week_monday = (d - timedelta(days=iso_wd - 1)).isoformat()
         for slot_name, slot_cfg in sched.items():
+            default_enabled = False if slot_name == 'signup' else True
+            if not bool(slot_cfg.get('enabled', default_enabled)):
+                continue
             wds = [int(w) for w in slot_cfg.get('weekdays', []) if not isinstance(w, bool)]
-            if iso_wd not in wds:
+            if not wds or iso_wd not in wds:
                 continue
             try:
                 start_t = _parse_hhmmss(slot_cfg.get('time', '12:00'))
@@ -1125,17 +1129,19 @@ def _compute_next_dsb_entries_pure(
             slot_key = f'{slot_name}:{d.isoformat()}'
             if slot_key in completed:
                 continue
-            week_done = False
-            for c_key, c_entry in completed.items():
-                if not isinstance(c_entry, dict):
+            once_per = str(slot_cfg.get('once_per', 'week') or 'week').strip().lower()
+            if once_per != 'day':
+                week_done = False
+                for c_key, c_entry in completed.items():
+                    if not isinstance(c_entry, dict):
+                        continue
+                    e_name = str(c_entry.get('slot_name') or str(c_key).split(':', 1)[0]).strip()
+                    e_week = str(c_entry.get('week') or '').strip()
+                    if e_name == str(slot_name) and e_week == week_monday:
+                        week_done = True
+                        break
+                if week_done:
                     continue
-                e_name = str(c_entry.get('slot_name') or str(c_key).split(':', 1)[0]).strip()
-                e_week = str(c_entry.get('week') or '').strip()
-                if e_name == str(slot_name) and e_week == week_monday:
-                    week_done = True
-                    break
-            if week_done:
-                continue
             if jst < start_dt <= horizon_end:
                 entries.append({
                     'ts': start_dt.timestamp(),
@@ -1555,7 +1561,13 @@ def format_alt_status_report_pure(
                     merged_slot.update(v)
                     dsb_sched[k] = merged_slot
         dsb_slot_parts = []
+        signup_enabled = False
         for sname, scfg in dsb_sched.items():
+            default_enabled = False if sname == 'signup' else True
+            if not bool(scfg.get('enabled', default_enabled)):
+                continue
+            if sname == 'signup':
+                signup_enabled = True
             raw_teams = scfg.get('teams')
             if isinstance(raw_teams, (list, tuple)) and raw_teams:
                 teams_s = '/'.join(str(t).strip().upper() for t in raw_teams if str(t).strip())
@@ -1574,6 +1586,11 @@ def format_alt_status_report_pure(
             f"mail -{_format_hours_value(dsb_lb)}/+{_format_hours_value(dsb_la)} | retain {retain_str}"
         )
         lines.append(f"• Schedule: {', '.join(dsb_slot_parts)}")
+        if signup_enabled:
+            raw_tslots = raw_dsb.get('signup_time_slots') if isinstance(raw_dsb.get('signup_time_slots'), dict) else {}
+            slot_a = int(raw_tslots.get('A', 1) or 1)
+            slot_b = int(raw_tslots.get('B', 3) or 3)
+            lines.append(f"• Signup slots: A=#{slot_a}, B=#{slot_b}")
 
     # Runtime & Next Schedule summary
     busy_phase = read_busy_phase(paths.get('supervisor_busy_path', ''))

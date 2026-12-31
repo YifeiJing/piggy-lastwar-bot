@@ -188,7 +188,20 @@ ACCOUNTS = [
     #         'max_age_days': 90,            # Retention days for old week_* folders (None = keep forever)
     #         'mail_lookback_hours': 4,      # Max hours before slot_start allowed for results mail timestamp
     #         'mail_lookahead_hours': 24,    # Max hours after slot_start allowed for results mail timestamp
+    #         'signup_time_slots': {         # 1-based dropdown index in 選擇時間 (1st = Team A, 3rd = Team B)
+    #             'A': 1,
+    #             'B': 3,
+    #         },
     #         'schedule': {
+    #             'signup': {
+    #                 'enabled': False,      # Set True & configure weekdays/time for periodic signup capture on alt
+    #                 'weekdays': [3],       # Example: [3] = Wednesday JST (1=Mon .. 7=Sun)
+    #                 'time': '20:00',       # JST
+    #                 'kind': 'signup',
+    #                 'teams': ['A', 'B'],
+    #                 'valid_until': '23:59',
+    #                 'once_per': 'week',    # 'week' or 'day'
+    #             },
     #             'thu_members': {
     #                 'weekdays': [4],       # ISO Thursday
     #                 'time': '12:00',       # JST (merges with VS daily at 12:00; runs right after VS)

@@ -677,22 +677,32 @@ def _extract_vs_launch_args(launch_args):
 
 
 def _consume_run_dsb_flag(flag_path: str):
-    """Read and remove logs_alt/.run_dsb_records, returning (slot, is_test) or None."""
+    """Read and remove logs_alt/.run_dsb_records, returning (slot, is_test, teams) or None."""
     payload = _consume_reboot_flag_payload(flag_path)
     if payload is None:
         return None
     if not payload:
-        return 'auto', False
+        return 'auto', False, None
     try:
         data = json.loads(payload)
     except Exception:
-        return 'auto', False
+        return 'auto', False, None
     if not isinstance(data, dict):
-        return 'auto', False
+        return 'auto', False, None
     raw_slot = data.get('slot')
     slot = raw_slot.strip() if isinstance(raw_slot, str) and raw_slot.strip() else 'auto'
     is_test = bool(data.get('test', False))
-    return slot, is_test
+    raw_teams = data.get('teams')
+    teams = None
+    if isinstance(raw_teams, list):
+        cleaned = [str(t).strip().upper() for t in raw_teams if str(t).strip()]
+        if cleaned:
+            teams = cleaned
+    elif isinstance(raw_teams, str) and raw_teams.strip():
+        cleaned = [t.strip().upper() for t in raw_teams.split(',') if t.strip()]
+        if cleaned:
+            teams = cleaned
+    return slot, is_test, teams
 
 
 def _extract_dsb_launch_args(launch_args):
@@ -717,6 +727,12 @@ def _extract_dsb_launch_args(launch_args):
         elif arg == '--dsb-test':
             dsb_args.append('--dsb-test')
             i += 1
+        elif arg == '--dsb-teams':
+            if i + 1 < len(args_list) and not str(args_list[i + 1]).startswith('--'):
+                dsb_args.extend(['--dsb-teams', str(args_list[i + 1])])
+                i += 2
+            else:
+                i += 1
         else:
             i += 1
     if slot_name is None:
@@ -1628,8 +1644,10 @@ def _run_supervisor_inner(
                     if vs_is_test:
                         launch_args.append('--vs-test')
                 if dsb_trigger is not None:
-                    dsb_slot, dsb_is_test = dsb_trigger
+                    dsb_slot, dsb_is_test, dsb_teams = dsb_trigger
                     launch_args.extend(['--run-dsb-records', dsb_slot])
+                    if dsb_teams:
+                        launch_args.extend(['--dsb-teams', ','.join(dsb_teams)])
                     if dsb_is_test:
                         launch_args.append('--dsb-test')
 
