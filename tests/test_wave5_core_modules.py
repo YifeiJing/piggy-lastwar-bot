@@ -52,7 +52,10 @@ class TestWave5CoreModules(unittest.TestCase):
             _ = core.NonExistentSymbol
 
     def test_atomic_io_permission_retry_and_busy_flags(self):
-        self.assertEqual(PROTECTED_BUSY_PHASES, frozenset({'dig', 'screenshot', 'vs_capture', 'shield'}))
+        self.assertEqual(
+            PROTECTED_BUSY_PHASES,
+            frozenset({'dig', 'screenshot', 'vs_capture', 'dsb_capture', 'shield'}),
+        )
         with tempfile.TemporaryDirectory() as tmp:
             target = os.path.join(tmp, 'sub', 'data.json')
             orig_replace = os.replace
@@ -465,6 +468,91 @@ class TestWave5CoreModules(unittest.TestCase):
             cfg.ACCOUNTS[0]['donate']['enabled'] = False
             reconciled = reconcile_alt_settings_baseline(cfg=cfg)
             self.assertNotIn('donate_enabled', reconciled)
+
+    def test_audit_fixes_nan_post_base_delay_and_shield_state_mtime_cache(self):
+        from core.shield_schedule import (
+            DEFAULT_SHIELD_POST_BASE_DELAY,
+            ShieldStateStore,
+            normalize_shield_config,
+        )
+
+        # Low #8: NaN / Inf post_base_delay must fall back to default 7.0, not 0.0
+        cfg_nan = normalize_shield_config({'post_base_delay': float('nan')})
+        self.assertEqual(cfg_nan['post_base_delay'], DEFAULT_SHIELD_POST_BASE_DELAY)
+        cfg_inf = normalize_shield_config({'post_base_delay': float('inf')})
+        self.assertEqual(cfg_inf['post_base_delay'], DEFAULT_SHIELD_POST_BASE_DELAY)
+
+        # Low #6: ShieldStateStore.load() caches by (mtime_ns, size, ino) and invalidates on save
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'shield_state.json')
+            store = ShieldStateStore(state_path)
+            store.mark_slot_completed('shield:2026-12-26', {'status': 'activated'})
+
+            first = store.load()
+            self.assertIn('shield:2026-12-26', first['completed_slots'])
+            with mock.patch('builtins.open', side_effect=AssertionError('should hit mtime cache')):
+                second = store.load()
+            self.assertIn('shield:2026-12-26', second['completed_slots'])
+            second['completed_slots']['mutated'] = {}
+            self.assertNotIn('mutated', store.load()['completed_slots'])
+
+            store.mark_slot_completed('shield:2026-12-27', {'status': 'activated'})
+            third = store.load()
+            self.assertIn('shield:2026-12-27', third['completed_slots'])
+
+    def test_audit_fix_engine_cross_slot_cooldown_isolation(self):
+        from core.engine import BotEngine
+        import core.engine as engine_mod
+
+        class StubDrv:
+            def screenshot(self): return None
+            def tap(self, x, y, *a, **kw): pass
+            def swipe(self, *a, **kw): pass
+            def press_back(self): pass
+            def is_app_running(self, pkg): return True
+            def start_app(self, pkg): pass
+            def close_app(self, pkg): pass
+            def restart_app(self, pkg): pass
+
+        ran_keys = []
+
+        class StubShield:
+            def __init__(self, **kw): pass
+            def set_notifier(self, fn): pass
+            def set_photo_notifier(self, fn): pass
+            def set_image_notifier(self, fn): pass
+            def set_kill_event(self, ev): pass
+            def run(self, slot=None):
+                ran_keys.append(slot['slot_key'])
+                return {'status': 'activated', 'duration_hours': 24}
+
+        orig_cls = engine_mod.TASK_MAP['shield']
+        engine_mod.TASK_MAP['shield'] = StubShield
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                logger = ActivityLogger(os.path.join(tmp, 'act.db'), user_id='u_cd')
+                try:
+                    sun_1200 = datetime(2026, 12, 27, 12, 0, 0, tzinfo=JST)
+                    eng = BotEngine(
+                        StubDrv(),
+                        cycle_interval=0.1,
+                        logger=logger,
+                        user_id='u_cd',
+                        enabled_tasks={'help'},
+                        shield_config={'enabled': True, 'weekdays': [6, 7], 'time': '11:04'},
+                        shield_state_path=os.path.join(tmp, 'sh.json'),
+                        settings_path=os.path.join(tmp, 'set.json'),
+                    )
+                    eng._now_fn = lambda: sun_1200
+                    eng._shield_fail_slot_key = 'shield:2026-12-26'
+                    eng._shield_fail_attempts = 3
+                    eng._shield_cooldown_until = 1e18
+                    self.assertTrue(eng._run_scheduled_shield_check())
+                    self.assertEqual(ran_keys, ['shield:2026-12-27'])
+                finally:
+                    logger.close()
+        finally:
+            engine_mod.TASK_MAP['shield'] = orig_cls
 
 
 if __name__ == '__main__':

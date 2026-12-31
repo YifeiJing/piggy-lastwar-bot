@@ -142,9 +142,15 @@ def normalize_shield_config(raw_cfg: Optional[dict]) -> dict:
         post_base_delay = DEFAULT_SHIELD_POST_BASE_DELAY
     else:
         try:
-            post_base_delay = max(0.0, float(raw_pbd))
-            if post_base_delay != post_base_delay:  # NaN guard
+            parsed_pbd = float(raw_pbd)
+            if (
+                parsed_pbd != parsed_pbd
+                or parsed_pbd == float('inf')
+                or parsed_pbd == float('-inf')
+            ):  # NaN / Inf guard before max()
                 post_base_delay = DEFAULT_SHIELD_POST_BASE_DELAY
+            else:
+                post_base_delay = max(0.0, parsed_pbd)
         except (TypeError, ValueError):
             post_base_delay = DEFAULT_SHIELD_POST_BASE_DELAY
 
@@ -206,10 +212,15 @@ def extract_account_shield_config(acc: Optional[dict]) -> dict:
 
 _SHIELD_STATE_LOCKS_GUARD = threading.Lock()
 _SHIELD_STATE_LOCKS: Dict[str, threading.RLock] = {}
+_SHIELD_STATE_CACHE: Dict[str, tuple] = {}
+
+
+def _state_cache_key(state_path: str) -> str:
+    return os.path.normcase(os.path.abspath(str(state_path)))
 
 
 def _get_state_lock(state_path: str) -> threading.RLock:
-    key = os.path.normcase(os.path.abspath(str(state_path)))
+    key = _state_cache_key(state_path)
     with _SHIELD_STATE_LOCKS_GUARD:
         lock = _SHIELD_STATE_LOCKS.get(key)
         if lock is None:
@@ -226,9 +237,17 @@ class ShieldStateStore:
         self._lock = _get_state_lock(self.state_path)
 
     def load(self) -> dict:
+        cache_key = _state_cache_key(self.state_path)
         with _get_state_lock(self.state_path):
-            if not os.path.exists(self.state_path):
+            try:
+                st = os.stat(self.state_path)
+            except OSError:
+                _SHIELD_STATE_CACHE.pop(cache_key, None)
                 return {'version': 1, 'completed_slots': {}, 'suppressed_slots': {}}
+            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+            cached = _SHIELD_STATE_CACHE.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return deepcopy(cached[1])
             try:
                 data = None
                 for attempt in range(15):
@@ -247,11 +266,14 @@ class ShieldStateStore:
                     data['completed_slots'] = {}
                 if not isinstance(data.get('suppressed_slots'), dict):
                     data['suppressed_slots'] = {}
+                _SHIELD_STATE_CACHE[cache_key] = (sig, deepcopy(data))
                 return data
             except Exception:
+                _SHIELD_STATE_CACHE.pop(cache_key, None)
                 return {'version': 1, 'completed_slots': {}, 'suppressed_slots': {}}
 
     def save(self, state: dict) -> None:
+        cache_key = _state_cache_key(self.state_path)
         with _get_state_lock(self.state_path):
             atomic_write_json(
                 self.state_path,
@@ -265,6 +287,7 @@ class ShieldStateStore:
                 retries=15,
                 retry_delay=0.02,
             )
+            _SHIELD_STATE_CACHE.pop(cache_key, None)
 
     def is_slot_completed(self, slot_key: str) -> bool:
         with _get_state_lock(self.state_path):

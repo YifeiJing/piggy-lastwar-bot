@@ -24,7 +24,6 @@ import os
 import re
 import signal
 import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -2991,9 +2990,6 @@ def format_duration_human(seconds: float) -> str:
     if m > 0:
         return f"{m}m"
     return f"{s}s"
-
-
-JST = timezone(timedelta(hours=9))
 
 
 def format_duration_hm(seconds: float) -> str:

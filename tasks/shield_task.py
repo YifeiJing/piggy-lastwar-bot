@@ -46,6 +46,7 @@ SHIELD_LIST_SCAN_AREA = (80, 410, 865, 1340)
 SHIELD_CONFIRM_MODAL_AREA = (100, 620, 820, 1280)
 SHIELD_DIAMOND_BALANCE_AREA = (745, 45, 900, 112)
 SHIELD_CLIPPED_BOTTOM_Y = 1250
+SHIELD_PRICE_CLIPPED_BOTTOM_Y = 1100
 SHIELD_LIST_SCROLL_SWIPE = (450, 1120, 450, 680, 380)
 SHIELD_LIST_SCROLL_UP_SWIPE = (450, 680, 450, 1120, 380)
 
@@ -70,16 +71,14 @@ SHIELD_CONFIRM_BUTTON_KEYWORDS = (
 )
 SHIELD_CANCEL_KEYWORDS = ('取消', 'cancel')
 SHIELD_OVERWRITE_TEXT_KEYWORDS = (
-    '防护罩',
-    '防護罩',
-    '保护罩',
-    '保護罩',
     '覆盖',
     '覆蓋',
     '替换',
     '替換',
     '已开启',
     '已開啟',
+    '正在生效',
+    '生效中',
     '生效',
     'active',
     'overwrite',
@@ -118,7 +117,12 @@ class ShieldActivationError(RuntimeError):
     """Raised when automated shield activation fails at a UI step."""
 
 
-def _extract_ocr_items(ocr_engine, screen, scan_area=None) -> List[Tuple[str, Tuple[int, int, int, int]]]:
+def _extract_ocr_items(
+    ocr_engine,
+    screen,
+    scan_area=None,
+    log_prefix: str = '[alt]',
+) -> List[Tuple[str, Tuple[int, int, int, int]]]:
     """Return list of `(text, (x1, y1, x2, y2))` in full-screen coordinates."""
     if screen is None or ocr_engine is None:
         return []
@@ -133,7 +137,7 @@ def _extract_ocr_items(ocr_engine, screen, scan_area=None) -> List[Tuple[str, Tu
                         out_items.append((str(item[0]), tuple(item[1])))
                 return out_items
         except Exception as exc:
-            print(f"[-] [alt] Shield OCR failed: {exc}")
+            print(f"[-] {log_prefix} Shield OCR failed: {exc}")
             return []
     run_ocr = getattr(ocr_engine, '_run_ocr', None)
     if callable(run_ocr):
@@ -143,7 +147,7 @@ def _extract_ocr_items(ocr_engine, screen, scan_area=None) -> List[Tuple[str, Tu
         try:
             res = run_ocr(cropped)
         except Exception as exc:
-            print(f"[-] [alt] Shield OCR failed: {exc}")
+            print(f"[-] {log_prefix} Shield OCR failed: {exc}")
             return []
         txts = getattr(res, 'txts', None) if res is not None else None
         boxes = getattr(res, 'boxes', None) if res is not None else None
@@ -194,9 +198,11 @@ def _parse_diamond_amount(text: str) -> Optional[int]:
     return iv if iv >= 0 else None
 
 
-def _read_diamond_balance(ocr_engine, screen) -> Optional[int]:
+def _read_diamond_balance(ocr_engine, screen, log_prefix: str = '[alt]') -> Optional[int]:
     """Read current diamond balance from the top-right HUD ROI, preferring rightmost token."""
-    items = _extract_ocr_items(ocr_engine, screen, SHIELD_DIAMOND_BALANCE_AREA)
+    items = _extract_ocr_items(
+        ocr_engine, screen, SHIELD_DIAMOND_BALANCE_AREA, log_prefix=log_prefix
+    )
     candidates: List[Tuple[int, int]] = []
     for text, xyxy in items:
         parsed = _parse_diamond_amount(text)
@@ -219,14 +225,23 @@ def _has_war_fever_prompt(
     return False
 
 
-def _is_card_button_complete(info: dict) -> bool:
-    """Return True if a sighted card has a non-clipped actionable button (not cut off at bottom)."""
+def _is_card_button_complete(info: dict, *, allow_diamond_buy: bool = False) -> bool:
+    """Return True if a sighted card has a non-clipped actionable button (and price if near bottom)."""
     use_pos = info.get('use_pos')
     if use_pos is not None:
         return int(use_pos[1]) <= SHIELD_CLIPPED_BOTTOM_Y
     buy_pos = info.get('buy_pos')
     if buy_pos is not None:
-        return int(buy_pos[1]) <= SHIELD_CLIPPED_BOTTOM_Y
+        cy = int(buy_pos[1])
+        if cy > SHIELD_CLIPPED_BOTTOM_Y:
+            return False
+        if (
+            allow_diamond_buy
+            and info.get('buy_price') is None
+            and cy >= SHIELD_PRICE_CLIPPED_BOTTOM_Y
+        ):
+            return False
+        return True
     return False
 
 
@@ -452,6 +467,9 @@ class ActivateShieldTask:
         if self.stop_event is not None and self.stop_event.is_set():
             raise TaskKilled(f'{self._log_prefix} shield task stopped')
 
+    def _raise_if_killed(self) -> None:
+        self._check_killed()
+
     def _ensure_base_view(self) -> bool:
         """Ensure game is on Base view (world_btn.png visible, modals dismissed)."""
         base_btn_path = os.path.join(self.assets_dir, TEMPLATE_BASE_BTN)
@@ -533,22 +551,17 @@ class ActivateShieldTask:
         scan_area=None,
         interval: float = 0.4,
     ) -> Optional[Tuple[int, int]]:
-        if not template_path or not os.path.isfile(template_path):
+        if not template_path:
             return None
-        deadline = time.monotonic() + max(0.0, float(timeout))
-        while True:
-            self._check_killed()
-            screen = self.driver.screenshot()
-            if screen is not None:
-                pos = self.matcher.find_template(
-                    screen, template_path, threshold=threshold, scan_area=scan_area
-                )
-                if pos is not None:
-                    return pos
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            self._sleep(min(interval, remaining))
+        return BaseTask.poll_template(
+            self,
+            template_path,
+            timeout=timeout,
+            interval=interval,
+            scan_area=scan_area,
+            threshold=threshold,
+            require_file=True,
+        )
 
     def _open_shield_panel(self) -> Optional[Any]:
         """Tap pink HQ heart -> tap shield_entry.png -> wait for 增益效果 panel."""
@@ -580,7 +593,9 @@ class ActivateShieldTask:
             self._check_killed()
             screen = self.driver.screenshot()
             if screen is not None:
-                header_items = _extract_ocr_items(self.ocr_engine, screen, SHIELD_PANEL_HEADER_AREA)
+                header_items = _extract_ocr_items(
+                    self.ocr_engine, screen, SHIELD_PANEL_HEADER_AREA, log_prefix=self._log_prefix
+                )
                 if any(
                     any(kw in txt for kw in SHIELD_PANEL_HEADER_KEYWORDS)
                     for txt, _ in header_items
@@ -595,11 +610,15 @@ class ActivateShieldTask:
 
     def _ensure_shield_tab(self, screen):
         """Ensure the 保护罩 tab is selected on the 增益效果 panel."""
-        list_items = _extract_ocr_items(self.ocr_engine, screen, SHIELD_LIST_SCAN_AREA)
+        list_items = _extract_ocr_items(
+            self.ocr_engine, screen, SHIELD_LIST_SCAN_AREA, log_prefix=self._log_prefix
+        )
         if any(any(kw in txt for kw in SHIELD_CARD_GENERIC_KEYWORDS) for txt, _ in list_items):
             return screen
 
-        tab_items = _extract_ocr_items(self.ocr_engine, screen, SHIELD_PANEL_TAB_AREA)
+        tab_items = _extract_ocr_items(
+            self.ocr_engine, screen, SHIELD_PANEL_TAB_AREA, log_prefix=self._log_prefix
+        )
         for txt, xyxy in tab_items:
             if any(kw in txt for kw in SHIELD_TAB_KEYWORDS):
                 cx = (xyxy[0] + xyxy[2]) // 2
@@ -681,7 +700,7 @@ class ActivateShieldTask:
             self.cfg,
             state_store=self.state_store,
             forced=False,
-            allow_pre_wait=False,
+            allow_pre_wait=True,
         )
         if active_slot and active_slot.get('slot_key'):
             self.state_store.mark_slot_completed(
@@ -760,12 +779,15 @@ class ActivateShieldTask:
                     if panel_screen is None:
                         break
 
-                list_items = _extract_ocr_items(self.ocr_engine, panel_screen, SHIELD_LIST_SCAN_AREA)
+                allow_buy = bool(self.cfg.get('allow_diamond_buy', False))
+                list_items = _extract_ocr_items(
+                    self.ocr_engine, panel_screen, SHIELD_LIST_SCAN_AREA, log_prefix=self._log_prefix
+                )
                 for dur in priority_list:
                     if (
                         dur in sighted
                         and sighted[dur][1].get('use_pos') is not None
-                        and _is_card_button_complete(sighted[dur][1])
+                        and _is_card_button_complete(sighted[dur][1], allow_diamond_buy=allow_buy)
                     ):
                         continue
                     info = _find_duration_card_and_button(list_items, dur)
@@ -775,8 +797,8 @@ class ActivateShieldTask:
                         sighted[dur] = (current_scroll_idx, info)
                     else:
                         prev_info = sighted[dur][1]
-                        prev_complete = _is_card_button_complete(prev_info)
-                        cur_complete = _is_card_button_complete(info)
+                        prev_complete = _is_card_button_complete(prev_info, allow_diamond_buy=allow_buy)
+                        cur_complete = _is_card_button_complete(info, allow_diamond_buy=allow_buy)
                         if info.get('use_pos') is not None and (
                             prev_info.get('use_pos') is None or (not prev_complete and cur_complete)
                         ):
@@ -797,10 +819,10 @@ class ActivateShieldTask:
                 top_has_use = (
                     top_dur in sighted
                     and sighted[top_dur][1].get('use_pos') is not None
-                    and _is_card_button_complete(sighted[top_dur][1])
+                    and _is_card_button_complete(sighted[top_dur][1], allow_diamond_buy=allow_buy)
                 )
                 all_have_button = all(
-                    d in sighted and _is_card_button_complete(sighted[d][1])
+                    d in sighted and _is_card_button_complete(sighted[d][1], allow_diamond_buy=allow_buy)
                     for d in priority_list
                 )
                 if top_has_use or all_have_button:
@@ -849,7 +871,9 @@ class ActivateShieldTask:
                     sighted[d][1].get('buy_price') is not None for d in buy_candidates
                 )
                 diamond_balance = (
-                    _read_diamond_balance(self.ocr_engine, panel_screen)
+                    _read_diamond_balance(
+                        self.ocr_engine, panel_screen, log_prefix=self._log_prefix
+                    )
                     if has_priced_candidate
                     else None
                 )
@@ -899,7 +923,9 @@ class ActivateShieldTask:
                     mv_screen = self.driver.screenshot()
                     if mv_screen is None:
                         continue
-                    mv_items = _extract_ocr_items(self.ocr_engine, mv_screen, SHIELD_LIST_SCAN_AREA)
+                    mv_items = _extract_ocr_items(
+                        self.ocr_engine, mv_screen, SHIELD_LIST_SCAN_AREA, log_prefix=self._log_prefix
+                    )
                     mv_card = _find_duration_card_and_button(mv_items, sel_dur)
                     if mv_card.get('found') and mv_card.get(needed_key) is not None:
                         return cur_scroll, mv_card
@@ -952,7 +978,7 @@ class ActivateShieldTask:
                     if after_use is None:
                         break
                     modal_items = _extract_ocr_items(
-                        self.ocr_engine, after_use, SHIELD_CONFIRM_MODAL_AREA
+                        self.ocr_engine, after_use, SHIELD_CONFIRM_MODAL_AREA, log_prefix=self._log_prefix
                     )
                     confirm_pos = _find_confirm_dialog_button(modal_items)
                     cancel_pos = _find_cancel_dialog_button(modal_items)
@@ -1076,7 +1102,9 @@ class ActivateShieldTask:
 
             # Read updated inventory count if shield panel is still open (best-effort)
             if after_use is not None:
-                after_items = _extract_ocr_items(self.ocr_engine, after_use, SHIELD_LIST_SCAN_AREA)
+                after_items = _extract_ocr_items(
+                    self.ocr_engine, after_use, SHIELD_LIST_SCAN_AREA, log_prefix=self._log_prefix
+                )
                 after_card = _find_duration_card_and_button(after_items, duration_hours)
                 if after_card.get('found'):
                     result['owned_after'] = after_card.get('owned_count')

@@ -7,7 +7,6 @@ from difflib import SequenceMatcher
 import json
 import os
 import re
-import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -345,24 +344,17 @@ def format_vs_score_millions(score: float, threshold: Optional[float] = None) ->
 
 
 def _atomic_write_json(path: str, payload: dict) -> None:
-    """Write JSON atomically via temporary file + fsync + os.replace."""
-    parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
-    tmp_path = None
-    try:
-        fd, tmp_path = tempfile.mkstemp(prefix='.vs_json_', suffix='.tmp', dir=parent)
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    """Write JSON atomically via shared core.atomic_io with fsync and Windows retry."""
+    atomic_write_json(
+        path,
+        payload,
+        indent=2,
+        ensure_ascii=False,
+        prefix='.vs_json_',
+        suffix='.tmp',
+        fsync=True,
+        retry_permission_error=True,
+    )
 
 
 def _load_json_dict(path: str) -> dict:

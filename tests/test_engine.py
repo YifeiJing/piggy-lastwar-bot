@@ -6818,7 +6818,8 @@ class TestMainShieldIntegration(EngineTestCase):
                 any('Active shield already present — kept without overwriting' in m for m in msgs),
                 msgs,
             )
-            self.assertTrue(any("✅ Task 'shield' succeeded." == m for m in msgs), msgs)
+            # Audit fix #3: no duplicate generic completion message after rich shield notification
+            self.assertFalse(any("✅ Task 'shield' succeeded." == m for m in msgs), msgs)
         finally:
             engine_mod.TASK_MAP['shield'] = orig_shield_cls
             if e is not None:

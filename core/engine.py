@@ -6,7 +6,6 @@ import math
 import os
 import queue
 import re
-import tempfile
 import threading
 import time
 import traceback
@@ -18,9 +17,9 @@ import cv2
 import numpy as np
 
 from config import ASSETS_DIR, ACCOUNTS, LOG_DIR
-from core.adb_driver import AdbDriver
 from core.atomic_io import atomic_write_json
 from core.cancel import TaskKilled, create_kill_event
+from core.driver_factory import DriverProtocol
 from core.gather_levels import (
     DEFAULT_GATHER_LEVELS,
     GATHER_MAX_LEVEL,
@@ -797,7 +796,7 @@ class BotEngine:
     )
     LOGOUT_OCR_SCAN_AREA = (80, 450, 820, 1250)
 
-    def __init__(self, driver: AdbDriver, cycle_interval: float = 3.0,
+    def __init__(self, driver: DriverProtocol, cycle_interval: float = 3.0,
                  logger: ActivityLogger = None, user_id: str = '',
                  enabled_tasks=None, recover_mode: str = None,
                  game_package: str = None,
@@ -3874,9 +3873,7 @@ class BotEngine:
                     result = task.run(slot=forced_slot)
                 except TypeError:
                     result = task.run()
-                ok = self._handle_shield_result(result, scheduled=False)
-                icon = '✅' if ok else '❌'
-                self._notify(f"{icon} Task '{name}' {'succeeded.' if ok else 'failed.'}")
+                self._handle_shield_result(result, scheduled=False)
                 return
             if name == 'dsb_records':
                 forced_slot = build_forced_dsb_slot(
@@ -5524,7 +5521,7 @@ class BotEngine:
     def _run_scheduled_shield_check(self) -> bool:
         with self._config_lock:
             shield_cfg = dict(self._shield_cfg)
-        if not shield_cfg.get('enabled') or time.monotonic() < self._shield_cooldown_until:
+        if not shield_cfg.get('enabled'):
             return False
 
         due = resolve_due_shield_slot(
@@ -5535,6 +5532,12 @@ class BotEngine:
             allow_pre_wait=False,
         )
         if due is None or float(due.get('wait_seconds', 0.0)) > 0.0:
+            return False
+        due_key = str(due.get('slot_key') or '').strip()
+        if (
+            time.monotonic() < self._shield_cooldown_until
+            and (not self._shield_fail_slot_key or due_key == self._shield_fail_slot_key)
+        ):
             return False
 
         task = self._build_task_instance('shield')

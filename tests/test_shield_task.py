@@ -1908,6 +1908,132 @@ class TestUnifiedShieldConfigAndBehavior(unittest.TestCase):
         self.assertIsNotNone(forced)
         self.assertTrue(forced['forced'])
 
+    def test_audit_fix_purchase_modal_with_shield_word_not_false_overwrite(self):
+        """Regression for audit Medium #1: purchase confirm mentioning '防护罩' must not trigger kept_existing."""
+        from tasks.shield_task import SHIELD_CONFIRM_MODAL_AREA, SHIELD_DIAMOND_BALANCE_AREA
+
+        card_24 = _card_items('24小时防护罩', 460, '购买并使用', owned=0) + [
+            _rel_item('2000', 710, 560, 790, 592, SHIELD_LIST_SCAN_AREA)
+        ]
+        purchase_modal_with_shield_word = [
+            _rel_item('确认花费2000钻石购买24小时防护罩？', 180, 760, 720, 810, SHIELD_CONFIRM_MODAL_AREA),
+            _rel_item('取消', 240, 1020, 360, 1080, SHIELD_CONFIRM_MODAL_AREA),
+            _rel_item('确定', 560, 1020, 680, 1080, SHIELD_CONFIRM_MODAL_AREA),
+        ]
+        drv = _ScriptedDriver()
+        matcher = _SequenceMatcher({
+            'general_close_btn.png': [None, (831, 287), None],
+            'base_btn.png': [None],
+            'world_btn.png': [(806, 1529), (806, 1529)],
+            'shield_entry.png': [(580, 660)],
+        })
+        ocr = _ScriptedOCR([
+            [_rel_item('增益效果', 343, 252, 556, 318, SHIELD_PANEL_HEADER_AREA)],
+            card_24,
+            card_24,
+            [_rel_item('10,000', 763, 48, 899, 105, SHIELD_DIAMOND_BALANCE_AREA)],
+            purchase_modal_with_shield_word,
+            [],
+            card_24,
+        ])
+        task = ActivateShieldTask(
+            driver=drv,
+            shield_cfg={
+                'enabled': True,
+                'priority': [24],
+                'allow_diamond_buy': True,
+                'overwrite_active': False,
+            },
+            assets_dir=self.assets_dir,
+            state_path=self.state_path,
+            matcher=matcher,
+            ocr_engine=ocr,
+            post_base_delay=0.0,
+        )
+        with mock.patch('tasks.shield_task.time.sleep', lambda _s: None):
+            res = task.run({'slot_key': 'shield:2026-12-26', 'priority': [24], 'forced': False})
+        self.assertEqual(res['status'], 'activated')
+        self.assertTrue(res['bought_with_diamonds'])
+        self.assertFalse(res['active_shield_detected'])
+        self.assertFalse(res['kept_existing'])
+        self.assertIn((620, 1050), drv.taps)
+
+    def test_audit_fix_bottom_clipped_price_scrolls_and_enforces_layer1_balance(self):
+        """Regression for audit Medium #2: buy_pos=(735,1240) with buy_price=None must scroll down."""
+        from tasks.shield_task import SHIELD_DIAMOND_BALANCE_AREA
+
+        # Scroll 0: button at y=1240 (<=1250 but >=1100) with price clipped off
+        clipped_price_72 = [
+            _rel_item('3天防护罩', 188, 1175, 385, 1212),
+            _rel_item('购买并使用', 670, 1222, 800, 1258),
+        ]
+        # Scroll 1: full card with price=5000
+        full_72 = _card_items('3天防护罩', 900, '购买并使用', owned=0) + [
+            _rel_item('5000', 710, 1000, 790, 1032, SHIELD_LIST_SCAN_AREA)
+        ]
+        drv = _ScriptedDriver()
+        matcher = _SequenceMatcher({
+            'general_close_btn.png': [None, (831, 287), None],
+            'base_btn.png': [None],
+            'world_btn.png': [(806, 1529), (806, 1529)],
+            'shield_entry.png': [(580, 660)],
+        })
+        ocr = _ScriptedOCR([
+            [_rel_item('增益效果', 343, 252, 556, 318, SHIELD_PANEL_HEADER_AREA)],
+            clipped_price_72,
+            clipped_price_72,  # scroll 0 -> price missing near bottom, MUST swipe!
+            full_72,           # scroll 1 -> price=5000 visible
+            [_rel_item('100', 763, 48, 899, 105, SHIELD_DIAMOND_BALANCE_AREA)],
+        ])
+        task = ActivateShieldTask(
+            driver=drv,
+            shield_cfg={'enabled': True, 'priority': [72], 'allow_diamond_buy': True},
+            assets_dir=self.assets_dir,
+            state_path=self.state_path,
+            matcher=matcher,
+            ocr_engine=ocr,
+            post_base_delay=0.0,
+        )
+        with mock.patch('tasks.shield_task.time.sleep', lambda _s: None):
+            res = task.run({'slot_key': 'shield:2026-12-26', 'priority': [72], 'forced': False})
+        self.assertEqual(res['status'], 'failed')
+        self.assertTrue(res['insufficient_diamonds'])
+        self.assertEqual(res['diamond_cost'], 5000)
+        self.assertEqual(res['diamond_balance'], 100)
+        self.assertTrue(drv.swipes)
+
+    def test_audit_fix_forced_shield_in_pre_wait_marks_imminent_slot_completed(self):
+        """Regression for audit Low #11b: forced /shield at Sat 11:01 marks Sat 11:04 slot completed."""
+        sat_1101 = datetime(2026, 12, 26, 11, 1, 0, tzinfo=JST)
+        drv = _ScriptedDriver()
+        matcher = _SequenceMatcher({
+            'general_close_btn.png': [None, (831, 287), None],
+            'base_btn.png': [None],
+            'world_btn.png': [(806, 1529), (806, 1529)],
+            'shield_entry.png': [(580, 660)],
+        })
+        ocr = _ScriptedOCR([
+            [_rel_item('增益效果', 343, 252, 556, 318, SHIELD_PANEL_HEADER_AREA)],
+            _card_items('24小时防护罩', 460, '使用', owned=2),
+            _card_items('24小时防护罩', 460, '使用', owned=2),
+            [],
+            _card_items('24小时防护罩', 460, '使用', owned=1),
+        ])
+        task = ActivateShieldTask(
+            driver=drv,
+            shield_cfg={'enabled': True, 'weekdays': [6], 'time': '11:04', 'pre_wait_minutes': 5, 'priority': [24]},
+            assets_dir=self.assets_dir,
+            state_path=self.state_path,
+            matcher=matcher,
+            ocr_engine=ocr,
+            post_base_delay=0.0,
+            now_fn=lambda: sat_1101,
+        )
+        with mock.patch('tasks.shield_task.time.sleep', lambda _s: None):
+            res = task.run({'slot_key': 'forced:2026-12-26_110100', 'priority': [24], 'forced': True})
+        self.assertEqual(res['status'], 'activated')
+        self.assertTrue(ShieldStateStore(self.state_path).is_slot_completed('shield:2026-12-26'))
+
 
 if __name__ == '__main__':
     unittest.main()

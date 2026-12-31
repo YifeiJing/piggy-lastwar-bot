@@ -69,6 +69,7 @@ class TestSupervisor(unittest.TestCase):
         allowed_core_submodules = {
             'core.atomic_io',
             'core.alt_schedule',
+            'core.gather_levels',
             'core.shield_schedule',
             'core.telegram_iam',
         }
