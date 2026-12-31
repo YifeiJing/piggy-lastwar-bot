@@ -1189,6 +1189,124 @@ class TestDSBSignupUnitAndOfflineOCR(unittest.TestCase):
                 else:
                     os.environ['BOT_SUPERVISED'] = orig_sup
 
+    def test_wave55b_main_dsb_windows_not_extended_plus_24h(self):
+        main_cfg = normalize_dsb_config({'enabled': True}, mode='main')
+        self.assertIsNone(main_cfg['schedule']['fri_results']['valid_until_next_day'])
+        self.assertIsNone(main_cfg['schedule']['sat_results']['valid_until_next_day'])
+
+        # Sat 09:00 JST -> fri_results is active
+        sat_0900 = datetime(2026, 12, 26, 9, 0, tzinfo=JST)
+        due_sat = resolve_due_dsb_slot(sat_0900, main_cfg)
+        self.assertIsNotNone(due_sat)
+        self.assertEqual(due_sat['slot_name'], 'fri_results')
+
+        # Sat 12:00 JST (after 10:30 cutoff) -> fri_results MUST be expired (NOT extended to Sun 10:30!)
+        sat_1200 = datetime(2026, 12, 26, 12, 0, tzinfo=JST)
+        self.assertIsNone(resolve_due_dsb_slot(sat_1200, main_cfg))
+
+        # Mon 08:00 JST -> sat_results MUST be expired (NOT extended to Mon 10:30!)
+        mon_0800 = datetime(2026, 12, 28, 8, 0, tzinfo=JST)
+        self.assertIsNone(resolve_due_dsb_slot(mon_0800, main_cfg))
+
+    def test_wave55b_layer3_first_row_outlier_and_empty_prev_ranks(self):
+        rows = [
+            {'rank': 10, 'name': 'Alpha', 'score': 900, 'name_ym': 400.0},
+            {'rank': 2, 'name': 'Beta', 'score': 800, 'name_ym': 500.0},
+            {'rank': 3, 'name': 'Gamma', 'score': 700, 'name_ym': 600.0},
+            {'rank': 4, 'name': 'Delta', 'score': 600, 'name_ym': 700.0},
+        ]
+        DSBRecordsTask._resolve_missing_ranks_layer3(rows, is_first_page=True, prev_rows=None)
+        self.assertEqual([r['rank'] for r in rows], [1, 2, 3, 4])
+
+        # prev_rows with all rank=None must not crash with ValueError
+        rows2 = [{'rank': None, 'name': 'E', 'score': 500, 'name_ym': 600.0}]
+        DSBRecordsTask._resolve_missing_ranks_layer3(
+            rows2, is_first_page=False, prev_rows=[{'rank': None, 'name': 'X', 'score': 999}]
+        )
+        self.assertEqual(rows2[0]['rank'], 1)
+
+    def test_wave55b_signup_incremental_csv_preserves_team_a_on_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, 'dsb_state.json')
+            cfg = normalize_dsb_config({'enabled': True}, mode='alt')
+            slot = {
+                'slot_key': 'signup:2026-12-23',
+                'slot_name': 'signup',
+                'kind': 'signup',
+                'teams': ['A', 'B'],
+                'once_per': 'week',
+                'date': datetime(2026, 12, 23, 12, 0, tzinfo=JST).date(),
+                'start_dt': datetime(2026, 12, 23, 12, 0, tzinfo=JST),
+                'early_dt': datetime(2026, 12, 23, 11, 55, tzinfo=JST),
+                'end_dt': datetime(2026, 12, 23, 23, 59, tzinfo=JST),
+                'week_monday': '2026-12-21',
+                'wait_seconds': 0.0,
+                'forced': False,
+                'is_test': False,
+            }
+
+            class DummyDriver:
+                def screenshot(self):
+                    return np.zeros((1600, 900, 3), dtype=np.uint8)
+
+            task = DSBRecordsTask(
+                driver=DummyDriver(),
+                dsb_cfg=cfg,
+                assets_dir=tmp,
+                dsb_output_dir=tmp,
+                state_path=state_path,
+                now_fn=lambda: datetime(2026, 12, 23, 12, 5, tzinfo=JST),
+            )
+            task._open_dsb_signup_page = lambda: None
+            task._exit_dsb_signup_page = lambda: None
+
+            fail_b = [True]
+
+            def fake_capture(slot_arg, team, out_dir, is_first_team=True):
+                if team == 'A':
+                    return {
+                        'images': ['a1.png'],
+                        'rows': [{'rank': 'R4', 'name': 'PlayerA', 'power': '120.5', 'team': 'A'}],
+                        'row_count': 1,
+                    }
+                if fail_b[0]:
+                    raise RuntimeError('simulated Team B failure')
+                return {
+                    'images': ['b1.png'],
+                    'rows': [{'rank': 'R3', 'name': 'PlayerB', 'power': '98.0', 'team': 'B'}],
+                    'row_count': 1,
+                }
+
+            task._capture_signup_for_team = fake_capture
+
+            # Run 1: Team A succeeds, Team B crashes
+            with self.assertRaises(RuntimeError):
+                task.run(slot)
+
+            # Run 2: Resume skips Team A and runs Team B -> signup.csv MUST contain BOTH A and B!
+            fail_b[0] = False
+            res = task.run(slot)
+            self.assertEqual(res['status'], 'completed')
+            csv_path = os.path.join(tmp, 'week_2026-12-21', 'signup.csv')
+            self.assertTrue(os.path.isfile(csv_path))
+            with open(csv_path, 'r', encoding='utf-8-sig') as f:
+                content = f.read()
+            self.assertIn('PlayerA', content)
+            self.assertIn('PlayerB', content)
+
+    def test_wave55b_forced_slot_inherits_start_dt_and_members_scroll_swipe_preserved(self):
+        cfg = normalize_dsb_config(
+            {'enabled': True, 'members_scroll_swipe': (450, 1050, 450, 720, 400)},
+            mode='alt',
+        )
+        self.assertEqual(cfg['members_scroll_swipe'], (450, 1050, 450, 720, 400))
+
+        # Saturday 08:00 JST manual /record_dsb fri_results should inherit Friday 20:30 start_dt
+        sat_0800 = datetime(2026, 12, 26, 8, 0, tzinfo=JST)
+        forced = build_forced_dsb_slot(sat_0800, cfg, forced_slot='fri_results')
+        self.assertIsNotNone(forced)
+        self.assertEqual(forced['start_dt'], datetime(2026, 12, 25, 20, 30, tzinfo=JST))
+
 
 if __name__ == '__main__':
     unittest.main()

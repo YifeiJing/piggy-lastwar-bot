@@ -7883,6 +7883,80 @@ class TestAltUnifiedShieldIntegration(unittest.TestCase):
             sched_reasons = [e.get('reason', '') for e in sched_out.get('scheduled_entries', [])]
             self.assertFalse(any('VS ' in r for r in sched_reasons), sched_reasons)
 
+    def test_wave55b_step5_honors_runtime_alt_settings_donate_and_rmd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            alt_log = os.path.join(tmp, 'logs_alt')
+            os.makedirs(alt_log, exist_ok=True)
+            with open(os.path.join(alt_log, 'alt_settings.json'), 'w', encoding='utf-8') as f:
+                json.dump(
+                    {
+                        'version': 1,
+                        'donate_enabled': False,
+                        'donate_rmd_count': 4,
+                        'config_baseline': {
+                            'donate_enabled': True,
+                            'donate_rmd_count': 20,
+                        },
+                    },
+                    f,
+                )
+
+            cfg = types.SimpleNamespace(
+                ACCOUNTS=[
+                    {
+                        'user_id': 'alt1',
+                        'mode': 'alt',
+                        'driver': 'mumu',
+                        'simulator_index': 2,
+                        'game_package': 'com.fun.lastwar.gp',
+                        'donate': {'enabled': True, 'rmd_count': 20},
+                    }
+                ],
+                ASSETS_DIR=tmp,
+                ALT_LOG_DIR=alt_log,
+                ALT_DUMP_DIR=os.path.join(tmp, 'dumps_alt'),
+                VS_RECORDS_DIR=os.path.join(tmp, 'vs'),
+                DSB_RECORDS_DIR=os.path.join(tmp, 'dsb'),
+            )
+
+            seen_donate = {}
+
+            def fake_alliance_step(**kwargs):
+                seen_donate['donate_enabled'] = kwargs.get('donate_enabled')
+                seen_donate['rmd_count'] = kwargs.get('rmd_count')
+                return {'tech_found': False, 'tech_disabled': True, 'tech_donated': 0, 'tech_rmd_tapped': 0}
+
+            class FakeLaunch:
+                def __init__(self, *a, **kw):
+                    pass
+
+                def run(self, *a, **kw):
+                    return True
+
+            class FakeGather:
+                def __init__(self, *a, **kw):
+                    pass
+
+                def run(self, *a, **kw):
+                    return False
+
+            f_world = np.zeros((1600, 900, 3), dtype=np.uint8)
+            with mock.patch.object(alt_main, '_interruptible_sleep', return_value=False), \
+                 mock.patch.object(alt_main, '_run_alliance_tech_and_gifts', side_effect=fake_alliance_step), \
+                 mock.patch.object(alt_main, '_tap_base_and_gold_mine', return_value=True):
+                ok = alt_main.run_cycle(
+                    driver=_FakeDriver([], [f_world]),
+                    cfg=cfg,
+                    matcher=_FakeMatcher({'base_btn.png': (806, 1529)}),
+                    ocr_engine=types.SimpleNamespace(extract_texts=lambda *a, **kw: []),
+                    launch_task_cls=FakeLaunch,
+                    gather_task_cls=FakeGather,
+                    now_fn=lambda: datetime(2026, 12, 22, 15, 0, tzinfo=alt_main.JST),
+                    report_fn=lambda _m: None,
+                )
+            self.assertTrue(ok)
+            self.assertEqual(seen_donate, {'donate_enabled': False, 'rmd_count': 4})
+
 
 if __name__ == '__main__':
     unittest.main()

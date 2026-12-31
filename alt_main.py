@@ -16,7 +16,7 @@ while all runtime outputs remain strictly separated from main.py:
   - dumps_alt/ & dumps_alt/captures/
 """
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import inspect
 import json
 import math
@@ -1717,6 +1717,7 @@ def _attack_crystal_boss(
     stop_event: Optional[threading.Event],
     stuck_task_cls=ExitStuckStateTask,
     pre_screen=None,
+    dump_dir: Optional[str] = None,
 ) -> dict:
     """Detect Crystal Boss entry icon, check remaining attacks, jump to Boss, and attack.
 
@@ -1820,12 +1821,12 @@ def _attack_crystal_boss(
         # once Traditional crystal_boss_record_confirm_btn.png is cropped from the saved screenshot.
         try:
             if (
-                isinstance(cur, np.ndarray)
+                dump_dir
+                and isinstance(cur, np.ndarray)
                 and cur.ndim == 3
                 and cur.shape[:2] == (1600, 900)
                 and float(cur.std()) > 5.0
             ):
-                dump_dir = resolve_alt_paths()['dump_dir']
                 os.makedirs(dump_dir, exist_ok=True)
                 snap_path = os.path.join(dump_dir, 'crystal_boss_record_popup.png')
                 if _write_image_unicode(snap_path, cur):
@@ -1978,7 +1979,21 @@ def _attack_crystal_boss(
             driver.tap(close_pos[0], close_pos[1])
             if _interruptible_sleep(0.6, stop_event):
                 raise TaskKilled('alt cycle stopped closing crystal boss achievements')
-        return bool(result['achievement_claimed'])
+        else:
+            back_path = os.path.join(assets_dir, 'go_back_btn.png')
+            back_pos = (
+                matcher.find_template(after_screen, back_path, threshold=0.80)
+                if (after_screen is not None and os.path.isfile(back_path))
+                else None
+            )
+            if back_pos is not None:
+                driver.tap(back_pos[0], back_pos[1])
+            elif hasattr(driver, 'press_back'):
+                driver.press_back()
+            if _interruptible_sleep(0.6, stop_event):
+                raise TaskKilled('alt cycle stopped closing crystal boss achievements')
+        # Return True whenever the popup was opened so callers always refresh event_screen
+        return True
 
     def _tap_blue_chest_on_event_screen(ev_screen) -> bool:
         if ev_screen is None:
@@ -5551,7 +5566,7 @@ def run_cycle(
             )
 
             # Step 5: Alliance Tech donate & Alliance Gifts claim before exiting game.
-            donate_cfg = _shared_normalize_alt_donate_config(acc.get('donate'))
+            donate_cfg = _shared_normalize_alt_donate_config(acc_with_settings.get('donate'))
             alliance_res = _run_alliance_tech_and_gifts(
                 driver=driver,
                 assets_dir=assets_dir,

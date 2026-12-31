@@ -40,6 +40,52 @@ def remove_file_retry(
     return False
 
 
+def atomic_write_bytes(
+    path: str,
+    data: bytes,
+    *,
+    prefix: str = '.tmp_',
+    suffix: str = '.tmp',
+    fsync: bool = False,
+    retry_permission_error: bool = True,
+    retries: int = 8,
+    retry_delay: float = 0.02,
+) -> str:
+    """Atomically write raw bytes via tempfile.mkstemp + single os.replace()."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=parent or '.')
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            if fsync:
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+        attempts = max(1, int(retries)) if retry_permission_error else 1
+        for attempt in range(attempts):
+            try:
+                os.replace(tmp_path, abs_path)
+                tmp_path = None
+                break
+            except PermissionError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(retry_delay)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return abs_path
+
+
 def atomic_write_text(
     path: str,
     text: str,

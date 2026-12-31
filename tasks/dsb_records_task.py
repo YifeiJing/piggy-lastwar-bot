@@ -2,13 +2,12 @@
 """Automated Desert Storm Battlefield (DSB) roster & battle results capture and OCR task."""
 from copy import deepcopy
 import csv
-from datetime import date, datetime, time as dt_time, timedelta, timezone
+from datetime import date, datetime, time as dt_time, timedelta
 from difflib import SequenceMatcher
 import io
 import json
 import os
 import re
-import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -16,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from core.atomic_io import atomic_write_json, atomic_write_text, remove_file_retry
+from core.atomic_io import atomic_write_bytes, atomic_write_json, remove_file_retry
 from core.cancel import TaskKilled
 from tasks.vs_records_task import (
     JST,
@@ -108,6 +107,7 @@ DEFAULT_MAIN_DSB_SCHEDULE = {
         'kind': 'results',
         'teams': ['A'],
         'valid_until': '10:30',
+        'valid_until_next_day': None,
     },
     'sat_results': {
         'weekdays': [7],  # ISO Sunday 04:30 JST (after Saturday morning Team B battle)
@@ -115,6 +115,7 @@ DEFAULT_MAIN_DSB_SCHEDULE = {
         'kind': 'results',
         'teams': ['B'],
         'valid_until': '23:59',
+        'valid_until_next_day': None,
     },
 }
 
@@ -290,7 +291,10 @@ def _normalize_signup_time_slots(raw_slots) -> Dict[str, int]:
     return out
 
 
-def _normalize_scroll_swipe(raw_swipe) -> Tuple[int, int, int, int, int]:
+def _normalize_scroll_swipe(
+    raw_swipe,
+    default: Tuple[int, int, int, int, int] = DEFAULT_SIGNUP_SCROLL_SWIPE,
+) -> Tuple[int, int, int, int, int]:
     if isinstance(raw_swipe, (list, tuple)) and len(raw_swipe) == 5:
         try:
             vals = tuple(int(v) for v in raw_swipe)
@@ -298,7 +302,7 @@ def _normalize_scroll_swipe(raw_swipe) -> Tuple[int, int, int, int, int]:
                 return vals  # type: ignore[return-value]
         except (TypeError, ValueError):
             pass
-    return DEFAULT_SIGNUP_SCROLL_SWIPE
+    return default
 
 
 def normalize_dsb_config(raw_cfg: Optional[dict], *, mode: str = 'alt') -> dict:
@@ -317,6 +321,10 @@ def normalize_dsb_config(raw_cfg: Optional[dict], *, mode: str = 'alt') -> dict:
             # If user explicitly supplied 'team' without 'teams', clear default 'teams' first
             if 'team' in user_slot and 'teams' not in user_slot:
                 merged.pop('teams', None)
+            # If user explicitly supplied same-day 'valid_until' without 'valid_until_next_day',
+            # clear inherited next-day cutoff (e.g. main-mode config re-normalized under mode='alt').
+            if 'valid_until' in user_slot and 'valid_until_next_day' not in user_slot:
+                merged['valid_until_next_day'] = None
             merged.update(deepcopy(user_slot))
         default_enabled = bool(defaults.get('enabled', True))
         merged['enabled'] = bool(merged.get('enabled', default_enabled))
@@ -406,7 +414,12 @@ def normalize_dsb_config(raw_cfg: Optional[dict], *, mode: str = 'alt') -> dict:
         'signup_tab_max_swipes': signup_tab_max_swipes,
         'signup_max_pages': signup_max_pages,
         'signup_max_rank_expands': signup_max_rank_expands,
-        'signup_scroll_swipe': _normalize_scroll_swipe(cfg.get('signup_scroll_swipe')),
+        'signup_scroll_swipe': _normalize_scroll_swipe(
+            cfg.get('signup_scroll_swipe'), DEFAULT_SIGNUP_SCROLL_SWIPE
+        ),
+        'members_scroll_swipe': _normalize_scroll_swipe(
+            cfg.get('members_scroll_swipe'), DEFAULT_MEMBERS_SCROLL_SWIPE
+        ),
         'signup_settle_delay': signup_settle_delay,
         'schedule': schedule,
     }
@@ -481,24 +494,17 @@ def validate_result_mail_timestamp(
 def _write_image_unicode(path: str, image: np.ndarray) -> str:
     """Write BGR/BGRA image to a potentially non-ASCII Windows path atomically."""
     abs_path = os.path.abspath(path)
-    parent = os.path.dirname(abs_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
     ok, encoded = cv2.imencode('.png', image)
     if not ok:
         raise DSBRecordsError(f'Failed to encode PNG for {abs_path}')
-    tmp_path = None
-    try:
-        fd, tmp_path = tempfile.mkstemp(prefix='.dsb_png_', suffix='.tmp', dir=parent or '.')
-        with os.fdopen(fd, 'wb') as f:
-            f.write(encoded.tobytes())
-            f.flush()
-        os.replace(tmp_path, abs_path)
-        tmp_path = None
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            remove_file_retry(tmp_path)
-    return abs_path
+    return atomic_write_bytes(
+        abs_path,
+        encoded.tobytes(),
+        prefix='.dsb_png_',
+        suffix='.tmp',
+        fsync=False,
+        retry_permission_error=True,
+    )
 
 
 def write_dsb_csv_atomic(
@@ -506,7 +512,7 @@ def write_dsb_csv_atomic(
     fieldnames: Sequence[str],
     rows: Sequence[Dict[str, Any]],
 ) -> str:
-    """Atomically write UTF-8-SIG CSV with LF line endings via temp file + os.replace."""
+    """Atomically write UTF-8-SIG CSV with LF line endings via shared atomic_write_bytes."""
     buf = io.StringIO()
     writer = csv.DictWriter(
         buf,
@@ -518,26 +524,14 @@ def write_dsb_csv_atomic(
     for row in rows:
         writer.writerow(row)
     raw_bytes = buf.getvalue().encode('utf-8-sig')
-    abs_path = os.path.abspath(path)
-    parent = os.path.dirname(abs_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = None
-    try:
-        fd, tmp_path = tempfile.mkstemp(prefix='.dsb_csv_', suffix='.tmp', dir=parent or '.')
-        with os.fdopen(fd, 'wb') as f:
-            f.write(raw_bytes)
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, abs_path)
-        tmp_path = None
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            remove_file_retry(tmp_path)
-    return abs_path
+    return atomic_write_bytes(
+        path,
+        raw_bytes,
+        prefix='.dsb_csv_',
+        suffix='.tmp',
+        fsync=True,
+        retry_permission_error=True,
+    )
 
 
 class DSBRecordsStateStore:
@@ -860,6 +854,33 @@ def build_forced_dsb_slot(
         slot_key = f"manual:{slot_name}:{'_'.join(final_teams)}:{d.isoformat()}"
     else:
         slot_key = f'{slot_name}:{d.isoformat()}'
+
+    # When manually triggering an explicit slot (e.g. /record_dsb fri_results on Sat morning),
+    # inherit start_dt from an active/recent scheduled instance so mail_lookback_hours does not
+    # reject valid battle mail sent >4h earlier.
+    eff_start_dt = jst
+    eff_early_dt = jst
+    eff_end_dt = jst + timedelta(days=1)
+    instances = build_dsb_slot_instances_around(jst, {**cfg, 'enabled': True})
+    for inst in instances:
+        if inst['slot_name'] == slot_name and inst['early_dt'] <= jst < inst['end_dt']:
+            eff_start_dt = inst['start_dt']
+            eff_early_dt = inst['early_dt']
+            eff_end_dt = inst['end_dt']
+            break
+    else:
+        recent = [
+            inst
+            for inst in instances
+            if inst['slot_name'] == slot_name and inst['start_dt'] <= jst
+        ]
+        if recent:
+            latest_inst = max(recent, key=lambda x: x['start_dt'])
+            if (jst - latest_inst['start_dt']) <= timedelta(hours=36):
+                eff_start_dt = latest_inst['start_dt']
+                eff_early_dt = latest_inst['early_dt']
+                eff_end_dt = max(latest_inst['end_dt'], jst + timedelta(hours=1))
+
     return {
         'slot_key': slot_key,
         'slot_name': slot_name,
@@ -868,9 +889,9 @@ def build_forced_dsb_slot(
         'once_per': str(slot_cfg.get('once_per', 'week') or 'week'),
         'signup_time_slots': dict(cfg.get('signup_time_slots', DEFAULT_SIGNUP_TIME_SLOTS)),
         'date': d,
-        'start_dt': jst,
-        'early_dt': jst,
-        'end_dt': jst + timedelta(days=1),
+        'start_dt': eff_start_dt,
+        'early_dt': eff_early_dt,
+        'end_dt': eff_end_dt,
         'week_monday': get_week_monday_date(jst).isoformat(),
         'wait_seconds': 0.0,
         'forced': True,
@@ -1388,9 +1409,16 @@ class DSBRecordsTask:
             for idx_a, xyxy_a, val_a, ym_a in leftover_scores:
                 if idx_a in used_leftover:
                     continue
+                if xyxy_a[0] > 480:
+                    continue
                 if (ym_a - 68.0) < float(list_area[1]):
                     continue
-                kr_name = cls._ocr_name_band_korean(img, ym_a)
+                kr_name = cls._ocr_name_band_korean(
+                    img,
+                    ym_a,
+                    x_range=(330, 845),
+                    ignore_words=DSB_RESULTS_HEADER_IGNORE_WORDS,
+                )
                 if kr_name:
                     used_leftover.add(idx_a)
                     rows.append({
@@ -1472,25 +1500,32 @@ class DSBRecordsTask:
         # Sanity check: drop clearly out-of-order outlier OCR rank (e.g. '1' misread in middle of 12..15)
         known_indices = [i for i in range(n) if rows[i]['rank'] is not None]
         if len(known_indices) >= 2:
-            for k_pos, idx in enumerate(known_indices):
+            outliers_to_clear: List[int] = []
+            for idx in known_indices:
                 r_cur = rows[idx]['rank']
+                if r_cur is None:
+                    continue
                 consistent = False
                 for other_idx in known_indices:
                     if other_idx == idx:
                         continue
                     r_oth = rows[other_idx]['rank']
+                    if r_oth is None:
+                        continue
                     if (other_idx - idx) == (r_oth - r_cur):
                         consistent = True
                         break
                 if not consistent and len(known_indices) >= 3:
                     # Check if removing this single rank makes the rest strictly consistent
-                    others = [j for j in known_indices if j != idx]
-                    if all(
+                    others = [j for j in known_indices if j != idx and rows[j]['rank'] is not None]
+                    if len(others) >= 2 and all(
                         (rows[others[m + 1]]['rank'] - rows[others[m]]['rank'])
                         == (others[m + 1] - others[m])
                         for m in range(len(others) - 1)
                     ):
-                        rows[idx]['rank'] = None
+                        outliers_to_clear.append(idx)
+            for idx in outliers_to_clear:
+                rows[idx]['rank'] = None
 
         # Cross-page overlap anchor: match (name, score) with prev_rows to seed known ranks
         if prev_rows:
@@ -1534,7 +1569,10 @@ class DSBRecordsTask:
             if is_first_page and rows[0]['name_ym'] < 540.0:
                 start_rank = 1
             elif prev_rows:
-                start_rank = max(int(r['rank']) for r in prev_rows if r.get('rank') is not None) + 1
+                start_rank = max(
+                    (int(r['rank']) for r in prev_rows if r.get('rank') is not None),
+                    default=0,
+                ) + 1
             else:
                 start_rank = 1
             for m in range(n):
@@ -2156,6 +2194,9 @@ class DSBRecordsTask:
         img: np.ndarray,
         power_y: float,
         rank_headers: Optional[List[Tuple[float, str]]] = None,
+        *,
+        x_range: Tuple[int, int] = (185, 555),
+        ignore_words: Optional[Sequence[str]] = None,
     ) -> str:
         """Fallback OCR for player name band above power_y using RapidOCR Korean model."""
         if not isinstance(img, np.ndarray) or img.ndim < 2:
@@ -2163,8 +2204,8 @@ class DSBRecordsTask:
         h, w = img.shape[:2]
         y1 = max(0, int(round(power_y - 68)))
         y2 = min(h, int(round(power_y - 14)))
-        x1 = max(0, 185)
-        x2 = min(w, 555)
+        x1 = max(0, int(x_range[0]))
+        x2 = min(w, int(x_range[1]))
         if y2 <= y1 + 12 or x2 <= x1 + 20:
             return ''
         # Do not OCR into a rank header bar sitting directly above power_y
@@ -2177,13 +2218,14 @@ class DSBRecordsTask:
             return ''
         if not items:
             return ''
+        active_ignore = DSB_SIGNUP_IGNORE_WORDS if ignore_words is None else ignore_words
         parts: List[Tuple[int, str]] = []
         for txt, xyxy, _sc in items:
             s = str(txt or '').strip()
             cleaned = re.sub(r'\s+', '', s)
             if not cleaned:
                 continue
-            if any(w in cleaned for w in DSB_SIGNUP_IGNORE_WORDS):
+            if any(w in cleaned for w in active_ignore):
                 continue
             if _SIGNUP_COUNT_RE.fullmatch(cleaned):
                 continue
@@ -2675,12 +2717,14 @@ class DSBRecordsTask:
         """Close 選擇參戰人員 modal, exit 沙漠風暴戰場 via dsb_back_btn, and return to home/world."""
         screen = self._check_safety()
         close_tpl = self._tpl(TEMPLATE_GENERAL_CLOSE_BTN)
+        closed_modal = False
         if os.path.isfile(close_tpl):
             pt = self.matcher.find_template(screen, close_tpl, threshold=0.78)
             if pt:
                 self.driver.tap(pt[0], pt[1])
                 self._sleep(0.8)
-        elif self._is_on_signup_modal(screen):
+                closed_modal = True
+        if not closed_modal and self._is_on_signup_modal(screen):
             self.driver.tap(832, 190)
             self._sleep(0.8)
 
@@ -3135,12 +3179,13 @@ class DSBRecordsTask:
             latest_mail_ts: Optional[str] = None
 
             if kind == 'signup':
+                opened_dsb_event = True
                 self._open_dsb_signup_page()
-                opened_dsb_event = True
             elif kind == 'members':
-                self._open_dsb_event_page()
                 opened_dsb_event = True
+                self._open_dsb_event_page()
 
+            unified_csv_path = os.path.join(out_dir, 'signup.csv')
             for team_idx, team in enumerate(slot.get('teams', ['A'])):
                 t_state = active['team_states'].get(team) or {}
                 if t_state.get('status') == 'done' and not slot.get('forced', False):
@@ -3159,8 +3204,21 @@ class DSBRecordsTask:
                     res = self._capture_signup_for_team(
                         slot, team, out_dir, is_first_team=(team_idx == 0)
                     )
-                    signup_team_rows[team] = list(res.get('rows') or [])
-                    csv_path_for_state = os.path.join(out_dir, 'signup.csv')
+                    team_rows = list(res.get('rows') or [])
+                    signup_team_rows[team] = team_rows
+                    csv_path_for_state = unified_csv_path
+                    # Persist unified signup.csv incrementally BEFORE marking this team 'done'
+                    # so a crash on a later team never loses this team's rows on resume.
+                    unified_rows = self.merge_signup_teams(
+                        {team: team_rows},
+                        existing_csv_path=unified_csv_path,
+                    )
+                    write_dsb_csv_atomic(
+                        unified_csv_path,
+                        ['rank', 'name', 'power', 'team'],
+                        unified_rows,
+                    )
+                    total_rows = len(unified_rows)
                 elif kind == 'members':
                     res = self._capture_members_for_team(slot, team, out_dir)
                     csv_path_for_state = res['csv_path']
@@ -3180,25 +3238,13 @@ class DSBRecordsTask:
                 self.state_store.save(state)
 
                 total_images += len(res['images'])
-                total_rows += res['row_count']
+                if kind != 'signup':
+                    total_rows += res['row_count']
                 team_summaries[team] = {
                     'images': len(res['images']),
                     'rows': res['row_count'],
                     'csv': os.path.basename(csv_path_for_state),
                 }
-
-            if kind == 'signup' and signup_team_rows:
-                unified_csv_path = os.path.join(out_dir, 'signup.csv')
-                unified_rows = self.merge_signup_teams(
-                    signup_team_rows,
-                    existing_csv_path=unified_csv_path,
-                )
-                write_dsb_csv_atomic(
-                    unified_csv_path,
-                    ['rank', 'name', 'power', 'team'],
-                    unified_rows,
-                )
-                total_rows = len(unified_rows)
 
             if opened_dsb_event:
                 self._exit_dsb_signup_page()
