@@ -299,6 +299,209 @@ class TestSyncSettingsToConfig(unittest.TestCase):
             self.assertEqual(res['status'], 'up_to_date')
             self.assertEqual(res['changes'], [])
 
+    def test_multiline_dict_closing_brace_on_last_value_line_inserts_inside_child(self):
+        cfg_source = """# -*- coding: utf-8 -*-
+RALLY_DS_NAME = '鐵血戰車'
+ACCOUNTS = [
+    {
+        'user_id': 'acc1',
+        'tasks': {
+            'rally': {
+                'DS': {'enabled': False,
+                       'level': [30, 30]},
+            },
+        },
+    },
+]
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, 'config.py')
+            logs_dir = os.path.join(tmp, 'logs')
+            alt_dir = os.path.join(tmp, 'logs_alt')
+            os.makedirs(logs_dir)
+            os.makedirs(alt_dir)
+            with open(cfg_path, 'w', encoding='utf-8') as f:
+                f.write(cfg_source)
+
+            base = _make_acc1_settings_base()
+            live = json.loads(json.dumps(base))
+            live['rally_ds_name'] = '暴虐戰車'
+            live['config_baseline'] = base
+            with open(os.path.join(logs_dir, 'settings_acc1.json'), 'w', encoding='utf-8') as f:
+                json.dump(live, f, ensure_ascii=False)
+
+            res = sync_settings_to_config(cfg_path, logs_dir, alt_dir)
+            self.assertEqual(res['status'], 'synced')
+            mod = _load_module_from_path(cfg_path)
+            rally = mod.ACCOUNTS[0]['tasks']['rally']
+            self.assertNotIn('monster_name', rally)
+            self.assertEqual(rally['DS']['monster_name'], '暴虐戰車')
+
+    def test_gather_levels_range_int_str_and_alliance_gather_defaults(self):
+        cfg_source = """# -*- coding: utf-8 -*-
+import os
+RALLY_DS_NAME = '鐵血戰車'
+ACCOUNTS = [
+    {
+        'user_id': 'acc1',
+        'mumu_shared_dir': os.path.join('C:/tmp', 'shared'),
+        'tasks': {
+            'gather': {
+                'enabled': True,
+                'squads': [2, 3],
+                'levels': [7, 10],
+            },
+        },
+    },
+    {
+        'user_id': 'acc2',
+        'tasks': {
+            'gather': {
+                'enabled': True,
+                'levels': 10,
+            },
+        },
+    },
+]
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, 'config.py')
+            logs_dir = os.path.join(tmp, 'logs')
+            alt_dir = os.path.join(tmp, 'logs_alt')
+            os.makedirs(logs_dir)
+            os.makedirs(alt_dir)
+            with open(cfg_path, 'w', encoding='utf-8-sig') as f:
+                f.write(cfg_source)
+
+            b1 = _make_acc1_settings_base()
+            b1['enabled_tasks'] = ['congratulations', 'dig', 'gather', 'help', 'lucky_gift']
+            b1['gather_levels'] = [10, 9, 8, 7]
+            b1['alliance_gather_squads'] = [2, 3, 4]
+            l1 = json.loads(json.dumps(b1))
+            l1['gather_levels'] = [12, 11, 10, 9, 8]
+            l1['enabled_tasks'] = ['alliance_gather', 'congratulations', 'dig', 'gather', 'help', 'lucky_gift']
+            l1['alliance_gather_squads'] = [3, 4]
+            l1['cycle_interval'] = 5.0
+            l1['config_baseline'] = b1
+            with open(os.path.join(logs_dir, 'settings_acc1.json'), 'w', encoding='utf-8') as f:
+                json.dump(l1, f)
+
+            b2 = _make_acc1_settings_base()
+            b2['gather_levels'] = [10]
+            l2 = json.loads(json.dumps(b2))
+            l2['gather_levels'] = [9, 8, 7, 6]
+            l2['config_baseline'] = b2
+            with open(os.path.join(logs_dir, 'settings_acc2.json'), 'w', encoding='utf-8') as f:
+                json.dump(l2, f)
+
+            res = sync_settings_to_config(cfg_path, logs_dir, alt_dir)
+            self.assertEqual(res['status'], 'synced')
+
+            with open(cfg_path, 'rb') as f:
+                raw_bytes = f.read()
+            self.assertTrue(raw_bytes.startswith(b'\xef\xbb\xbf'))
+
+            mod = _load_module_from_path(cfg_path)
+            self.assertEqual(mod.ACCOUNTS[0]['tasks']['gather']['levels'], [8, 12])
+            self.assertTrue(mod.ACCOUNTS[0]['tasks']['alliance_gather']['enabled'])
+            self.assertEqual(mod.ACCOUNTS[0]['tasks']['alliance_gather']['squads'], [3, 4])
+            self.assertEqual(mod.ACCOUNTS[0]['cycle_interval'], 5.0)
+            self.assertEqual(mod.ACCOUNTS[1]['tasks']['gather']['levels'], [6, 9])
+
+            res2 = sync_settings_to_config(cfg_path, logs_dir, alt_dir)
+            self.assertEqual(res2['status'], 'up_to_date')
+
+    def test_transient_daily_auto_dw_de_not_synced_to_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, 'config.py')
+            logs_dir = os.path.join(tmp, 'logs')
+            alt_dir = os.path.join(tmp, 'logs_alt')
+            os.makedirs(logs_dir)
+            os.makedirs(alt_dir)
+            cfg_source = _SAMPLE_CONFIG.replace(
+                "'gather': {\n                'enabled': False,",
+                "'gather': {\n                'enabled': True,",
+            )
+            with open(cfg_path, 'w', encoding='utf-8') as f:
+                f.write(cfg_source)
+
+            base = _make_acc1_settings_base()
+            base['enabled_tasks'] = ['alliance_gather', 'congratulations', 'dig', 'gather', 'help', 'lucky_gift', 'rally']
+            live = json.loads(json.dumps(base))
+            live['enabled_tasks'] = ['alliance_gather', 'congratulations', 'dig', 'help', 'lucky_gift', 'rally']
+            live['rally_preference'][2]['enabled'] = True
+            live['dig_strategy'] = 'pre_tap'
+            live['transient_auto_overrides'] = {
+                'dw_active': True,
+                'de_active': False,
+                'restore_gather': True,
+            }
+            live['config_baseline'] = base
+            with open(os.path.join(logs_dir, 'settings_acc1.json'), 'w', encoding='utf-8') as f:
+                json.dump(live, f, ensure_ascii=False)
+
+            res = sync_settings_to_config(cfg_path, logs_dir, alt_dir)
+            self.assertEqual(res['status'], 'synced')
+            mod = _load_module_from_path(cfg_path)
+            acc1 = mod.ACCOUNTS[0]
+            self.assertTrue(acc1['tasks']['gather']['enabled'])
+            self.assertFalse(acc1['tasks']['rally']['DW']['enabled'])
+            self.assertEqual(acc1['tasks']['dig']['strategy'], 'pre_tap')
+
+    def test_alt_donate_rmd_tasks_nesting_and_multi_unnamed_alts(self):
+        cfg_source = """# -*- coding: utf-8 -*-
+ACCOUNTS = [
+    {
+        'mode': 'alt',
+        'driver': 'mumu',
+        'simulator_index': 2,
+        'tasks': {
+            'donate': {'enabled': True, 'rmd_count': 20},
+        },
+    },
+    {
+        'mode': 'alt',
+        'driver': 'mumu',
+        'simulator_index': 3,
+        'donate': {'enabled': True, 'rmd_count': 20},
+    },
+]
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, 'config.py')
+            logs_dir = os.path.join(tmp, 'logs')
+            alt_dir = os.path.join(tmp, 'logs_alt')
+            os.makedirs(logs_dir)
+            os.makedirs(alt_dir)
+            with open(cfg_path, 'w', encoding='utf-8') as f:
+                f.write(cfg_source)
+
+            with open(os.path.join(alt_dir, 'alt_settings.json'), 'w', encoding='utf-8') as f:
+                json.dump(
+                    {
+                        'version': 1,
+                        'donate_enabled': False,
+                        'donate_rmd_count': 5,
+                        'config_baseline': {
+                            'donate_enabled': True,
+                            'donate_rmd_count': 20,
+                        },
+                    },
+                    f,
+                )
+
+            res = sync_settings_to_config(cfg_path, logs_dir, alt_dir)
+            self.assertEqual(res['status'], 'synced')
+            mod = _load_module_from_path(cfg_path)
+            self.assertNotIn('donate', mod.ACCOUNTS[0])
+            self.assertFalse(mod.ACCOUNTS[0]['tasks']['donate']['enabled'])
+            self.assertEqual(mod.ACCOUNTS[0]['tasks']['donate']['rmd_count'], 5)
+            self.assertFalse(mod.ACCOUNTS[1]['donate']['enabled'])
+            self.assertEqual(mod.ACCOUNTS[1]['donate']['rmd_count'], 5)
+
+            res2 = sync_settings_to_config(cfg_path, logs_dir, alt_dir)
+            self.assertEqual(res2['status'], 'up_to_date')
+
 
 if __name__ == '__main__':
     unittest.main()

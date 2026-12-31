@@ -66,6 +66,8 @@ function Invoke-SupervisorLogHousekeeping {
     }
 }
 
+$script:LogHousekeepingDone = $false
+
 function Write-RebootLog {
     param([string]$Message)
     $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
@@ -75,7 +77,10 @@ function Write-RebootLog {
         if (-not (Test-Path $SupervisorLogDir)) {
             New-Item -ItemType Directory -Path $SupervisorLogDir -Force | Out-Null
         }
-        Invoke-SupervisorLogHousekeeping
+        if (-not $script:LogHousekeepingDone) {
+            Invoke-SupervisorLogHousekeeping
+            $script:LogHousekeepingDone = $true
+        }
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::AppendAllText($SupervisorLogPath, "$line$([Environment]::NewLine)", $utf8NoBom)
     } catch {
@@ -172,10 +177,22 @@ try {
     $SyncScript = Join-Path $RepoRoot 'tools\sync_settings_to_config.py'
     if (-not $NoSync -and (Test-Path $SyncScript)) {
         Write-RebootLog 'Syncing runtime settings JSON changes into config.py (unchanged config fields only)...'
-        $syncOutput = & $PythonExe $SyncScript 2>&1
-        if ($LASTEXITCODE -ne 0) {
+        $prevEap = $ErrorActionPreference
+        $syncOutput = @()
+        $syncExit = 0
+        try {
+            $ErrorActionPreference = 'Continue'
+            $syncOutput = & $PythonExe $SyncScript 2>&1
+            $syncExit = $LASTEXITCODE
+        } catch {
+            $syncOutput = @("$_")
+            $syncExit = 1
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($syncExit -ne 0) {
             $errText = ($syncOutput | Out-String).Trim()
-            Write-RebootLog "WARNING: settings-to-config sync failed (exit=$LASTEXITCODE): $errText"
+            Write-RebootLog "WARNING: settings-to-config sync failed (exit=$syncExit): $errText"
             Write-Warning "settings-to-config sync failed (continuing restart): $errText"
         } else {
             foreach ($syncLine in $syncOutput) {

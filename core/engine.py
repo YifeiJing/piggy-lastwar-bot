@@ -1107,6 +1107,17 @@ class BotEngine:
             snap = {'version': self.SETTINGS_VERSION}
             snap.update(self._settings_fields_snapshot_locked())
             snap['config_baseline'] = copy.deepcopy(self._config_baseline)
+            dw_active = self._daily_dw_active_date is not None
+            de_active = self._daily_de_active_date is not None
+            if dw_active or de_active:
+                snap['transient_auto_overrides'] = {
+                    'dw_active': dw_active,
+                    'de_active': de_active,
+                    'restore_gather': bool(
+                        (dw_active and self._daily_dw_restore_gather)
+                        or (de_active and self._daily_de_restore_gather)
+                    ),
+                }
             return snap
 
     def _save_settings(self):
