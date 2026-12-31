@@ -61,7 +61,7 @@ ACCOUNTS = [
                 'enabled': True,
                 'squads': [2, 3],
                 'levels': [7, 10],       # [min_level, max_level] — Gold Mine levels 1..15, searches highest -> lowest (10 -> 7)
-                'monday_gather': False,  # Weekly: Sun 23:00-Mon 11:00 prep | Tue 10:50-10:59 recall
+                'monday_gather': False,  # Weekly: Sun 23:00-Mon 11:00 prep | Tue 10:55-10:59 recall
                 'pause_sat': True,       # Auto-pause gather Sat 11:00 -> Sun 11:00 (Kill Event)
                 'daily_recall': True,    # Daily 10:55 recall all gathering squads (resume 11:30 or /enable gather; Mon with monday_gather recalls after 11:00)
             },

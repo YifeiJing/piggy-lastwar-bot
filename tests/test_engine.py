@@ -2136,6 +2136,10 @@ class TestMondayGatherScheduling(EngineTestCase):
         )
         self.assertEqual(
             e._get_monday_gather_phase(datetime(2026, 12, 22, 10, 52, 0)),
+            ('waiting', datetime(2026, 12, 27, 23, 0, 0)),
+        )
+        self.assertEqual(
+            e._get_monday_gather_phase(datetime(2026, 12, 22, 10, 55, 0)),
             ('tuesday_recall', datetime(2026, 12, 22, 11, 0, 0)),
         )
         self.assertEqual(
@@ -2309,8 +2313,8 @@ class TestMondayGatherScheduling(EngineTestCase):
         e._cycle_tasks()
         self.assertEqual(len([m for m in msgs if 'Phase 1 ended' in m]), 1)
 
-        # 4. Tue 10:52 (tuesday_recall): recalls ONLY '採集中' Squad 3 (skips '返回'/'行軍中'), suppresses regular gather
-        clock['now'] = datetime(2026, 12, 22, 10, 52, 0)
+        # 4. Tue 10:56 (tuesday_recall): recalls ONLY '採集中' Squad 3 (skips '返回'/'行軍中'), suppresses regular gather
+        clock['now'] = datetime(2026, 12, 22, 10, 56, 0)
         e._gather_cooldown_until = 0.0
         e.squad_states[2] = engine_mod.TeamState.IDLE
         sidebar_by_y[440] = ('返回 00:02:00', 120)
@@ -2348,6 +2352,94 @@ class TestMondayGatherScheduling(EngineTestCase):
         e._cycle_tasks()
         self.assertEqual(dispatched[-1], (3, datetime(2026, 12, 28, 11, 0, 0)))
         self.assertEqual(e._monday_gather_active_week_key, '2026-12-28')
+
+    def test_tuesday_1055_deduplicates_when_both_daily_recall_and_monday_gather_enabled(self):
+        from datetime import datetime
+
+        frame = np.full((1600, 900, 3), 80, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame])
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            user_id='tue_dedup', enabled_tasks={'gather', 'alliance_gather'},
+            gather_squads=[2, 3, 4], gather_levels=[10, 9],
+            daily_gather_recall=True, daily_dw_enabled=False, daily_de_enabled=False,
+        )
+        e._sleep = lambda _s: None
+        msgs = []
+        e.set_notifier(msgs.append)
+        e.stop_event.clear()
+        e._update_squad_state = lambda _scr: None
+        engine_mod.GameLaunchTask = make_task_class(True)
+        engine_mod.ExitStuckStateTask = make_task_class(True)
+        e.set_monday_gather(True)
+
+        class WorldSearchMatcher:
+            def find_template(self, scr, path, threshold=0.80, scan_area=None):
+                if os.path.basename(path) == 'search_btn.png':
+                    return (65, 1245)
+                return None
+
+            def find_template_img(self, *a, **kw):
+                return None
+
+        e.matcher = WorldSearchMatcher()
+        e.squad_positions = {1: (58, 360), 2: (58, 440), 3: (58, 520), 4: None}
+        sidebar_by_y = {
+            360: ('採集中 01:00:00', 3600),
+            440: ('返回 00:01:00', 60),
+            520: ('採集中 02:00:00', 7200),
+        }
+        engine_mod.read_sidebar_status_and_remaining = lambda scr, pos, ocr: sidebar_by_y.get(pos[1], ('', None))
+
+        recalled = []
+
+        class SpyRecallTask:
+            def __init__(self, driver, squad_id, avatar_pos, screen=None, **kwargs):
+                self.squad_id = squad_id
+                self.reason = kwargs.get('reason')
+
+            def set_notifier(self, fn):
+                pass
+
+            def set_kill_event(self, ev):
+                pass
+
+            def run(self):
+                recalled.append((self.squad_id, self.reason))
+                return True
+
+        engine_mod.RecallGatheringSquadTask = SpyRecallTask
+
+        # Tue 10:56 with BOTH daily_recall and monday_gather ON:
+        # tuesday_recall defers to daily_recall, so only daily_recall runs (covers Squad 1 & 3)
+        clock = {'now': datetime(2026, 12, 22, 10, 56, 0)}
+        e._now_fn = lambda: clock['now']
+        e._cycle_tasks()
+        self.assertEqual(recalled, [(1, 'daily 10:55 recall')])
+        self.assertNotIn('alliance_gather', e.enabled_tasks)
+
+        sidebar_by_y[360] = ('返回 00:01:00', 60)
+        e._cycle_tasks()
+        self.assertEqual(recalled, [(1, 'daily 10:55 recall'), (3, 'daily 10:55 recall')])
+
+        sidebar_by_y[520] = ('返回 00:01:00', 60)
+        e._cycle_tasks()
+        self.assertEqual(len([m for m in msgs if 'Daily 10:55 recall' in m]), 1)
+        self.assertEqual(len([m for m in msgs if 'Monday Gather (Tue recall)' in m]), 0)
+
+        # If daily_recall is OFF on Tue 10:56, tuesday_recall runs alone and pauses alliance_gather until 11:00
+        e.enable_task('gather')
+        e.set_daily_gather_recall(False)
+        self.assertIn('alliance_gather', e.enabled_tasks)
+        recalled.clear()
+        sidebar_by_y[520] = ('採集中 02:00:00', 7200)
+        e._cycle_tasks()
+        self.assertEqual(recalled, [(3, 'Tue pre-11:00')])
+        self.assertNotIn('alliance_gather', e.enabled_tasks)
+
+        clock['now'] = datetime(2026, 12, 22, 11, 0, 0)
+        e._sync_alliance_gather_daily_pause()
+        self.assertIn('alliance_gather', e.enabled_tasks)
 
     def test_monday_gather_strictly_lower_priority_than_cycle_detectors(self):
         from datetime import datetime

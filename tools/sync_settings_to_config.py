@@ -688,6 +688,7 @@ def _sync_main_account_settings(
     skip_dw_enabled = bool(transient.get('dw_active'))
     skip_de_enabled = bool(transient.get('de_active'))
     skip_gather_enabled = bool((skip_dw_enabled or skip_de_enabled) and transient.get('restore_gather'))
+    skip_alliance_gather_enabled = bool(transient.get('restore_alliance_gather'))
 
     new_settings = copy.deepcopy(settings_data)
     new_baseline = new_settings['config_baseline']
@@ -740,6 +741,8 @@ def _sync_main_account_settings(
         nb_set = set(new_baseline.get('enabled_tasks', []))
         for tname in SIMPLE_AND_GATHER_TASKS:
             if tname == 'gather' and skip_gather_enabled:
+                continue
+            if tname == 'alliance_gather' and skip_alliance_gather_enabled:
                 continue
             t_raw = acc['tasks'].get(tname)
             b_on = tname in b_set

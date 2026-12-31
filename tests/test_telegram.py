@@ -301,7 +301,7 @@ class RecordingEngine:
         return (
             '✅ Monday Gather: ON (waiting)'
             if self.monday_gather_enabled
-            else '❌ Monday Gather: OFF (Sun 23:00–Mon 11:00 prep | Tue 10:50–10:59 recall; Squads 2,3,4)'
+            else '❌ Monday Gather: OFF (Sun 23:00–Mon 11:00 prep | Tue 10:55–10:59 recall; Squads 2,3,4)'
         )
 
     def set_pause_gather_sat(self, enabled):
@@ -348,7 +348,7 @@ class RecordingEngine:
         return (
             '✅ gather: enabled\n'
             'Gold levels: 10→9→8→7 | Squads: 2,3,4\n'
-            'Monday gather: OFF (Sun 23:00–Mon 11:00 prep | Tue 10:50–10:59 recall)\n'
+            'Monday gather: OFF (Sun 23:00–Mon 11:00 prep | Tue 10:55–10:59 recall)\n'
             'Sat pause (Sat 11:00–Sun 11:00): ON'
         )
 

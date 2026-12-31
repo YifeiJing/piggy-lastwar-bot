@@ -897,7 +897,7 @@ class TelegramGateway:
             '/setzb <enabled> <level> | squads <1> | any <60> | lead [<name> <level>] | whitelist <on|off|add|remove> <name> — configure Zombie Boss rally, per-lead any-squad levels & whitelist\n'
             '/setgather [monday|satpause|dailyrecall|squads|levels] ... — gold gather config\n'
             '/setalli_gather [on|off|squads <2,3,4>] — S2 alliance gather config\n'
-            '/monday_gather [on|off] — shortcut for /setgather monday (Sun 23:00–Mon 11:00 prep + Tue 10:50–10:59 recall)\n'
+            '/monday_gather [on|off] — shortcut for /setgather monday (Sun 23:00–Mon 11:00 prep + Tue 10:55–10:59 recall)\n'
             '/setdig <strategy> — set dig strategy (check_and_tap or pre_tap)\n'
             '/setinterval <value> — set the cycle interval seconds\n'
             '/recover [off|safe|full] — recovery (safe = back/reconnect only; full = +app restart <=3/hr; hard-stops on logout)\n'

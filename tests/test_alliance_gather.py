@@ -334,12 +334,14 @@ class TestAllianceGatherEngineIntegration(unittest.TestCase):
         orig_cls = engine_mod.TASK_MAP['alliance_gather']
         engine_mod.TASK_MAP['alliance_gather'] = FakeAllianceGatherTask
         try:
+            from datetime import datetime
             drv = _ScriptedDriver([canvas])
             eng = BotEngine(
                 drv, cycle_interval=0.1, logger=self.logger, user_id='adig_test',
                 enabled_tasks={'alliance_gather'},
                 alliance_gather_squads=[4],
             )
+            eng._now_fn = lambda: datetime(2026, 12, 23, 14, 0, 0)
             # Mark configured squad 4 rallying (non-preemptable) -> cycle must NOT trigger alliance_gather
             eng.squad_states[4] = TeamState.RALLYING
             eng._cycle_tasks()
@@ -379,12 +381,14 @@ class TestAllianceGatherEngineIntegration(unittest.TestCase):
         orig_cls = engine_mod.TASK_MAP['alliance_gather']
         engine_mod.TASK_MAP['alliance_gather'] = FakeAllianceGatherTask
         try:
+            from datetime import datetime
             drv = _ScriptedDriver([canvas])
             eng = BotEngine(
                 drv, cycle_interval=0.1, logger=self.logger, user_id='adig_test',
                 enabled_tasks={'gather', 'alliance_gather'},
                 alliance_gather_squads=[2, 3, 4],
             )
+            eng._now_fn = lambda: datetime(2026, 12, 23, 14, 0, 0)
             # Squad 2 & 3 gathering, Squad 4 rallying (not gathering) -> only [2, 3] passed
             eng.squad_states[2] = TeamState.GATHERING
             eng.squad_states[3] = TeamState.GATHERING
@@ -712,6 +716,285 @@ class TestAllianceGatherEngineIntegration(unittest.TestCase):
             m4 = FakeMsg()
             asyncio.run(ctrl._dispatch('/setalli_gather', ['off'], m4, 100))
             self.assertNotIn('alliance_gather', eng.enabled_tasks)
+
+    def test_paused_during_daily_recall_and_daily_dw_then_restored_on_dw_join(self):
+        from datetime import datetime
+        from tasks.daily_tasks import MonsterType
+
+        canvas = _blank_canvas()
+        _paste(canvas, 'base_btn.png', 700, 1450)
+        _paste(canvas, 'alliance_gather_btn.png', 250, 1218)
+
+        class FakeAllianceGatherTask:
+            def __init__(self, driver, alliance_gather_squads=None, on_avatar_learned=None):
+                self.driver = driver
+                self.alliance_gather_squads = list(alliance_gather_squads or [1, 2, 3, 4])
+                self.dispatched_squad = None
+                self.last_gather_info = None
+                self.calls = 0
+
+            def run(self, trigger_pos=None, preempt_tiers=None):
+                self.calls += 1
+                self.dispatched_squad = 1
+                self.last_gather_info = 'Squad 1 -> Alliance Gather'
+                return True
+
+        orig_cls = engine_mod.TASK_MAP['alliance_gather']
+        engine_mod.TASK_MAP['alliance_gather'] = FakeAllianceGatherTask
+        try:
+            cur_time = [datetime(2026, 12, 23, 10, 56, 0)]  # Wednesday 10:56 (daily recall window)
+            drv = _ScriptedDriver([canvas])
+            eng = BotEngine(
+                drv, cycle_interval=0.1, logger=self.logger, user_id='adig_daily',
+                enabled_tasks={'gather', 'alliance_gather'},
+                alliance_gather_squads=[1, 2, 3, 4],
+                daily_gather_recall=True,
+                daily_dw_enabled=True,
+                daily_de_enabled=False,
+            )
+            eng._now_fn = lambda: cur_time[0]
+            eng.set_monday_gather(False)
+
+            # 10:56: daily recall active -> alliance_gather temporarily disabled before CYCLE_DETECTORS
+            eng._cycle_tasks()
+            self.assertNotIn('alliance_gather', eng.enabled_tasks)
+            self.assertTrue(eng._alliance_gather_restore_needed)
+            self.assertEqual(eng._alliance_gather_paused_reason, 'daily_recall')
+            self.assertEqual(eng._task_instances['alliance_gather'].calls, 0)
+            self.assertIn('[paused: daily recall]', eng.format_tasks())
+            self.assertIn('OFF (paused: daily recall)', eng.format_alliance_gather_status())
+
+            # 11:00: daily DW activates -> alliance_gather stays disabled with reason daily_dw
+            cur_time[0] = datetime(2026, 12, 23, 11, 0, 0)
+            eng._cycle_tasks()
+            self.assertIn('rally', eng.enabled_tasks)
+            self.assertNotIn('gather', eng.enabled_tasks)
+            self.assertNotIn('alliance_gather', eng.enabled_tasks)
+            self.assertEqual(eng._alliance_gather_paused_reason, 'daily_dw')
+            self.assertEqual(eng._task_instances['alliance_gather'].calls, 0)
+            self.assertIn('[paused: daily DW]', eng.format_tasks())
+            self.assertIn('OFF (paused: daily DW)', eng.format_alliance_gather_status())
+
+            # 11:04: DW joined -> both gather and alliance_gather restored immediately
+            cur_time[0] = datetime(2026, 12, 23, 11, 4, 0)
+            eng._on_rally_joined_for_daily_dw(MonsterType.DW, 'Lv.220')
+            self.assertIn('gather', eng.enabled_tasks)
+            self.assertIn('alliance_gather', eng.enabled_tasks)
+            self.assertFalse(eng._alliance_gather_restore_needed)
+            self.assertIsNone(eng._alliance_gather_paused_reason)
+
+            # Next cycle at 11:04: alliance_gather now dispatches normally
+            eng._cycle_tasks()
+            self.assertEqual(eng._task_instances['alliance_gather'].calls, 1)
+        finally:
+            engine_mod.TASK_MAP['alliance_gather'] = orig_cls
+
+    def test_paused_during_daily_recall_only_and_restored_at_1130_or_early_resume(self):
+        from datetime import datetime
+
+        cur_time = [datetime(2026, 12, 23, 10, 56, 0)]
+        drv = _ScriptedDriver([_blank_canvas()])
+        eng = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger, user_id='adig_recall_only',
+            enabled_tasks={'gather', 'alliance_gather'},
+            daily_gather_recall=True,
+            daily_dw_enabled=False,
+            daily_de_enabled=False,
+        )
+        eng._now_fn = lambda: cur_time[0]
+        eng.set_monday_gather(False)
+
+        eng._sync_alliance_gather_daily_pause()
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
+        self.assertTrue(eng._alliance_gather_restore_needed)
+
+        # 11:30: daily recall ends -> alliance_gather restored
+        cur_time[0] = datetime(2026, 12, 23, 11, 30, 0)
+        eng._sync_alliance_gather_daily_pause()
+        self.assertIn('alliance_gather', eng.enabled_tasks)
+        self.assertFalse(eng._alliance_gather_restore_needed)
+
+        # Next day 10:57: paused, then manual /enable gather resumes immediately
+        cur_time[0] = datetime(2026, 12, 24, 10, 57, 0)
+        eng._sync_alliance_gather_daily_pause()
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
+        eng.enable_task('gather')
+        self.assertIn('alliance_gather', eng.enabled_tasks)
+        self.assertFalse(eng._alliance_gather_restore_needed)
+
+        # Next day 10:57: paused, then disabling daily_gather_recall restores immediately
+        cur_time[0] = datetime(2026, 12, 25, 10, 57, 0)
+        eng._sync_alliance_gather_daily_pause()
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
+        eng.set_daily_gather_recall(False)
+        self.assertIn('alliance_gather', eng.enabled_tasks)
+        self.assertFalse(eng._alliance_gather_restore_needed)
+
+    def test_originally_disabled_alliance_gather_stays_disabled(self):
+        from datetime import datetime
+        from tasks.daily_tasks import MonsterType
+
+        cur_time = [datetime(2026, 12, 23, 10, 56, 0)]
+        drv = _ScriptedDriver([_blank_canvas()])
+        eng = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger, user_id='adig_off',
+            enabled_tasks={'gather'},
+            daily_gather_recall=True,
+            daily_dw_enabled=True,
+            daily_de_enabled=False,
+        )
+        eng._now_fn = lambda: cur_time[0]
+
+        eng._sync_alliance_gather_daily_pause()
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
+        self.assertFalse(eng._alliance_gather_restore_needed)
+
+        cur_time[0] = datetime(2026, 12, 23, 11, 0, 0)
+        eng._run_daily_dw_check()
+        eng._sync_alliance_gather_daily_pause()
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
+        self.assertFalse(eng._alliance_gather_restore_needed)
+
+        cur_time[0] = datetime(2026, 12, 23, 11, 5, 0)
+        eng._on_rally_joined_for_daily_dw(MonsterType.DW, 'Lv.220')
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
+        self.assertIn('gather', eng.enabled_tasks)
+
+    def test_monday_gather_pauses_alliance_gather_at_1100_not_1055_and_restores_after_dw(self):
+        from datetime import datetime
+        from tasks.daily_tasks import MonsterType
+
+        # 2026-12-21 is Monday
+        cur_time = [datetime(2026, 12, 21, 10, 56, 0)]
+        drv = _ScriptedDriver([_blank_canvas()])
+        eng = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger, user_id='adig_mon',
+            enabled_tasks={'gather', 'alliance_gather'},
+            daily_gather_recall=False,  # Even with daily_recall OFF, Mon post-11:00 recall runs for daily_dw
+            daily_dw_enabled=True,
+            daily_de_enabled=False,
+        )
+        eng._now_fn = lambda: cur_time[0]
+        eng.set_monday_gather(True)
+
+        # Mon 10:56: NOT paused (monday_gather skips pre-11:00 recall)
+        eng._sync_alliance_gather_daily_pause()
+        self.assertIn('alliance_gather', eng.enabled_tasks)
+
+        # Mon 11:00 while Squad 2 is still GATHERING (not all IDLE yet):
+        # alliance_gather MUST be paused immediately so it cannot block _all_squads_idle()
+        cur_time[0] = datetime(2026, 12, 21, 11, 0, 0)
+        eng.squad_states[2] = TeamState.GATHERING
+        eng._run_daily_dw_check()
+        eng._sync_alliance_gather_daily_pause()
+        self.assertIsNone(eng._daily_dw_active_date)
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
+        self.assertEqual(eng._alliance_gather_paused_reason, 'daily_recall')
+
+        # Mon 11:03 all squads IDLE -> DW activates; alliance_gather stays paused (daily_dw)
+        cur_time[0] = datetime(2026, 12, 21, 11, 3, 0)
+        eng.squad_states[2] = TeamState.IDLE
+        eng._run_daily_dw_check()
+        eng._sync_alliance_gather_daily_pause()
+        self.assertEqual(eng._daily_dw_active_date, '2026-12-21')
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
+        self.assertEqual(eng._alliance_gather_paused_reason, 'daily_dw')
+
+        # Mon 11:05 DW joined -> alliance_gather restored
+        cur_time[0] = datetime(2026, 12, 21, 11, 5, 0)
+        eng._on_rally_joined_for_daily_dw(MonsterType.DW, 'Lv.220')
+        self.assertIn('alliance_gather', eng.enabled_tasks)
+        self.assertIn('gather', eng.enabled_tasks)
+
+    def test_dw_chaining_to_de_restores_alliance_gather_when_dw_ends(self):
+        from datetime import datetime
+        from tasks.daily_tasks import MonsterType
+
+        cur_time = [datetime(2026, 12, 23, 11, 0, 0)]
+        drv = _ScriptedDriver([_blank_canvas()])
+        eng = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger, user_id='adig_dw_de',
+            enabled_tasks={'gather', 'alliance_gather'},
+            daily_gather_recall=False,
+            daily_dw_enabled=True,
+            daily_de_enabled=True,
+            daily_de_target=40,
+        )
+        eng._now_fn = lambda: cur_time[0]
+
+        eng._run_daily_dw_check()
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
+        self.assertEqual(eng._daily_dw_active_date, '2026-12-23')
+
+        # DW joined -> chains into DE; daily DW has ended so alliance_gather is restored
+        cur_time[0] = datetime(2026, 12, 23, 11, 4, 0)
+        eng._on_rally_joined_for_daily_dw(MonsterType.DW, 'Lv.220')
+        self.assertIsNone(eng._daily_dw_active_date)
+        self.assertEqual(eng._daily_de_active_date, '2026-12-23')
+        self.assertIn('alliance_gather', eng.enabled_tasks)
+        # Subsequent sync during DE keeps alliance_gather enabled
+        eng._sync_alliance_gather_daily_pause()
+        self.assertIn('alliance_gather', eng.enabled_tasks)
+
+    def test_manual_overrides_cancellations_and_restart_recovery(self):
+        from datetime import datetime
+
+        settings_path = os.path.join(self.tmp.name, 'settings_adig_pause.json')
+        cur_time = [datetime(2026, 12, 23, 11, 1, 0)]
+        drv = _ScriptedDriver([_blank_canvas()])
+        eng = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger, user_id='adig_override',
+            enabled_tasks={'gather', 'alliance_gather'},
+            daily_gather_recall=True,
+            daily_dw_enabled=True,
+            daily_de_enabled=False,
+            settings_path=settings_path,
+        )
+        eng._now_fn = lambda: cur_time[0]
+
+        # Start daily DW -> alliance_gather transiently disabled & persisted with transient_auto_overrides
+        eng._run_daily_dw_check()
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
+        snap = eng._settings_snapshot()
+        self.assertTrue(snap['transient_auto_overrides']['restore_alliance_gather'])
+
+        # Crash/restart recovery: reloading saved settings restores alliance_gather
+        eng_reloaded = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger, user_id='adig_override',
+            enabled_tasks={'gather', 'alliance_gather'},
+            settings_path=settings_path,
+        )
+        self.assertIn('alliance_gather', eng_reloaded.enabled_tasks)
+
+        # Manual /disable dw cancels active auto-DW -> immediately restores alliance_gather
+        eng.disable_task('dw')
+        self.assertIn('alliance_gather', eng.enabled_tasks)
+        self.assertFalse(eng._alliance_gather_restore_needed)
+
+        # Next day 10:56: manual /disable alliance_gather during pause keeps it OFF after 11:30
+        cur_time[0] = datetime(2026, 12, 24, 10, 56, 0)
+        eng.enable_task('gather')
+        eng._daily_recall_resumed_date = None
+        eng._sync_alliance_gather_daily_pause()
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
+        eng.disable_task('alliance_gather')
+        cur_time[0] = datetime(2026, 12, 24, 11, 30, 0)
+        eng._sync_alliance_gather_daily_pause()
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
+
+        # Next day 10:56: manual /enable alliance_gather overrides pause for today
+        eng.enable_task('alliance_gather')
+        cur_time[0] = datetime(2026, 12, 25, 10, 56, 0)
+        eng._sync_alliance_gather_daily_pause()
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
+        eng.enable_task('alliance_gather')
+        self.assertIn('alliance_gather', eng.enabled_tasks)
+        eng._sync_alliance_gather_daily_pause()
+        self.assertIn('alliance_gather', eng.enabled_tasks)
+        # Following day 10:56: override expired, pauses normally again
+        cur_time[0] = datetime(2026, 12, 26, 10, 56, 0)
+        eng._sync_alliance_gather_daily_pause()
+        self.assertNotIn('alliance_gather', eng.enabled_tasks)
 
 
 if __name__ == '__main__':

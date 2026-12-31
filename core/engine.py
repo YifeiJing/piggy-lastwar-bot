@@ -756,7 +756,7 @@ class BotEngine:
     MONDAY_GATHER_END_HOUR = 11
     TUESDAY_RECALL_WEEKDAY = 1       # Tuesday
     TUESDAY_RECALL_HOUR = 10
-    TUESDAY_RECALL_START_MINUTE = 50
+    TUESDAY_RECALL_START_MINUTE = 55
     TUESDAY_RECALL_END_MINUTE = 59
     MONDAY_GATHER_RETRY_COOLDOWN = 900.0
     MONDAY_GATHER_WAIT_BUSY_COOLDOWN = 30.0
@@ -883,6 +883,9 @@ class BotEngine:
         self._daily_dw_triggered_date: Optional[str] = None
         self._daily_dw_active_date: Optional[str] = None
         self._daily_dw_restore_gather = False
+        self._alliance_gather_restore_needed = False
+        self._alliance_gather_paused_reason: Optional[str] = None
+        self._alliance_gather_override_date: Optional[str] = None
         self._daily_de_enabled = True
         self._daily_de_target = self.DAILY_DE_DEFAULT_TARGET
         self._daily_de_triggered_date: Optional[str] = None
@@ -1111,7 +1114,8 @@ class BotEngine:
             snap['config_baseline'] = copy.deepcopy(self._config_baseline)
             dw_active = self._daily_dw_active_date is not None
             de_active = self._daily_de_active_date is not None
-            if dw_active or de_active:
+            adig_restore = bool(self._alliance_gather_restore_needed)
+            if dw_active or de_active or adig_restore:
                 snap['transient_auto_overrides'] = {
                     'dw_active': dw_active,
                     'de_active': de_active,
@@ -1119,6 +1123,8 @@ class BotEngine:
                         (dw_active and self._daily_dw_restore_gather)
                         or (de_active and self._daily_de_restore_gather)
                     ),
+                    'restore_alliance_gather': adig_restore,
+                    'alliance_gather_pause_reason': self._alliance_gather_paused_reason if adig_restore else None,
                 }
             return snap
 
@@ -1455,6 +1461,15 @@ class BotEngine:
                     elif rally_subtask_disabled_by_config and not any_rally_on:
                         merged_tasks.discard('rally')
             self.enabled_tasks = merged_tasks
+            transient = data.get('transient_auto_overrides')
+            if isinstance(transient, dict) and transient.get('restore_alliance_gather'):
+                adig_disabled_by_config = (
+                    isinstance(saved_base_tasks_raw, list)
+                    and 'alliance_gather' in saved_base_tasks
+                    and 'alliance_gather' not in current_cfg_tasks
+                )
+                if not adig_disabled_by_config:
+                    self.enabled_tasks.add('alliance_gather')
         elif _config_changed('enabled_tasks'):
             config_overridden.append('enabled_tasks')
 
@@ -2081,9 +2096,13 @@ class BotEngine:
             # Explicit /setdw takes manual control over any active auto-DW session.
             self._daily_dw_active_date = None
             self._daily_dw_restore_gather = False
+            restored_adig = self._restore_alliance_gather_if_unpaused_locked()
             if 'rally' in self._task_instances:
                 self._task_instances['rally']._rally_preference = self._rally_preference
-        self._notify(f"Rally preference updated: DW - Enabled: {bool(enabled)}, Level: {lv_desc}")
+        dw_msg = f"Rally preference updated: DW - Enabled: {bool(enabled)}, Level: {lv_desc}"
+        if restored_adig:
+            dw_msg += " (restored alliance_gather)"
+        self._notify(dw_msg)
         if bool(enabled) and not was_rally_active:
             gather_was_on, _ = self._activate_rally_master()
             msg = "✅ Cycle task 'rally' enabled."
@@ -2418,9 +2437,16 @@ class BotEngine:
         with self._config_lock:
             enabled = 'alliance_gather' in self.enabled_tasks
             squads = list(self._alliance_gather_squads)
+            restore_needed = bool(self._alliance_gather_restore_needed)
+            paused_reason = self._alliance_gather_paused_reason
         icon = '✅' if enabled else '❌'
         sq_str = ','.join(str(s) for s in squads)
-        return f"{icon} Alliance Gather (alli_gather): {'ON' if enabled else 'OFF'} — Squads {sq_str}"
+        if not enabled and restore_needed:
+            reason_label = 'daily DW' if paused_reason == 'daily_dw' else 'daily recall'
+            state_str = f"OFF (paused: {reason_label})"
+        else:
+            state_str = 'ON' if enabled else 'OFF'
+        return f"{icon} Alliance Gather (alli_gather): {state_str} — Squads {sq_str}"
 
     def format_squads(self, refresh: bool = False) -> str:
         if refresh:
@@ -2607,7 +2633,7 @@ class BotEngine:
         return (
             f"{master_icon} gather: {'enabled' if master_on else 'disabled'}\n"
             f"Gold levels: {lv_str} | Squads: {sq_str}\n"
-            f"Monday gather: {mg_str} (Sun 23:00–Mon 11:00 prep | Tue 10:50–10:59 recall)\n"
+            f"Monday gather: {mg_str} (Sun 23:00–Mon 11:00 prep | Tue 10:55–10:59 recall)\n"
             f"Sat pause (Sat 11:00–Sun 11:00): {sat_str}\n"
             f"Daily 10:55 recall (10:55–11:30): {dr_str}"
         )
@@ -2619,6 +2645,7 @@ class BotEngine:
 
     @_persist_settings_after
     def set_daily_gather_recall(self, enabled: bool) -> bool:
+        restored_adig = False
         with self._config_lock:
             self._daily_gather_recall = bool(enabled)
             if not enabled:
@@ -2627,13 +2654,17 @@ class BotEngine:
                 self._daily_recall_paused_date = None
                 self._daily_recall_resumed_date = None
                 self._daily_recall_auto_resumed_date = None
+                restored_adig = self._restore_alliance_gather_if_unpaused_locked()
         if enabled:
             self._notify(
                 '↩️ Daily 10:55 gather recall enabled '
                 '(recalls all gathering squads at 10:55, resumes at 11:30 or /enable gather; on Mon with monday_gather ON, recalls after 11:00).'
             )
         else:
-            self._notify('⛏️ Daily 10:55 gather recall disabled.')
+            msg = '⛏️ Daily 10:55 gather recall disabled.'
+            if restored_adig:
+                msg += " Restored 'alliance_gather'."
+            self._notify(msg)
         return True
 
     @property
@@ -2643,6 +2674,7 @@ class BotEngine:
 
     @_persist_settings_after
     def set_daily_dw(self, enabled: bool) -> bool:
+        restored_adig = False
         with self._config_lock:
             self._daily_dw_enabled = bool(enabled)
             for pref in self._rally_preference:
@@ -2652,13 +2684,17 @@ class BotEngine:
             if not enabled:
                 self._daily_dw_active_date = None
                 self._daily_dw_restore_gather = False
+                restored_adig = self._restore_alliance_gather_if_unpaused_locked()
         if enabled:
             self._notify(
                 '🦖 Daily 11:00 auto-DW enabled '
                 '(enables DW at 11:00 — on Mon with monday_gather ON, waits for post-11:00 recall & all squads IDLE; ends after 1 DW join or at 11:30).'
             )
         else:
-            self._notify('⏸️ Daily 11:00 auto-DW disabled.')
+            msg = '⏸️ Daily 11:00 auto-DW disabled.'
+            if restored_adig:
+                msg += " Restored 'alliance_gather'."
+            self._notify(msg)
         return True
 
     @property
@@ -2974,7 +3010,7 @@ class BotEngine:
         """Determine the weekly Monday Gather phase and reference timestamp (PC local time).
 
         - 'phase1_prep'    (Sun 23:00 -> Mon 11:00): ref_dt = Monday 11:00 target
-        - 'tuesday_recall' (Tue 10:50 -> Tue 10:59): ref_dt = Tuesday 11:00 end
+        - 'tuesday_recall' (Tue 10:55 -> Tue 10:59): ref_dt = Tuesday 11:00 end
         - 'waiting'        (all other times):        ref_dt = next Sunday 23:00
         """
         wd = now.weekday()
@@ -3007,6 +3043,7 @@ class BotEngine:
     @_persist_settings_after
     def set_monday_gather(self, enabled: bool) -> bool:
         """Enable/disable weekly repeating Monday Gather schedule."""
+        restored_adig = False
         with self._config_lock:
             self._monday_gather_enabled = bool(enabled)
             self._monday_gather_cooldown_until = 0.0
@@ -3016,15 +3053,19 @@ class BotEngine:
             if not enabled:
                 self._monday_gather_active_week_key = None
                 self._monday_gather_ended_week_key = None
+                restored_adig = self._restore_alliance_gather_if_unpaused_locked()
         if enabled:
             phase, ref_dt = self._get_monday_gather_phase(self._now_fn())
             sq_str = ','.join(str(s) for s in self.MONDAY_GATHER_SQUADS)
             self._notify(
-                f"🌙 Monday Gather enabled (weekly: Sun 23:00–Mon 11:00 prep | Tue 10:50–10:59 recall; "
+                f"🌙 Monday Gather enabled (weekly: Sun 23:00–Mon 11:00 prep | Tue 10:55–10:59 recall; "
                 f"Squads {sq_str}; current phase: {phase}, ref: {ref_dt:%Y-%m-%d %H:%M})"
             )
         else:
-            self._notify('⏹️ Monday Gather disabled.')
+            msg = '⏹️ Monday Gather disabled.'
+            if restored_adig:
+                msg += " Restored 'alliance_gather'."
+            self._notify(msg)
         return True
 
     def format_monday_gather_status(self) -> str:
@@ -3035,7 +3076,7 @@ class BotEngine:
         icon = '✅' if enabled else '❌'
         sq_str = ','.join(str(s) for s in self.MONDAY_GATHER_SQUADS)
         phase, ref_dt = self._get_monday_gather_phase(self._now_fn())
-        schedule = 'Sun 23:00–Mon 11:00 prep | Tue 10:50–10:59 recall'
+        schedule = 'Sun 23:00–Mon 11:00 prep | Tue 10:55–10:59 recall'
         if enabled:
             lines = [
                 f"{icon} Monday Gather: ON ({phase})",
@@ -3152,8 +3193,13 @@ class BotEngine:
             elif name == 'alliance_gather':
                 with self._config_lock:
                     adig_sq = list(self._alliance_gather_squads)
+                    adig_restore = bool(self._alliance_gather_restore_needed)
+                    adig_paused_reason = self._alliance_gather_paused_reason
                 sq_str = ','.join(str(s) for s in adig_sq)
                 desc = f" - Squads {sq_str}"
+                if name not in enabled_snapshot and adig_restore:
+                    reason_label = 'daily DW' if adig_paused_reason == 'daily_dw' else 'daily recall'
+                    desc += f" [paused: {reason_label}]"
             elif name == 'gather':
                 any_gather_active = bool(gather_squads and gather_levels) or bool(mg_enabled)
                 if name in enabled_snapshot and not any_gather_active:
@@ -3400,9 +3446,11 @@ class BotEngine:
                     self._rally_preference.append(target_pref)
                 else:
                     target_pref['enabled'] = True
+                restored_adig = False
                 if monster == 'DW':
                     self._daily_dw_active_date = None
                     self._daily_dw_restore_gather = False
+                    restored_adig = self._restore_alliance_gather_if_unpaused_locked()
                 elif monster == 'DE':
                     self._daily_de_active_date = None
                     self._daily_de_restore_gather = False
@@ -3421,6 +3469,8 @@ class BotEngine:
                 msg += " Auto-disabled 'gather'."
             if recall_queued:
                 msg += ' Queued recall for any gathering squads.'
+            if restored_adig:
+                msg += " Restored 'alliance_gather'."
             self._notify(msg)
             return
 
@@ -3430,7 +3480,8 @@ class BotEngine:
             return
 
         if key == 'gather':
-            today_key = self._now_fn().date().isoformat()
+            now_en = self._now_fn()
+            today_key = now_en.date().isoformat()
             with self._config_lock:
                 rally_was_on = (
                     'rally' in self.enabled_tasks
@@ -3444,14 +3495,17 @@ class BotEngine:
                 self._daily_de_active_date = None
                 self._daily_de_restore_gather = False
                 self._daily_de_joined_count = 0
-                if self._is_daily_de_window(self._now_fn()):
+                if self._is_daily_de_window(now_en):
                     self._daily_dw_triggered_date = today_key
                     self._daily_de_triggered_date = today_key
                 self._gather_cooldown_until = 0.0
+                restored_adig = self._restore_alliance_gather_if_unpaused_locked(now_en)
             self._pending_recall_gathering = False
             msg = "✅ Cycle task 'gather' enabled."
             if rally_was_on:
                 msg += " Auto-disabled 'rally' (all DE/DS/DW/ZB sub-tasks off)."
+            if restored_adig:
+                msg += " Restored 'alliance_gather'."
             self._notify(msg)
             return
 
@@ -3459,6 +3513,14 @@ class BotEngine:
             self.enabled_tasks.add(key)
             if key == 'alliance_gather':
                 self._alliance_gather_cooldown_until = 0.0
+                now_adig = self._now_fn()
+                if (
+                    self._alliance_gather_restore_needed
+                    or self._alliance_gather_daily_pause_reason_locked(now_adig) is not None
+                ):
+                    self._alliance_gather_override_date = now_adig.date().isoformat()
+                self._alliance_gather_restore_needed = False
+                self._alliance_gather_paused_reason = None
         self._notify(f"✅ Cycle task '{key}' enabled.")
 
     @_persist_settings_after
@@ -3481,14 +3543,19 @@ class BotEngine:
                 if self._is_daily_de_window(now_dis):
                     self._daily_dw_triggered_date = today_dis
                     self._daily_de_triggered_date = today_dis
-            self._notify(
+                restored_adig = self._restore_alliance_gather_if_unpaused_locked(now_dis)
+            msg = (
                 "⏸️ Cycle task 'rally' disabled "
                 "(all rally sub-tasks DE/DS/DW/ZB turned off; saved levels & whitelists kept)."
             )
+            if restored_adig:
+                msg += " Restored 'alliance_gather'."
+            self._notify(msg)
             return
 
         if key in RALLY_SUBTASKS:
             monster = key.upper()
+            restored_adig = False
             with self._config_lock:
                 for pref in self._rally_preference:
                     if str(pref.get('name', '')).strip().upper() == monster:
@@ -3496,6 +3563,7 @@ class BotEngine:
                 if monster == 'DW':
                     self._daily_dw_active_date = None
                     self._daily_dw_restore_gather = False
+                    restored_adig = self._restore_alliance_gather_if_unpaused_locked()
                 elif monster == 'DE':
                     self._daily_de_active_date = None
                     self._daily_de_restore_gather = False
@@ -3508,6 +3576,8 @@ class BotEngine:
             msg = f"⏸️ Rally '{monster}' disabled (saved settings kept)."
             if not rally_still_active:
                 msg += " All rally sub-tasks off — 'rally' disabled."
+            if restored_adig:
+                msg += " Restored 'alliance_gather'."
             self._notify(msg)
             return
 
@@ -3516,9 +3586,19 @@ class BotEngine:
             self._notify(f"❓ '{name}' is not a cycle task. Toggleable: {', '.join(disableable)}")
             return
 
+        restored_adig = False
         with self._config_lock:
             self.enabled_tasks.discard(key)
-        self._notify(f"⏸️ Cycle task '{key}' disabled.")
+            if key == 'alliance_gather':
+                self._alliance_gather_restore_needed = False
+                self._alliance_gather_paused_reason = None
+                self._alliance_gather_override_date = None
+            elif key == 'gather':
+                restored_adig = self._restore_alliance_gather_if_unpaused_locked()
+        msg = f"⏸️ Cycle task '{key}' disabled."
+        if restored_adig:
+            msg += " Restored 'alliance_gather'."
+        self._notify(msg)
 
     def kill_task(self):
         """Abort the currently running task (dead-loop rescue).
@@ -4679,9 +4759,10 @@ class BotEngine:
         - 'phase1_prep'    (Sun 23:00 -> Mon 11:00): reassigns Squads 2/3/4 finishing < Mon 11:00;
                            returns (True, True) on dispatch, else (False, False) so normal gather
                            can still dispatch IDLE squads instead of leaving them empty.
-        - 'tuesday_recall' (Tue 10:50 -> Tue 10:59): always suppresses normal gather;
-                           recalls any Squad 2/3/4 showing '採集中'/'采集中'.
-        - 'waiting'        (Mon 11:00 -> Tue 10:50, Tue 11:00 -> Sun 23:00):
+        - 'tuesday_recall' (Tue 10:55 -> Tue 10:59): always suppresses normal gather;
+                           recalls any Squad 2/3/4 showing '採集中'/'采集中' (deferred to
+                           daily_recall when daily_gather_recall is also enabled).
+        - 'waiting'        (Mon 11:00 -> Tue 10:55, Tue 11:00 -> Sun 23:00):
                            emits one-time Phase 1 end notice per week and allows normal gather.
         """
         with self._config_lock:
@@ -4812,6 +4893,13 @@ class BotEngine:
             return (False, False)
 
         if phase == 'tuesday_recall':
+            # When daily_gather_recall is also enabled, let daily_recall (10:55–11:29, all squads 1–4)
+            # handle Tuesday's recall alone so only one recall flow runs.
+            with self._config_lock:
+                defer_to_daily_recall = bool(self._daily_gather_recall)
+            if defer_to_daily_recall:
+                return (False, False)
+
             if time.monotonic() < self._tuesday_recall_cooldown_until:
                 return (False, True)
 
@@ -4898,8 +4986,102 @@ class BotEngine:
             and self._monday_gather_ended_week_key != self._monday_gather_active_week_key
         ):
             self._monday_gather_ended_week_key = self._monday_gather_active_week_key
-            self._notify('⏰ Monday Gather Phase 1 ended (Mon 11:00) — normal gathering resumed until Tue 10:50 recall.')
+            self._notify('⏰ Monday Gather Phase 1 ended (Mon 11:00) — normal gathering resumed until Tue 10:55 recall.')
         return (False, False)
+
+    def _is_daily_recall_active_locked(self, now: datetime) -> bool:
+        """Return True when daily gather recall is actively pausing gathering.
+        Caller must hold self._config_lock."""
+        if 'gather' not in self.enabled_tasks:
+            return False
+        today_key = now.date().isoformat()
+        if self._daily_recall_resumed_date == today_key:
+            return False
+        is_mon_mg = bool(self._monday_gather_enabled and now.weekday() == 0)
+        if is_mon_mg:
+            if not (self._daily_gather_recall or self._daily_dw_enabled or self._daily_de_enabled):
+                return False
+            return self._is_daily_dw_window(now)
+        if not self._daily_gather_recall:
+            return False
+        return self._is_daily_recall_window(now)
+
+    def _alliance_gather_daily_pause_reason_locked(self, now: datetime) -> Optional[str]:
+        """Return pause reason ('daily_dw' or 'daily_recall') if alliance_gather should be
+        temporarily disabled right now, or None otherwise. Caller must hold self._config_lock."""
+        today_key = now.date().isoformat()
+        if self._daily_dw_active_date == today_key and self._is_daily_dw_window(now):
+            return 'daily_dw'
+        if self._is_daily_recall_active_locked(now):
+            return 'daily_recall'
+        if (
+            'gather' in self.enabled_tasks
+            and self._monday_gather_enabled
+            and not self._daily_gather_recall
+            and self._get_monday_gather_phase(now)[0] == 'tuesday_recall'
+        ):
+            return 'daily_recall'
+        return None
+
+    def _pause_alliance_gather_if_needed_locked(self, reason: str, today_key: str) -> bool:
+        """Temporarily disable alliance_gather for daily recall / daily DW.
+        Caller must hold self._config_lock. Returns True if newly disabled."""
+        if self._alliance_gather_restore_needed:
+            self._alliance_gather_paused_reason = reason
+            return False
+        if (
+            'alliance_gather' in self.enabled_tasks
+            and self._alliance_gather_override_date != today_key
+        ):
+            self.enabled_tasks.discard('alliance_gather')
+            self._alliance_gather_restore_needed = True
+            self._alliance_gather_paused_reason = reason
+            return True
+        return False
+
+    def _restore_alliance_gather_if_unpaused_locked(self, now: Optional[datetime] = None) -> bool:
+        """Restore alliance_gather if it was temporarily disabled for daily recall/DW and
+        neither pause condition is active anymore. Caller must hold self._config_lock.
+        Returns True if alliance_gather was restored."""
+        if not self._alliance_gather_restore_needed:
+            return False
+        cur = now if now is not None else self._now_fn()
+        reason = self._alliance_gather_daily_pause_reason_locked(cur)
+        if reason is not None:
+            self._alliance_gather_paused_reason = reason
+            return False
+        self._alliance_gather_restore_needed = False
+        self._alliance_gather_paused_reason = None
+        self.enabled_tasks.add('alliance_gather')
+        self._alliance_gather_cooldown_until = 0.0
+        return True
+
+    def _sync_alliance_gather_daily_pause(self) -> None:
+        """Temporarily disable alliance_gather during daily recall and daily DW,
+        and restore the user's original setting once both have ended."""
+        now = self._now_fn()
+        today_key = now.date().isoformat()
+        action = None
+        notify_reason = None
+        with self._config_lock:
+            reason = self._alliance_gather_daily_pause_reason_locked(now)
+            if reason is not None:
+                if self._pause_alliance_gather_if_needed_locked(reason, today_key):
+                    action = 'paused'
+                    notify_reason = reason
+            else:
+                prev_reason = self._alliance_gather_paused_reason
+                if self._restore_alliance_gather_if_unpaused_locked(now):
+                    action = 'restored'
+                    notify_reason = prev_reason
+        if action is not None:
+            self._save_settings()
+        if action == 'paused':
+            label = 'daily 11:00 auto-DW' if notify_reason == 'daily_dw' else 'daily gather recall'
+            self._notify(f"⏸️ Temporarily disabled 'alliance_gather' during {label} (will restore when done).")
+        elif action == 'restored':
+            label = 'daily 11:00 auto-DW' if notify_reason == 'daily_dw' else 'daily gather recall'
+            self._notify(f"⛏️ Restored 'alliance_gather' after {label} ended.")
 
     def _run_daily_recall_check(self, screen, _frame_cache=None) -> Tuple[bool, bool]:
         """Daily gather recall schedule.
@@ -4951,6 +5133,13 @@ class BotEngine:
         if in_window:
             if resumed_date == today_key:
                 return (False, False)
+
+            adig_paused_here = False
+            with self._config_lock:
+                adig_paused_here = self._pause_alliance_gather_if_needed_locked('daily_recall', today_key)
+            if adig_paused_here:
+                self._save_settings()
+                self._notify("⏸️ Temporarily disabled 'alliance_gather' during daily gather recall (will restore when done).")
 
             self._daily_recall_paused_date = today_key
             if time.monotonic() < self._daily_recall_cooldown_until:
@@ -5032,7 +5221,14 @@ class BotEngine:
                 self._notify(done_msg)
             return (False, True)
 
-        # Outside recall window: emit one-time auto-resume notice once 11:30 arrives.
+        # Outside recall window: restore alliance_gather if paused by daily recall,
+        # and emit one-time auto-resume notice once 11:30 arrives.
+        adig_restored_here = False
+        with self._config_lock:
+            adig_restored_here = self._restore_alliance_gather_if_unpaused_locked(now)
+        if adig_restored_here:
+            self._save_settings()
+
         if (
             self._daily_recall_paused_date == today_key
             and self._daily_recall_resumed_date != today_key
@@ -5041,7 +5237,12 @@ class BotEngine:
                  or (now.hour == self.DAILY_RECALL_END_HOUR and now.minute >= self.DAILY_RECALL_END_MINUTE))
         ):
             self._daily_recall_auto_resumed_date = today_key
-            self._notify('⛏️ 11:30 — daily gather recall window ended, auto gather resumed.')
+            msg = '⛏️ 11:30 — daily gather recall window ended, auto gather resumed.'
+            if adig_restored_here:
+                msg += " Restored 'alliance_gather'."
+            self._notify(msg)
+        elif adig_restored_here:
+            self._notify("⛏️ Restored 'alliance_gather' after daily gather recall ended.")
         return (False, False)
 
     def _activate_daily_de_locked(self, today_key: str, restore_gather: bool) -> Tuple[str, int]:
@@ -5232,26 +5433,28 @@ class BotEngine:
                         resumed_gather = True
                 if 'rally' in self._task_instances:
                     self._task_instances['rally']._rally_preference = self._rally_preference
+            restored_adig = self._restore_alliance_gather_if_unpaused_locked(now)
         self._save_settings()
+        adig_suffix = " (restored alliance_gather)" if restored_adig else ''
         if reason == 'joined':
             info_str = f" ({joined_info})" if joined_info else ''
             if chained_de:
                 self._notify(
-                    f"✅ Daily DW joined{info_str} — disabled DW, enabled daily DE ({de_lv_str}, {today_de}/{de_target}, cutoff 12:30)."
+                    f"✅ Daily DW joined{info_str} — disabled DW, enabled daily DE ({de_lv_str}, {today_de}/{de_target}, cutoff 12:30).{adig_suffix}"
                 )
             elif resumed_gather:
-                self._notify(f"✅ Daily DW joined{info_str} — disabled DW and resumed gather.")
+                self._notify(f"✅ Daily DW joined{info_str} — disabled DW and resumed gather.{adig_suffix}")
             else:
-                self._notify(f"✅ Daily DW joined{info_str} — disabled DW.")
+                self._notify(f"✅ Daily DW joined{info_str} — disabled DW.{adig_suffix}")
         else:
             if chained_de:
                 self._notify(
-                    f"⏰ 11:30 reached without joining DW — disabled DW, enabled daily DE ({de_lv_str}, {today_de}/{de_target}, cutoff 12:30)."
+                    f"⏰ 11:30 reached without joining DW — disabled DW, enabled daily DE ({de_lv_str}, {today_de}/{de_target}, cutoff 12:30).{adig_suffix}"
                 )
             elif resumed_gather:
-                self._notify('⏰ 11:30 reached without joining DW — disabled DW and resumed gather.')
+                self._notify(f"⏰ 11:30 reached without joining DW — disabled DW and resumed gather.{adig_suffix}")
             else:
-                self._notify('⏰ 11:30 reached without joining DW — disabled DW.')
+                self._notify(f"⏰ 11:30 reached without joining DW — disabled DW.{adig_suffix}")
 
     def _on_rally_joined_for_daily_dw(self, joined_type, joined_info: Optional[str] = None):
         """Advance the daily DW -> DE -> gather pipeline and enforce today's DE cap (11:00–10:59)."""
@@ -5391,6 +5594,7 @@ class BotEngine:
                 self._daily_dw_triggered_date = today_key
                 self._daily_dw_active_date = today_key
                 self._daily_dw_restore_gather = gather_was_on
+                paused_adig = self._pause_alliance_gather_if_needed_locked('daily_dw', today_key)
                 lv_str = self._format_rally_level(dw_pref)
                 chain_de = bool(self._daily_de_enabled and today_de < int(self._daily_de_target))
                 target_de = int(self._daily_de_target)
@@ -5404,6 +5608,8 @@ class BotEngine:
                 suffix = 'Will disable DW and resume gather after 1 DW join or at 11:30.'
             else:
                 suffix = 'Will disable DW after 1 DW join or at 11:30.'
+            if paused_adig:
+                suffix += " Temporarily disabled 'alliance_gather'."
             self._notify(f"🦖 Daily 11:00 auto-DW enabled ({lv_str}). {suffix}")
             return
 
@@ -5971,6 +6177,9 @@ class BotEngine:
             if self.exit_event.is_set():
                 return True
             self._run_daily_dw_check()
+            if self.exit_event.is_set():
+                return True
+            self._sync_alliance_gather_daily_pause()
             if self.exit_event.is_set():
                 return True
             if self._run_scheduled_shield_check():

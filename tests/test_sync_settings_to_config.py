@@ -428,13 +428,14 @@ ACCOUNTS = [
             base = _make_acc1_settings_base()
             base['enabled_tasks'] = ['alliance_gather', 'congratulations', 'dig', 'gather', 'help', 'lucky_gift', 'rally']
             live = json.loads(json.dumps(base))
-            live['enabled_tasks'] = ['alliance_gather', 'congratulations', 'dig', 'help', 'lucky_gift', 'rally']
+            live['enabled_tasks'] = ['congratulations', 'dig', 'help', 'lucky_gift', 'rally']
             live['rally_preference'][2]['enabled'] = True
             live['dig_strategy'] = 'pre_tap'
             live['transient_auto_overrides'] = {
                 'dw_active': True,
                 'de_active': False,
                 'restore_gather': True,
+                'restore_alliance_gather': True,
             }
             live['config_baseline'] = base
             with open(os.path.join(logs_dir, 'settings_acc1.json'), 'w', encoding='utf-8') as f:
@@ -445,6 +446,7 @@ ACCOUNTS = [
             mod = _load_module_from_path(cfg_path)
             acc1 = mod.ACCOUNTS[0]
             self.assertTrue(acc1['tasks']['gather']['enabled'])
+            self.assertTrue(acc1['tasks']['alliance_gather']['enabled'])
             self.assertFalse(acc1['tasks']['rally']['DW']['enabled'])
             self.assertEqual(acc1['tasks']['dig']['strategy'], 'pre_tap')
 
