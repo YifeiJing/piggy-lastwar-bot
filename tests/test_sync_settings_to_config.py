@@ -502,6 +502,36 @@ ACCOUNTS = [
             res2 = sync_settings_to_config(cfg_path, logs_dir, alt_dir)
             self.assertEqual(res2['status'], 'up_to_date')
 
+    def test_crlf_preserved_without_cr_accumulation_and_heals_corrupted_crlf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, 'config.py')
+            logs_dir = os.path.join(tmp, 'logs')
+            alt_dir = os.path.join(tmp, 'logs_alt')
+            os.makedirs(logs_dir)
+            os.makedirs(alt_dir)
+
+            # Seed with already-corrupted \r\r\r\n line endings
+            corrupted = _SAMPLE_CONFIG.replace('\r\n', '\n').replace('\n', '\r\r\r\n')
+            with open(cfg_path, 'wb') as f:
+                f.write(corrupted.encode('utf-8'))
+
+            base = _make_acc1_settings_base()
+            for step_interval in (5.0, 7.0, 9.0):
+                live = json.loads(json.dumps(base))
+                live['cycle_interval'] = step_interval
+                live['config_baseline'] = json.loads(json.dumps(base))
+                with open(os.path.join(logs_dir, 'settings_acc1.json'), 'w', encoding='utf-8') as f:
+                    json.dump(live, f, ensure_ascii=False)
+
+                res = sync_settings_to_config(cfg_path, logs_dir, alt_dir)
+                self.assertEqual(res['status'], 'synced')
+                with open(cfg_path, 'rb') as f:
+                    raw = f.read()
+                self.assertIn(b'\r\n', raw)
+                self.assertNotIn(b'\r\r\n', raw)
+                self.assertNotIn(b'\r\r', raw)
+                base['cycle_interval'] = step_interval
+
 
 if __name__ == '__main__':
     unittest.main()

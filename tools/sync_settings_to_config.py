@@ -19,6 +19,7 @@ import ast
 import copy
 import json
 import os
+import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -1332,9 +1333,10 @@ def sync_settings_to_config(
     if has_bom:
         orig_source = orig_source[1:]
 
-    # Normalize internal newlines to \n during AST editing, restore original newline style on write
+    # Normalize internal newlines to \n during AST editing (also healing any
+    # pre-existing \r\r\n corruption), and restore original newline style on write.
     has_crlf = '\r\n' in orig_source
-    source = orig_source.replace('\r\n', '\n')
+    source = re.sub(r'\r+\n', '\n', orig_source).replace('\r', '\n')
 
     global_ds_name, indexed_accounts = _eval_config_snapshot(source)
     all_changes: List[str] = []
@@ -1399,6 +1401,7 @@ def sync_settings_to_config(
             out_text,
             prefix='.config_sync_',
             suffix='.tmp',
+            newline='',
         )
         for spath, sdata in settings_writes:
             atomic_write_json(

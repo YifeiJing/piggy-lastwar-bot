@@ -96,6 +96,7 @@ def atomic_write_text(
     retry_permission_error: bool = True,
     retries: int = 8,
     retry_delay: float = 0.02,
+    newline: Optional[str] = '',
 ) -> str:
     """Atomically write UTF-8 text via tempfile.mkstemp + single os.replace()."""
     abs_path = os.path.abspath(path)
@@ -105,7 +106,7 @@ def atomic_write_text(
     tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=parent or '.')
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline=newline) as f:
             f.write(text)
             f.flush()
             if fsync:
