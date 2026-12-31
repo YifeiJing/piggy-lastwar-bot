@@ -1419,8 +1419,8 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
         engines = self._make_stub_engines()
         ctrl = TelegramController(engines, {'acc_a': FakeDriver(), 'acc_b': FakeDriver()})
 
-        # help_text mentions /reboot [start|alt]
-        self.assertIn('/reboot [start|alt]', ctrl.help_text(100))
+        # help_text mentions /reboot [start|main|alt]
+        self.assertIn('/reboot [start|main|alt]', ctrl.help_text(100))
 
         async def _verify():
             # 1. IAM guard (C6): both 0-account chat 300 AND restricted single-account chat 200 are denied (admin-only)
@@ -1434,10 +1434,10 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
                 self.assertFalse(ev.is_set())
 
             # 2. Invalid args -> usage reply, no shutdown
-            for bad_args in (['foo'], ['start', 'extra'], ['alt', 'extra']):
+            for bad_args in (['foo'], ['start', 'extra'], ['alt', 'extra'], ['main', 'bogus']):
                 msg_bad = FakeMessage()
                 await ctrl._dispatch('/reboot', bad_args, msg_bad, 100)
-                self.assertTrue(any('Usage: /reboot [start|alt]' in r for r in msg_bad.replies), msg_bad.replies)
+                self.assertTrue(any('Usage: /reboot [start|main [start|paused]|alt]' in r for r in msg_bad.replies), msg_bad.replies)
                 self.assertEqual(ctrl.exit_code, 0)
                 self.assertFalse(ev.is_set())
 
@@ -1461,6 +1461,27 @@ class TestRebootCommandAndMainExit(unittest.TestCase):
                 self.assertEqual(tg_mod.EXIT_REBOOT_START, 43)
                 self.assertTrue(ev2.is_set(), f'arg={arg}')
                 self.assertTrue(any('auto-start (-s)' in r for r in msg_start.replies), msg_start.replies)
+
+            # 5. /reboot main / /reboot main start -> EXIT_REBOOT_MAIN_ONLY_START (47)
+            for main_args in (['main'], ['main', 'start'], ['main', '-s']):
+                ev3 = asyncio.Event()
+                ctrl._stop_event = ev3
+                ctrl.exit_code = 0
+                msg_m = FakeMessage()
+                await ctrl._dispatch('/reboot', main_args, msg_m, 100)
+                self.assertEqual(ctrl.exit_code, tg_mod.EXIT_REBOOT_MAIN_ONLY_START, f'args={main_args}')
+                self.assertEqual(tg_mod.EXIT_REBOOT_MAIN_ONLY_START, 47)
+                self.assertTrue(ev3.is_set(), f'args={main_args}')
+
+            # 6. /reboot main paused -> EXIT_REBOOT_MAIN_ONLY (46)
+            ev4 = asyncio.Event()
+            ctrl._stop_event = ev4
+            ctrl.exit_code = 0
+            msg_mp = FakeMessage()
+            await ctrl._dispatch('/reboot', ['main', 'paused'], msg_mp, 100)
+            self.assertEqual(ctrl.exit_code, tg_mod.EXIT_REBOOT_MAIN_ONLY)
+            self.assertEqual(tg_mod.EXIT_REBOOT_MAIN_ONLY, 46)
+            self.assertTrue(ev4.is_set())
 
         asyncio.run(_verify())
 

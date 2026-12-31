@@ -20,7 +20,13 @@ from core.engine import BotEngine
 from core.ipc import read_ipc_env
 from core.logger import cleanup_old_files, prune_activity_db, setup_file_logging
 from core.main_ipc import MainIPCBridge
-from telegram_controller import EXIT_REBOOT, EXIT_REBOOT_START, TelegramController
+from telegram_controller import (
+    EXIT_REBOOT,
+    EXIT_REBOOT_MAIN_ONLY,
+    EXIT_REBOOT_MAIN_ONLY_START,
+    EXIT_REBOOT_START,
+    TelegramController,
+)
 
 try:
     from config import ACCOUNTS
@@ -399,11 +405,11 @@ def main(argv=None) -> int:
         if graceful_stop:
             _clear_flag_file(stop_flag_path)
 
-    if exit_code in (EXIT_REBOOT, EXIT_REBOOT_START):
+    if exit_code in (EXIT_REBOOT, EXIT_REBOOT_START, EXIT_REBOOT_MAIN_ONLY, EXIT_REBOOT_MAIN_ONLY_START):
         if os.environ.get('BOT_SUPERVISED') == '1':
             return exit_code
         print("[*] BOT_SUPERVISED not set — self-respawning main.py directly...")
-        _spawn_self_reboot(auto_start=(exit_code == EXIT_REBOOT_START))
+        _spawn_self_reboot(auto_start=(exit_code in (EXIT_REBOOT_START, EXIT_REBOOT_MAIN_ONLY_START)))
         return 0
     return exit_code
 

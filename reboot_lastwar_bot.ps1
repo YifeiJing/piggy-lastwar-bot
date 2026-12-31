@@ -13,12 +13,17 @@
 .EXAMPLE
     .\reboot_lastwar_bot.ps1 -StopOnly
     Stops all running supervisor.py / main.py / alt_main.py processes without restarting.
+
+.EXAMPLE
+    .\reboot_lastwar_bot.ps1 -MainOnly
+    Signals the running supervisor.py to restart only main.py -s without touching tg_gateway.py or alt_main.py.
 #>
 [CmdletBinding()]
 param(
     [Alias('Bg')]
     [switch]$Background,
     [switch]$StopOnly,
+    [switch]$MainOnly,
     [switch]$NoAutoStart,
     [switch]$NoSync,
     [string]$Reason = 'manual'
@@ -164,10 +169,42 @@ function Stop-BotProcesses {
     Write-RebootLog 'All old bot processes stopped cleanly.'
 }
 
-$ModeLabel = if ($StopOnly) { 'StopOnly' } elseif ($Background) { 'Background' } else { 'Foreground' }
+$ModeLabel = if ($MainOnly) { 'MainOnly' } elseif ($StopOnly) { 'StopOnly' } elseif ($Background) { 'Background' } else { 'Foreground' }
 
 Push-Location $RepoRoot
 try {
+    if ($MainOnly) {
+        $supProcs = Get-BotProcesses -Pattern $SupervisorPattern
+        if ($supProcs.Count -eq 0) {
+            throw 'supervisor.py is not running — cannot perform -MainOnly restart. Run without -MainOnly to start supervisor.'
+        }
+        if (-not (Test-Path $SupervisorLogDir)) {
+            New-Item -ItemType Directory -Path $SupervisorLogDir -Force | Out-Null
+        }
+        $mainTriggerMode = if ($NoAutoStart) { 'main_paused' } else { 'main_start' }
+        $mainTriggerPath = Join-Path $SupervisorLogDir '.reboot_main'
+        $tmpTriggerPath = "$mainTriggerPath.tmp.$PID"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($tmpTriggerPath, "$mainTriggerMode`n", $utf8NoBom)
+        Move-Item -Path $tmpTriggerPath -Destination $mainTriggerPath -Force
+        Write-RebootLog "Requested main-only restart via supervisor (.reboot_main=$mainTriggerMode, reason=$Reason)."
+
+        Start-Sleep -Seconds 3
+        $running = Get-BotProcesses -Pattern $AllPattern
+        Write-Host "`n--- Running bot processes ---"
+        $running | Select-Object ProcessId, CommandLine | Format-Table -AutoSize -Wrap
+        if (Test-Path $SupervisorLogPath) {
+            Write-Host '--- logs/supervisor.log (tail 10) ---'
+            Get-Content $SupervisorLogPath -Tail 10 -Encoding UTF8
+        }
+        $botLog = Join-Path $RepoRoot 'logs\bot.log'
+        if (Test-Path $botLog) {
+            Write-Host '--- logs/bot.log (tail 10) ---'
+            Get-Content $botLog -Tail 10 -Encoding UTF8
+        }
+        return
+    }
+
     Stop-BotProcesses -ModeLabel $ModeLabel
 
     if ($StopOnly) {

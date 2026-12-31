@@ -66,6 +66,8 @@ DEFAULT_LOGS_LINES = 30
 MAX_LOGS_LINES = 100
 EXIT_REBOOT = 42
 EXIT_REBOOT_START = 43
+EXIT_REBOOT_MAIN_ONLY = 46
+EXIT_REBOOT_MAIN_ONLY_START = 47
 TG_SEND_MAX_RETRIES = 3
 TG_SEND_RETRY_BASE_DELAY = 1.0
 
@@ -823,7 +825,7 @@ class TelegramController:
             f"/run <task> — run once: {', '.join(TASK_MAP)}\n"
             '/shield <main|alt|user_id> [12,8,24] — activate Base Shield now (optional priority)\n'
             '/record_dsb <main|alt|uid> <signup|members|results> [test] — DSB capture/OCR\n'
-            '/reboot [start|alt] — restart main or alt\n'
+            '/reboot [start|main|alt] — restart main (optionally main-only) or alt\n'
             '\n'
             '📊 Status & Logs (Main Bot):\n'
             '/status — engine state + screenshot\n'
@@ -2176,26 +2178,51 @@ class TelegramController:
                     '🔄 Alt bot restart requested (alt_main.py will restart without stopping main.py).'
                 )
                 return
+            main_only = False
             if not args:
                 code = EXIT_REBOOT
                 label = 'paused'
             elif len(args) == 1 and args[0].lower() in ('start', '-s', '--start', 's'):
                 code = EXIT_REBOOT_START
                 label = 'auto-start (-s)'
+            elif args[0].lower() == 'main' and len(args) <= 2:
+                main_only = True
+                sub = args[1].lower() if len(args) == 2 else 'start'
+                if sub in ('start', '-s', '--start', 's'):
+                    code = EXIT_REBOOT_MAIN_ONLY_START
+                    label = 'auto-start (-s)'
+                elif sub in ('paused', 'pause', 'stop'):
+                    code = EXIT_REBOOT_MAIN_ONLY
+                    label = 'paused'
+                else:
+                    await msg.reply_text(
+                        'Usage: /reboot [start|main [start|paused]|alt]\n'
+                        '  /reboot             — restart main.py (paused) + linked alt\n'
+                        '  /reboot start       — restart main.py -s (auto-start) + linked alt\n'
+                        '  /reboot main        — restart main.py -s only (without touching alt)\n'
+                        '  /reboot main paused — restart main.py paused only (without touching alt)\n'
+                        '  /reboot alt         — restart alt_main.py independently (supervised only)'
+                    )
+                    return
             else:
                 await msg.reply_text(
-                    'Usage: /reboot [start|alt]\n'
-                    '  /reboot       — restart main.py (paused)\n'
-                    '  /reboot start — restart main.py -s (auto-start)\n'
-                    '  /reboot alt   — restart alt_main.py independently (supervised only)'
+                    'Usage: /reboot [start|main [start|paused]|alt]\n'
+                    '  /reboot             — restart main.py (paused) + linked alt\n'
+                    '  /reboot start       — restart main.py -s (auto-start) + linked alt\n'
+                    '  /reboot main        — restart main.py -s only (without touching alt)\n'
+                    '  /reboot main paused — restart main.py paused only (without touching alt)\n'
+                    '  /reboot alt         — restart alt_main.py independently (supervised only)'
                 )
                 return
             self.exit_code = code
-            extra = (
-                ' (alt_main.py will also restart 10 min after main.py starts.)'
-                if os.environ.get('BOT_SUPERVISED') == '1'
-                else ''
-            )
+            if main_only:
+                extra = ' (alt_main.py stays untouched.)' if os.environ.get('BOT_SUPERVISED') == '1' else ''
+            else:
+                extra = (
+                    ' (alt_main.py will also restart 10 min after main.py starts.)'
+                    if os.environ.get('BOT_SUPERVISED') == '1'
+                    else ''
+                )
             await msg.reply_text(f'🔄 Rebooting main.py ({label})...{extra}')
             with self._loop_lock:
                 ev = self._stop_event

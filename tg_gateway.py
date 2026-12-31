@@ -84,6 +84,8 @@ except ImportError:
 
 EXIT_REBOOT = 42
 EXIT_REBOOT_START = 43
+EXIT_REBOOT_MAIN_ONLY = 46
+EXIT_REBOOT_MAIN_ONLY_START = 47
 
 MAX_COORD = 4096
 MIN_SWIPE_MS = 50
@@ -874,7 +876,7 @@ class TelegramGateway:
             f"/run <task> — run once: {', '.join(self._task_names)}\n"
             '/shield <main|alt|user_id> [12,8,24] — activate Base Shield now (optional priority)\n'
             '/record_dsb <main|alt|uid> <signup|members|results> [test] — DSB capture/OCR\n'
-            '/reboot [start|alt|tg] — restart main, alt, or tg gateway\n'
+            '/reboot [start|main|alt|tg] — restart main (optionally main-only), alt, or tg gateway\n'
             '\n'
             '📊 Status & Logs (Main Bot):\n'
             '/status — engine state + screenshot\n'
@@ -1744,34 +1746,64 @@ class TelegramGateway:
             self.request_stop()
             return
 
+        main_only = False
+        usage_txt = (
+            'Usage: /reboot [start|main [start|paused]|alt|tg]\n'
+            '  /reboot             — restart main.py (paused) + linked alt\n'
+            '  /reboot start       — restart main.py -s (auto-start) + linked alt\n'
+            '  /reboot main        — restart main.py -s independently (without touching alt/tg)\n'
+            '  /reboot main paused — restart main.py paused independently (without touching alt/tg)\n'
+            '  /reboot alt         — restart alt_main.py independently (supervised only)\n'
+            '  /reboot tg          — restart tg_gateway.py independently'
+        )
         if not args:
             auto_start = False
             label = 'paused'
         elif len(args) == 1 and args[0].lower() in ('start', '-s', '--start', 's'):
             auto_start = True
             label = 'auto-start (-s)'
+        elif args[0].lower() == 'main' and len(args) <= 2:
+            main_only = True
+            sub = args[1].lower() if len(args) == 2 else 'start'
+            if sub in ('start', '-s', '--start', 's'):
+                auto_start = True
+                label = 'auto-start (-s)'
+            elif sub in ('paused', 'pause', 'stop'):
+                auto_start = False
+                label = 'paused'
+            else:
+                await msg.reply_text(usage_txt)
+                return
         else:
-            await msg.reply_text(
-                'Usage: /reboot [start|alt|tg]\n'
-                '  /reboot       — restart main.py (paused)\n'
-                '  /reboot start — restart main.py -s (auto-start)\n'
-                '  /reboot alt   — restart alt_main.py independently (supervised only)\n'
-                '  /reboot tg    — restart tg_gateway.py independently'
-            )
+            await msg.reply_text(usage_txt)
             return
 
-        extra = (
-            ' (tg_gateway stays online; alt_main.py will also restart 10 min after main.py starts.)'
-            if os.environ.get('BOT_SUPERVISED') == '1'
-            else ' (tg_gateway stays online.)'
-        )
+        if main_only:
+            extra = (
+                ' (main only — tg_gateway and alt_main.py stay untouched.)'
+                if os.environ.get('BOT_SUPERVISED') == '1'
+                else ' (tg_gateway stays online.)'
+            )
+        else:
+            extra = (
+                ' (tg_gateway stays online; alt_main.py will also restart 10 min after main.py starts.)'
+                if os.environ.get('BOT_SUPERVISED') == '1'
+                else ' (tg_gateway stays online.)'
+            )
         try:
-            await self._call_main('main.reboot', {'auto_start': auto_start}, timeout=3.0)
+            await self._call_main(
+                'main.reboot',
+                {'auto_start': auto_start, 'main_only': main_only},
+                timeout=3.0,
+            )
             await msg.reply_text(f'🔄 Rebooting main.py ({label})...{extra}')
             return
         except (IPCUnavailableError, IPCTimeoutError):
             if os.environ.get('BOT_SUPERVISED') == '1':
-                mode = 'start' if auto_start else 'paused'
+                if main_only:
+                    mode = 'main_start' if auto_start else 'main_paused'
+                else:
+                    mode = 'start' if auto_start else 'paused'
                 try:
                     await asyncio.to_thread(_write_reboot_main_trigger, _reboot_main_trigger_path(), mode)
                 except Exception as exc:

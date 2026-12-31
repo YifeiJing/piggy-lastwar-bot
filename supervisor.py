@@ -8,6 +8,10 @@ Runs main.py (and optionally alt_main.py concurrently) with BOT_SUPERVISED=1:
                                         it 600s after main.py starts
     - Exit code 43 (EXIT_REBOOT_START): relaunch main.py -s (auto-start); same
                                         600s linked reboot for alt
+    - Exit code 46 (EXIT_REBOOT_MAIN_ONLY):       relaunch main.py (paused) without
+                                                  touching alt_main.py or tg_gateway.py
+    - Exit code 47 (EXIT_REBOOT_MAIN_ONLY_START): relaunch main.py -s (auto-start)
+                                                  without touching alt_main.py or tg_gateway.py
     - Exit code 0:                      clean shutdown (do not restart main.py)
     - Any other non-zero exit code:     crash recovery with exponential backoff
                                         (unless --no-crash-restart is passed)
@@ -83,6 +87,8 @@ EXIT_REBOOT = 42
 EXIT_REBOOT_START = 43
 EXIT_ALT_RESCHEDULE = 44
 EXIT_ALT_ERROR_RETRY = 45
+EXIT_REBOOT_MAIN_ONLY = 46
+EXIT_REBOOT_MAIN_ONLY_START = 47
 REBOOT_SETTLE_SECONDS = 1.0
 ALT_REBOOT_DELAY_SECONDS = 600.0
 ALT_ERROR_RETRY_DELAY_SECONDS = 5.0
@@ -610,11 +616,28 @@ def _consume_reboot_flag(flag_path: str) -> bool:
 
 
 def _consume_main_reboot_flag(flag_path: str):
-    """Return 'start' or 'paused' and remove main reboot trigger file if present, else None."""
+    """Return main reboot mode and remove trigger file if present, else None.
+
+    Returns one of:
+      - 'start'       (auto-start -s + linked alt reboot)
+      - 'paused'      (paused + linked alt reboot)
+      - 'main_start'  (auto-start -s, main only — do NOT touch alt/tg)
+      - 'main_paused' (paused, main only — do NOT touch alt/tg)
+    """
     payload = _consume_reboot_flag_payload(flag_path)
     if payload is None:
         return None
     low = str(payload or '').strip().lower()
+    if low in (
+        'main', 'main_only', 'main-only', 'main_start', 'main-start', 'main:start',
+        'only', 'only_start', 'only-start', str(EXIT_REBOOT_MAIN_ONLY_START),
+    ):
+        return 'main_start'
+    if low in (
+        'main_paused', 'main-paused', 'main:paused', 'main_pause', 'main:pause',
+        'only_paused', 'only-paused', str(EXIT_REBOOT_MAIN_ONLY),
+    ):
+        return 'main_paused'
     if low in ('start', 'auto', '-s', str(EXIT_REBOOT_START)):
         return 'start'
     return 'paused'
@@ -1780,11 +1803,13 @@ class Supervisor:
         main_reboot_mode = _consume_main_reboot_flag(self.main_reboot_flag_path)
         if main_reboot_mode is not None:
             if self.main_child is not None:
-                is_auto = (main_reboot_mode == 'start')
+                is_auto = main_reboot_mode in ('start', 'main_start')
+                main_only = main_reboot_mode in ('main_start', 'main_paused')
                 target = '-s' if is_auto else 'paused'
+                scope = ' without touching alt/tg' if main_only else ''
                 _log(
                     f"[main] Reboot trigger detected (.reboot_main={main_reboot_mode}) — "
-                    f"relaunching main.py ({target})."
+                    f"relaunching main.py ({target}){scope}."
                 )
                 self.main_child.auto_start = is_auto
                 _begin_graceful_stop(
@@ -1794,7 +1819,8 @@ class Supervisor:
                     sleep_fn=self.sleep_fn,
                     min_backoff=self.min_backoff,
                 )
-                self._handle_linked_alt_reboot()
+                if not main_only:
+                    self._handle_linked_alt_reboot()
             else:
                 _log('[main] Reboot trigger detected (.reboot_main), but main.py is not supervised — ignoring.')
 
@@ -2133,18 +2159,26 @@ class Supervisor:
                 child.active = False
                 continue
 
-            if child.handles_reboot_codes and rc in (EXIT_REBOOT, EXIT_REBOOT_START):
-                is_auto = (rc == EXIT_REBOOT_START)
+            if child.handles_reboot_codes and rc in (
+                EXIT_REBOOT,
+                EXIT_REBOOT_START,
+                EXIT_REBOOT_MAIN_ONLY,
+                EXIT_REBOOT_MAIN_ONLY_START,
+            ):
+                is_auto = rc in (EXIT_REBOOT_START, EXIT_REBOOT_MAIN_ONLY_START)
+                main_only = rc in (EXIT_REBOOT_MAIN_ONLY, EXIT_REBOOT_MAIN_ONLY_START)
                 label = 'Reboot with auto-start' if is_auto else 'Reboot'
                 target = '-s' if is_auto else 'paused'
+                scope = ' without touching alt/tg' if main_only else ''
                 _log(
                     f"[{child.name}] {label} requested (code={rc}, uptime={uptime:.1f}s) — "
-                    f"relaunching {target} in {REBOOT_SETTLE_SECONDS:.1f}s."
+                    f"relaunching {target} in {REBOOT_SETTLE_SECONDS:.1f}s{scope}."
                 )
                 child.auto_start = is_auto
                 child.backoff = self.min_backoff
                 child.wait_remaining = REBOOT_SETTLE_SECONDS
-                self._handle_linked_alt_reboot()
+                if not main_only:
+                    self._handle_linked_alt_reboot()
                 continue
 
             if child.name == 'tg' and rc in (EXIT_REBOOT, EXIT_REBOOT_START):

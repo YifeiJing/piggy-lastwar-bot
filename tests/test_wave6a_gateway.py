@@ -460,6 +460,20 @@ class TestGatewayAndBridgeIntegration(unittest.TestCase):
             with open(main_trig, 'r', encoding='utf-8') as f:
                 self.assertEqual(f.read().strip(), 'start')
 
+            # /reboot main & /reboot main paused fall back to main_start / main_paused
+            with patch.dict(os.environ, {'BOT_SUPERVISED': '1'}), \
+                 patch.object(gw_mod, '_reboot_main_trigger_path', return_value=main_trig):
+                await gw._dispatch('/reboot', ['main'], msg, 100)
+            with open(main_trig, 'r', encoding='utf-8') as f:
+                self.assertEqual(f.read().strip(), 'main_start')
+            self.assertIn('main only', msg.replies[-1])
+
+            with patch.dict(os.environ, {'BOT_SUPERVISED': '1'}), \
+                 patch.object(gw_mod, '_reboot_main_trigger_path', return_value=main_trig):
+                await gw._dispatch('/reboot', ['main', 'paused'], msg, 100)
+            with open(main_trig, 'r', encoding='utf-8') as f:
+                self.assertEqual(f.read().strip(), 'main_paused')
+
             # /reboot tg requests gateway exit 42 without touching main
             await gw._dispatch('/reboot', ['tg'], msg, 100)
             self.assertEqual(gw.exit_code, gw_mod.EXIT_REBOOT)
@@ -763,6 +777,111 @@ class TestSupervisorThreeSubprocess(unittest.TestCase):
             self.assertIn('-s', main_launches[1][1])
             self.assertLess(main_launches[1][2], 10.0)
             self.assertEqual(len([x for x in launches if x[0] == 'tg_gateway.py']), 1)
+
+    def test_reboot_main_only_ipc_and_supervisor_do_not_touch_alt_or_tg(self):
+        # 1. Verify live IPC /reboot main and /reboot main paused set exit_code 47 / 46
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        token = 'tok-main-only'
+        eng = _FakeEngine('acct1')
+        bridge = MainIPCBridge(
+            {'acct1': eng}, {'acct1': _FakeDriver()},
+            ipc_token=token, main_port=0, tg_port=None,
+        )
+        main_port = bridge.start_background()
+        gw = gw_mod.TelegramGateway(
+            ipc_token=token,
+            main_port=main_port,
+            tg_port=None,
+            main_uids=['acct1'],
+            chat_access={100: 'admin'},
+            allowed_chats=[],
+            build_app=False,
+        )
+        try:
+            async def _run_ipc():
+                msg = _FakeMsg()
+                with patch.dict(os.environ, {'BOT_SUPERVISED': '1'}):
+                    await gw._dispatch('/reboot', ['main'], msg, 100)
+                self.assertEqual(bridge.exit_code, supervisor.EXIT_REBOOT_MAIN_ONLY_START)
+                self.assertIn('main only', msg.replies[-1])
+
+                bridge._stop_event.clear()
+                bridge.exit_code = 0
+                with patch.dict(os.environ, {'BOT_SUPERVISED': '1'}):
+                    await gw._dispatch('/reboot', ['main', 'paused'], msg, 100)
+                self.assertEqual(bridge.exit_code, supervisor.EXIT_REBOOT_MAIN_ONLY)
+
+            asyncio.run(_run_ipc())
+        finally:
+            bridge.stop_background()
+            gw._close_activity_loggers()
+
+        # 2. Verify supervisor handles EXIT_REBOOT_MAIN_ONLY_START (47) AND .reboot_main=main_start
+        #    by relaunching ONLY main.py -s while leaving a running alt_main.py & tg_gateway.py untouched.
+        clock = _FakeClock()
+        main_reboot_flag = os.path.join(tmpdir.name, '.reboot_main')
+        alt_flag = os.path.join(tmpdir.name, '.reboot_alt')
+        launches = []
+        alt_procs = []
+        main_count = [0]
+
+        def spawn_fn(cmd, cwd, env):
+            script = os.path.basename(cmd[1])
+            launches.append((script, list(cmd), clock.now()))
+            if script == 'tg_gateway.py':
+                return _SimProc('tg', None, None, clock)
+            if script == 'alt_main.py':
+                # Alt runs cleanly for 30s and exits 0 (must NOT be terminated by main-only reboot)
+                p = _SimProc('alt', clock.now() + 30.0, 0, clock)
+                alt_procs.append(p)
+                return p
+            if script == 'main.py':
+                main_count[0] += 1
+                if main_count[0] == 1:
+                    # Exits with EXIT_REBOOT_MAIN_ONLY_START (47) while alt is alive
+                    return _SimProc('main', clock.now() + 5.0, supervisor.EXIT_REBOOT_MAIN_ONLY_START, clock)
+                if main_count[0] == 2:
+                    # Stays alive until .reboot_main=main_start gracefully stops it
+                    return _SimProc('main', None, None, clock)
+                return _SimProc('main', clock.now() + 5.0, 0, clock)
+            raise AssertionError(f'Unexpected script: {script}')
+
+        wrote_flag = [False]
+        orig_sleep = clock.sleep
+
+        def _sleep_and_trigger(sec):
+            orig_sleep(sec)
+            if not wrote_flag[0] and main_count[0] == 2 and clock.now() >= 10.0:
+                wrote_flag[0] = True
+                with open(main_reboot_flag, 'w', encoding='utf-8') as f:
+                    f.write('main_start\n')
+
+        args = supervisor.parse_args(['--alt-reboot-delay', '0'])
+        rc = supervisor.run_supervisor(
+            args,
+            spawn_fn=spawn_fn,
+            sleep_fn=_sleep_and_trigger,
+            clock_fn=clock.now,
+            exists_fn=lambda p: True,
+            has_alt_fn=lambda _p: True,
+            enable_tg_gateway=True,
+            alt_reboot_flag_path=alt_flag,
+            alt_next_run_path=os.path.join(tmpdir.name, '.next_run'),
+            main_reboot_flag_path=main_reboot_flag,
+            ipc_env={'BOT_IPC_TOKEN': 't', 'BOT_MAIN_IPC_PORT': '41031', 'BOT_TG_IPC_PORT': '41032'},
+        )
+        self.assertEqual(rc, 0)
+        main_launches = [x for x in launches if x[0] == 'main.py']
+        alt_launches = [x for x in launches if x[0] == 'alt_main.py']
+        tg_launches = [x for x in launches if x[0] == 'tg_gateway.py']
+        self.assertEqual(len(main_launches), 3)
+        self.assertIn('-s', main_launches[1][1])
+        self.assertIn('-s', main_launches[2][1])
+        # Neither alt_main.py nor tg_gateway.py was restarted or terminated!
+        self.assertEqual(len(alt_launches), 1)
+        self.assertFalse(alt_procs[0].terminated)
+        self.assertEqual(len(tg_launches), 1)
 
 
 if __name__ == '__main__':

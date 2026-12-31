@@ -29,6 +29,8 @@ from vision.annotate import annotate_coordinates
 
 EXIT_REBOOT = 42
 EXIT_REBOOT_START = 43
+EXIT_REBOOT_MAIN_ONLY = 46
+EXIT_REBOOT_MAIN_ONLY_START = 47
 
 
 def _encode_jpeg(img, quality: int = 80) -> Optional[bytes]:
@@ -107,8 +109,11 @@ class MainIPCBridge:
         """Thread-safe stop request (called by supervisor-watcher on .supervisor_stop)."""
         self._stop_event.set()
 
-    def request_reboot(self, auto_start: bool = False) -> None:
-        self.exit_code = EXIT_REBOOT_START if auto_start else EXIT_REBOOT
+    def request_reboot(self, auto_start: bool = False, main_only: bool = False) -> None:
+        if main_only:
+            self.exit_code = EXIT_REBOOT_MAIN_ONLY_START if auto_start else EXIT_REBOOT_MAIN_ONLY
+        else:
+            self.exit_code = EXIT_REBOOT_START if auto_start else EXIT_REBOOT
         self._stop_event.set()
 
     # ---- lifecycle ----
@@ -620,9 +625,13 @@ class MainIPCBridge:
 
     def _rpc_main_reboot(self, params: Dict[str, Any]) -> Dict[str, Any]:
         auto_start = bool(params.get('auto_start', False))
-        self.exit_code = EXIT_REBOOT_START if auto_start else EXIT_REBOOT
+        main_only = bool(params.get('main_only', False))
+        if main_only:
+            self.exit_code = EXIT_REBOOT_MAIN_ONLY_START if auto_start else EXIT_REBOOT_MAIN_ONLY
+        else:
+            self.exit_code = EXIT_REBOOT_START if auto_start else EXIT_REBOOT
         # Trigger stop shortly after response frame flushes to tg_gateway.
         t = threading.Timer(0.05, self._stop_event.set)
         t.daemon = True
         t.start()
-        return {'ok': True, 'exit_code': self.exit_code}
+        return {'ok': True, 'exit_code': self.exit_code, 'main_only': main_only}
