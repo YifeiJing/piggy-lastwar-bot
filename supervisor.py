@@ -744,14 +744,17 @@ def _prepare_alt_retry_args(child: _ChildState, now_epoch_fn=time.time) -> None:
     """Populate `child.next_launch_args` for an alt retry, respecting Sat/Sun 11:00 JST reset."""
     vs_args, slot_name = _extract_vs_launch_args(child.last_launch_args)
     dsb_args, _dsb_slot = _extract_dsb_launch_args(child.last_launch_args)
+    shield_args = _extract_shield_launch_args(child.last_launch_args)
     if not vs_args:
         if dsb_args:
-            child.next_launch_args = list(dsb_args)
-            _log(f"[alt] Preserving DSB args ({' '.join(dsb_args)}) for retry #{child.error_retry_count}.")
+            child.next_launch_args = list(dsb_args) + list(shield_args)
+            _log(
+                f"[alt] Preserving DSB args ({' '.join(child.next_launch_args)}) "
+                f"for retry #{child.error_retry_count}."
+            )
             return
-        shield_args = _extract_shield_launch_args(child.last_launch_args)
         if shield_args:
-            child.next_launch_args = shield_args
+            child.next_launch_args = list(shield_args)
         else:
             child.next_launch_args = []
         return
@@ -762,13 +765,13 @@ def _prepare_alt_retry_args(child: _ChildState, now_epoch_fn=time.time) -> None:
         or (slot_name == 'auto' and now_jst.hour == 11)
     )
     if is_weekend_post_11 and is_pre11_slot:
-        child.next_launch_args = list(dsb_args)
+        child.next_launch_args = list(dsb_args) + list(shield_args)
         _log(
             f"[alt] Dropping VS args ({' '.join(vs_args)}) on retry #{child.error_retry_count} — "
             f"past 11:00 JST reset ({now_jst.strftime('%a %H:%M')} JST); retrying plain alt_main.py."
         )
     else:
-        child.next_launch_args = list(vs_args) + list(dsb_args)
+        child.next_launch_args = list(vs_args) + list(dsb_args) + list(shield_args)
         _log(f"[alt] Preserving VS args ({' '.join(child.next_launch_args)}) for retry #{child.error_retry_count}.")
 
 
@@ -1693,7 +1696,12 @@ def _run_supervisor_inner(
                         min_backoff=min_backoff,
                     )
                 else:
-                    label = 'VS Records' if vs_trigger is not None and trigger_payload is None else 'Reboot'
+                    if dsb_trigger is not None and trigger_payload is None and vs_trigger is None:
+                        label = 'DSB Records'
+                    elif vs_trigger is not None and trigger_payload is None:
+                        label = 'VS Records'
+                    else:
+                        label = 'Reboot'
                     _log(f"[alt] {label} trigger detected ({trigger_label}), but alt_main.py is not supervised — ignoring.")
             elif reload_schedule_triggered:
                 if alt_child is not None:
@@ -1855,6 +1863,7 @@ def _run_supervisor_inner(
                 if rc == 0:
                     if (not child.handles_reboot_codes) and '--activate-shield' in (child.last_launch_args or []):
                         child.pending_shield_request = False
+                        child.pending_shield_args = []
                         child.shield_retry_not_before = 0.0
                     _log(
                         f"[{child.name}] {script_name} exited cleanly "
@@ -1911,7 +1920,9 @@ def _run_supervisor_inner(
                             alt_child.wait_remaining = eff_wait
                             alt_child.scheduled_run_at = target_ts
                             alt_child.next_launch_args = (
-                                ['--activate-shield'] if alt_child.pending_shield_request else []
+                                list(alt_child.pending_shield_args or ['--activate-shield'])
+                                if alt_child.pending_shield_request
+                                else []
                             )
                             alt_child.error_retry_count = 0
                             missed_ts_str = datetime.fromtimestamp(missed_pin_linked['ts']).strftime('%H:%M:%S')
@@ -1946,7 +1957,9 @@ def _run_supervisor_inner(
                             alt_child.wait_remaining = eff_wait
                             alt_child.scheduled_run_at = target_ts
                             alt_child.next_launch_args = (
-                                ['--activate-shield'] if alt_child.pending_shield_request else []
+                                list(alt_child.pending_shield_args or ['--activate-shield'])
+                                if alt_child.pending_shield_request
+                                else []
                             )
                             alt_child.error_retry_count = 0
                             if merged_run_at is not None:

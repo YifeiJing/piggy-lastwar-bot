@@ -1017,6 +1017,22 @@ def format_alt_stats_report_pure(
     return '\n'.join(lines)
 
 
+def _safe_int_weekdays(raw) -> List[int]:
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out: List[int] = []
+    for w in raw:
+        if isinstance(w, bool):
+            continue
+        try:
+            iv = int(w)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= iv <= 7 and iv not in out:
+            out.append(iv)
+    return out
+
+
 def _compute_next_vs_entries_pure(
     now_jst: datetime,
     raw_vs_cfg: Optional[dict],
@@ -1055,7 +1071,7 @@ def _compute_next_vs_entries_pure(
         d = base_date + timedelta(days=day_offset)
         iso_wd = d.isoweekday()
         for slot_name, slot_cfg in sched.items():
-            wds = [int(w) for w in slot_cfg.get('weekdays', []) if not isinstance(w, bool)]
+            wds = _safe_int_weekdays(slot_cfg.get('weekdays', []))
             if iso_wd not in wds:
                 continue
             try:
@@ -1118,7 +1134,7 @@ def _compute_next_dsb_entries_pure(
             default_enabled = False if slot_name == 'signup' else True
             if not bool(slot_cfg.get('enabled', default_enabled)):
                 continue
-            wds = [int(w) for w in slot_cfg.get('weekdays', []) if not isinstance(w, bool)]
+            wds = _safe_int_weekdays(slot_cfg.get('weekdays', []))
             if not wds or iso_wd not in wds:
                 continue
             try:
@@ -1548,7 +1564,11 @@ def format_alt_status_report_pure(
         dsb_lb = float(raw_dsb.get('mail_lookback_hours', 4.0))
         dsb_la = float(raw_dsb.get('mail_lookahead_hours', 24.0))
         raw_age = raw_dsb.get('max_age_days', 90)
-        retain_str = 'forever' if raw_age is None else f"{int(round(float(raw_age)))}d"
+        try:
+            parsed_age = None if raw_age is None else float(raw_age)
+        except (TypeError, ValueError):
+            parsed_age = 90.0
+        retain_str = 'forever' if (parsed_age is None or parsed_age <= 0) else f"{int(round(parsed_age))}d"
         dsb_sched = {}
         for k, v in _DEFAULT_DSB_SCHEDULE.items():
             dsb_sched[k] = dict(v)

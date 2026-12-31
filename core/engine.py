@@ -30,6 +30,7 @@ from core.gather_levels import (
 )
 from core.logger import ActivityLogger, cleanup_old_files
 from core.shield_schedule import (
+    _parse_priority_list,
     format_shield_log_info,
     format_shield_main_notification,
     parse_shield_result,
@@ -108,7 +109,7 @@ TASK_ALIASES = {
 # and 'learn_squads' is manual/on-demand only.
 CYCLE_TASKS = frozenset({'help', 'dig', 'lucky_gift', 'rally', 'congratulations', 'gather', 'alliance_gather'})
 SIMPLE_CYCLE_TASKS = ('help', 'dig', 'lucky_gift', 'congratulations')
-PROTECTED_SUPERVISOR_TASKS = frozenset({'dig', 'learn_squads'})
+PROTECTED_SUPERVISOR_TASKS = frozenset({'dig', 'learn_squads', 'shield', 'dsb_records'})
 RALLY_SUBTASKS = ('de', 'ds', 'dw', 'zb')
 _DEFAULT_RALLY_LEVELS = {'DE': [30, 30], 'DS': [30, 30], 'DW': [210, 220], 'ZB': 70}
 DEFAULT_DAILY_DE_TARGET = 40
@@ -904,6 +905,7 @@ class BotEngine:
         self._last_frame_thumb = None
         self._last_frame_change_ts = time.monotonic()
         self._last_liveness_ts = time.monotonic()
+        self._frozen_recovery_active = False
         self._last_capture_cleanup_ts = time.monotonic()
         self._restart_timestamps = []
         self._logout_locked = False
@@ -3594,6 +3596,26 @@ class BotEngine:
                 print(traceback.format_exc())
                 print(f"[-] Queued command ({action!r}, {name!r}) error: {e}")
 
+    def _find_unobstructed_template(
+        self,
+        screen,
+        template_path: str,
+        threshold: float = 0.82,
+        scan_area=None,
+        min_brightness_ratio: float = 0.65,
+    ):
+        """Find a HUD template while rejecting dimmed buttons behind modal scrims."""
+        kwargs = {'threshold': threshold}
+        if scan_area is not None:
+            kwargs['scan_area'] = scan_area
+        if min_brightness_ratio is not None:
+            kwargs['min_brightness_ratio'] = min_brightness_ratio
+        try:
+            return self.matcher.find_template(screen, template_path, **kwargs)
+        except TypeError:
+            kwargs.pop('min_brightness_ratio', None)
+            return self.matcher.find_template(screen, template_path, **kwargs)
+
     def _ensure_world_map(self, screen):
         """Navigate to the World Map (up to MAX_WORLD_NAV_ATTEMPTS) after /start or /resume.
 
@@ -3612,14 +3634,14 @@ class BotEngine:
                     if cur is None:
                         break
                 if (
-                    self.matcher.find_template(
+                    self._find_unobstructed_template(
                         cur, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82
                     )
                     is not None
                 ):
                     return cur
 
-                world_pos = self.matcher.find_template(
+                world_pos = self._find_unobstructed_template(
                     cur, os.path.join(ASSETS_DIR, 'world_btn.png'), threshold=0.82
                 )
                 if world_pos is not None:
@@ -3630,7 +3652,7 @@ class BotEngine:
                     self.driver.tap(world_pos[0], world_pos[1], jitter=3, sleep_time=0)
                     self._sleep(1.5)
                 else:
-                    back_pos = self.matcher.find_template(
+                    back_pos = self._find_unobstructed_template(
                         cur, os.path.join(ASSETS_DIR, 'go_back_btn.png'), threshold=0.8
                     )
                     if back_pos is not None:
@@ -3657,7 +3679,7 @@ class BotEngine:
                     cur = fresh
                 if (
                     cur is not None
-                    and self.matcher.find_template(
+                    and self._find_unobstructed_template(
                         cur, os.path.join(ASSETS_DIR, 'base_btn.png'), threshold=0.82
                     )
                     is not None
@@ -3853,8 +3875,14 @@ class BotEngine:
         with self._config_lock:
             rally_pref = copy.deepcopy(self._rally_preference)
             dig_strategy = self._dig_strategy
+            ds_name_eff = (
+                getattr(self, '_rally_ds_name_override', None)
+                or getattr(self, '_account_ds_name_default', None)
+            )
         if name == 'rally':
             task = TASK_MAP[name](self.driver, rally_pref)
+            if ds_name_eff:
+                task._ds_name = ds_name_eff
         elif name in ('gather', 'alliance_gather', 'learn_squads', 'shield', 'dsb_records'):
             task = self._build_task_instance(name)
         else:
@@ -3875,7 +3903,7 @@ class BotEngine:
                     forced=True,
                 )
                 if shield_priority and isinstance(forced_slot, dict):
-                    prio_list = [int(h) for h in shield_priority if int(h) > 0]
+                    prio_list = _parse_priority_list(shield_priority)
                     if prio_list:
                         forced_slot['priority'] = prio_list
                         forced_slot['duration_hours'] = prio_list[0]
@@ -3957,6 +3985,12 @@ class BotEngine:
                     result = task.run()
             else:
                 result = task.run()
+            if getattr(task, 'logout_detected', False):
+                logout_scr = getattr(task, 'logout_screen', None)
+                task.logout_detected = False
+                task.logout_screen = None
+                self._handle_logout_detected(logout_scr, force_hard_stop=True)
+                return
             if result:
                 if name == 'help':
                     self.stats.record_help()
@@ -4034,7 +4068,13 @@ class BotEngine:
             self._notify(f"❌ Task '{name}' error: {e}")
         finally:
             self.current_task = None
-            if name == 'shield':
+            if getattr(task, 'logout_detected', False):
+                logout_scr = getattr(task, 'logout_screen', None)
+                task.logout_detected = False
+                task.logout_screen = None
+                if not self._logout_locked:
+                    self._handle_logout_detected(logout_scr, force_hard_stop=True)
+            if name in ('shield', 'dsb_records'):
                 self._reset_frozen_watchdog()
 
     def _record_task(self, name: str, task):
@@ -4463,6 +4503,7 @@ class BotEngine:
         self._last_frame_thumb = None
         self._last_frame_change_ts = now
         self._last_liveness_ts = now
+        self._frozen_recovery_active = False
 
     def _update_frozen_watchdog(self, screen) -> bool:
         thumb = self._make_frame_thumb(screen)
@@ -4608,6 +4649,7 @@ class BotEngine:
                 return
 
         self._consecutive_stuck = 0
+        self._frozen_recovery_active = False
         print('[Engine] Restart boot wait timed out after 90s; next cycle will re-evaluate.')
 
     def _run_monday_gather_check(self, screen, _frame_cache=None) -> Tuple[bool, bool]:
@@ -5583,7 +5625,7 @@ class BotEngine:
     def _run_scheduled_dsb_check(self) -> bool:
         with self._config_lock:
             dsb_cfg = dict(self._dsb_cfg)
-        if not dsb_cfg.get('enabled') or time.monotonic() < self._dsb_cooldown_until:
+        if not dsb_cfg.get('enabled'):
             return False
 
         due = resolve_due_dsb_slot(
@@ -5594,7 +5636,12 @@ class BotEngine:
         if due is None or float(due.get('wait_seconds', 0.0)) > 0.0:
             return False
 
-        slot_key = str(due.get('slot_key') or '')
+        slot_key = str(due.get('slot_key') or '').strip()
+        if (
+            time.monotonic() < self._dsb_cooldown_until
+            and (not self._dsb_fail_slot_key or slot_key == self._dsb_fail_slot_key)
+        ):
+            return False
         task = self._build_task_instance('dsb_records')
         self._wire_task_notifiers(task)
         print(f"[Engine] Triggering scheduled DSB Records (slot={slot_key})")
@@ -5606,6 +5653,7 @@ class BotEngine:
             status = str((res or {}).get('status') or 'completed') if isinstance(res, dict) else 'completed'
             if status == 'not_implemented':
                 # Avoid retrying uncalibrated Thursday members slot every cycle
+                self._dsb_fail_slot_key = slot_key
                 self._dsb_cooldown_until = time.monotonic() + 21600.0
                 self._notify(
                     f"⚠️ Scheduled DSB Records ({due['slot_name']}): skipped (Thursday templates pending)."
@@ -5775,8 +5823,12 @@ class BotEngine:
                 self._reset_frozen_watchdog()
 
             on_home_view = (
-                frame_cache.find_template(self.matcher, 'base_btn.png', threshold=0.82) is not None
-                or frame_cache.find_template(self.matcher, 'world_btn.png', threshold=0.82) is not None
+                frame_cache.find_template(
+                    self.matcher, 'base_btn.png', threshold=0.82, min_brightness_ratio=0.65
+                ) is not None
+                or frame_cache.find_template(
+                    self.matcher, 'world_btn.png', threshold=0.82, min_brightness_ratio=0.65
+                ) is not None
             )
             if on_home_view:
                 if getattr(self._update_squad_state, '__func__', None) is BotEngine._update_squad_state:
@@ -5785,12 +5837,16 @@ class BotEngine:
                     self._update_squad_state(screen)
             if self._pending_squad_confirm:
                 on_world = (
-                    frame_cache.find_template(self.matcher, 'base_btn.png', threshold=0.82)
+                    frame_cache.find_template(
+                        self.matcher, 'base_btn.png', threshold=0.82, min_brightness_ratio=0.65
+                    )
                     is not None
                 )
                 on_base = (
                     not on_world
-                    and frame_cache.find_template(self.matcher, 'world_btn.png', threshold=0.82)
+                    and frame_cache.find_template(
+                        self.matcher, 'world_btn.png', threshold=0.82, min_brightness_ratio=0.65
+                    )
                     is not None
                 )
                 if on_world or on_base:
@@ -5805,7 +5861,9 @@ class BotEngine:
                         ):
                             return
                         on_world = (
-                            frame_cache.find_template(self.matcher, 'base_btn.png', threshold=0.82)
+                            frame_cache.find_template(
+                                self.matcher, 'base_btn.png', threshold=0.82, min_brightness_ratio=0.65
+                            )
                             is not None
                         )
                     if not on_world:
@@ -5981,11 +6039,13 @@ class BotEngine:
                         task_result = task.run(trigger_pos=pos)
                 finally:
                     self.current_task = prev_task
-                if getattr(task, 'logout_detected', False):
-                    logout_scr = getattr(task, 'logout_screen', None)
-                    task.logout_detected = False
-                    task.logout_screen = None
-                    self._handle_logout_detected(logout_scr, force_hard_stop=True)
+                    if getattr(task, 'logout_detected', False):
+                        _lo_scr = getattr(task, 'logout_screen', None)
+                        task.logout_detected = False
+                        task.logout_screen = None
+                        if not self._logout_locked:
+                            self._handle_logout_detected(_lo_scr, force_hard_stop=True)
+                if self._logout_locked:
                     return
                 if task_result:
                     self._consecutive_stuck = 0
@@ -6129,9 +6189,19 @@ class BotEngine:
                             self._reset_frozen_watchdog()
                             task = self._task_instances['gather']
                             try:
-                                gather_ok = task.run(returning_squads=returning_gather)
-                            except TypeError:
-                                gather_ok = task.run()
+                                try:
+                                    gather_ok = task.run(returning_squads=returning_gather)
+                                except TypeError:
+                                    gather_ok = task.run()
+                            finally:
+                                if getattr(task, 'logout_detected', False):
+                                    _lo_scr = getattr(task, 'logout_screen', None)
+                                    task.logout_detected = False
+                                    task.logout_screen = None
+                                    if not self._logout_locked:
+                                        self._handle_logout_detected(_lo_scr, force_hard_stop=True)
+                            if self._logout_locked:
+                                return
                             if gather_ok:
                                 self._consecutive_stuck = 0
                                 self.stats.record_gather()
@@ -6186,7 +6256,6 @@ class BotEngine:
         if hasattr(exit_stuck_task, 'set_kill_event'):
             exit_stuck_task.set_kill_event(self.kill_event)
         if exit_stuck_task.run(screen=screen):
-            self._consecutive_stuck = 0
             thumb_frame = frame_cache.get_gray() if frame_cache.screen is screen else None
             is_frozen = launch_ok and self._update_frozen_watchdog(
                 thumb_frame if thumb_frame is not None else screen
@@ -6198,7 +6267,13 @@ class BotEngine:
                 and self._idle_liveness_timeout > 0
                 and (time.monotonic() - self._last_liveness_ts) >= self._idle_liveness_timeout
             )
-            if is_frozen or is_idle_probe_due:
+            continuing_frozen_recovery = bool(
+                launch_ok and mode == 'full' and self._frozen_recovery_active
+            )
+            if not is_frozen and not is_idle_probe_due and not continuing_frozen_recovery:
+                self._consecutive_stuck = 0
+                return
+            if is_frozen or is_idle_probe_due or continuing_frozen_recovery:
                 now = time.monotonic()
                 if is_frozen:
                     self._last_frame_change_ts = now
@@ -6207,6 +6282,7 @@ class BotEngine:
                     self._handle_logout_detected(screen, force_hard_stop=True)
                     return
                 if mode != 'off' and self._probe_frozen_screen_via_chat(screen):
+                    self._consecutive_stuck = 0
                     return
                 probe_frame = self.driver.screenshot()
                 check_frame = probe_frame if probe_frame is not None else screen
@@ -6218,13 +6294,15 @@ class BotEngine:
                     self._handle_maintenance_retry(check_frame)
                     return
                 if mode == 'full':
-                    msg = (
-                        '⚠️ Frozen screen detected — initiating recovery...'
-                        if is_frozen
-                        else '⚠️ Unresponsive screen detected (liveness probe failed) — initiating recovery...'
-                    )
-                    self._notify(msg)
-                    self._image_notify('frozen', check_frame)
+                    if not continuing_frozen_recovery:
+                        msg = (
+                            '⚠️ Frozen screen detected — initiating recovery...'
+                            if is_frozen
+                            else '⚠️ Unresponsive screen detected (liveness probe failed) — initiating recovery...'
+                        )
+                        self._notify(msg)
+                        self._image_notify('frozen', check_frame)
+                    self._frozen_recovery_active = True
                     self._consecutive_stuck = max(self._consecutive_stuck, 1)
                     self._handle_stuck_recovery(check_frame)
                 else:

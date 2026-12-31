@@ -56,6 +56,8 @@ class DigType(Enum):
 class AllianceHelpTask(BaseTask):
     def run(self, trigger_pos=None):
         self._raise_if_killed()
+        self.logout_detected = False
+        self.logout_screen = None
         if trigger_pos is not None:
             self.driver.tap(trigger_pos[0], trigger_pos[1])
             return True
@@ -208,6 +210,8 @@ class GoToChatTask(BaseTask):
 class SendChatFlowerTask(BaseTask):
     def run(self):
         self._raise_if_killed()
+        self.logout_detected = False
+        self.logout_screen = None
         go_to_chat_task = GoToChatTask(self.driver)
         if hasattr(go_to_chat_task, 'set_kill_event'):
             go_to_chat_task.set_kill_event(getattr(self, '_kill_event', None))
@@ -708,27 +712,40 @@ class DigTask(BaseTask):
         idle_path = os.path.join(ASSETS_DIR, 'squad_idle_zz.png')
         busy_path = os.path.join(ASSETS_DIR, 'squad_busy_arrow.png')
 
-        # Wait briefly for Dispatch screen (send_out_btn or squad badges)
+        # Wait briefly for Dispatch screen (send_out_btn or squad badges),
+        # allowing a short settle window for idle/busy badges to render after send_out_btn.
         disp = None
         wait_end = min(deadline, time.monotonic() + 4.0)
+        badge_settle_end = None
         while True:
             self._raise_if_killed()
             scr = self.driver.screenshot()
-            if scr is not None and (
-                self.matcher.find_template(scr, send_out_path, threshold=0.80) is not None
-                or self.matcher.find_template(
-                    scr, idle_path, threshold=0.78, scan_area=DISPATCH_BADGES_AREA
-                ) is not None
-                or self.matcher.find_template(
-                    scr, busy_path, threshold=0.78, scan_area=DISPATCH_BADGES_AREA
-                ) is not None
-            ):
-                disp = scr
-                break
+            if scr is not None:
+                has_badge = (
+                    self.matcher.find_template(
+                        scr, idle_path, threshold=0.78, scan_area=DISPATCH_BADGES_AREA
+                    ) is not None
+                    or self.matcher.find_template(
+                        scr, busy_path, threshold=0.78, scan_area=DISPATCH_BADGES_AREA
+                    ) is not None
+                )
+                if has_badge:
+                    disp = scr
+                    break
+                if self.matcher.find_template(scr, send_out_path, threshold=0.80) is not None:
+                    disp = scr
+                    if badge_settle_end is None:
+                        badge_settle_end = min(wait_end, time.monotonic() + 0.6)
+                    if time.monotonic() >= badge_settle_end:
+                        break
             rem = wait_end - time.monotonic()
+            if badge_settle_end is not None:
+                rem = min(rem, badge_settle_end - time.monotonic())
             if rem <= 0:
+                if disp is not None:
+                    break
                 return False
-            self._sleep(min(0.25, rem))
+            self._sleep(min(0.2, rem))
 
         # 1. Opportunistic check: if any squad just became IDLE, use it immediately
         for sid in (1, 2, 3, 4):
@@ -1741,6 +1758,8 @@ class DigTask(BaseTask):
                 self.return_to_home()
 
     def run(self, trigger_pos=None, has_idle_squad: bool = True, preempt_tiers=None):
+        self.logout_detected = False
+        self.logout_screen = None
         return self.run_new(trigger_pos, has_idle_squad=has_idle_squad, preempt_tiers=preempt_tiers)
 
 class LuckyGiftTask(BaseTask):
@@ -1750,6 +1769,8 @@ class LuckyGiftTask(BaseTask):
 
     def run(self, trigger_pos=None, timeout: float = 60.0):
         self._raise_if_killed()
+        self.logout_detected = False
+        self.logout_screen = None
         self.last_capture_id = None
         if trigger_pos is not None:
             self.driver.tap(trigger_pos[0], trigger_pos[1], jitter=3, sleep_time=0.3)
@@ -2433,6 +2454,8 @@ class CongratulationsTask(BaseTask):
     """When members' base is upgraded, need to collect the congratulation gift"""
     def run(self, trigger_pos=None):
         self._raise_if_killed()
+        self.logout_detected = False
+        self.logout_screen = None
         if trigger_pos is not None:
             self.driver.tap(trigger_pos[0], trigger_pos[1])
         else:
@@ -2673,6 +2696,8 @@ class GatherGoldTask(BaseTask):
 
     def _cleanup_gather_ui(self):
         """Best-effort close of Conflict/Search/Mine/Dispatch overlays, then unwind home."""
+        if getattr(self, 'logout_detected', False):
+            return
         try:
             search_btn_path = os.path.join(ASSETS_DIR, 'search_btn.png')
             base_btn_path = os.path.join(ASSETS_DIR, 'base_btn.png')
@@ -2687,12 +2712,15 @@ class GatherGoldTask(BaseTask):
                 screen = self.driver.screenshot()
                 if screen is None:
                     break
+                if self._check_logout_overlay(screen):
+                    print('[Gather] Logout modal detected during cleanup — aborting without tapping.')
+                    return
                 if (
-                    self.matcher.find_template(
+                    self._find_unobstructed_template(
                         screen, search_btn_path, threshold=0.80, scan_area=SEARCH_BTN_AREA
                     ) is not None
-                    or self.matcher.find_template(screen, base_btn_path, threshold=0.82) is not None
-                    or self.matcher.find_template(screen, world_btn_path, threshold=0.82) is not None
+                    or self._find_unobstructed_template(screen, base_btn_path, threshold=0.82) is not None
+                    or self._find_unobstructed_template(screen, world_btn_path, threshold=0.82) is not None
                 ):
                     return
                 conflict_pos = self.matcher.find_template(
@@ -3143,6 +3171,8 @@ class GatherGoldTask(BaseTask):
 
     def run(self, trigger_pos=None, returning_squads=None) -> bool:
         self._raise_if_killed()
+        self.logout_detected = False
+        self.logout_screen = None
         self.last_gather_info = None
         self.dispatched_squad = None
         self.last_badge_diag = {}
@@ -3357,6 +3387,8 @@ class LearnSquadsTask(GatherGoldTask):
 
     def run(self, trigger_pos=None):
         self._raise_if_killed()
+        self.logout_detected = False
+        self.logout_screen = None
         learned = {}
 
         search_pos = self._ensure_world_map()
@@ -3924,6 +3956,8 @@ class AllianceDonateTask(BaseTask):
 
         Never checks kill_event and never raises so cleanup cannot mask errors or TaskKilled.
         """
+        if getattr(self, 'logout_detected', False):
+            return False
         if not (opened_detail or opened_tech or opened_alliance):
             return True
         close_path = os.path.join(ASSETS_DIR, GENERAL_CLOSE_BTN_TEMPLATE)
@@ -3936,6 +3970,8 @@ class AllianceDonateTask(BaseTask):
             if opened_detail and has_close:
                 screen = self.driver.screenshot()
                 if screen is not None:
+                    if self._check_logout_overlay(screen):
+                        return False
                     pos = self.matcher.find_template(
                         screen, close_path, threshold=0.80, scan_area=ALLIANCE_TECH_DETAIL_CLOSE_AREA
                     )
@@ -3946,6 +3982,8 @@ class AllianceDonateTask(BaseTask):
             if opened_tech and has_close:
                 screen = self.driver.screenshot()
                 if screen is not None:
+                    if self._check_logout_overlay(screen):
+                        return False
                     pos = self.matcher.find_template(
                         screen, close_path, threshold=0.80, scan_area=ALLIANCE_TECH_PAGE_CLOSE_AREA
                     )
@@ -3957,20 +3995,22 @@ class AllianceDonateTask(BaseTask):
                 screen = self.driver.screenshot()
                 if screen is None:
                     break
+                if self._check_logout_overlay(screen):
+                    return False
                 if has_close:
                     close_pos = self.matcher.find_template(screen, close_path, threshold=0.80)
                     if close_pos is not None:
                         self.driver.tap(close_pos[0], close_pos[1])
                         time.sleep(0.5)
                         continue
-                back_pos = self.matcher.find_template(screen, back_path, threshold=0.80)
+                back_pos = self._find_unobstructed_template(screen, back_path, threshold=0.80)
                 if back_pos is not None:
                     self.driver.tap(back_pos[0], back_pos[1])
                     time.sleep(0.5)
                     continue
                 if (
-                    self.matcher.find_template(screen, base_path, threshold=0.82) is not None
-                    or self.matcher.find_template(screen, world_path, threshold=0.82) is not None
+                    self._find_unobstructed_template(screen, base_path, threshold=0.82) is not None
+                    or self._find_unobstructed_template(screen, world_path, threshold=0.82) is not None
                 ):
                     return True
                 if hasattr(self.driver, 'press_back'):
@@ -3985,6 +4025,8 @@ class AllianceDonateTask(BaseTask):
 
     def run(self, trigger_pos=None, max_count=None) -> bool:
         self._raise_if_killed()
+        self.logout_detected = False
+        self.logout_screen = None
         self.last_donated_count = 0
         self.last_remaining_before = None
         self.last_total = None
@@ -4152,6 +4194,8 @@ class AllianceGatherTask(GatherGoldTask):
 
     def run(self, trigger_pos=None, gathering_squads=None, preempt_tiers=None) -> bool:
         self._raise_if_killed()
+        self.logout_detected = False
+        self.logout_screen = None
         self.last_gather_info = None
         self.dispatched_squad = None
         self.last_badge_diag = {}

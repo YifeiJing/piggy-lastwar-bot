@@ -3408,6 +3408,24 @@ class TestSupervisorShieldAndGracefulStop(unittest.TestCase):
             self.assertEqual(alt_spawns[:2], [[], ['--activate-shield']])
             self.assertIn('--activate-shield', alt_spawns[2])
 
+    def test_wave55c_prepare_alt_retry_args_preserves_combined_shield_priority(self):
+        child = supervisor._ChildState(
+            name='alt',
+            script_path='alt_main.py',
+            handles_reboot_codes=False,
+            auto_start=False,
+            backoff=5.0,
+        )
+        child.error_retry_count = 1
+        child.last_launch_args = [
+            '--run-dsb-records', 'sat_results', '--activate-shield', '--shield-priority', '12,8'
+        ]
+        supervisor._prepare_alt_retry_args(child)
+        self.assertEqual(
+            child.next_launch_args,
+            ['--run-dsb-records', 'sat_results', '--activate-shield', '--shield-priority', '12,8'],
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

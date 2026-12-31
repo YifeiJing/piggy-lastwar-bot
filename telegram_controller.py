@@ -4,10 +4,11 @@ from contextlib import contextmanager
 import json
 import math
 import os
+import re
 import threading
 import traceback
 from io import BytesIO
-from typing import Optional
+from typing import Optional, Sequence
 
 import cv2
 import numpy as np
@@ -18,6 +19,7 @@ from telegram.ext import Application, MessageHandler, filters
 from config import TELEGRAM_ALLOWED_CHATS, TELEGRAM_BOT_TOKEN
 from core.alt_schedule import (
     MAX_ALT_DONATE_RMD_COUNT,
+    _get_alt_accounts_raw,
     format_alt_stats_report_pure,
     format_alt_status_report_pure,
     normalize_alt_feature_name,
@@ -718,13 +720,22 @@ class TelegramController:
         path = os.path.join(CAPTURE_DIR, os.path.basename(capture_name))
         status, data = await asyncio.to_thread(_load_capture_jpeg, path, 80)
         if status == 'missing':
-            await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture file {capture_name} is missing.")
+            await _call_tg_with_retry(
+                lambda: bot.send_message(chat_id=chat_id, text=f"⚠️ Capture file {capture_name} is missing."),
+                label='send_capture_missing',
+            )
             return
         if status == 'unreadable':
-            await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {capture_name} is unreadable.")
+            await _call_tg_with_retry(
+                lambda: bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {capture_name} is unreadable."),
+                label='send_capture_unreadable',
+            )
             return
         if status != 'ok' or data is None:
-            await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {capture_name} failed to re-encode.")
+            await _call_tg_with_retry(
+                lambda: bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {capture_name} failed to re-encode."),
+                label='send_capture_encode_fail',
+            )
             return
         try:
             await _call_tg_with_retry(
@@ -736,7 +747,10 @@ class TelegramController:
                 label='send_capture',
             )
         except Exception as e:
-            await bot.send_message(chat_id=chat_id, text=f"⚠️ Couldn't send capture {capture_name}: {e}")
+            await _call_tg_with_retry(
+                lambda: bot.send_message(chat_id=chat_id, text=f"⚠️ Couldn't send capture {capture_name}: {e}"),
+                label='send_capture_error',
+            )
 
     def build_bot_commands(self, chat_id: int = 0) -> list:
         """Build Telegram BotCommand list for autocomplete menu (default or per-chat IAM scope)."""
@@ -861,8 +875,8 @@ class TelegramController:
 
     def _get_alt_user_ids(self) -> set:
         try:
-            import alt_main
-            accounts = alt_main.get_alt_accounts()
+            import config as _cfg
+            accounts = _get_alt_accounts_raw(_cfg)
         except Exception:
             return set()
         uids = set()
@@ -875,13 +889,19 @@ class TelegramController:
 
     @staticmethod
     def _parse_shield_priority_arg(raw: str):
-        """Parse comma-separated shield durations (8, 12, 24, 72 / 3d). Returns list[int] or None."""
+        """Parse comma/space/Chinese-comma separated shield durations (8, 12, 24, 72 / 3d)."""
         text = str(raw or '').strip()
         if not text:
             return None
+        # Reject leading/trailing/consecutive comma-like delimiters (e.g. '12,,8')
+        if re.search(r'^[,，、]|[,，、]$|[,，、]\s*[,，、]', text):
+            return None
         valid_hours = {8, 12, 24, 72}
+        tokens = [t for t in re.split(r'[,\s，、]+', text) if t]
+        if not tokens:
+            return None
         parsed = []
-        for tok in text.split(','):
+        for tok in tokens:
             s = tok.strip().lower()
             if not s:
                 return None
@@ -1606,10 +1626,13 @@ class TelegramController:
                     img_bytes = await asyncio.to_thread(_encode_jpeg, preview, 85)
                     if img_bytes is not None:
                         try:
-                            await self.application.bot.send_photo(
-                                chat_id=chat_id,
-                                photo=BytesIO(img_bytes),
-                                caption='👥 Tracked Squad 1-4 Leader Avatars',
+                            await _call_tg_with_retry(
+                                lambda: self.application.bot.send_photo(
+                                    chat_id=chat_id,
+                                    photo=BytesIO(img_bytes),
+                                    caption='👥 Tracked Squad 1-4 Leader Avatars',
+                                ),
+                                label='send_squad_preview',
                             )
                         except Exception as e:
                             await msg.reply_text(f"⚠️ Couldn't send squad preview photo: {e}")
@@ -1634,11 +1657,11 @@ class TelegramController:
                 await msg.reply_text(f'{status_txt}\n{usage}'.strip())
                 return
             sub = args[0].lower()
-            if sub in ('on', 'yes', 'enable', 'true', '1'):
+            if len(args) == 1 and sub in ('on', 'yes', 'enable', 'true', '1'):
                 engine.enable_task('alliance_gather')
                 if not getattr(engine, '_notifier', None):
                     await msg.reply_text('✅ Alliance Gather enabled.')
-            elif sub in ('off', 'no', 'disable', 'false', '0'):
+            elif len(args) == 1 and sub in ('off', 'no', 'disable', 'false', '0'):
                 engine.disable_task('alliance_gather')
                 if not getattr(engine, '_notifier', None):
                     await msg.reply_text('⏸️ Alliance Gather disabled.')
@@ -2260,8 +2283,12 @@ class TelegramController:
             if img_bytes is None:
                 return False
             try:
-                await self.application.bot.send_photo(
-                    chat_id=chat_id, photo=BytesIO(img_bytes), caption=caption)
+                await _call_tg_with_retry(
+                    lambda: self.application.bot.send_photo(
+                        chat_id=chat_id, photo=BytesIO(img_bytes), caption=caption
+                    ),
+                    label='send_screenshot',
+                )
             except Exception as exc:
                 print(f'[-] Telegram screenshot send failed: {exc}')
                 return False
@@ -2275,11 +2302,19 @@ class TelegramController:
                 save_capture, img, prefix=prefix, capture_dir=CAPTURE_DIR
             )
             if file_name:
-                await self.application.bot.send_message(
-                    chat_id=chat_id, text=f'💾 Saved {file_name} to captures/.')
+                await _call_tg_with_retry(
+                    lambda: self.application.bot.send_message(
+                        chat_id=chat_id, text=f'💾 Saved {file_name} to captures/.'
+                    ),
+                    label='save_capture',
+                )
                 return True
-            await self.application.bot.send_message(
-                chat_id=chat_id, text='❌ Screenshot failed (device not reachable?)')
+            await _call_tg_with_retry(
+                lambda: self.application.bot.send_message(
+                    chat_id=chat_id, text='❌ Screenshot failed (device not reachable?)'
+                ),
+                label='save_capture_fail',
+            )
             return False
 
     async def _recognize_text(self, chat_id: int, engine, driver):
@@ -2287,40 +2322,65 @@ class TelegramController:
         with self._screenshot_guard():
             img = await asyncio.to_thread(driver.screenshot)
             if img is None:
-                await self.application.bot.send_message(
-                    chat_id=chat_id, text='❌ Screenshot failed (device not reachable?)')
+                await _call_tg_with_retry(
+                    lambda: self.application.bot.send_message(
+                        chat_id=chat_id, text='❌ Screenshot failed (device not reachable?)'
+                    ),
+                    label='recognize_text_fail',
+                )
                 return
             texts = await asyncio.to_thread(engine.ocr_engine.extract_texts, img)
             if not texts:
-                await self.application.bot.send_message(chat_id=chat_id, text='🔤 No text recognized.')
+                await _call_tg_with_retry(
+                    lambda: self.application.bot.send_message(chat_id=chat_id, text='🔤 No text recognized.'),
+                    label='recognize_text_empty',
+                )
                 return
             joined = ' | '.join(texts)
             if len(joined) > 3000:
                 joined = joined[:3000] + '…'
-            await self.application.bot.send_message(chat_id=chat_id, text=f'🔤 Recognized:\n{joined}')
+            await _call_tg_with_retry(
+                lambda: self.application.bot.send_message(chat_id=chat_id, text=f'🔤 Recognized:\n{joined}'),
+                label='recognize_text',
+            )
 
     async def _check_text(self, chat_id: int, engine, driver, target: str):
         """Check whether target text is visible on the current screen."""
         with self._screenshot_guard():
             img = await asyncio.to_thread(driver.screenshot)
             if img is None:
-                await self.application.bot.send_message(
-                    chat_id=chat_id, text='❌ Screenshot failed (device not reachable?)')
+                await _call_tg_with_retry(
+                    lambda: self.application.bot.send_message(
+                        chat_id=chat_id, text='❌ Screenshot failed (device not reachable?)'
+                    ),
+                    label='check_text_fail',
+                )
                 return
             found = await asyncio.to_thread(engine.ocr_engine.check_text_exists, img, target)
             if found:
-                await self.application.bot.send_message(
-                    chat_id=chat_id, text=f"✅ Found '{target}' on screen.")
+                await _call_tg_with_retry(
+                    lambda: self.application.bot.send_message(
+                        chat_id=chat_id, text=f"✅ Found '{target}' on screen."
+                    ),
+                    label='check_text_found',
+                )
             else:
-                await self.application.bot.send_message(
-                    chat_id=chat_id, text=f"❌ '{target}' not found on screen.")
+                await _call_tg_with_retry(
+                    lambda: self.application.bot.send_message(
+                        chat_id=chat_id, text=f"❌ '{target}' not found on screen."
+                    ),
+                    label='check_text_not_found',
+                )
 
     async def _send_history(self, chat_id: int, engine, limit: int):
         """Send the last N activity records as text (no images)."""
         records = await asyncio.to_thread(engine.logger.fetch_all, limit)
         bot = self.application.bot
         if not records:
-            await bot.send_message(chat_id=chat_id, text='📋 No records yet.')
+            await _call_tg_with_retry(
+                lambda: bot.send_message(chat_id=chat_id, text='📋 No records yet.'),
+                label='send_history_empty',
+            )
             return
 
         lines = [f'📋 Last {len(records)} records:']
@@ -2334,14 +2394,20 @@ class TelegramController:
         text = '\n'.join(lines)
         if len(text) > 4096:
             text = text[:4093] + '...'
-        await bot.send_message(chat_id=chat_id, text=text)
+        await _call_tg_with_retry(
+            lambda: bot.send_message(chat_id=chat_id, text=text),
+            label='send_history',
+        )
 
     async def _send_record(self, chat_id: int, engine, record_id: int):
         """Checkout one record; includes its capture image if it has one."""
         bot = self.application.bot
         record = await asyncio.to_thread(engine.logger.fetch_by_id, record_id)
         if record is None:
-            await bot.send_message(chat_id=chat_id, text=f'❌ No record with id {record_id}.')
+            await _call_tg_with_retry(
+                lambda: bot.send_message(chat_id=chat_id, text=f'❌ No record with id {record_id}.'),
+                label='send_record_missing',
+            )
             return
 
         line = f"#{record['id']} [{record['time']}] {record['event']}"
@@ -2349,30 +2415,49 @@ class TelegramController:
             line += f" — {record['info']}"
         if record['capture']:
             line += f" — {record['capture']}"
-        await bot.send_message(chat_id=chat_id, text=line)
+        await _call_tg_with_retry(
+            lambda: bot.send_message(chat_id=chat_id, text=line),
+            label='send_record_header',
+        )
 
         if not record['capture']:
             return
         path = os.path.join(CAPTURE_DIR, os.path.basename(record['capture']))
         status, data = await asyncio.to_thread(_load_capture_jpeg, path, 80)
         if status == 'missing':
-            await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture file {record['capture']} is missing.")
+            await _call_tg_with_retry(
+                lambda: bot.send_message(chat_id=chat_id, text=f"⚠️ Capture file {record['capture']} is missing."),
+                label='send_record_file_missing',
+            )
             return
         if status == 'unreadable':
-            await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {record['capture']} is unreadable.")
+            await _call_tg_with_retry(
+                lambda: bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {record['capture']} is unreadable."),
+                label='send_record_unreadable',
+            )
             return
         if status != 'ok' or data is None:
-            await bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {record['capture']} failed to re-encode.")
+            await _call_tg_with_retry(
+                lambda: bot.send_message(chat_id=chat_id, text=f"⚠️ Capture {record['capture']} failed to re-encode."),
+                label='send_record_encode_fail',
+            )
             return
         try:
-            await bot.send_photo(
-                chat_id=chat_id,
-                photo=BytesIO(data),
-                caption=f"📸 {record['time']} — {record['capture']}",
+            await _call_tg_with_retry(
+                lambda: bot.send_photo(
+                    chat_id=chat_id,
+                    photo=BytesIO(data),
+                    caption=f"📸 {record['time']} — {record['capture']}",
+                ),
+                label='send_record_photo',
             )
         except Exception as e:
-            await bot.send_message(
-                chat_id=chat_id, text=f"⚠️ Couldn't send capture {record['capture']}: {e}")
+            await _call_tg_with_retry(
+                lambda: bot.send_message(
+                    chat_id=chat_id, text=f"⚠️ Couldn't send capture {record['capture']}: {e}"
+                ),
+                label='send_record_photo_error',
+            )
 
 
 def _log_send_result(future):

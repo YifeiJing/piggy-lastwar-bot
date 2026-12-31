@@ -2992,6 +2992,38 @@ class TestTelegramScreenshotGuardAndStop(unittest.TestCase):
         self.assertEqual(raw_msg.attempts, 2)
         self.assertEqual(raw_msg.replies, ['hello'])
 
+    def test_wave55c_sequence_type_hints_shield_delimiters_and_setalli_gather_squads(self):
+        import typing
+        hints = typing.get_type_hints(tg_mod._write_run_dsb_records_trigger)
+        self.assertIn('teams', hints)
+
+        # Space and Chinese-comma delimiters accepted
+        self.assertEqual(TelegramController._parse_shield_priority_arg('12 8，24'), [12, 8, 24])
+        self.assertEqual(TelegramController._parse_shield_priority_arg('3d、12h'), [72, 12])
+
+        # /setalli_gather 1 2 sets squads [1, 2] instead of enabling
+        import types
+        eng = RecordingEngine(self.logger)
+        eng.set_alliance_gather_squads = unittest.mock.MagicMock(return_value=True)
+        eng.enable_task = unittest.mock.MagicMock()
+        ctrl = TelegramController({'u1': eng}, {'u1': FakeDriver()}, auto_start=False)
+        replies = []
+
+        async def _reply(t):
+            replies.append(t)
+
+        fake_msg = types.SimpleNamespace(text='/setalli_gather 1 2', reply_text=_reply)
+        upd = types.SimpleNamespace(
+            effective_chat=types.SimpleNamespace(id=1),
+            effective_message=fake_msg,
+            message=fake_msg,
+        )
+        with unittest.mock.patch.object(ctrl, '_is_authorized', return_value=True), \
+             unittest.mock.patch.object(ctrl, '_get_accessible_users', return_value=None):
+            asyncio.run(ctrl._on_message(upd, None))
+        eng.enable_task.assert_not_called()
+        eng.set_alliance_gather_squads.assert_called_once_with([1, 2])
+
 
 if __name__ == '__main__':
     unittest.main()

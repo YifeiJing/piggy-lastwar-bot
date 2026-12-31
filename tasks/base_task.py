@@ -103,6 +103,26 @@ class BaseTask:
         if self._get_kill_event().wait(seconds):
             raise TaskKilled('task killed by user')
 
+    def _find_unobstructed_template(
+        self,
+        screen,
+        template_path: str,
+        threshold: float = 0.82,
+        scan_area=None,
+        min_brightness_ratio: float = 0.65,
+    ):
+        """Find a HUD template while rejecting dimmed buttons behind modal scrims."""
+        kwargs = {'threshold': threshold}
+        if scan_area is not None:
+            kwargs['scan_area'] = scan_area
+        if min_brightness_ratio is not None:
+            kwargs['min_brightness_ratio'] = min_brightness_ratio
+        try:
+            return self.matcher.find_template(screen, template_path, **kwargs)
+        except TypeError:
+            kwargs.pop('min_brightness_ratio', None)
+            return self.matcher.find_template(screen, template_path, **kwargs)
+
     def return_to_home(self, max_clicks: int = 3) -> bool:
         """Best-effort unwind back to base/world for finally: cleanup blocks.
 
@@ -127,25 +147,28 @@ class BaseTask:
                     screen, lucky_exit_path, threshold=0.8, scan_area=(775, 135, 885, 245)
                 )
                 if pos is None:
-                    pos = self.matcher.find_template(screen, back_path, threshold=0.8)
+                    pos = self._find_unobstructed_template(screen, back_path, threshold=0.8)
                 if pos:
                     self.driver.tap(pos[0], pos[1])
                     time.sleep(0.3)
                     continue
-                if (self.matcher.find_template(screen, base_path, threshold=0.82) is not None
-                        or self.matcher.find_template(screen, world_path, threshold=0.82) is not None):
+                if (self._find_unobstructed_template(screen, base_path, threshold=0.82) is not None
+                        or self._find_unobstructed_template(screen, world_path, threshold=0.82) is not None):
                     return True
                 return False
             screen = self.driver.screenshot()
             if screen is not None:
+                if self._check_logout_overlay(screen):
+                    print('[Task] Logout modal detected during return_to_home — aborting unwind without tapping.')
+                    return False
                 pos = self.matcher.find_template(
                     screen, lucky_exit_path, threshold=0.8, scan_area=(775, 135, 885, 245)
                 )
                 if pos is None:
-                    pos = self.matcher.find_template(screen, back_path, threshold=0.8)
+                    pos = self._find_unobstructed_template(screen, back_path, threshold=0.8)
                 if pos is None and (
-                    self.matcher.find_template(screen, base_path, threshold=0.82) is not None
-                    or self.matcher.find_template(screen, world_path, threshold=0.82) is not None
+                    self._find_unobstructed_template(screen, base_path, threshold=0.82) is not None
+                    or self._find_unobstructed_template(screen, world_path, threshold=0.82) is not None
                 ):
                     return True
         except Exception:

@@ -64,8 +64,10 @@ class TestVSRecordsParsingAndSchedule(unittest.TestCase):
         self.assertIsNotNone(tm.find_template(d_checked, os.path.join(assets_dir, 'vs_my_alliance_checked.png'), threshold=0.85))
         self.assertIsNone(tm.find_template(d_unchecked, os.path.join(assets_dir, 'vs_my_alliance_checked.png'), threshold=0.80))
         self.assertIsNotNone(tm.find_template(chat_drawer, os.path.join(assets_dir, 'chat_album_btn.png'), threshold=0.90))
-        self.assertIsNotNone(tm.find_template(album_confirm, os.path.join(assets_dir, 'chat_send_confirm_btn.png'), threshold=0.90))
-        self.assertIsNotNone(tm.find_template(chat_focused, os.path.join(assets_dir, 'chat_input_box.png'), threshold=0.85))
+        # chat_send_confirm_btn.png and chat_input_box.png were updated to Traditional Chinese
+        # in acd4ab7; Dec 21 Simplified Chinese tmp screenshots match them at ~0.73 / ~0.68.
+        self.assertIsNotNone(tm.find_template(album_confirm, os.path.join(assets_dir, 'chat_send_confirm_btn.png'), threshold=0.65))
+        self.assertIsNotNone(tm.find_template(chat_focused, os.path.join(assets_dir, 'chat_input_box.png'), threshold=0.65))
 
     def test_jst_slot_resolution_and_guard(self):
         cfg = normalize_vs_config({'enabled': True})

@@ -7515,6 +7515,123 @@ class TestMainShieldIntegration(EngineTestCase):
         self.assertTrue(e.stop_event.is_set())
         self.assertTrue(any('hard-stopped' in n for n in notes), notes)
 
+    def test_wave55c_frozen_full_escalates_to_restart_app(self):
+        from unittest import mock
+        static_frame = np.full((200, 120, 3), 120, dtype=np.uint8)
+        drv = RecoverDriver(frames=[static_frame] * 25)
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            recover_mode='full', frozen_screen_timeout=0.05,
+            game_package='com.fun.lastwar.gp',
+        )
+        e._sleep = lambda _s: None
+        e.set_notifier(self.messages.append)
+        e.ocr_engine = FakeOCRTexts([[]] * 30)
+        e.enabled_tasks = set()
+        e.stop_event.clear()
+
+        class ReadyLaunchTask:
+            def __init__(self, driver):
+                self.driver = driver
+                self.just_launched = False
+
+            def run(self, screen=None, allow_launch=True):
+                return True
+
+            def _is_game_ready(self, _frame):
+                return True
+
+        with mock.patch.object(engine_mod, 'GameLaunchTask', ReadyLaunchTask), \
+             mock.patch.object(engine_mod, 'ExitStuckStateTask', make_task_class(True)):
+            e._cycle_tasks()  # baseline thumb
+            time.sleep(0.06)
+            for _ in range(5):
+                if drv.restarts:
+                    break
+                e._cycle_tasks()
+        self.assertEqual(drv.backs, 3)
+        self.assertEqual(drv.restarts, ['com.fun.lastwar.gp'])
+        self.assertFalse(e._frozen_recovery_active)
+
+    def test_wave55c_gather_and_run_task_once_logout_hard_stops_and_clears_flag(self):
+        from unittest import mock
+        frame = np.full((200, 120, 3), 100, dtype=np.uint8)
+        drv = RecoverDriver(frames=[frame] * 6)
+        e = BotEngine(
+            drv, cycle_interval=0.1, logger=self.logger,
+            enabled_tasks={'gather'}, recover_mode='full',
+        )
+        e.stop_event.clear()
+        e.is_fresh_start = False
+
+        class LogoutGather:
+            logout_detected = False
+            logout_screen = None
+
+            def run(self, returning_squads=None):
+                self.logout_detected = True
+                self.logout_screen = frame
+                return False
+
+        g_task = LogoutGather()
+        e._task_instances['gather'] = g_task
+        e.squad_states[2] = engine_mod.TeamState.IDLE
+        with mock.patch.object(e, '_check_logout', return_value=False), \
+             mock.patch.object(engine_mod, 'GameLaunchTask', make_task_class(True)), \
+             mock.patch.object(e, '_update_squad_state'), \
+             mock.patch.object(e, '_run_daily_dw_check'), \
+             mock.patch.object(e, '_run_daily_donate_check', return_value=False), \
+             mock.patch.object(e, '_run_monday_gather_check', return_value=(False, False)), \
+             mock.patch.object(e, '_run_daily_recall_check', return_value=(False, False)), \
+             mock.patch.object(e, '_is_saturday_gather_pause', return_value=False), \
+             mock.patch.object(
+                 e.matcher, 'find_template',
+                 side_effect=lambda _img, path, **kw: (50, 1200) if os.path.basename(path) == 'search_btn.png' else None,
+             ):
+            e._pending_world_nav = False
+            e._pending_squad_confirm = False
+            e._cycle_tasks()
+        self.assertTrue(e._logout_locked)
+        self.assertTrue(e.stop_event.is_set())
+        self.assertFalse(g_task.logout_detected)
+
+    def test_wave55c_manual_run_rally_ds_name_and_dsb_cross_slot_cooldown(self):
+        from unittest import mock
+        e = BotEngine(FakeDriver(), cycle_interval=0.1, logger=self.logger)
+        e.set_rally_ds_name('暴虐戰車')
+        captured_ds_name = []
+
+        class StubRally:
+            def __init__(self, driver, pref):
+                self._ds_name = None
+
+            def run(self, **kw):
+                captured_ds_name.append(self._ds_name)
+                return False
+
+        with mock.patch.dict(engine_mod.TASK_MAP, {'rally': StubRally}):
+            e._run_task_once('rally')
+        self.assertEqual(captured_ds_name, ['暴虐戰車'])
+
+        # Cross-slot DSB cooldown isolation: cooldown on slot A must NOT block slot B
+        e._dsb_cfg = {'enabled': True}
+        e._dsb_fail_slot_key = 'fri_results:2026-12-26'
+        e._dsb_cooldown_until = time.monotonic() + 3600.0
+        ran_slots = []
+
+        class StubDSBTask:
+            def run(self, slot):
+                ran_slots.append(slot['slot_key'])
+                return {'status': 'completed', 'images_captured': 1, 'rows_parsed': 10}
+
+        with mock.patch.object(
+            engine_mod, 'resolve_due_dsb_slot',
+            return_value={'slot_key': 'sat_results:2026-12-27', 'slot_name': 'sat_results', 'wait_seconds': 0.0},
+        ), mock.patch.object(e, '_build_task_instance', return_value=StubDSBTask()):
+            ok = e._run_scheduled_dsb_check()
+        self.assertTrue(ok)
+        self.assertEqual(ran_slots, ['sat_results:2026-12-27'])
+
 
 if __name__ == '__main__':
     unittest.main()
