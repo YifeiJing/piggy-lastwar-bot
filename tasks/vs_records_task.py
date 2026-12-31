@@ -1018,7 +1018,10 @@ class VSRecordsTask:
         return self._ocr_items_for_engine(image, scan_area, self.ocr_engine)
 
     @staticmethod
-    def _merge_name_fragments(raw_items: List[Tuple[List[int], str]]) -> List[list]:
+    def _merge_name_fragments(
+        raw_items: List[Tuple[List[int], str]],
+        include_x1: bool = False,
+    ) -> List[list]:
         """Merge same-line OCR fragments in the commander name column left-to-right."""
         if not raw_items:
             return []
@@ -1057,7 +1060,10 @@ class VSRecordsTask:
                 prev_x2 = xyxy[2]
             y1 = min(item[0][1] for item in grp)
             y2 = max(item[0][3] for item in grp)
-            merged.append([(y1 + y2) / 2.0, ''.join(parts).strip(), False])
+            entry = [(y1 + y2) / 2.0, ''.join(parts).strip(), False]
+            if include_x1:
+                entry.append(min(item[0][0] for item in grp))
+            merged.append(entry)
         merged.sort(key=lambda item: item[0])
         return merged
 
@@ -1115,6 +1121,55 @@ class VSRecordsTask:
         # Pick the topmost valid line (player name sits above any alliance sub-line)
         merged.sort(key=lambda e: e[0])
         return str(merged[0][1]).strip() or None
+
+    @classmethod
+    def _ocr_single_row_name(
+        cls,
+        img: Optional[np.ndarray],
+        name_ym: float,
+        list_area: Tuple[int, int, int, int],
+        ocr_engine,
+        x1_start: int = 285,
+        x2_end: int = 600,
+        y_pad: int = 28,
+    ) -> Optional[str]:
+        """Re-run OCR on a tight padded name strip to recover dropped leading 1-char prefixes (e.g. 'D pra')."""
+        if not isinstance(img, np.ndarray) or img.ndim < 2 or ocr_engine is None:
+            return None
+        h, w = img.shape[:2]
+        if h < 100 or w < x1_start + 40:
+            return None
+        x1 = max(list_area[0], int(x1_start))
+        x2 = min(list_area[2], w, int(x2_end))
+        y1 = max(list_area[1], int(round(name_ym - y_pad)))
+        y2 = min(list_area[3], h, int(round(name_ym + y_pad)))
+        if x2 - x1 < 40 or y2 - y1 < 20:
+            return None
+        crop = img[y1:y2, x1:x2]
+        if crop.size == 0:
+            return None
+        padded = cv2.copyMakeBorder(crop, 16, 16, 16, 16, cv2.BORDER_REPLICATE)
+        center_y = padded.shape[0] / 2.0
+        name_items = cls._ocr_items_for_engine(padded, None, ocr_engine)
+        raw_parts: List[Tuple[List[int], str]] = []
+        for xyxy, txt, _sc in name_items:
+            s = txt.strip()
+            if not s or s.startswith('['):
+                continue
+            ym_local = (xyxy[1] + xyxy[3]) / 2.0
+            if abs(ym_local - center_y) > 22.0:
+                continue
+            raw_parts.append((xyxy, s))
+        if not raw_parts:
+            return None
+        merged = cls._merge_name_fragments(raw_parts)
+        if not merged:
+            return None
+        best = min(merged, key=lambda item: abs(item[0] - center_y))
+        candidate = str(best[1] or '').strip()
+        if not candidate or candidate.startswith('['):
+            return None
+        return candidate
 
     @classmethod
     def _ocr_single_row_score(
@@ -1303,17 +1358,17 @@ class VSRecordsTask:
 
         names = [
             entry
-            for entry in cls._merge_name_fragments(raw_name_items)
+            for entry in cls._merge_name_fragments(raw_name_items, include_x1=True)
             if entry[1] and entry[1] not in header_words and not entry[1].startswith('[')
         ]
 
-        rows_with_y: List[Tuple[float, str, float, str]] = []
+        rows_with_y: List[Tuple[float, str, float, str, int]] = []
         loaded_img = img
         tried_lazy_load = False
         for sym, sval, sraw in scores:
             best_idx = None
             best_dist = None
-            for idx, (nym, _ntxt, used) in enumerate(names):
+            for idx, (nym, _ntxt, used, _nx1) in enumerate(names):
                 if used or not (sym - 75 <= nym <= sym + 20):
                     continue
                 dist = abs((sym - 25) - nym)
@@ -1322,7 +1377,7 @@ class VSRecordsTask:
                     best_idx = idx
             if best_idx is not None:
                 names[best_idx][2] = True
-                rows_with_y.append((names[best_idx][0], names[best_idx][1], float(sval), sraw))
+                rows_with_y.append((names[best_idx][0], names[best_idx][1], float(sval), sraw, names[best_idx][3]))
             elif sym >= DAILY_LIST_AREA[1] + 50:
                 if loaded_img is None and img_loader is not None and not tried_lazy_load:
                     tried_lazy_load = True
@@ -1337,11 +1392,11 @@ class VSRecordsTask:
                     header_words=header_words,
                 )
                 if kr_name:
-                    rows_with_y.append((sym - 25.0, kr_name, float(sval), sraw))
+                    rows_with_y.append((sym - 25.0, kr_name, float(sval), sraw, 0))
 
         # Fallback for unmatched player rows whose short score (e.g. single-digit '0') was missed on full-list OCR.
         matched_ys = [r[0] for r in rows_with_y]
-        for nym, ntxt, used in names:
+        for nym, ntxt, used, nx1 in names:
             if used:
                 continue
             # Skip partially clipped top-edge fragments and alliance sub-lines directly below a matched name.
@@ -1355,11 +1410,23 @@ class VSRecordsTask:
             rescanned = cls._ocr_single_row_score(loaded_img, nym, DAILY_LIST_AREA, ocr_engine)
             if rescanned is not None:
                 sval, sraw = rescanned
-                rows_with_y.append((nym, ntxt, sval, sraw))
+                rows_with_y.append((nym, ntxt, sval, sraw, nx1))
                 matched_ys.append(nym)
 
         rows_with_y.sort(key=lambda r: r[0])
-        return [(name, sval, sraw) for _y, name, sval, sraw in rows_with_y]
+        results: List[Tuple[str, float, str]] = []
+        for nym, name, sval, sraw, nx1 in rows_with_y:
+            # Normal VS commander names start at x1 ~ 291..298; a box shifted right (>= 308)
+            # indicates full-list detection dropped a leading 1-char prefix (e.g. 'D' in 'D pra').
+            if nx1 >= 308:
+                if loaded_img is None and img_loader is not None and not tried_lazy_load:
+                    tried_lazy_load = True
+                    loaded_img = img_loader()
+                rescanned_name = cls._ocr_single_row_name(loaded_img, nym, DAILY_LIST_AREA, ocr_engine)
+                if rescanned_name and rescanned_name not in header_words and len(rescanned_name) > len(name):
+                    name = rescanned_name
+            results.append((name, sval, sraw))
+        return results
 
     @classmethod
     def _extract_ranked_rows(
@@ -1402,7 +1469,7 @@ class VSRecordsTask:
 
         names = [
             entry
-            for entry in cls._merge_name_fragments(raw_name_items)
+            for entry in cls._merge_name_fragments(raw_name_items, include_x1=True)
             if entry[1] and entry[1] not in header_words and not entry[1].startswith('[')
         ]
 
@@ -1411,7 +1478,7 @@ class VSRecordsTask:
         for rym, rval in rank_items:
             best_idx = None
             best_dist = None
-            for idx, (nym, _ntxt, used) in enumerate(names):
+            for idx, (nym, _ntxt, used, _nx1) in enumerate(names):
                 if used or idx in paired_ranks or not (rym - 65 <= nym <= rym + 25):
                     continue
                 dist = abs((rym - 25) - nym)
@@ -1425,9 +1492,9 @@ class VSRecordsTask:
                 unmatched_ranks.append((rym, rval))
 
         row_records: List[list] = []
-        for idx, (nym, ntxt, _used) in enumerate(names):
+        for idx, (nym, ntxt, _used, nx1) in enumerate(names):
             if idx in paired_ranks:
-                row_records.append([nym, paired_ranks[idx], ntxt])
+                row_records.append([nym, paired_ranks[idx], ntxt, nx1])
                 continue
             has_score = any(nym - 20 <= sc[0] <= nym + 60 for sc in score_items)
             below_claimed = any(
@@ -1437,7 +1504,7 @@ class VSRecordsTask:
             if below_claimed:
                 continue
             if has_score or not score_items:
-                row_records.append([nym, None, ntxt])
+                row_records.append([nym, None, ntxt, nx1])
 
         # Korean OCR fallback for rank rows (or medal score rows) whose name was missed by CJK+EN OCR
         loaded_kr_img = img
@@ -1458,7 +1525,7 @@ class VSRecordsTask:
                 header_words=header_words,
             )
             if kr_name:
-                row_records.append([rym - 25.0, rval, kr_name])
+                row_records.append([rym - 25.0, rval, kr_name, 0])
 
         for sc in score_items:
             sym = sc[0]
@@ -1479,7 +1546,7 @@ class VSRecordsTask:
                 header_words=header_words,
             )
             if kr_name:
-                row_records.append([sym - 25.0, None, kr_name])
+                row_records.append([sym - 25.0, None, kr_name, 0])
 
         row_records.sort(key=lambda rec: rec[0])
         if not row_records:
@@ -1504,7 +1571,7 @@ class VSRecordsTask:
         loaded_img = img
         tried_lazy_load = False
         results: List[Tuple[int, str, Optional[float], Optional[str]]] = []
-        for nym, r, n in row_records:
+        for nym, r, n, nx1 in row_records:
             if r is None:
                 continue
             if rescan_contrib_badge:
@@ -1516,6 +1583,13 @@ class VSRecordsTask:
                     badge = cls._ocr_single_row_badge(loaded_img, nym, list_area, ocr_engine)
                     if badge:
                         n = f'{badge} {n}'
+            elif nx1 >= 308:
+                if loaded_img is None and img_loader is not None and not tried_lazy_load:
+                    tried_lazy_load = True
+                    loaded_img = img_loader()
+                rescanned_name = cls._ocr_single_row_name(loaded_img, nym, list_area, ocr_engine)
+                if rescanned_name and rescanned_name not in header_words and len(rescanned_name) > len(n):
+                    n = rescanned_name
             best_sc_idx = None
             best_sc_dist = None
             for sc_idx, (sym, _sval, _sraw, sc_used) in enumerate(score_items):

@@ -3237,6 +3237,73 @@ class TestSunContributeUnqualified(unittest.TestCase):
             )
         )
 
+    def test_shifted_right_name_rescan_recovers_dropped_leading_prefix(self):
+        img = np.zeros((1600, 900, 3), dtype=np.uint8)
+        loaded_count = {'n': 0}
+
+        def _loader():
+            loaded_count['n'] += 1
+            return img
+
+        class _NameRescanOCR:
+            def __init__(self):
+                self.calls = 0
+
+            def extract_items(self, image, scan_area=None):
+                self.calls += 1
+                # Tight padded name strip (~88px tall, center_y ~ 44)
+                return [('D pra', [18, 26, 117, 62], 1.0)]
+
+        # Daily: 'pra' at x1=319 triggers tight-crop rescan -> 'D pra'; 'KAC4NG' at x1=295 does not
+        precomputed_daily = [
+            ([319, 447, 379, 485], 'pra', 1.0),
+            ([700, 471, 844, 507], '2,140,750', 1.0),
+            ([295, 495, 653, 534], '[DGET] Alliance', 0.99),
+            ([295, 606, 418, 636], 'KAC4NG', 1.0),
+            ([698, 628, 844, 664], '1,380,000', 1.0),
+            ([295, 653, 651, 689], '[DGET] Alliance', 0.99),
+        ]
+        ocr_daily = _NameRescanOCR()
+        daily_rows = VSRecordsTask._extract_daily_rows(
+            img=None,
+            ocr_engine=ocr_daily,
+            precomputed_items=precomputed_daily,
+            img_loader=_loader,
+        )
+        self.assertEqual(
+            daily_rows,
+            [
+                ('D pra', 2140750.0, '2,140,750'),
+                ('KAC4NG', 1380000.0, '1,380,000'),
+            ],
+        )
+        self.assertEqual(ocr_daily.calls, 1)
+        self.assertEqual(loaded_count['n'], 1)
+
+        # Weekly ranked: same shifted-right rescan works on WEEKLY_LIST_AREA
+        precomputed_weekly = [
+            ([77, 460, 159, 519], '25', 1.0),
+            ([319, 447, 379, 485], 'pra', 1.0),
+            ([700, 471, 844, 507], '21,407,500', 1.0),
+            ([77, 618, 161, 677], '26', 1.0),
+            ([295, 606, 418, 636], 'KAC4NG', 1.0),
+            ([698, 628, 844, 664], '13,800,000', 1.0),
+        ]
+        ocr_weekly = _NameRescanOCR()
+        weekly_rows = VSRecordsTask._extract_ranked_rows(
+            img=None,
+            list_area=(0, 270, 900, 1215),
+            ocr_engine=ocr_weekly,
+            precomputed_items=precomputed_weekly,
+            img_loader=lambda: img,
+            rescan_contrib_badge=False,
+        )
+        self.assertEqual(
+            [(r, n, s) for r, n, s, _sr in weekly_rows],
+            [(25, 'D pra', 21407500.0), (26, 'KAC4NG', 13800000.0)],
+        )
+        self.assertEqual(ocr_weekly.calls, 1)
+
 
 if __name__ == '__main__':
     unittest.main()
