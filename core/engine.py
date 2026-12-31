@@ -12,7 +12,7 @@ import time
 import traceback
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
