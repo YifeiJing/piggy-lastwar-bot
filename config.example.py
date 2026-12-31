@@ -207,7 +207,7 @@ ACCOUNTS = [
     #                 'time': '12:00',       # JST (merges with VS daily at 12:00; runs right after VS)
     #                 'kind': 'members',
     #                 'teams': ['A', 'B'],
-    #                 'valid_until': '23:59',
+    #                 'valid_until_next_day': '20:00',  # Window: Thu 11:00 ~ Fri 20:00 JST
     #             },
     #             'fri_results': {
     #                 'weekdays': [5],       # ISO Friday

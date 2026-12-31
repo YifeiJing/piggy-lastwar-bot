@@ -1062,6 +1062,61 @@ class VSRecordsTask:
         return merged
 
     @classmethod
+    def _ocr_single_row_name_korean(
+        cls,
+        img: Optional[np.ndarray],
+        anchor_ym: float,
+        list_area: Tuple[int, int, int, int],
+        ocr_engine=None,
+        *,
+        y_pad_up: int = 75,
+        y_pad_down: int = 20,
+        x_range: Tuple[int, int] = (230, 600),
+        header_words: Optional[set] = None,
+    ) -> Optional[str]:
+        """Fallback OCR for a single VS row's commander name using RapidOCR Korean model.
+
+        Triggered only when a visible score/rank row has no matched name from the primary
+        Chinese+English OCR pass (e.g. pure Korean Hangul nicknames like '블랙 커피').
+        """
+        if not isinstance(img, np.ndarray) or img.ndim < 2:
+            return None
+        if ocr_engine is not None and not isinstance(ocr_engine, OCREngine):
+            return None
+        h, w = img.shape[:2]
+        lx1, ly1, lx2, ly2 = list_area
+        x1 = max(0, max(lx1, int(x_range[0])))
+        x2 = min(w, min(lx2, int(x_range[1])))
+        y1 = max(0, max(ly1, int(round(anchor_ym - y_pad_up))))
+        y2 = min(h, min(ly2, int(round(anchor_ym + y_pad_down))))
+        if x2 <= x1 + 20 or y2 <= y1 + 18:
+            return None
+        try:
+            kr_engine = OCREngine.shared_korean()
+            raw_items = kr_engine.extract_items(img, scan_area=(x1, y1, x2, y2), min_score=0.5)
+        except Exception:
+            return None
+        if not raw_items:
+            return None
+        skip_words = header_words or set()
+        candidates: List[Tuple[List[int], str]] = []
+        for txt, xyxy, _sc in raw_items:
+            s = str(txt or '').strip()
+            if not s or s in skip_words or s.startswith('[') or s.startswith('【'):
+                continue
+            candidates.append((list(xyxy), s))
+        merged = [
+            entry
+            for entry in cls._merge_name_fragments(candidates)
+            if entry[1] and entry[1] not in skip_words and not entry[1].startswith('[')
+        ]
+        if not merged:
+            return None
+        # Pick the topmost valid line (player name sits above any alliance sub-line)
+        merged.sort(key=lambda e: e[0])
+        return str(merged[0][1]).strip() or None
+
+    @classmethod
     def _ocr_single_row_score(
         cls,
         img: np.ndarray,
@@ -1253,6 +1308,8 @@ class VSRecordsTask:
         ]
 
         rows_with_y: List[Tuple[float, str, float, str]] = []
+        loaded_img = img
+        tried_lazy_load = False
         for sym, sval, sraw in scores:
             best_idx = None
             best_dist = None
@@ -1266,11 +1323,24 @@ class VSRecordsTask:
             if best_idx is not None:
                 names[best_idx][2] = True
                 rows_with_y.append((names[best_idx][0], names[best_idx][1], float(sval), sraw))
+            elif sym >= DAILY_LIST_AREA[1] + 50:
+                if loaded_img is None and img_loader is not None and not tried_lazy_load:
+                    tried_lazy_load = True
+                    loaded_img = img_loader()
+                kr_name = cls._ocr_single_row_name_korean(
+                    loaded_img,
+                    sym,
+                    DAILY_LIST_AREA,
+                    ocr_engine,
+                    y_pad_up=75,
+                    y_pad_down=20,
+                    header_words=header_words,
+                )
+                if kr_name:
+                    rows_with_y.append((sym - 25.0, kr_name, float(sval), sraw))
 
         # Fallback for unmatched player rows whose short score (e.g. single-digit '0') was missed on full-list OCR.
         matched_ys = [r[0] for r in rows_with_y]
-        loaded_img = img
-        tried_lazy_load = False
         for nym, ntxt, used in names:
             if used:
                 continue
@@ -1337,6 +1407,7 @@ class VSRecordsTask:
         ]
 
         paired_ranks = {}
+        unmatched_ranks: List[Tuple[float, int]] = []
         for rym, rval in rank_items:
             best_idx = None
             best_dist = None
@@ -1350,6 +1421,8 @@ class VSRecordsTask:
             if best_idx is not None:
                 paired_ranks[best_idx] = rval
                 names[best_idx][2] = True
+            else:
+                unmatched_ranks.append((rym, rval))
 
         row_records: List[list] = []
         for idx, (nym, ntxt, _used) in enumerate(names):
@@ -1365,6 +1438,48 @@ class VSRecordsTask:
                 continue
             if has_score or not score_items:
                 row_records.append([nym, None, ntxt])
+
+        # Korean OCR fallback for rank rows (or medal score rows) whose name was missed by CJK+EN OCR
+        loaded_kr_img = img
+        tried_kr_load = False
+        for rym, rval in unmatched_ranks:
+            if rym < list_area[1] + 40:
+                continue
+            if loaded_kr_img is None and img_loader is not None and not tried_kr_load:
+                tried_kr_load = True
+                loaded_kr_img = img_loader()
+            kr_name = cls._ocr_single_row_name_korean(
+                loaded_kr_img,
+                rym,
+                list_area,
+                ocr_engine,
+                y_pad_up=65,
+                y_pad_down=25,
+                header_words=header_words,
+            )
+            if kr_name:
+                row_records.append([rym - 25.0, rval, kr_name])
+
+        for sc in score_items:
+            sym = sc[0]
+            if sym < list_area[1] + 40:
+                continue
+            if any(rec[0] - 20 <= sym <= rec[0] + 65 for rec in row_records):
+                continue
+            if loaded_kr_img is None and img_loader is not None and not tried_kr_load:
+                tried_kr_load = True
+                loaded_kr_img = img_loader()
+            kr_name = cls._ocr_single_row_name_korean(
+                loaded_kr_img,
+                sym,
+                list_area,
+                ocr_engine,
+                y_pad_up=65,
+                y_pad_down=25,
+                header_words=header_words,
+            )
+            if kr_name:
+                row_records.append([sym - 25.0, None, kr_name])
 
         row_records.sort(key=lambda rec: rec[0])
         if not row_records:
@@ -1465,6 +1580,8 @@ class VSRecordsTask:
         ]
 
         rows_with_y: List[Tuple[float, str, float, str]] = []
+        loaded_img = img
+        tried_lazy_load = False
         for sym, sval, sraw in scores:
             best_idx = None
             best_dist = None
@@ -1478,10 +1595,23 @@ class VSRecordsTask:
             if best_idx is not None:
                 names[best_idx][2] = True
                 rows_with_y.append((names[best_idx][0], names[best_idx][1], float(sval), sraw))
+            elif sym >= CONTRIBUTE_LIST_AREA[1] + 40:
+                if loaded_img is None and img_loader is not None and not tried_lazy_load:
+                    tried_lazy_load = True
+                    loaded_img = img_loader()
+                kr_name = cls._ocr_single_row_name_korean(
+                    loaded_img,
+                    sym,
+                    CONTRIBUTE_LIST_AREA,
+                    ocr_engine,
+                    y_pad_up=65,
+                    y_pad_down=35,
+                    header_words=header_words,
+                )
+                if kr_name:
+                    rows_with_y.append((sym, kr_name, float(sval), sraw))
 
         # Fallback for unmatched rows whose short score (e.g. single-digit '0') was missed on full-list OCR.
-        loaded_img = img
-        tried_lazy_load = False
         for nym, ntxt, used in names:
             if used:
                 continue

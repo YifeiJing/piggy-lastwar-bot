@@ -829,7 +829,7 @@ class TestDSBTelegramMainAndSupervisor(unittest.TestCase):
         main_cfg = extract_account_dsb_config(main_acc, mode='main')
         self.assertTrue(main_cfg['enabled'])
         self.assertEqual(main_cfg['mail_lookback_hours'], 20.0)
-        self.assertEqual(main_cfg['schedule']['thu_members']['weekdays'], [4])
+        self.assertEqual(main_cfg['schedule']['thu_members']['weekdays'], [5])
         self.assertEqual(main_cfg['schedule']['thu_members']['time'], '04:30')
         self.assertEqual(main_cfg['schedule']['fri_results']['weekdays'], [6])
         self.assertEqual(main_cfg['schedule']['fri_results']['time'], '04:30')
@@ -1051,6 +1051,81 @@ class TestDSBSignupUnitAndOfflineOCR(unittest.TestCase):
             opts = task._extract_time_dropdown_options(img_060)
             self.assertEqual(len(opts), 3, f'Expected 3 time options, got {opts}')
             self.assertTrue(opts[0][1] < opts[1][1] < opts[2][1])
+
+    def test_real_members_registration_screenshots_and_merge(self):
+        """Offline calibration test for thu_members (registration) on real Thu 11:00~Fri 20:00 screenshots."""
+        from tasks.dsb_records_task import (
+            DSB_MEMBERS_BTN_AREA,
+            DSB_MEMBERS_TRIANGLE_COL_AREA,
+            TEMPLATE_DSB_MEMBERS_BTN,
+        )
+
+        # Unit test merge_members_pages (dedup + main before sub)
+        merged = DSBRecordsTask.merge_members_pages([
+            [
+                {'rank': 'R4', 'name': '随心Mitsui', 'power': '101.3', 'role': 'main'},
+                {'rank': 'R3', 'name': 'SubPlayer', 'power': '77.1', 'role': 'sub'},
+            ],
+            [
+                {'rank': 'R4', 'name': '随心Mitsui', 'power': '101.3', 'role': 'main'},
+                {'rank': 'R3', 'name': 'MainR3', 'power': '85.0', 'role': 'main'},
+            ],
+        ])
+        self.assertEqual(
+            merged,
+            [
+                {'name': '随心Mitsui', 'power': '101.3', 'role': 'main'},
+                {'name': 'MainR3', 'power': '85.0', 'role': 'main'},
+                {'name': 'SubPlayer', 'power': '77.1', 'role': 'sub'},
+            ],
+        )
+
+        files = [
+            'MuMu-20261231-120031-676.png',
+            'MuMu-20261231-120037-210.png',
+            'MuMu-20261231-120043-416.png',
+        ]
+        if not all(os.path.isfile(os.path.join(ASSETS_TMP_DIR, f)) for f in files):
+            self.skipTest('Real registration screenshots not present in assets/tmp')
+
+        from vision.ocr import OCREngine
+        ocr = OCREngine.shared()
+        with tempfile.TemporaryDirectory() as tmp:
+            task = DSBRecordsTask(
+                driver=None,
+                dsb_cfg={'enabled': True},
+                assets_dir=ASSETS_DIR,
+                dsb_output_dir=tmp,
+                state_path=os.path.join(tmp, 'state.json'),
+                ocr_engine=ocr,
+            )
+
+            # 1) 676 -> Team B selected; 210 -> Team A selected; 人員 button template matches on both
+            img_b = _read_img(os.path.join(ASSETS_TMP_DIR, 'MuMu-20261231-120031-676.png'))
+            img_a = _read_img(os.path.join(ASSETS_TMP_DIR, 'MuMu-20261231-120037-210.png'))
+            self.assertEqual(DSBRecordsTask._detect_selected_team_on_event_page(img_b), 'B')
+            self.assertEqual(DSBRecordsTask._detect_selected_team_on_event_page(img_a), 'A')
+            btn_tpl = os.path.join(ASSETS_DIR, TEMPLATE_DSB_MEMBERS_BTN)
+            self.assertTrue(os.path.isfile(btn_tpl))
+            self.assertIsNotNone(task.matcher.find_template(img_b, btn_tpl, threshold=0.78, scan_area=DSB_MEMBERS_BTN_AREA))
+            self.assertIsNotNone(task.matcher.find_template(img_a, btn_tpl, threshold=0.78, scan_area=DSB_MEMBERS_BTN_AREA))
+
+            # 2) 416 -> R5 collapsed ▲ detected, R4 expanded ▼ NOT detected; 3 R4 main cards parsed
+            img_m = _read_img(os.path.join(ASSETS_TMP_DIR, 'MuMu-20261231-120043-416.png'))
+            self.assertTrue(task._is_on_signup_modal(img_m))
+            collapsed = task._detect_collapsed_triangles(
+                img_m,
+                triangle_col_area=DSB_MEMBERS_TRIANGLE_COL_AREA,
+                safe_y_range=(535, 1365),
+            )
+            self.assertEqual(len(collapsed), 1, f'Expected only R5 collapsed ▲, got {collapsed}')
+            self.assertTrue(545 <= collapsed[0][1] <= 605)
+
+            rows, active_rk = DSBRecordsTask.parse_members_page(img_m, ocr_engine=ocr)
+            self.assertEqual(active_rk, 'R4')
+            self.assertEqual(len(rows), 3, f'Expected 3 R4 main members, got {rows}')
+            self.assertEqual([r['role'] for r in rows], ['main', 'main', 'main'])
+            self.assertEqual([r['power'] for r in rows], ['101.3', '86.8', '86.2'])
 
     def test_telegram_record_dsb_signup_routes_to_main_and_alt(self):
         import asyncio

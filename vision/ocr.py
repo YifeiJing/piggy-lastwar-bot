@@ -8,7 +8,7 @@ import time
 from typing import Iterable, List, Optional, Tuple
 
 import numpy as np
-from rapidocr import RapidOCR
+from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 
 
 def _crop_image(
@@ -77,11 +77,13 @@ class OCREngine:
     use and shared by every task and the engine loop."""
 
     _instance = None
+    _korean_instance = None
     _instance_lock = threading.Lock()
     verbose: bool = False
 
-    def __init__(self, verbose: Optional[bool] = None):
+    def __init__(self, verbose: Optional[bool] = None, params: Optional[dict] = None):
         self._ocr = None
+        self._params = dict(params) if params is not None else {'Global.use_cls': False}
         self._load_lock = threading.Lock()
         self._infer_lock = threading.Lock()
         if verbose is not None:
@@ -94,13 +96,28 @@ class OCREngine:
                 cls._instance = cls()
             return cls._instance
 
+    @classmethod
+    def shared_korean(cls) -> 'OCREngine':
+        """Lazy shared RapidOCR engine with Korean Hangul recognition (PP-OCRv5 mobile)."""
+        with cls._instance_lock:
+            if cls._korean_instance is None:
+                cls._korean_instance = cls(
+                    params={
+                        'Global.use_cls': False,
+                        'Rec.ocr_version': OCRVersion.PPOCRV5,
+                        'Rec.lang_type': LangRec.KOREAN,
+                        'Rec.model_type': ModelType.MOBILE,
+                    }
+                )
+            return cls._korean_instance
+
     def _engine(self) -> RapidOCR:
         if self._ocr is None:
             with self._load_lock:
                 if self._ocr is None:
                     # Game UI text is always upright; disable 180-deg angle cls
                     # so short timers like "00:00:46" aren't flipped to "97:00:00".
-                    self._ocr = RapidOCR(params={'Global.use_cls': False})
+                    self._ocr = RapidOCR(params=self._params)
         return self._ocr
 
     def _run_ocr(self, image):
