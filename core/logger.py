@@ -12,8 +12,6 @@ import time
 from datetime import datetime
 from typing import Optional
 
-import cv2
-
 try:
     import config as _config_mod
     LOG_DIR = getattr(
@@ -405,6 +403,7 @@ def save_capture(img, prefix: str = 'dig', capture_dir: Optional[str] = None) ->
         return None
     target_dir = CAPTURE_DIR if capture_dir is None else capture_dir
     try:
+        import cv2
         # Re-encode through imencode: JPEGs written by cv2.imwrite are rejected
         # by Telegram's image processor when sent later via /history.
         ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 85])

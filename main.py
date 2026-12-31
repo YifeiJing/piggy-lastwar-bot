@@ -17,7 +17,9 @@ from core.atomic_io import (
 )
 from core.adb_driver import AdbDriver
 from core.engine import BotEngine
+from core.ipc import read_ipc_env
 from core.logger import cleanup_old_files, prune_activity_db, setup_file_logging
+from core.main_ipc import MainIPCBridge
 from telegram_controller import EXIT_REBOOT, EXIT_REBOOT_START, TelegramController
 
 try:
@@ -50,7 +52,7 @@ def settings_path_for(uid: str) -> str:
 
 
 SUPERVISOR_PROTECTED_STOP_TIMEOUT = 480.0
-_PROTECTED_SUPERVISOR_TASKS = frozenset({'dig', 'learn_squads'})
+_PROTECTED_SUPERVISOR_TASKS = frozenset({'dig', 'learn_squads', 'shield', 'dsb_records'})
 
 
 def _supervisor_stop_flag_path() -> str:
@@ -87,7 +89,13 @@ def _active_protected_phase(engines, controller=None):
     for eng in (engines or {}).values():
         if _is_engine_protected(eng):
             cur = getattr(eng, 'current_task', None)
-            return 'screenshot' if cur == 'learn_squads' else 'dig'
+            if cur == 'learn_squads':
+                return 'screenshot'
+            if cur == 'shield':
+                return 'shield'
+            if cur == 'dsb_records':
+                return 'dsb_capture'
+            return 'dig'
     if _is_controller_capturing_screenshot(controller):
         return 'screenshot'
     return None
@@ -318,8 +326,31 @@ def main(argv=None) -> int:
             watcher_stop.wait(0.25)
 
     watcher_thread = None
+    ipc_cfg = read_ipc_env()
+    use_ipc_gateway = bool(ipc_cfg['token'] and ipc_cfg['main_port'])
     try:
-        if TELEGRAM_BOT_TOKEN:
+        if use_ipc_gateway:
+            controller = MainIPCBridge(
+                engines,
+                drivers,
+                ipc_token=ipc_cfg['token'],
+                main_port=ipc_cfg['main_port'],
+                tg_port=ipc_cfg['tg_port'],
+                auto_start=args.start,
+            )
+            for uid, eng in engines.items():
+                eng.set_notifier(lambda text, u=uid: controller.send_message(text, u))
+                eng.set_photo_notifier(lambda name, capture, u=uid: controller.send_capture(u, capture, name))
+                eng.set_image_notifier(lambda name, image, u=uid: controller.send_image(u, image, name))
+                eng.start()
+            watcher_thread = threading.Thread(
+                target=_supervisor_watcher,
+                name='supervisor-watcher',
+                daemon=True,
+            )
+            watcher_thread.start()
+            exit_code = controller.run() or 0
+        elif TELEGRAM_BOT_TOKEN:
             controller = TelegramController(engines, drivers, auto_start=args.start)
             for uid, eng in engines.items():
                 eng.set_notifier(lambda text, u=uid: controller.send_message(text, u))

@@ -62,6 +62,13 @@ from core.atomic_io import (
     remove_file_retry as _shared_remove_file_retry,
     write_stop_flag as _shared_write_stop_flag,
 )
+from core.ipc import (
+    ENV_IPC_TOKEN as _ENV_IPC_TOKEN,
+    ENV_MAIN_IPC_PORT as _ENV_MAIN_IPC_PORT,
+    ENV_TG_IPC_PORT as _ENV_TG_IPC_PORT,
+    allocate_loopback_port as _allocate_loopback_port,
+    generate_ipc_token as _generate_ipc_token,
+)
 from core.shield_schedule import (
     DEFAULT_SHIELD_PRE_WAIT_MINUTES,
     ShieldStateStore as _ShieldStateStore,
@@ -245,6 +252,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=ALT_REBOOT_DELAY_SECONDS,
         help=f'Seconds after main.py /reboot before alt_main.py relaunches (default: {ALT_REBOOT_DELAY_SECONDS:.0f}).',
     )
+    parser.add_argument(
+        '--no-tg',
+        action='store_true',
+        help='Do not supervise tg_gateway.py (falls back to in-process Telegram in main.py).',
+    )
     return parser.parse_args(argv)
 
 
@@ -369,6 +381,25 @@ def _has_alt_accounts(config_path: str) -> bool:
     if not accounts:
         return False
     return any(isinstance(acc, dict) and acc.get('mode') == 'alt' for acc in accounts)
+
+
+def _has_telegram_token(config_path: str) -> bool:
+    """Safely inspect config.py for a non-empty TELEGRAM_BOT_TOKEN."""
+    if not config_path:
+        return False
+    abs_path = os.path.abspath(config_path)
+    if not os.path.isfile(abs_path):
+        return False
+    try:
+        spec = importlib.util.spec_from_file_location('_supervisor_tg_config', abs_path)
+        if spec is None or spec.loader is None:
+            return False
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        token = getattr(mod, 'TELEGRAM_BOT_TOKEN', '')
+        return bool(str(token or '').strip())
+    except Exception:
+        return False
 
 
 def _remove_file_if_exists(path: str) -> None:
@@ -576,6 +607,17 @@ def _consume_reboot_flag_payload(flag_path: str):
 def _consume_reboot_flag(flag_path: str) -> bool:
     """Return True and remove flag_path if it exists on disk."""
     return _consume_reboot_flag_payload(flag_path) is not None
+
+
+def _consume_main_reboot_flag(flag_path: str):
+    """Return 'start' or 'paused' and remove main reboot trigger file if present, else None."""
+    payload = _consume_reboot_flag_payload(flag_path)
+    if payload is None:
+        return None
+    low = str(payload or '').strip().lower()
+    if low in ('start', 'auto', '-s', str(EXIT_REBOOT_START)):
+        return 'start'
+    return 'paused'
 
 
 def _parse_alt_trigger_args(payload: str) -> list:
@@ -1300,6 +1342,947 @@ def _format_duration(seconds: float) -> str:
     return f"{secs}s"
 
 
+class Supervisor:
+    """Manages supervised child processes (tg_gateway.py, main.py, alt_main.py)."""
+
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        spawn_child,
+        is_mocked_spawn: bool,
+        repo_root: str,
+        sleep_fn=time.sleep,
+        clock_fn=time.monotonic,
+        exists_fn=os.path.isfile,
+        has_alt_fn=None,
+        poll_interval: float = POLL_INTERVAL_SECONDS,
+        alt_reboot_delay: float = None,
+        alt_reboot_flag_path: str = None,
+        alt_next_run_path: str = None,
+        alt_error_retry_delay: float = ALT_ERROR_RETRY_DELAY_SECONDS,
+        now_epoch_fn=time.time,
+        alt_crash_report_fn=None,
+        alt_run_vs_flag_path: str = None,
+        alt_run_dsb_flag_path: str = None,
+        alt_reload_schedule_flag_path: str = None,
+        alt_shield_state_path: str = None,
+        alt_stop_flag_path: str = None,
+        main_stop_flag_path: str = None,
+        alt_busy_flag_path: str = None,
+        main_busy_flag_path: str = None,
+        enable_tg_gateway: bool = None,
+        has_tg_fn=None,
+        main_reboot_flag_path: str = None,
+        tg_stop_flag_path: str = None,
+        ipc_env: dict = None,
+    ) -> None:
+        self.args = args
+        self.spawn_child = spawn_child
+        self.is_mocked_spawn = bool(is_mocked_spawn)
+        self.repo_root = repo_root
+        self.sleep_fn = sleep_fn
+        self.clock_fn = clock_fn
+        self.exists_fn = exists_fn
+        self.has_alt_fn = has_alt_fn
+        self.has_tg_fn = has_tg_fn
+        self.now_epoch_fn = now_epoch_fn
+        self.alt_crash_report_fn = alt_crash_report_fn
+
+        self.main_script = os.path.join(repo_root, 'main.py')
+        self.alt_script = os.path.join(repo_root, 'alt_main.py')
+        self.tg_script = os.path.join(repo_root, 'tg_gateway.py')
+        self.config_path = os.path.join(repo_root, 'config.py')
+
+        default_main_dir = None if is_mocked_spawn else os.path.join(repo_root, 'logs')
+        default_alt_dir = None if is_mocked_spawn else os.path.join(repo_root, 'logs_alt')
+
+        self.flag_path = alt_reboot_flag_path or (
+            os.path.join(default_alt_dir, '.reboot_alt') if default_alt_dir else ''
+        )
+        self.run_vs_flag_path = alt_run_vs_flag_path or (
+            os.path.join(default_alt_dir, '.run_vs_records') if default_alt_dir else ''
+        )
+        self.run_dsb_flag_path = alt_run_dsb_flag_path or (
+            os.path.join(default_alt_dir, '.run_dsb_records') if default_alt_dir else ''
+        )
+        self.reload_schedule_flag_path = alt_reload_schedule_flag_path or (
+            os.path.join(default_alt_dir, '.reload_alt_schedule') if default_alt_dir else ''
+        )
+        self.next_run_path = alt_next_run_path or (
+            os.path.join(default_alt_dir, '.next_run') if default_alt_dir else ''
+        )
+        self.shield_state_path = (
+            alt_shield_state_path
+            if alt_shield_state_path is not None
+            else (os.path.join(default_alt_dir, 'shield_state.json') if default_alt_dir else '')
+        )
+        self.alt_stop_path = (
+            alt_stop_flag_path
+            if alt_stop_flag_path is not None
+            else (os.path.join(default_alt_dir, '.supervisor_stop') if default_alt_dir else '')
+        )
+        self.alt_busy_path = (
+            alt_busy_flag_path
+            if alt_busy_flag_path is not None
+            else (os.path.join(default_alt_dir, '.supervisor_busy') if default_alt_dir else '')
+        )
+        self.main_stop_path = (
+            main_stop_flag_path
+            if main_stop_flag_path is not None
+            else (os.path.join(default_main_dir, '.supervisor_stop') if default_main_dir else '')
+        )
+        self.main_busy_path = (
+            main_busy_flag_path
+            if main_busy_flag_path is not None
+            else (os.path.join(default_main_dir, '.supervisor_busy') if default_main_dir else '')
+        )
+        self.main_reboot_flag_path = (
+            main_reboot_flag_path
+            if main_reboot_flag_path is not None
+            else (os.path.join(default_main_dir, '.reboot_main') if default_main_dir else '')
+        )
+        self.tg_stop_path = (
+            tg_stop_flag_path
+            if tg_stop_flag_path is not None
+            else (os.path.join(default_main_dir, '.supervisor_stop_tg') if default_main_dir else '')
+        )
+
+        self.min_backoff = max(0.0, float(args.min_backoff))
+        self.max_backoff = max(self.min_backoff, float(args.max_backoff))
+        self.stable_seconds = max(0.0, float(args.stable_seconds))
+        self.poll_step = max(0.01, float(poll_interval))
+        self.error_retry_delay = max(0.0, float(alt_error_retry_delay))
+        if alt_reboot_delay is None:
+            self.alt_delay = max(0.0, float(getattr(args, 'alt_reboot_delay', ALT_REBOOT_DELAY_SECONDS)))
+        else:
+            self.alt_delay = max(0.0, float(alt_reboot_delay))
+
+        self.no_alt = bool(getattr(args, 'no_alt', False))
+        self.alt_only = bool(getattr(args, 'alt_only', False))
+        self.no_tg = bool(getattr(args, 'no_tg', False))
+        self._enable_tg_override = enable_tg_gateway
+        self._explicit_ipc_env = dict(ipc_env) if ipc_env is not None else None
+        self.ipc_env = {}
+
+        self.children = []
+        self.tg_child = None
+        self.main_child = None
+        self.alt_child = None
+        self.final_rc = 0
+        self.prev_after_sleep = None
+        self.last_log_cleanup_epoch = 0.0
+
+    def _resolve_tg_enabled(self) -> bool:
+        if self._enable_tg_override is not None:
+            return bool(self._enable_tg_override)
+        if self.no_tg:
+            return False
+        if self.is_mocked_spawn:
+            return False
+        tg_script_exists = bool(self.exists_fn(self.tg_script))
+        if not tg_script_exists:
+            return False
+        if self.has_tg_fn is not None:
+            return bool(self.has_tg_fn(self.config_path))
+        return bool(self.exists_fn(self.config_path)) and _has_telegram_token(self.config_path)
+
+    def _setup_ipc_env(self) -> None:
+        if self._explicit_ipc_env is not None:
+            self.ipc_env = dict(self._explicit_ipc_env)
+            return
+        self.ipc_env = {
+            _ENV_IPC_TOKEN: _generate_ipc_token(),
+            _ENV_MAIN_IPC_PORT: str(_allocate_loopback_port()),
+            _ENV_TG_IPC_PORT: str(_allocate_loopback_port()),
+        }
+
+    def _run_alt_crash_report(self, script_path: str, rc: int) -> None:
+        if self.alt_crash_report_fn is not None:
+            try:
+                self.alt_crash_report_fn(script_path, rc)
+            except Exception as exc:
+                _log(f"[alt] Crash report callback failed ({exc}).")
+        elif not self.is_mocked_spawn:
+            _default_alt_crash_report(script_path, rc, self.repo_root)
+
+    def _build_children(self) -> bool:
+        alt_script_exists = bool(self.exists_fn(self.alt_script))
+        if self.has_alt_fn is not None:
+            alt_configured = bool(self.has_alt_fn(self.config_path))
+        else:
+            alt_configured = bool(self.exists_fn(self.config_path)) and _has_alt_accounts(self.config_path)
+        alt_ready = alt_script_exists and alt_configured
+
+        tg_enabled = self._resolve_tg_enabled()
+        if tg_enabled:
+            self._setup_ipc_env()
+            self.tg_child = _ChildState(
+                name='tg',
+                script_path=self.tg_script,
+                handles_reboot_codes=False,
+                auto_start=False,
+                backoff=self.min_backoff,
+                stop_flag_path=self.tg_stop_path,
+                busy_flag_path='',
+            )
+            self.children.append(self.tg_child)
+        elif self.no_tg:
+            _log('[tg] tg_gateway supervision disabled (--no-tg).')
+
+        if self.alt_only:
+            if not alt_ready:
+                _log(
+                    "[alt] --alt-only requested, but alt_main.py or a 'mode': 'alt' "
+                    "account in config.py was not found — exiting 1."
+                )
+                return False
+            self.alt_child = _ChildState(
+                name='alt',
+                script_path=self.alt_script,
+                handles_reboot_codes=False,
+                auto_start=False,
+                backoff=self.min_backoff,
+                stop_flag_path=self.alt_stop_path,
+                busy_flag_path=self.alt_busy_path,
+            )
+            self.children.append(self.alt_child)
+            return True
+
+        self.main_child = _ChildState(
+            name='main',
+            script_path=self.main_script,
+            handles_reboot_codes=True,
+            auto_start=bool(self.args.start),
+            backoff=self.min_backoff,
+            stop_flag_path=self.main_stop_path,
+            busy_flag_path=self.main_busy_path,
+        )
+        self.children.append(self.main_child)
+
+        if self.no_alt:
+            _log('[alt] Alt supervision disabled (--no-alt).')
+        elif alt_ready:
+            self.alt_child = _ChildState(
+                name='alt',
+                script_path=self.alt_script,
+                handles_reboot_codes=False,
+                auto_start=False,
+                backoff=self.min_backoff,
+                stop_flag_path=self.alt_stop_path,
+                busy_flag_path=self.alt_busy_path,
+            )
+            self.children.append(self.alt_child)
+        else:
+            _log("[alt] Skipping alt supervision (alt_main.py missing or no 'mode': 'alt' account in config.py).")
+        return True
+
+    def _startup(self) -> bool:
+        if _LOG_FILE_PATH:
+            removed_logs = _cleanup_old_supervisor_logs(_LOG_FILE_PATH, now=self.now_epoch_fn())
+            if removed_logs > 0:
+                _log(
+                    f"Cleanup: removed {removed_logs} rotated supervisor log(s) older than "
+                    f"{int(SUPERVISOR_LOG_RETENTION_DAYS)} days."
+                )
+        _log(
+            f"Supervisor started (pid={os.getpid()}, start={bool(getattr(self.args, 'start', False))}, "
+            f"no_alt={self.no_alt}, alt_only={self.alt_only}, no_tg={self.no_tg})."
+        )
+        self.last_log_cleanup_epoch = float(self.now_epoch_fn())
+
+        if not self._build_children():
+            return False
+
+        for child in self.children:
+            _clear_child_stop_and_busy_flags(child)
+
+        if _consume_reboot_flag(self.flag_path):
+            _log('[alt] Removed stale .reboot_alt trigger file at startup.')
+        if _consume_run_vs_flag(self.run_vs_flag_path) is not None:
+            _log('[alt] Removed stale .run_vs_records trigger file at startup.')
+        if _consume_run_dsb_flag(self.run_dsb_flag_path) is not None:
+            _log('[alt] Removed stale .run_dsb_records trigger file at startup.')
+        if _consume_reboot_flag(self.reload_schedule_flag_path):
+            _log('[alt] Removed stale .reload_alt_schedule trigger file at startup.')
+        if _consume_main_reboot_flag(self.main_reboot_flag_path) is not None:
+            _log('[main] Removed stale .reboot_main trigger file at startup.')
+
+        startup_snap = _read_next_run_json_once(self.next_run_path)
+        missed_pin_startup = _find_recently_missed_pin_entry(
+            self.next_run_path, now_epoch_fn=self.now_epoch_fn, _preloaded=startup_snap
+        )
+        removed_n, remaining_n = _prune_expired_scheduled_runs(
+            self.next_run_path, now_epoch_fn=self.now_epoch_fn, _preloaded=startup_snap
+        )
+        if removed_n > 0 or remaining_n > 0:
+            _log(
+                f"[alt] Checked .next_run at startup: removed {removed_n} expired slot(s), "
+                f"{remaining_n} future slot(s) kept."
+            )
+        if (not self.alt_only) and self.alt_child is not None and self.alt_delay > 0.0:
+            eff_gap = _load_alt_merge_gap_seconds(self.config_path)
+            post_prune_snap = (
+                startup_snap
+                if (removed_n == 0 and remaining_n > 0)
+                else (('missing', None) if remaining_n == 0 else _read_next_run_json_once(self.next_run_path))
+            )
+            if missed_pin_startup is not None:
+                eff_delay = REBOOT_SETTLE_SECONDS
+                now_ep = float(self.now_epoch_fn())
+                target_ts = now_ep + eff_delay
+                _record_reboot_schedule_entry(
+                    self.next_run_path,
+                    target_ts=target_ts,
+                    now_epoch=now_ep,
+                    merge_gap_seconds=eff_gap,
+                    base_delay=eff_delay,
+                    missed_pin_reason=missed_pin_startup['reason'],
+                    force_pin=True,
+                    _preloaded=post_prune_snap,
+                )
+                self.alt_child.wait_remaining = eff_delay
+                self.alt_child.scheduled_run_at = target_ts
+                missed_ts_str = datetime.fromtimestamp(missed_pin_startup['ts']).strftime('%H:%M:%S')
+                reason_label = missed_pin_startup['reason'] or 'pinned slot'
+                _log(
+                    f"[alt] Recently missed pinned slot '{reason_label}' at {missed_ts_str} "
+                    f"— shortening alt launch delay to {eff_delay:.0f}s."
+                )
+            else:
+                eff_delay, merged_run_at = _resolve_alt_reboot_wait(
+                    self.alt_delay,
+                    self.next_run_path,
+                    now_epoch_fn=self.now_epoch_fn,
+                    merge_gap_seconds=eff_gap,
+                    _preloaded=post_prune_snap,
+                )
+                now_ep = float(self.now_epoch_fn())
+                target_ts = merged_run_at if merged_run_at is not None else (now_ep + eff_delay)
+                _record_reboot_schedule_entry(
+                    self.next_run_path,
+                    target_ts=target_ts,
+                    now_epoch=now_ep,
+                    merge_gap_seconds=eff_gap,
+                    base_delay=self.alt_delay,
+                    _preloaded=post_prune_snap,
+                )
+                self.alt_child.wait_remaining = eff_delay
+                self.alt_child.scheduled_run_at = target_ts
+                if merged_run_at is not None:
+                    merged_ts_str = datetime.fromtimestamp(merged_run_at).strftime('%H:%M:%S')
+                    _log(
+                        f"[alt] Delaying initial alt_main.py launch by {eff_delay:.0f}s "
+                        f"({_format_duration(eff_delay)}) — merged with nearby .next_run slot "
+                        f"at {merged_ts_str} (base {self.alt_delay:.0f}s)."
+                    )
+                else:
+                    _log(f"[alt] Delaying initial alt_main.py launch by {self.alt_delay:.0f}s after main starts.")
+        return True
+
+    def _handle_linked_alt_reboot(self) -> None:
+        alt_child = self.alt_child
+        if alt_child is None:
+            return
+        linked_snap = _read_next_run_json_once(self.next_run_path)
+        missed_pin_linked = _find_recently_missed_pin_entry(
+            self.next_run_path, now_epoch_fn=self.now_epoch_fn, _preloaded=linked_snap
+        )
+        removed_n, remaining_n = _prune_expired_scheduled_runs(
+            self.next_run_path, now_epoch_fn=self.now_epoch_fn, _preloaded=linked_snap
+        )
+        if removed_n > 0:
+            _log(
+                f"[alt] Pruned {removed_n} expired slot(s) from .next_run "
+                f"({remaining_n} future slot(s) kept)."
+            )
+        _stop_child(alt_child, clock_fn=self.clock_fn, sleep_fn=self.sleep_fn)
+        alt_child.active = True
+        alt_child.backoff = self.min_backoff
+        alt_child.stopping_started_at = None
+        alt_child.stopping_until = None
+        alt_child.pending_restart_args = None
+        base_wait = REBOOT_SETTLE_SECONDS + self.alt_delay
+        if self.alt_delay > 0.0 and missed_pin_linked is not None:
+            eff_gap = _load_alt_merge_gap_seconds(self.config_path)
+            eff_wait = REBOOT_SETTLE_SECONDS
+            now_ep = float(self.now_epoch_fn())
+            target_ts = now_ep + eff_wait
+            _record_reboot_schedule_entry(
+                self.next_run_path,
+                target_ts=target_ts,
+                now_epoch=now_ep,
+                merge_gap_seconds=eff_gap,
+                base_delay=eff_wait,
+                missed_pin_reason=missed_pin_linked['reason'],
+                force_pin=True,
+            )
+            alt_child.wait_remaining = eff_wait
+            alt_child.scheduled_run_at = target_ts
+            alt_child.next_launch_args = (
+                list(alt_child.pending_shield_args or ['--activate-shield'])
+                if alt_child.pending_shield_request
+                else []
+            )
+            alt_child.error_retry_count = 0
+            missed_ts_str = datetime.fromtimestamp(missed_pin_linked['ts']).strftime('%H:%M:%S')
+            reason_label = missed_pin_linked['reason'] or 'pinned slot'
+            _log(
+                f"[alt] Recently missed pinned slot '{reason_label}' at {missed_ts_str} "
+                f"— shortening linked alt launch delay to {eff_wait:.0f}s."
+            )
+            return
+
+        if self.alt_delay > 0.0:
+            eff_gap = _load_alt_merge_gap_seconds(self.config_path)
+            post_stop_snap = _read_next_run_json_once(self.next_run_path)
+            eff_wait, merged_run_at = _resolve_alt_reboot_wait(
+                base_wait,
+                self.next_run_path,
+                now_epoch_fn=self.now_epoch_fn,
+                merge_gap_seconds=eff_gap,
+                _preloaded=post_stop_snap,
+            )
+            now_ep = float(self.now_epoch_fn())
+            target_ts = merged_run_at if merged_run_at is not None else (now_ep + eff_wait)
+            _record_reboot_schedule_entry(
+                self.next_run_path,
+                target_ts=target_ts,
+                now_epoch=now_ep,
+                merge_gap_seconds=eff_gap,
+                base_delay=base_wait,
+                _preloaded=post_stop_snap,
+            )
+        else:
+            eff_wait, merged_run_at, target_ts = base_wait, None, None
+        alt_child.wait_remaining = eff_wait
+        alt_child.scheduled_run_at = target_ts
+        alt_child.next_launch_args = (
+            list(alt_child.pending_shield_args or ['--activate-shield'])
+            if alt_child.pending_shield_request
+            else []
+        )
+        alt_child.error_retry_count = 0
+        if merged_run_at is not None:
+            merged_ts_str = datetime.fromtimestamp(merged_run_at).strftime('%H:%M:%S')
+            _log(
+                f"[alt] Linked reboot with main — relaunching in "
+                f"{eff_wait:.0f}s ({_format_duration(eff_wait)}), "
+                f"merged with nearby .next_run slot at {merged_ts_str} "
+                f"(base {self.alt_delay:.0f}s)."
+            )
+        else:
+            _log(
+                f"[alt] Linked reboot with main — relaunching in "
+                f"{self.alt_delay:.0f}s after main starts."
+            )
+
+    def _poll_triggers(self) -> None:
+        main_reboot_mode = _consume_main_reboot_flag(self.main_reboot_flag_path)
+        if main_reboot_mode is not None:
+            if self.main_child is not None:
+                is_auto = (main_reboot_mode == 'start')
+                target = '-s' if is_auto else 'paused'
+                _log(
+                    f"[main] Reboot trigger detected (.reboot_main={main_reboot_mode}) — "
+                    f"relaunching main.py ({target})."
+                )
+                self.main_child.auto_start = is_auto
+                _begin_graceful_stop(
+                    self.main_child,
+                    [],
+                    clock_fn=self.clock_fn,
+                    sleep_fn=self.sleep_fn,
+                    min_backoff=self.min_backoff,
+                )
+                self._handle_linked_alt_reboot()
+            else:
+                _log('[main] Reboot trigger detected (.reboot_main), but main.py is not supervised — ignoring.')
+
+        trigger_payload = _consume_reboot_flag_payload(self.flag_path)
+        vs_trigger = _consume_run_vs_flag(self.run_vs_flag_path)
+        dsb_trigger = _consume_run_dsb_flag(self.run_dsb_flag_path)
+        reload_schedule_triggered = _consume_reboot_flag(self.reload_schedule_flag_path)
+        if trigger_payload is not None or vs_trigger is not None or dsb_trigger is not None:
+            launch_args = []
+            if trigger_payload is not None:
+                launch_args.extend(_parse_alt_trigger_args(trigger_payload))
+            if vs_trigger is not None:
+                vs_slot, vs_target_day, vs_is_test = vs_trigger
+                launch_args.extend(['--run-vs-records', vs_slot])
+                if vs_target_day:
+                    launch_args.extend(['--vs-target-day', vs_target_day])
+                if vs_is_test:
+                    launch_args.append('--vs-test')
+            if dsb_trigger is not None:
+                dsb_slot, dsb_is_test, dsb_teams = dsb_trigger
+                launch_args.extend(['--run-dsb-records', dsb_slot])
+                if dsb_teams:
+                    launch_args.extend(['--dsb-teams', ','.join(dsb_teams)])
+                if dsb_is_test:
+                    launch_args.append('--dsb-test')
+
+            trigger_names = []
+            if trigger_payload is not None:
+                trigger_names.append('.reboot_alt')
+            if vs_trigger is not None:
+                trigger_names.append('.run_vs_records')
+            if dsb_trigger is not None:
+                trigger_names.append('.run_dsb_records')
+            trigger_label = '+'.join(trigger_names)
+
+            if dsb_trigger is not None and vs_trigger is None and trigger_payload is None:
+                label = 'DSB Records'
+            elif vs_trigger is not None and trigger_payload is None:
+                label = 'VS Records'
+            else:
+                label = 'Reboot'
+
+            if self.alt_child is not None:
+                args_str = ' '.join(launch_args)
+                _log(
+                    f"[alt] {label} trigger detected ({trigger_label}) — restarting "
+                    f"alt_main.py {args_str} without touching main."
+                )
+                removed_n, remaining_n = _prune_expired_scheduled_runs(
+                    self.next_run_path, now_epoch_fn=self.now_epoch_fn, strip_reboot=True
+                )
+                if removed_n > 0:
+                    _log(
+                        f"[alt] Pruned {removed_n} expired slot(s) from .next_run "
+                        f"({remaining_n} future slot(s) kept)."
+                    )
+                if '--activate-shield' in launch_args:
+                    self.alt_child.pending_shield_request = True
+                    self.alt_child.pending_shield_args = (
+                        _extract_shield_launch_args(launch_args) or ['--activate-shield']
+                    )
+                    self.alt_child.shield_retry_not_before = 0.0
+                    self.alt_child.shield_backoff_attempts = 0
+                _begin_graceful_stop(
+                    self.alt_child,
+                    launch_args,
+                    clock_fn=self.clock_fn,
+                    sleep_fn=self.sleep_fn,
+                    min_backoff=self.min_backoff,
+                )
+            else:
+                _log(f"[alt] {label} trigger detected ({trigger_label}), but alt_main.py is not supervised — ignoring.")
+        elif reload_schedule_triggered:
+            if self.alt_child is not None:
+                if self.alt_child.proc is None and self.alt_child.active:
+                    scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
+                        self.next_run_path,
+                        now_epoch_fn=self.now_epoch_fn,
+                        merge_gap_seconds=_load_alt_merge_gap_seconds(self.config_path),
+                    )
+                    if scheduled_delay is None:
+                        delay = _load_alt_interval_seconds(self.config_path)
+                    else:
+                        delay = scheduled_delay
+                    self.alt_child.wait_remaining = delay
+                    self.alt_child.scheduled_run_at = next_run_at
+                    self.alt_child.error_retry_count = 0
+                    self.alt_child.next_launch_args = []
+                    queue_note = f", {queue_len} queued" if queue_len > 1 else ''
+                    _log(
+                        f"[alt] Schedule reload trigger detected (.reload_alt_schedule) — "
+                        f"next run rescheduled in {delay:.0f}s ({_format_duration(delay)}{queue_note})."
+                    )
+                else:
+                    _log(
+                        '[alt] Schedule reload trigger detected (.reload_alt_schedule), '
+                        'but alt_main.py is currently running or inactive — ignoring.'
+                    )
+            else:
+                _log(
+                    '[alt] Schedule reload trigger detected (.reload_alt_schedule), '
+                    'but alt_main.py is not supervised — ignoring.'
+                )
+
+    def _poll_graceful_stops(self, now: float) -> None:
+        for child in self.children:
+            if not (child.active and child.proc is not None and child.stopping_until is not None):
+                continue
+            rc = child.proc.poll()
+            if rc is None:
+                phase = _read_busy_phase(child.busy_flag_path)
+                if phase in _PROTECTED_BUSY_PHASES:
+                    child.stopping_until = max(
+                        child.stopping_until,
+                        min(now + 10.0, child.stopping_started_at + SUPERVISOR_PROTECTED_STOP_TIMEOUT),
+                    )
+                if now >= child.stopping_until:
+                    _log(f"[{child.name}] Graceful stop timed out — terminating child.")
+                    _terminate_and_kill([child], clock_fn=self.clock_fn)
+                    rc = -15
+            if rc is not None:
+                child.proc = None
+                _clear_child_stop_and_busy_flags(child)
+                if (
+                    child.name == 'alt'
+                    and int(rc) == EXIT_ALT_RESCHEDULE
+                    and '--activate-shield' in (child.last_launch_args or [])
+                ):
+                    child.pending_shield_request = False
+                    child.pending_shield_args = []
+                    child.shield_retry_not_before = 0.0
+                    child.shield_backoff_attempts = 0
+                restart_args = list(child.pending_restart_args or [])
+                child.stopping_started_at = None
+                child.stopping_until = None
+                child.pending_restart_args = None
+                child.active = True
+                child.backoff = self.min_backoff
+                child.error_retry_count = 0
+                child.scheduled_run_at = None
+                child.next_launch_args = restart_args
+                child.wait_remaining = (
+                    0.0 if '--activate-shield' in restart_args else REBOOT_SETTLE_SECONDS
+                )
+
+    def _promote_due_alt_shield(self, now: float) -> None:
+        alt_child = self.alt_child
+        if alt_child is None or not alt_child.active:
+            return
+        due_shield = bool(self.shield_state_path) and _has_due_alt_shield(
+            self.config_path, self.shield_state_path, self.now_epoch_fn(), allow_pre_wait=False
+        )
+        if not (due_shield or alt_child.pending_shield_request):
+            return
+        skip_shield_promo = (
+            alt_child.error_retry_count > 0
+            or now < alt_child.shield_retry_not_before
+            or _has_blocking_alt_defer(self.next_run_path, self.now_epoch_fn())
+        )
+        if skip_shield_promo:
+            return
+        if alt_child.proc is None:
+            if alt_child.pending_shield_request:
+                desired_shield_args = list(alt_child.pending_shield_args or ['--activate-shield'])
+                if '--activate-shield' not in alt_child.next_launch_args:
+                    alt_child.next_launch_args = list(alt_child.next_launch_args) + desired_shield_args
+                if alt_child.wait_remaining > 0.0 or alt_child.scheduled_run_at is not None:
+                    _log(
+                        f"[alt] Manual shield requested — "
+                        f"launching alt_main.py {' '.join(desired_shield_args)} immediately."
+                    )
+            else:
+                if alt_child.wait_remaining > 0.0 or alt_child.scheduled_run_at is not None:
+                    _log(
+                        '[alt] Scheduled shield slot due and alt not yet shielded — '
+                        'launching alt_main.py immediately.'
+                    )
+            alt_child.wait_remaining = 0.0
+            alt_child.scheduled_run_at = None
+        elif (
+            '--activate-shield' not in (alt_child.last_launch_args or [])
+            and alt_child.stopping_until is None
+            and alt_child.pending_shield_request
+        ):
+            _begin_graceful_stop(
+                alt_child,
+                list(alt_child.pending_shield_args or ['--activate-shield']),
+                clock_fn=self.clock_fn,
+                sleep_fn=self.sleep_fn,
+                min_backoff=self.min_backoff,
+            )
+
+    def _launch_ready_children(self) -> None:
+        for child in self.children:
+            if not (child.active and child.proc is None and child.wait_remaining <= 0.0):
+                continue
+            if child.name == 'alt' and child.scheduled_run_at is not None:
+                rem_count = _pop_scheduled_run(
+                    self.next_run_path,
+                    target_run_at=child.scheduled_run_at,
+                    now_epoch_fn=self.now_epoch_fn,
+                )
+                _log(
+                    f"[alt] Consumed scheduled launch slot "
+                    f"({rem_count} future slot(s) remaining in .next_run)."
+                )
+                child.scheduled_run_at = None
+            _clear_child_stop_and_busy_flags(child)
+            cmd = child.build_cmd()
+            env = os.environ.copy()
+            env['BOT_SUPERVISED'] = '1'
+            if child.name == 'alt':
+                env['BOT_ALT_RETRY_NUM'] = str(child.error_retry_count)
+            if self.ipc_env and child.name in ('tg', 'main'):
+                env.update(self.ipc_env)
+            _log(f"[{child.name}] Launching {child.launch_label()}: {' '.join(cmd)}")
+            child.started_at = self.clock_fn()
+            child.proc = self.spawn_child(cmd, self.repo_root, env)
+            child.last_launch_args = list(child.next_launch_args)
+            child.next_launch_args = []
+
+    def _handle_alt_exit(self, child: _ChildState, rc: int, uptime: float, script_name: str) -> None:
+        if rc == EXIT_ALT_RESCHEDULE:
+            child.error_retry_count = 0
+            child.shield_backoff_attempts = 0
+            child.shield_retry_not_before = 0.0
+            if '--activate-shield' in (child.last_launch_args or []):
+                child.pending_shield_request = False
+                child.pending_shield_args = []
+            scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
+                self.next_run_path,
+                now_epoch_fn=self.now_epoch_fn,
+                merge_gap_seconds=_load_alt_merge_gap_seconds(self.config_path),
+            )
+            delay = self.min_backoff if scheduled_delay is None else scheduled_delay
+            child.active = True
+            child.backoff = self.min_backoff
+            child.wait_remaining = delay
+            child.scheduled_run_at = next_run_at
+            queue_note = f", {queue_len} queued" if queue_len > 1 else ''
+            _log(
+                f"[{child.name}] {script_name} completed cycle (code={rc}, uptime={uptime:.1f}s) — "
+                f"next run scheduled in {delay:.0f}s ({_format_duration(delay)}{queue_note})."
+            )
+            return
+
+        is_error_retry = (rc == EXIT_ALT_ERROR_RETRY)
+        if not is_error_retry:
+            self._run_alt_crash_report(child.script_path, rc)
+            if self.args.no_crash_restart:
+                _log(
+                    f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
+                    f"--no-crash-restart set; stopping {child.name}."
+                )
+                child.active = False
+                if self.final_rc == 0:
+                    self.final_rc = rc
+                return
+
+        verb = 'exited with error' if is_error_retry else 'crashed'
+        if child.error_retry_count < ALT_ERROR_MAX_RETRIES:
+            child.error_retry_count += 1
+            child.active = True
+            child.backoff = self.min_backoff
+            child.wait_remaining = self.error_retry_delay
+            child.scheduled_run_at = None
+            _log(
+                f"[{child.name}] {script_name} {verb} (code={rc}, uptime={uptime:.1f}s) — "
+                f"retrying ({child.error_retry_count}/{ALT_ERROR_MAX_RETRIES}) "
+                f"in {self.error_retry_delay:.1f}s."
+            )
+            _prepare_alt_retry_args(child, now_epoch_fn=self.now_epoch_fn)
+            return
+
+        child.error_retry_count = 0
+        shield_involved = (
+            child.pending_shield_request
+            or ('--activate-shield' in (child.last_launch_args or []))
+            or (
+                bool(self.shield_state_path)
+                and _has_due_alt_shield(
+                    self.config_path, self.shield_state_path, self.now_epoch_fn(), allow_pre_wait=False
+                )
+            )
+        )
+        if shield_involved:
+            child.pending_shield_request = False
+            child.pending_shield_args = []
+            child.shield_backoff_attempts += 1
+            backoff_s = (300.0, 900.0, 3600.0)[min(child.shield_backoff_attempts - 1, 2)]
+            child.shield_retry_not_before = self.clock_fn() + max(self.error_retry_delay, backoff_s)
+        scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
+            self.next_run_path,
+            now_epoch_fn=self.now_epoch_fn,
+            merge_gap_seconds=_load_alt_merge_gap_seconds(self.config_path),
+        )
+        if scheduled_delay is None:
+            delay = _load_alt_interval_seconds(self.config_path)
+        else:
+            delay = scheduled_delay
+        child.active = True
+        child.backoff = self.min_backoff
+        child.wait_remaining = delay
+        child.scheduled_run_at = next_run_at
+        queue_note = f", {queue_len} queued" if queue_len > 1 else ''
+        _log(
+            f"[{child.name}] {script_name} {verb} again "
+            f"(code={rc}, uptime={uptime:.1f}s; retry "
+            f"{ALT_ERROR_MAX_RETRIES}/{ALT_ERROR_MAX_RETRIES} exhausted) — "
+            f"next run scheduled in {delay:.0f}s ({_format_duration(delay)}{queue_note})."
+        )
+
+    def _poll_child_exits(self) -> None:
+        for child in self.children:
+            if not (child.active and child.proc is not None):
+                continue
+            rc = child.proc.poll()
+            if rc is None:
+                continue
+
+            rc = int(rc)
+            child.proc = None
+            _clear_child_stop_and_busy_flags(child)
+            uptime = max(0.0, self.clock_fn() - child.started_at)
+            script_name = os.path.basename(child.script_path)
+
+            if rc == 0:
+                if child.name == 'alt' and '--activate-shield' in (child.last_launch_args or []):
+                    child.pending_shield_request = False
+                    child.pending_shield_args = []
+                    child.shield_retry_not_before = 0.0
+                _log(
+                    f"[{child.name}] {script_name} exited cleanly "
+                    f"(code=0, uptime={uptime:.1f}s) — not restarting."
+                )
+                child.active = False
+                continue
+
+            if child.handles_reboot_codes and rc in (EXIT_REBOOT, EXIT_REBOOT_START):
+                is_auto = (rc == EXIT_REBOOT_START)
+                label = 'Reboot with auto-start' if is_auto else 'Reboot'
+                target = '-s' if is_auto else 'paused'
+                _log(
+                    f"[{child.name}] {label} requested (code={rc}, uptime={uptime:.1f}s) — "
+                    f"relaunching {target} in {REBOOT_SETTLE_SECONDS:.1f}s."
+                )
+                child.auto_start = is_auto
+                child.backoff = self.min_backoff
+                child.wait_remaining = REBOOT_SETTLE_SECONDS
+                self._handle_linked_alt_reboot()
+                continue
+
+            if child.name == 'tg' and rc in (EXIT_REBOOT, EXIT_REBOOT_START):
+                _log(
+                    f"[{child.name}] Reboot requested (code={rc}, uptime={uptime:.1f}s) — "
+                    f"relaunching {script_name} in {REBOOT_SETTLE_SECONDS:.1f}s without touching main/alt."
+                )
+                child.backoff = self.min_backoff
+                child.wait_remaining = REBOOT_SETTLE_SECONDS
+                continue
+
+            if child.name == 'alt':
+                self._handle_alt_exit(child, rc, uptime, script_name)
+                continue
+
+            if self.args.no_crash_restart:
+                _log(
+                    f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
+                    f"--no-crash-restart set; stopping {child.name}."
+                )
+                child.active = False
+                if self.final_rc == 0 or child.name == 'main':
+                    self.final_rc = rc
+                continue
+
+            if uptime >= self.stable_seconds:
+                child.backoff = self.min_backoff
+
+            delay = child.backoff
+            if child.handles_reboot_codes:
+                mode_label = 'auto-start (-s)' if child.auto_start else 'paused'
+                _log(
+                    f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
+                    f"restarting ({mode_label}) in {delay:.1f}s."
+                )
+            else:
+                _log(
+                    f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
+                    f"restarting in {delay:.1f}s."
+                )
+            child.backoff = min(child.backoff * 2.0, self.max_backoff)
+            child.wait_remaining = delay
+
+    def run(self) -> int:
+        if not self._startup():
+            return 1
+
+        try:
+            while True:
+                now = self.clock_fn()
+                if self.prev_after_sleep is not None:
+                    work_dt = max(0.0, now - self.prev_after_sleep)
+                    for child in self.children:
+                        if child.active and child.proc is None and child.wait_remaining > 0.0:
+                            child.wait_remaining = max(0.0, child.wait_remaining - work_dt)
+                pre_wait = {
+                    child: child.wait_remaining
+                    for child in self.children
+                    if child.active and child.proc is None and child.wait_remaining > 0.0
+                }
+
+                if _LOG_FILE_PATH:
+                    cur_ep = float(self.now_epoch_fn())
+                    if cur_ep - self.last_log_cleanup_epoch >= SUPERVISOR_LOG_CLEANUP_INTERVAL_SECONDS:
+                        self.last_log_cleanup_epoch = cur_ep
+                        removed_logs = _cleanup_old_supervisor_logs(_LOG_FILE_PATH, now=cur_ep)
+                        if removed_logs > 0:
+                            _log(
+                                f"Cleanup: removed {removed_logs} rotated supervisor log(s) older than "
+                                f"{int(SUPERVISOR_LOG_RETENTION_DAYS)} days."
+                            )
+
+                # 0. Check trigger files
+                self._poll_triggers()
+
+                # 0b. Poll non-blocking graceful stops
+                self._poll_graceful_stops(now)
+
+                # 0c. Immediate alt shield promotion
+                self._promote_due_alt_shield(now)
+
+                # 1. Launch ready children
+                self._launch_ready_children()
+
+                # 2. Poll running children and handle exits
+                self._poll_child_exits()
+
+                # 3. Stop supervisor once all worker children are done
+                worker_children = [c for c in self.children if c.name != 'tg']
+                if worker_children and not any(c.active for c in worker_children):
+                    if self.tg_child is not None and self.tg_child.active:
+                        _log('[tg] All worker children stopped — stopping tg_gateway.py.')
+                        _stop_child(self.tg_child, clock_fn=self.clock_fn, sleep_fn=self.sleep_fn)
+                        self.tg_child.active = False
+                if not any(c.active for c in self.children):
+                    _log(f"All supervised children stopped — supervisor exiting (code={self.final_rc}).")
+                    return self.final_rc
+
+                # Deduct in-loop work time from children already waiting and not rescheduled
+                before = self.clock_fn()
+                in_loop_dt = max(0.0, before - now)
+                if in_loop_dt > 0.0:
+                    for child, prev_rem in pre_wait.items():
+                        if child.active and child.proc is None and child.wait_remaining == prev_rem:
+                            child.wait_remaining = max(0.0, child.wait_remaining - in_loop_dt)
+
+                # 4. Skip sleep if any child is ready immediately
+                if any(c.active and c.proc is None and c.wait_remaining <= 0.0 for c in self.children):
+                    self.prev_after_sleep = before
+                    continue
+
+                waiting = [c for c in self.children if c.active and c.proc is None]
+                running = [c for c in self.children if c.active and c.proc is not None]
+                if running or self.alt_child is not None or bool(self.main_reboot_flag_path):
+                    candidates = [self.poll_step] + [c.wait_remaining for c in waiting]
+                    wait_sec = min(candidates)
+                else:
+                    wait_sec = min(c.wait_remaining for c in waiting)
+
+                self.sleep_fn(wait_sec)
+                after = self.clock_fn()
+                sleep_dt = max(wait_sec, max(0.0, after - before))
+                for child in waiting:
+                    child.wait_remaining = max(0.0, child.wait_remaining - sleep_dt)
+                self.prev_after_sleep = after
+
+        except KeyboardInterrupt:
+            _terminate_children(self.children, clock_fn=self.clock_fn, sleep_fn=self.sleep_fn)
+            _log('Interrupted — exiting supervisor cleanly.')
+            return 0
+        except Exception as exc:
+            _log(f"Supervisor crashed with unhandled exception: {exc}\n{traceback.format_exc().rstrip()}")
+            _terminate_and_kill(self.children, clock_fn=self.clock_fn)
+            for child in self.children:
+                _clear_child_stop_and_busy_flags(child)
+            return 1
+
+
 def run_supervisor(
     args: argparse.Namespace,
     runner=None,
@@ -1324,6 +2307,11 @@ def run_supervisor(
     main_stop_flag_path: str = None,
     alt_busy_flag_path: str = None,
     main_busy_flag_path: str = None,
+    enable_tg_gateway: bool = None,
+    has_tg_fn=None,
+    main_reboot_flag_path: str = None,
+    tg_stop_flag_path: str = None,
+    ipc_env: dict = None,
 ) -> int:
     global _LOG_FILE_PATH
     is_mocked_spawn = (spawn_fn is not None) or (runner is not None)
@@ -1370,6 +2358,11 @@ def run_supervisor(
             main_stop_flag_path=main_stop_flag_path,
             alt_busy_flag_path=alt_busy_flag_path,
             main_busy_flag_path=main_busy_flag_path,
+            enable_tg_gateway=enable_tg_gateway,
+            has_tg_fn=has_tg_fn,
+            main_reboot_flag_path=main_reboot_flag_path,
+            tg_stop_flag_path=tg_stop_flag_path,
+            ipc_env=ipc_env,
         )
     finally:
         _LOG_FILE_PATH = prev_log_path
@@ -1399,795 +2392,42 @@ def _run_supervisor_inner(
     main_stop_flag_path: str = None,
     alt_busy_flag_path: str = None,
     main_busy_flag_path: str = None,
+    enable_tg_gateway: bool = None,
+    has_tg_fn=None,
+    main_reboot_flag_path: str = None,
+    tg_stop_flag_path: str = None,
+    ipc_env: dict = None,
 ) -> int:
-    if _LOG_FILE_PATH:
-        removed_logs = _cleanup_old_supervisor_logs(_LOG_FILE_PATH, now=now_epoch_fn())
-        if removed_logs > 0:
-            _log(
-                f"Cleanup: removed {removed_logs} rotated supervisor log(s) older than "
-                f"{int(SUPERVISOR_LOG_RETENTION_DAYS)} days."
-            )
-    _log(f"Supervisor started (pid={os.getpid()}, start={bool(getattr(args, 'start', False))}, no_alt={bool(getattr(args, 'no_alt', False))}, alt_only={bool(getattr(args, 'alt_only', False))}).")
-    last_log_cleanup_epoch = float(now_epoch_fn())
-    main_script = os.path.join(repo_root, 'main.py')
-    alt_script = os.path.join(repo_root, 'alt_main.py')
-    config_path = os.path.join(repo_root, 'config.py')
-    default_main_dir = None if is_mocked_spawn else os.path.join(repo_root, 'logs')
-    default_alt_dir = None if is_mocked_spawn else os.path.join(repo_root, 'logs_alt')
-    flag_path = alt_reboot_flag_path or (os.path.join(default_alt_dir, '.reboot_alt') if default_alt_dir else '')
-    run_vs_flag_path = alt_run_vs_flag_path or (os.path.join(default_alt_dir, '.run_vs_records') if default_alt_dir else '')
-    run_dsb_flag_path = alt_run_dsb_flag_path or (os.path.join(default_alt_dir, '.run_dsb_records') if default_alt_dir else '')
-    reload_schedule_flag_path = alt_reload_schedule_flag_path or (
-        os.path.join(default_alt_dir, '.reload_alt_schedule') if default_alt_dir else ''
-    )
-    next_run_path = alt_next_run_path or (os.path.join(default_alt_dir, '.next_run') if default_alt_dir else '')
-    shield_state_path = (
-        alt_shield_state_path
-        if alt_shield_state_path is not None
-        else (os.path.join(default_alt_dir, 'shield_state.json') if default_alt_dir else '')
-    )
-    alt_stop_path = (
-        alt_stop_flag_path
-        if alt_stop_flag_path is not None
-        else (os.path.join(default_alt_dir, '.supervisor_stop') if default_alt_dir else '')
-    )
-    alt_busy_path = (
-        alt_busy_flag_path
-        if alt_busy_flag_path is not None
-        else (os.path.join(default_alt_dir, '.supervisor_busy') if default_alt_dir else '')
-    )
-    main_stop_path = (
-        main_stop_flag_path
-        if main_stop_flag_path is not None
-        else (os.path.join(default_main_dir, '.supervisor_stop') if default_main_dir else '')
-    )
-    main_busy_path = (
-        main_busy_flag_path
-        if main_busy_flag_path is not None
-        else (os.path.join(default_main_dir, '.supervisor_busy') if default_main_dir else '')
-    )
-
-    min_backoff = max(0.0, float(args.min_backoff))
-    max_backoff = max(min_backoff, float(args.max_backoff))
-    stable_seconds = max(0.0, float(args.stable_seconds))
-    poll_step = max(0.01, float(poll_interval))
-    error_retry_delay = max(0.0, float(alt_error_retry_delay))
-    if alt_reboot_delay is None:
-        alt_delay = max(0.0, float(getattr(args, 'alt_reboot_delay', ALT_REBOOT_DELAY_SECONDS)))
-    else:
-        alt_delay = max(0.0, float(alt_reboot_delay))
-
-    alt_script_exists = bool(exists_fn(alt_script))
-    if has_alt_fn is not None:
-        alt_configured = bool(has_alt_fn(config_path))
-    else:
-        alt_configured = bool(exists_fn(config_path)) and _has_alt_accounts(config_path)
-    alt_ready = alt_script_exists and alt_configured
-
-    no_alt = bool(getattr(args, 'no_alt', False))
-    alt_only = bool(getattr(args, 'alt_only', False))
-
-    children = []
-    if alt_only:
-        if not alt_ready:
-            _log("[alt] --alt-only requested, but alt_main.py or a 'mode': 'alt' account in config.py was not found — exiting 1.")
-            return 1
-        children.append(
-            _ChildState(
-                name='alt',
-                script_path=alt_script,
-                handles_reboot_codes=False,
-                auto_start=False,
-                backoff=min_backoff,
-                stop_flag_path=alt_stop_path,
-                busy_flag_path=alt_busy_path,
-            )
-        )
-    else:
-        children.append(
-            _ChildState(
-                name='main',
-                script_path=main_script,
-                handles_reboot_codes=True,
-                auto_start=bool(args.start),
-                backoff=min_backoff,
-                stop_flag_path=main_stop_path,
-                busy_flag_path=main_busy_path,
-            )
-        )
-        if no_alt:
-            _log('[alt] Alt supervision disabled (--no-alt).')
-        elif alt_ready:
-            alt_entry = _ChildState(
-                name='alt',
-                script_path=alt_script,
-                handles_reboot_codes=False,
-                auto_start=False,
-                backoff=min_backoff,
-                stop_flag_path=alt_stop_path,
-                busy_flag_path=alt_busy_path,
-            )
-            children.append(alt_entry)
-        else:
-            _log("[alt] Skipping alt supervision (alt_main.py missing or no 'mode': 'alt' account in config.py).")
-
-    for child in children:
-        _clear_child_stop_and_busy_flags(child)
-
-    alt_child = next((c for c in children if c.name == 'alt'), None)
-    if _consume_reboot_flag(flag_path):
-        _log('[alt] Removed stale .reboot_alt trigger file at startup.')
-    if _consume_run_vs_flag(run_vs_flag_path) is not None:
-        _log('[alt] Removed stale .run_vs_records trigger file at startup.')
-    if _consume_run_dsb_flag(run_dsb_flag_path) is not None:
-        _log('[alt] Removed stale .run_dsb_records trigger file at startup.')
-    if _consume_reboot_flag(reload_schedule_flag_path):
-        _log('[alt] Removed stale .reload_alt_schedule trigger file at startup.')
-    startup_snap = _read_next_run_json_once(next_run_path)
-    missed_pin_startup = _find_recently_missed_pin_entry(
-        next_run_path, now_epoch_fn=now_epoch_fn, _preloaded=startup_snap
-    )
-    removed_n, remaining_n = _prune_expired_scheduled_runs(
-        next_run_path, now_epoch_fn=now_epoch_fn, _preloaded=startup_snap
-    )
-    if removed_n > 0 or remaining_n > 0:
-        _log(
-            f"[alt] Checked .next_run at startup: removed {removed_n} expired slot(s), "
-            f"{remaining_n} future slot(s) kept."
-        )
-    if (not alt_only) and alt_child is not None and alt_delay > 0.0:
-        eff_gap = _load_alt_merge_gap_seconds(config_path)
-        post_prune_snap = (
-            startup_snap if (removed_n == 0 and remaining_n > 0)
-            else (('missing', None) if remaining_n == 0 else _read_next_run_json_once(next_run_path))
-        )
-        if missed_pin_startup is not None:
-            eff_delay = REBOOT_SETTLE_SECONDS
-            now_ep = float(now_epoch_fn())
-            target_ts = now_ep + eff_delay
-            _record_reboot_schedule_entry(
-                next_run_path,
-                target_ts=target_ts,
-                now_epoch=now_ep,
-                merge_gap_seconds=eff_gap,
-                base_delay=eff_delay,
-                missed_pin_reason=missed_pin_startup['reason'],
-                force_pin=True,
-                _preloaded=post_prune_snap,
-            )
-            alt_child.wait_remaining = eff_delay
-            alt_child.scheduled_run_at = target_ts
-            missed_ts_str = datetime.fromtimestamp(missed_pin_startup['ts']).strftime('%H:%M:%S')
-            reason_label = missed_pin_startup['reason'] or 'pinned slot'
-            _log(
-                f"[alt] Recently missed pinned slot '{reason_label}' at {missed_ts_str} "
-                f"— shortening alt launch delay to {eff_delay:.0f}s."
-            )
-        else:
-            eff_delay, merged_run_at = _resolve_alt_reboot_wait(
-                alt_delay,
-                next_run_path,
-                now_epoch_fn=now_epoch_fn,
-                merge_gap_seconds=eff_gap,
-                _preloaded=post_prune_snap,
-            )
-            now_ep = float(now_epoch_fn())
-            target_ts = merged_run_at if merged_run_at is not None else (now_ep + eff_delay)
-            _record_reboot_schedule_entry(
-                next_run_path,
-                target_ts=target_ts,
-                now_epoch=now_ep,
-                merge_gap_seconds=eff_gap,
-                base_delay=alt_delay,
-                _preloaded=post_prune_snap,
-            )
-            alt_child.wait_remaining = eff_delay
-            alt_child.scheduled_run_at = target_ts
-            if merged_run_at is not None:
-                merged_ts_str = datetime.fromtimestamp(merged_run_at).strftime('%H:%M:%S')
-                _log(
-                    f"[alt] Delaying initial alt_main.py launch by {eff_delay:.0f}s "
-                    f"({_format_duration(eff_delay)}) — merged with nearby .next_run slot "
-                    f"at {merged_ts_str} (base {alt_delay:.0f}s)."
-                )
-            else:
-                _log(f"[alt] Delaying initial alt_main.py launch by {alt_delay:.0f}s after main starts.")
-
-    def _run_alt_crash_report(script_path: str, rc: int) -> None:
-        if alt_crash_report_fn is not None:
-            try:
-                alt_crash_report_fn(script_path, rc)
-            except Exception as exc:
-                _log(f"[alt] Crash report callback failed ({exc}).")
-        elif not is_mocked_spawn:
-            _default_alt_crash_report(script_path, rc, repo_root)
-
-    final_rc = 0
-    prev_after_sleep = None
-
-    try:
-        while True:
-            now = clock_fn()
-            if prev_after_sleep is not None:
-                work_dt = max(0.0, now - prev_after_sleep)
-                for child in children:
-                    if child.active and child.proc is None and child.wait_remaining > 0.0:
-                        child.wait_remaining = max(0.0, child.wait_remaining - work_dt)
-            pre_wait = {
-                child: child.wait_remaining
-                for child in children
-                if child.active and child.proc is None and child.wait_remaining > 0.0
-            }
-
-            if _LOG_FILE_PATH:
-                cur_ep = float(now_epoch_fn())
-                if cur_ep - last_log_cleanup_epoch >= SUPERVISOR_LOG_CLEANUP_INTERVAL_SECONDS:
-                    last_log_cleanup_epoch = cur_ep
-                    removed_logs = _cleanup_old_supervisor_logs(_LOG_FILE_PATH, now=cur_ep)
-                    if removed_logs > 0:
-                        _log(
-                            f"Cleanup: removed {removed_logs} rotated supervisor log(s) older than "
-                            f"{int(SUPERVISOR_LOG_RETENTION_DAYS)} days."
-                        )
-
-            # 0. Check for independent /reboot alt, /join_DGET, /record_vs_*, /record_dsb, or /skip_alt_cycle trigger files
-            trigger_payload = _consume_reboot_flag_payload(flag_path)
-            vs_trigger = _consume_run_vs_flag(run_vs_flag_path)
-            dsb_trigger = _consume_run_dsb_flag(run_dsb_flag_path)
-            reload_schedule_triggered = _consume_reboot_flag(reload_schedule_flag_path)
-            if trigger_payload is not None or vs_trigger is not None or dsb_trigger is not None:
-                launch_args = []
-                if trigger_payload is not None:
-                    launch_args.extend(_parse_alt_trigger_args(trigger_payload))
-                if vs_trigger is not None:
-                    vs_slot, vs_target_day, vs_is_test = vs_trigger
-                    launch_args.extend(['--run-vs-records', vs_slot])
-                    if vs_target_day:
-                        launch_args.extend(['--vs-target-day', vs_target_day])
-                    if vs_is_test:
-                        launch_args.append('--vs-test')
-                if dsb_trigger is not None:
-                    dsb_slot, dsb_is_test, dsb_teams = dsb_trigger
-                    launch_args.extend(['--run-dsb-records', dsb_slot])
-                    if dsb_teams:
-                        launch_args.extend(['--dsb-teams', ','.join(dsb_teams)])
-                    if dsb_is_test:
-                        launch_args.append('--dsb-test')
-
-                trigger_names = []
-                if trigger_payload is not None:
-                    trigger_names.append('.reboot_alt')
-                if vs_trigger is not None:
-                    trigger_names.append('.run_vs_records')
-                if dsb_trigger is not None:
-                    trigger_names.append('.run_dsb_records')
-                trigger_label = '+'.join(trigger_names)
-
-                if alt_child is not None:
-                    args_str = ' '.join(launch_args)
-                    if dsb_trigger is not None and vs_trigger is None and trigger_payload is None:
-                        label = 'DSB Records'
-                    elif vs_trigger is not None and trigger_payload is None:
-                        label = 'VS Records'
-                    else:
-                        label = 'Reboot'
-                    _log(
-                        f"[alt] {label} trigger detected ({trigger_label}) — restarting "
-                        f"alt_main.py {args_str} without touching main."
-                    )
-                    removed_n, remaining_n = _prune_expired_scheduled_runs(
-                        next_run_path, now_epoch_fn=now_epoch_fn, strip_reboot=True
-                    )
-                    if removed_n > 0:
-                        _log(
-                            f"[alt] Pruned {removed_n} expired slot(s) from .next_run "
-                            f"({remaining_n} future slot(s) kept)."
-                        )
-                    if '--activate-shield' in launch_args:
-                        alt_child.pending_shield_request = True
-                        alt_child.pending_shield_args = _extract_shield_launch_args(launch_args) or ['--activate-shield']
-                        alt_child.shield_retry_not_before = 0.0
-                        alt_child.shield_backoff_attempts = 0
-                    _begin_graceful_stop(
-                        alt_child,
-                        launch_args,
-                        clock_fn=clock_fn,
-                        sleep_fn=sleep_fn,
-                        min_backoff=min_backoff,
-                    )
-                else:
-                    if dsb_trigger is not None and trigger_payload is None and vs_trigger is None:
-                        label = 'DSB Records'
-                    elif vs_trigger is not None and trigger_payload is None:
-                        label = 'VS Records'
-                    else:
-                        label = 'Reboot'
-                    _log(f"[alt] {label} trigger detected ({trigger_label}), but alt_main.py is not supervised — ignoring.")
-            elif reload_schedule_triggered:
-                if alt_child is not None:
-                    if alt_child.proc is None and alt_child.active:
-                        scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
-                            next_run_path,
-                            now_epoch_fn=now_epoch_fn,
-                            merge_gap_seconds=_load_alt_merge_gap_seconds(config_path),
-                        )
-                        if scheduled_delay is None:
-                            delay = _load_alt_interval_seconds(config_path)
-                        else:
-                            delay = scheduled_delay
-                        alt_child.wait_remaining = delay
-                        alt_child.scheduled_run_at = next_run_at
-                        alt_child.error_retry_count = 0
-                        alt_child.next_launch_args = []
-                        queue_note = f", {queue_len} queued" if queue_len > 1 else ''
-                        _log(
-                            f"[alt] Schedule reload trigger detected (.reload_alt_schedule) — "
-                            f"next run rescheduled in {delay:.0f}s ({_format_duration(delay)}{queue_note})."
-                        )
-                    else:
-                        _log(
-                            '[alt] Schedule reload trigger detected (.reload_alt_schedule), '
-                            'but alt_main.py is currently running or inactive — ignoring.'
-                        )
-                else:
-                    _log(
-                        '[alt] Schedule reload trigger detected (.reload_alt_schedule), '
-                        'but alt_main.py is not supervised — ignoring.'
-                    )
-
-            # 0b. Poll any active non-blocking graceful stop on running children
-            for child in children:
-                if not (child.active and child.proc is not None and child.stopping_until is not None):
-                    continue
-                rc = child.proc.poll()
-                if rc is None:
-                    phase = _read_busy_phase(child.busy_flag_path)
-                    if phase in _PROTECTED_BUSY_PHASES:
-                        child.stopping_until = max(
-                            child.stopping_until,
-                            min(now + 10.0, child.stopping_started_at + SUPERVISOR_PROTECTED_STOP_TIMEOUT),
-                        )
-                    if now >= child.stopping_until:
-                        _log(f"[{child.name}] Graceful stop timed out — terminating child.")
-                        _terminate_and_kill([child], clock_fn=clock_fn)
-                        rc = -15
-                if rc is not None:
-                    child.proc = None
-                    _clear_child_stop_and_busy_flags(child)
-                    if (
-                        (not child.handles_reboot_codes)
-                        and int(rc) == EXIT_ALT_RESCHEDULE
-                        and '--activate-shield' in (child.last_launch_args or [])
-                    ):
-                        child.pending_shield_request = False
-                        child.pending_shield_args = []
-                        child.shield_retry_not_before = 0.0
-                        child.shield_backoff_attempts = 0
-                    restart_args = list(child.pending_restart_args or [])
-                    child.stopping_started_at = None
-                    child.stopping_until = None
-                    child.pending_restart_args = None
-                    child.active = True
-                    child.backoff = min_backoff
-                    child.error_retry_count = 0
-                    child.scheduled_run_at = None
-                    child.next_launch_args = restart_args
-                    child.wait_remaining = (
-                        0.0 if '--activate-shield' in restart_args else REBOOT_SETTLE_SECONDS
-                    )
-
-            # 0c. Immediate alt shield launch when alt is due/requested and not yet shielded
-            if alt_child is not None and alt_child.active:
-                due_shield = bool(shield_state_path) and _has_due_alt_shield(
-                    config_path, shield_state_path, now_epoch_fn(), allow_pre_wait=False
-                )
-                if due_shield or alt_child.pending_shield_request:
-                    skip_shield_promo = (
-                        alt_child.error_retry_count > 0
-                        or now < alt_child.shield_retry_not_before
-                        or _has_blocking_alt_defer(next_run_path, now_epoch_fn())
-                    )
-                    if not skip_shield_promo:
-                        if alt_child.proc is None:
-                            if alt_child.pending_shield_request:
-                                desired_shield_args = list(alt_child.pending_shield_args or ['--activate-shield'])
-                                if '--activate-shield' not in alt_child.next_launch_args:
-                                    alt_child.next_launch_args = list(alt_child.next_launch_args) + desired_shield_args
-                                if alt_child.wait_remaining > 0.0 or alt_child.scheduled_run_at is not None:
-                                    _log(
-                                        f"[alt] Manual shield requested — "
-                                        f"launching alt_main.py {' '.join(desired_shield_args)} immediately."
-                                    )
-                            else:
-                                if alt_child.wait_remaining > 0.0 or alt_child.scheduled_run_at is not None:
-                                    _log(
-                                        '[alt] Scheduled shield slot due and alt not yet shielded — '
-                                        'launching alt_main.py immediately.'
-                                    )
-                            alt_child.wait_remaining = 0.0
-                            alt_child.scheduled_run_at = None
-                        elif (
-                            '--activate-shield' not in (alt_child.last_launch_args or [])
-                            and alt_child.stopping_until is None
-                            and alt_child.pending_shield_request
-                        ):
-                            _begin_graceful_stop(
-                                alt_child,
-                                list(alt_child.pending_shield_args or ['--activate-shield']),
-                                clock_fn=clock_fn,
-                                sleep_fn=sleep_fn,
-                                min_backoff=min_backoff,
-                            )
-
-            # 1. Launch any active child whose backoff/settle timer has elapsed
-            for child in children:
-                if not (child.active and child.proc is None and child.wait_remaining <= 0.0):
-                    continue
-                if child.name == 'alt' and child.scheduled_run_at is not None:
-                    rem_count = _pop_scheduled_run(
-                        next_run_path,
-                        target_run_at=child.scheduled_run_at,
-                        now_epoch_fn=now_epoch_fn,
-                    )
-                    _log(
-                        f"[alt] Consumed scheduled launch slot "
-                        f"({rem_count} future slot(s) remaining in .next_run)."
-                    )
-                    child.scheduled_run_at = None
-                _clear_child_stop_and_busy_flags(child)
-                cmd = child.build_cmd()
-                env = os.environ.copy()
-                env['BOT_SUPERVISED'] = '1'
-                if not child.handles_reboot_codes:
-                    env['BOT_ALT_RETRY_NUM'] = str(child.error_retry_count)
-                _log(f"[{child.name}] Launching {child.launch_label()}: {' '.join(cmd)}")
-                child.started_at = clock_fn()
-                child.proc = spawn_child(cmd, repo_root, env)
-                child.last_launch_args = list(child.next_launch_args)
-                child.next_launch_args = []
-
-            # 2. Poll running children and handle exits independently
-            for child in children:
-                if not (child.active and child.proc is not None):
-                    continue
-                rc = child.proc.poll()
-                if rc is None:
-                    continue
-
-                rc = int(rc)
-                child.proc = None
-                _clear_child_stop_and_busy_flags(child)
-                uptime = max(0.0, clock_fn() - child.started_at)
-                script_name = os.path.basename(child.script_path)
-
-                if rc == 0:
-                    if (not child.handles_reboot_codes) and '--activate-shield' in (child.last_launch_args or []):
-                        child.pending_shield_request = False
-                        child.pending_shield_args = []
-                        child.shield_retry_not_before = 0.0
-                    _log(
-                        f"[{child.name}] {script_name} exited cleanly "
-                        f"(code=0, uptime={uptime:.1f}s) — not restarting."
-                    )
-                    child.active = False
-                    continue
-
-                if child.handles_reboot_codes and rc in (EXIT_REBOOT, EXIT_REBOOT_START):
-                    is_auto = (rc == EXIT_REBOOT_START)
-                    label = 'Reboot with auto-start' if is_auto else 'Reboot'
-                    target = '-s' if is_auto else 'paused'
-                    _log(
-                        f"[{child.name}] {label} requested (code={rc}, uptime={uptime:.1f}s) — "
-                        f"relaunching {target} in {REBOOT_SETTLE_SECONDS:.1f}s."
-                    )
-                    child.auto_start = is_auto
-                    child.backoff = min_backoff
-                    child.wait_remaining = REBOOT_SETTLE_SECONDS
-                    if alt_child is not None:
-                        linked_snap = _read_next_run_json_once(next_run_path)
-                        missed_pin_linked = _find_recently_missed_pin_entry(
-                            next_run_path, now_epoch_fn=now_epoch_fn, _preloaded=linked_snap
-                        )
-                        removed_n, remaining_n = _prune_expired_scheduled_runs(
-                            next_run_path, now_epoch_fn=now_epoch_fn, _preloaded=linked_snap
-                        )
-                        if removed_n > 0:
-                            _log(
-                                f"[alt] Pruned {removed_n} expired slot(s) from .next_run "
-                                f"({remaining_n} future slot(s) kept)."
-                            )
-                        _stop_child(alt_child, clock_fn=clock_fn, sleep_fn=sleep_fn)
-                        alt_child.active = True
-                        alt_child.backoff = min_backoff
-                        alt_child.stopping_started_at = None
-                        alt_child.stopping_until = None
-                        alt_child.pending_restart_args = None
-                        base_wait = REBOOT_SETTLE_SECONDS + alt_delay
-                        if alt_delay > 0.0 and missed_pin_linked is not None:
-                            eff_gap = _load_alt_merge_gap_seconds(config_path)
-                            eff_wait = REBOOT_SETTLE_SECONDS
-                            now_ep = float(now_epoch_fn())
-                            target_ts = now_ep + eff_wait
-                            _record_reboot_schedule_entry(
-                                next_run_path,
-                                target_ts=target_ts,
-                                now_epoch=now_ep,
-                                merge_gap_seconds=eff_gap,
-                                base_delay=eff_wait,
-                                missed_pin_reason=missed_pin_linked['reason'],
-                                force_pin=True,
-                            )
-                            alt_child.wait_remaining = eff_wait
-                            alt_child.scheduled_run_at = target_ts
-                            alt_child.next_launch_args = (
-                                list(alt_child.pending_shield_args or ['--activate-shield'])
-                                if alt_child.pending_shield_request
-                                else []
-                            )
-                            alt_child.error_retry_count = 0
-                            missed_ts_str = datetime.fromtimestamp(missed_pin_linked['ts']).strftime('%H:%M:%S')
-                            reason_label = missed_pin_linked['reason'] or 'pinned slot'
-                            _log(
-                                f"[alt] Recently missed pinned slot '{reason_label}' at {missed_ts_str} "
-                                f"— shortening linked alt launch delay to {eff_wait:.0f}s."
-                            )
-                        else:
-                            if alt_delay > 0.0:
-                                eff_gap = _load_alt_merge_gap_seconds(config_path)
-                                post_stop_snap = _read_next_run_json_once(next_run_path)
-                                eff_wait, merged_run_at = _resolve_alt_reboot_wait(
-                                    base_wait,
-                                    next_run_path,
-                                    now_epoch_fn=now_epoch_fn,
-                                    merge_gap_seconds=eff_gap,
-                                    _preloaded=post_stop_snap,
-                                )
-                                now_ep = float(now_epoch_fn())
-                                target_ts = merged_run_at if merged_run_at is not None else (now_ep + eff_wait)
-                                _record_reboot_schedule_entry(
-                                    next_run_path,
-                                    target_ts=target_ts,
-                                    now_epoch=now_ep,
-                                    merge_gap_seconds=eff_gap,
-                                    base_delay=base_wait,
-                                    _preloaded=post_stop_snap,
-                                )
-                            else:
-                                eff_wait, merged_run_at, target_ts = base_wait, None, None
-                            alt_child.wait_remaining = eff_wait
-                            alt_child.scheduled_run_at = target_ts
-                            alt_child.next_launch_args = (
-                                list(alt_child.pending_shield_args or ['--activate-shield'])
-                                if alt_child.pending_shield_request
-                                else []
-                            )
-                            alt_child.error_retry_count = 0
-                            if merged_run_at is not None:
-                                merged_ts_str = datetime.fromtimestamp(merged_run_at).strftime('%H:%M:%S')
-                                _log(
-                                    f"[alt] Linked reboot with main — relaunching in "
-                                    f"{eff_wait:.0f}s ({_format_duration(eff_wait)}), "
-                                    f"merged with nearby .next_run slot at {merged_ts_str} "
-                                    f"(base {alt_delay:.0f}s)."
-                                )
-                            else:
-                                _log(
-                                    f"[alt] Linked reboot with main — relaunching in "
-                                    f"{alt_delay:.0f}s after main starts."
-                                )
-                    continue
-
-                if (not child.handles_reboot_codes) and rc == EXIT_ALT_RESCHEDULE:
-                    child.error_retry_count = 0
-                    child.shield_backoff_attempts = 0
-                    child.shield_retry_not_before = 0.0
-                    if '--activate-shield' in (child.last_launch_args or []):
-                        child.pending_shield_request = False
-                        child.pending_shield_args = []
-                    scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
-                        next_run_path,
-                        now_epoch_fn=now_epoch_fn,
-                        merge_gap_seconds=_load_alt_merge_gap_seconds(config_path),
-                    )
-                    delay = min_backoff if scheduled_delay is None else scheduled_delay
-                    child.active = True
-                    child.backoff = min_backoff
-                    child.wait_remaining = delay
-                    child.scheduled_run_at = next_run_at
-                    queue_note = f", {queue_len} queued" if queue_len > 1 else ''
-                    _log(
-                        f"[{child.name}] {script_name} completed cycle (code={rc}, uptime={uptime:.1f}s) — "
-                        f"next run scheduled in {delay:.0f}s ({_format_duration(delay)}{queue_note})."
-                    )
-                    continue
-
-                if (not child.handles_reboot_codes) and rc == EXIT_ALT_ERROR_RETRY:
-                    if child.error_retry_count < ALT_ERROR_MAX_RETRIES:
-                        child.error_retry_count += 1
-                        child.active = True
-                        child.backoff = min_backoff
-                        child.wait_remaining = error_retry_delay
-                        child.scheduled_run_at = None
-                        _log(
-                            f"[{child.name}] {script_name} exited with error (code={rc}, uptime={uptime:.1f}s) — "
-                            f"retrying ({child.error_retry_count}/{ALT_ERROR_MAX_RETRIES}) "
-                            f"in {error_retry_delay:.1f}s."
-                        )
-                        _prepare_alt_retry_args(child, now_epoch_fn=now_epoch_fn)
-                    else:
-                        child.error_retry_count = 0
-                        shield_involved = (
-                            child.pending_shield_request
-                            or ('--activate-shield' in (child.last_launch_args or []))
-                            or (
-                                bool(shield_state_path)
-                                and _has_due_alt_shield(
-                                    config_path, shield_state_path, now_epoch_fn(), allow_pre_wait=False
-                                )
-                            )
-                        )
-                        if shield_involved:
-                            child.pending_shield_request = False
-                            child.pending_shield_args = []
-                            child.shield_backoff_attempts += 1
-                            backoff_s = (300.0, 900.0, 3600.0)[min(child.shield_backoff_attempts - 1, 2)]
-                            child.shield_retry_not_before = clock_fn() + max(error_retry_delay, backoff_s)
-                        scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
-                            next_run_path,
-                            now_epoch_fn=now_epoch_fn,
-                            merge_gap_seconds=_load_alt_merge_gap_seconds(config_path),
-                        )
-                        if scheduled_delay is None:
-                            delay = _load_alt_interval_seconds(config_path)
-                        else:
-                            delay = scheduled_delay
-                        child.active = True
-                        child.backoff = min_backoff
-                        child.wait_remaining = delay
-                        child.scheduled_run_at = next_run_at
-                        queue_note = f", {queue_len} queued" if queue_len > 1 else ''
-                        _log(
-                            f"[{child.name}] {script_name} exited with error again "
-                            f"(code={rc}, uptime={uptime:.1f}s; retry "
-                            f"{ALT_ERROR_MAX_RETRIES}/{ALT_ERROR_MAX_RETRIES} exhausted) — "
-                            f"next run scheduled in {delay:.0f}s ({_format_duration(delay)}{queue_note})."
-                        )
-                    continue
-
-                if not child.handles_reboot_codes:
-                    _run_alt_crash_report(child.script_path, rc)
-                    if args.no_crash_restart:
-                        _log(
-                            f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
-                            f"--no-crash-restart set; stopping {child.name}."
-                        )
-                        child.active = False
-                        if final_rc == 0:
-                            final_rc = rc
-                        continue
-                    if child.error_retry_count < ALT_ERROR_MAX_RETRIES:
-                        child.error_retry_count += 1
-                        child.active = True
-                        child.backoff = min_backoff
-                        child.wait_remaining = error_retry_delay
-                        child.scheduled_run_at = None
-                        _log(
-                            f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
-                            f"retrying ({child.error_retry_count}/{ALT_ERROR_MAX_RETRIES}) "
-                            f"in {error_retry_delay:.1f}s."
-                        )
-                        _prepare_alt_retry_args(child, now_epoch_fn=now_epoch_fn)
-                    else:
-                        child.error_retry_count = 0
-                        shield_involved = (
-                            child.pending_shield_request
-                            or ('--activate-shield' in (child.last_launch_args or []))
-                            or (
-                                bool(shield_state_path)
-                                and _has_due_alt_shield(
-                                    config_path, shield_state_path, now_epoch_fn(), allow_pre_wait=False
-                                )
-                            )
-                        )
-                        if shield_involved:
-                            child.pending_shield_request = False
-                            child.pending_shield_args = []
-                            child.shield_backoff_attempts += 1
-                            backoff_s = (300.0, 900.0, 3600.0)[min(child.shield_backoff_attempts - 1, 2)]
-                            child.shield_retry_not_before = clock_fn() + max(error_retry_delay, backoff_s)
-                        scheduled_delay, next_run_at, queue_len = _peek_next_run_schedule(
-                            next_run_path,
-                            now_epoch_fn=now_epoch_fn,
-                            merge_gap_seconds=_load_alt_merge_gap_seconds(config_path),
-                        )
-                        if scheduled_delay is None:
-                            delay = _load_alt_interval_seconds(config_path)
-                        else:
-                            delay = scheduled_delay
-                        child.active = True
-                        child.backoff = min_backoff
-                        child.wait_remaining = delay
-                        child.scheduled_run_at = next_run_at
-                        queue_note = f", {queue_len} queued" if queue_len > 1 else ''
-                        _log(
-                            f"[{child.name}] {script_name} crashed again "
-                            f"(code={rc}, uptime={uptime:.1f}s; retry "
-                            f"{ALT_ERROR_MAX_RETRIES}/{ALT_ERROR_MAX_RETRIES} exhausted) — "
-                            f"next run scheduled in {delay:.0f}s ({_format_duration(delay)}{queue_note})."
-                        )
-                    continue
-
-                if args.no_crash_restart:
-                    _log(
-                        f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
-                        f"--no-crash-restart set; stopping {child.name}."
-                    )
-                    child.active = False
-                    if final_rc == 0 or child.name == 'main':
-                        final_rc = rc
-                    continue
-
-                if uptime >= stable_seconds:
-                    child.backoff = min_backoff
-
-                delay = child.backoff
-                if child.handles_reboot_codes:
-                    mode_label = 'auto-start (-s)' if child.auto_start else 'paused'
-                    _log(
-                        f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
-                        f"restarting ({mode_label}) in {delay:.1f}s."
-                    )
-                else:
-                    _log(
-                        f"[{child.name}] {script_name} crashed (code={rc}, uptime={uptime:.1f}s) — "
-                        f"restarting in {delay:.1f}s."
-                    )
-                child.backoff = min(child.backoff * 2.0, max_backoff)
-                child.wait_remaining = delay
-
-            # 3. Stop supervisor once all children are done
-            if not any(c.active for c in children):
-                _log(f"All supervised children stopped — supervisor exiting (code={final_rc}).")
-                return final_rc
-
-            # Deduct in-loop work time from children that were already waiting and not rescheduled
-            before = clock_fn()
-            in_loop_dt = max(0.0, before - now)
-            if in_loop_dt > 0.0:
-                for child, prev_rem in pre_wait.items():
-                    if child.active and child.proc is None and child.wait_remaining == prev_rem:
-                        child.wait_remaining = max(0.0, child.wait_remaining - in_loop_dt)
-
-            # 4. If any child is ready for immediate relaunch (e.g. 0s backoff), skip sleep
-            if any(c.active and c.proc is None and c.wait_remaining <= 0.0 for c in children):
-                prev_after_sleep = before
-                continue
-
-            waiting = [c for c in children if c.active and c.proc is None]
-            running = [c for c in children if c.active and c.proc is not None]
-            if running or alt_child is not None:
-                candidates = [poll_step] + [c.wait_remaining for c in waiting]
-                wait_sec = min(candidates)
-            else:
-                wait_sec = min(c.wait_remaining for c in waiting)
-
-            sleep_fn(wait_sec)
-            after = clock_fn()
-            sleep_dt = max(wait_sec, max(0.0, after - before))
-            for child in waiting:
-                child.wait_remaining = max(0.0, child.wait_remaining - sleep_dt)
-            prev_after_sleep = after
-
-    except KeyboardInterrupt:
-        _terminate_children(children, clock_fn=clock_fn, sleep_fn=sleep_fn)
-        _log('Interrupted — exiting supervisor cleanly.')
-        return 0
-    except Exception as exc:
-        _log(f"Supervisor crashed with unhandled exception: {exc}\n{traceback.format_exc().rstrip()}")
-        _terminate_and_kill(children, clock_fn=clock_fn)
-        for child in children:
-            _clear_child_stop_and_busy_flags(child)
-        return 1
+    return Supervisor(
+        args=args,
+        spawn_child=spawn_child,
+        is_mocked_spawn=is_mocked_spawn,
+        repo_root=repo_root,
+        sleep_fn=sleep_fn,
+        clock_fn=clock_fn,
+        exists_fn=exists_fn,
+        has_alt_fn=has_alt_fn,
+        poll_interval=poll_interval,
+        alt_reboot_delay=alt_reboot_delay,
+        alt_reboot_flag_path=alt_reboot_flag_path,
+        alt_next_run_path=alt_next_run_path,
+        alt_error_retry_delay=alt_error_retry_delay,
+        now_epoch_fn=now_epoch_fn,
+        alt_crash_report_fn=alt_crash_report_fn,
+        alt_run_vs_flag_path=alt_run_vs_flag_path,
+        alt_run_dsb_flag_path=alt_run_dsb_flag_path,
+        alt_reload_schedule_flag_path=alt_reload_schedule_flag_path,
+        alt_shield_state_path=alt_shield_state_path,
+        alt_stop_flag_path=alt_stop_flag_path,
+        main_stop_flag_path=main_stop_flag_path,
+        alt_busy_flag_path=alt_busy_flag_path,
+        main_busy_flag_path=main_busy_flag_path,
+        enable_tg_gateway=enable_tg_gateway,
+        has_tg_fn=has_tg_fn,
+        main_reboot_flag_path=main_reboot_flag_path,
+        tg_stop_flag_path=tg_stop_flag_path,
+        ipc_env=ipc_env,
+    ).run()
 
 
 if __name__ == '__main__':

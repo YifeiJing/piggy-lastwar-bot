@@ -62,14 +62,15 @@ class TestSupervisor(unittest.TestCase):
     def test_stdlib_only_no_heavy_imports(self):
         repo_root = os.path.dirname(os.path.abspath(supervisor.__file__))
         allowed_stdlib = {
-            'argparse', 'copy', 'datetime', 'importlib', 'json', 'os',
-            're', 'subprocess', 'sys', 'tempfile', 'threading', 'time',
-            'traceback', 'typing',
+            'argparse', 'copy', 'datetime', 'hmac', 'importlib', 'json', 'os',
+            're', 'secrets', 'socket', 'socketserver', 'struct', 'subprocess',
+            'sys', 'tempfile', 'threading', 'time', 'traceback', 'typing',
         }
         allowed_core_submodules = {
             'core.atomic_io',
             'core.alt_schedule',
             'core.gather_levels',
+            'core.ipc',
             'core.shield_schedule',
             'core.telegram_iam',
         }

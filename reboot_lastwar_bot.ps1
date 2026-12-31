@@ -97,8 +97,8 @@ if (-not (Test-Path $SupervisorScript)) {
 
 $RepoRootEscaped = "$([regex]::Escape($RepoRoot.TrimEnd('\', '/')))([\\/]|$)"
 $SupervisorPattern = '(^|[\s"\\/])supervisor\.py($|[\s"])'
-$ChildPattern = '(^|[\s"\\/])(main|alt_main)\.py($|[\s"])'
-$AllPattern = '(^|[\s"\\/])(supervisor|main|alt_main)\.py($|[\s"])'
+$ChildPattern = '(^|[\s"\\/])(tg_gateway|main|alt_main)\.py($|[\s"])'
+$AllPattern = '(^|[\s"\\/])(supervisor|tg_gateway|main|alt_main)\.py($|[\s"])'
 
 function Get-BotProcesses {
     param([string]$Pattern = $AllPattern)
