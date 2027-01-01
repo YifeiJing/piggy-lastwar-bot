@@ -1121,6 +1121,90 @@ class TestVSRecordsTaskFlows(unittest.TestCase):
             self.assertEqual(chat_bar_taps[0], 3)
             self.assertIn("'私聊'", str(ctx.exception))
 
+            # Case 4: tapping '私聊' restores directly into 'VS Records' room -> returns immediately without swiping
+            screens_4 = {
+                'world': np.full((1600, 900, 3), 1, dtype=np.uint8),
+                'alliance_tab': np.full((1600, 900, 3), 2, dtype=np.uint8),
+                'chat_room': np.full((1600, 900, 3), 3, dtype=np.uint8),
+                'other_room': np.full((1600, 900, 3), 4, dtype=np.uint8),
+                'private_list_split': np.full((1600, 900, 3), 5, dtype=np.uint8),
+            }
+            swipes = []
+
+            def on_tap_4(d, pt):
+                if d.state == 'world' and pt == (400, 1500):
+                    d.state = 'alliance_tab'
+                elif d.state == 'alliance_tab' and pt == (680, 175):
+                    d.state = 'chat_room'
+                elif d.state == 'other_room' and pt == (70, 140):
+                    d.state = 'private_list_split'
+                elif d.state == 'private_list_split' and 350 <= pt[0] <= 650 and 680 <= pt[1] <= 760:
+                    d.state = 'chat_room'
+
+            def match_fn_4(screen, tpl, scan_area):
+                code = int(screen[0, 0, 0])
+                if code == 1 and tpl == 'base_btn.png':
+                    return (830, 1520)
+                if code == 4 and tpl == 'go_back_btn.png':
+                    return (70, 140)
+                return None
+
+            def boxes_fn_4(cropped):
+                code = int(cropped[0, 0, 0])
+                if code == 2:
+                    if cropped.shape[0] <= 200:
+                        return [_box(620, 40, 740, 80)], ['私聊']
+                    return [], []
+                if code == 3:
+                    if cropped.shape[0] <= 200:
+                        return [_box(350, 20, 550, 60)], ['VS Records']
+                    return [_box(120, 300, 420, 340)], ['some old chat message']
+                if code == 4:
+                    if cropped.shape[0] <= 200:
+                        return [_box(350, 20, 550, 60)], ['Other Friend']
+                    return [], []
+                if code == 5:
+                    if cropped.shape[0] > 200:
+                        # Split across two boxes + lowercase to verify multi-box case-insensitive list matching
+                        return [_box(280, 480, 330, 520), _box(345, 482, 520, 520)], ['vs', 'records']
+                    return [_box(620, 40, 740, 80)], ['私聊']
+                return [], []
+
+            drv4 = _DummyVSDriver(screens_4, on_tap=on_tap_4)
+            orig_swipe = drv4.swipe
+            def track_swipe(*args, **kwargs):
+                swipes.append(args)
+                return orig_swipe(*args, **kwargs)
+            drv4.swipe = track_swipe
+
+            task4 = VSRecordsTask(
+                driver=drv4,
+                vs_cfg=normalize_vs_config({'enabled': True}),
+                assets_dir=tmp,
+                vs_output_dir=os.path.join(tmp, 'vs'),
+                state_path=os.path.join(tmp, 'state4.json'),
+                matcher=_StubMatcher(match_fn_4),
+                ocr_engine=_StubOCR(boxes_fn_4),
+                sleep_fn=lambda _s: False,
+            )
+            task4._open_vs_chat()
+            self.assertEqual(drv4.state, 'chat_room')
+            self.assertEqual(swipes, [])
+
+            # Case 5: tapping '私聊' lands in a different private room -> backs out to list and matches split 'vs' + 'records'
+            drv4.state = 'world'
+            def on_tap_5(d, pt):
+                if d.state == 'world' and pt == (400, 1500):
+                    d.state = 'alliance_tab'
+                elif d.state == 'alliance_tab' and pt == (680, 175):
+                    d.state = 'other_room'
+                else:
+                    on_tap_4(d, pt)
+            drv4.on_tap = on_tap_5
+            task4._open_vs_chat()
+            self.assertEqual(drv4.state, 'chat_room')
+            self.assertEqual(swipes, [])
+
     def test_single_image_slot0_upload_across_more_than_8_images_and_weekly_rank_100_scroll_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = os.path.join(tmp, 'vs_state.json')

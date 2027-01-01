@@ -2412,6 +2412,59 @@ class VSRecordsTask:
         matched = bool(target_norm in joined_norm or target_collapsed in collapsed_norm)
         return matched, raw_txts
 
+    def _find_chat_room_in_list(
+        self,
+        screen: np.ndarray,
+        chat_name: str,
+    ) -> Tuple[Optional[Tuple[int, int]], List[str]]:
+        """Find `chat_name` inside CHAT_PRIVATE_LIST_AREA, tolerating case and split OCR boxes."""
+        boxes = self._ocr_boxes(screen, CHAT_PRIVATE_LIST_AREA)
+        raw_txts = [t for _, t, _ in boxes]
+        pos = self._find_target_in_boxes(boxes, chat_name)
+        if pos is not None:
+            return pos, raw_txts
+
+        target_norm = re.sub(r'\s+', ' ', str(chat_name)).strip().lower()
+        target_collapsed = re.sub(r'\s+', '', str(chat_name)).lower()
+        if not target_collapsed:
+            return None, raw_txts
+
+        for xyxy, txt, _sc in boxes:
+            txt_norm = re.sub(r'\s+', ' ', str(txt)).strip().lower()
+            txt_collapsed = re.sub(r'\s+', '', str(txt)).lower()
+            if target_norm in txt_norm or target_collapsed in txt_collapsed:
+                return ((xyxy[0] + xyxy[2]) // 2, (xyxy[1] + xyxy[3]) // 2), raw_txts
+
+        groups: List[List[Tuple[List[int], str, float]]] = []
+        for xyxy, txt, _sc in boxes:
+            s = str(txt).strip()
+            if not s:
+                continue
+            ym = (xyxy[1] + xyxy[3]) / 2.0
+            placed = False
+            for grp in groups:
+                grp_ym = sum(item[2] for item in grp) / len(grp)
+                if abs(ym - grp_ym) <= 18.0:
+                    grp.append((xyxy, s, ym))
+                    placed = True
+                    break
+            if not placed:
+                groups.append([(xyxy, s, ym)])
+
+        for grp in groups:
+            grp.sort(key=lambda item: (item[0][0], item[0][1]))
+            joined = ' '.join(item[1] for item in grp)
+            joined_norm = re.sub(r'\s+', ' ', joined).strip().lower()
+            collapsed_norm = re.sub(r'\s+', '', joined).lower()
+            if target_norm in joined_norm or target_collapsed in collapsed_norm:
+                x1 = min(item[0][0] for item in grp)
+                y1 = min(item[0][1] for item in grp)
+                x2 = max(item[0][2] for item in grp)
+                y2 = max(item[0][3] for item in grp)
+                return ((x1 + x2) // 2, (y1 + y2) // 2), raw_txts
+
+        return None, raw_txts
+
     def _open_vs_chat(self) -> None:
         self._return_to_world_map(cutoff_dt=None, check_cutoff=False)
         chat_name = self.cfg['chat_name']
@@ -2459,10 +2512,27 @@ class VSRecordsTask:
         self.driver.tap(tab_pos[0], tab_pos[1])
         self._sleep(0.8)
 
+        # Tapping '私聊' can restore directly into the last-visited private/group chat room
+        # instead of showing the private chat list.
+        screen = self._check_safety(None, None, check_cutoff=False)
+        already_in_room, title_txts = self._chat_title_matches(screen, chat_name)
+        if already_in_room:
+            return
+        if self._find_ocr_center(screen, '私聊', CHAT_TOP_TAB_AREA) is None:
+            back_pos = self.matcher.find_template(
+                screen, self._tpl(TEMPLATE_GO_BACK_BTN), threshold=0.8
+            )
+            if back_pos is not None:
+                self.driver.tap(back_pos[0], back_pos[1])
+                self._sleep(0.7)
+                screen = self._check_safety(None, None, check_cutoff=False)
+
         found = False
-        for _ in range(4):
-            screen = self._check_safety(None, None, check_cutoff=False)
-            pos = self._find_ocr_center(screen, chat_name, CHAT_PRIVATE_LIST_AREA)
+        last_list_txts: List[str] = []
+        for page_idx in range(4):
+            if page_idx > 0:
+                screen = self._check_safety(None, None, check_cutoff=False)
+            pos, last_list_txts = self._find_chat_room_in_list(screen, chat_name)
             if pos is not None:
                 self.driver.tap(pos[0], pos[1])
                 self._sleep(0.9)
@@ -2471,6 +2541,11 @@ class VSRecordsTask:
             self.driver.swipe(450, 1100, 450, 500, 400)
             self._sleep(0.5)
         if not found:
+            self._log(
+                'warning',
+                f'[VS] Chat room {chat_name!r} not found '
+                f'(title_ocr={title_txts!r}, list_ocr={last_list_txts!r})',
+            )
             raise VSRecordsError(f'Chat room not found: {chat_name!r}')
 
         title_screen = self._check_safety(None, None, check_cutoff=False)
