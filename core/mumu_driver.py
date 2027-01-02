@@ -746,14 +746,25 @@ class MuMu12IPC:
     def _resolve_adb_exe(self) -> Optional[str]:
         emu_root = getattr(self, '_emu_root', '') or ''
         if emu_root:
-            bundled = os.path.join(emu_root, 'shell', 'adb.exe')
-            if os.path.isfile(bundled):
-                return bundled
+            candidates = [
+                os.path.join(emu_root, 'shell', 'adb.exe'),
+                os.path.join(emu_root, 'nx_main', 'adb.exe'),
+            ]
+            nx_device_dir = os.path.join(emu_root, 'nx_device')
+            if os.path.isdir(nx_device_dir):
+                try:
+                    for entry in sorted(os.listdir(nx_device_dir), reverse=True):
+                        candidates.append(os.path.join(nx_device_dir, entry, 'shell', 'adb.exe'))
+                except OSError:
+                    pass
+            for bundled in candidates:
+                if os.path.isfile(bundled):
+                    return bundled
         return shutil.which('adb')
 
     def _resolve_adb_target(self) -> Optional[str]:
         dev = str(getattr(self, 'device', '') or '').strip()
-        if re.fullmatch(r'[A-Za-z0-9._-]+:\d+', dev):
+        if not dev.lower().startswith('mumu:') and re.fullmatch(r'[A-Za-z0-9._-]+:\d+', dev):
             return dev
         manager = getattr(self, '_manager', '') or ''
         if not manager:
@@ -811,13 +822,46 @@ class MuMu12IPC:
         # Android 15 app_process64 on MuMu may exit 139 (SIGSEGV) on teardown after completing the call.
         del_ok = del_res.returncode in (0, 139) and 'exception' not in del_text and 'error' not in del_text
         scan_out = (scan_res.stdout or '').lower()
-        scan_ok = ('result: bundle' in scan_out) or (scan_res.returncode == 0)
+        scan_ok = ('result: bundle' in scan_out) or (scan_res.returncode in (0, 139) and 'exception' not in scan_out and 'error' not in scan_out)
         logger.info(
             f'clear_gallery_dir media purge ({target}, {subdir}): '
             f'delete_ok={del_ok} (rc={del_res.returncode}), '
             f'scan_volume_ok={scan_ok} (rc={scan_res.returncode})'
         )
         return bool(del_ok and scan_ok)
+
+    def _scan_android_media_volume(self) -> bool:
+        """Trigger synchronous Android 15 MediaStore scan_volume via adb so PhotoPicker sees new files immediately."""
+        adb_exe = self._resolve_adb_exe()
+        target = self._resolve_adb_target()
+        if not adb_exe or not target:
+            logger.debug(
+                f'_scan_android_media_volume skipped (adb_exe={adb_exe!r}, target={target!r})'
+            )
+            return False
+        try:
+            subprocess.run(
+                [adb_exe, 'connect', target],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=SUBPROCESS_TIMEOUT,
+            )
+            scan_cmd = 'content call --uri content://media --method scan_volume --arg external_primary'
+            scan_res = subprocess.run(
+                [adb_exe, '-s', target, 'shell', scan_cmd],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=SUBPROCESS_TIMEOUT,
+            )
+        except Exception as e:
+            logger.error(f'Android MediaStore scan_volume failed ({target}): {e}')
+            return False
+        scan_text = f'{scan_res.stdout or ""} {scan_res.stderr or ""}'.lower()
+        scan_ok = ('result: bundle' in scan_text) or (
+            scan_res.returncode in (0, 139)
+            and 'exception' not in scan_text
+            and 'error' not in scan_text
+        )
+        logger.info(
+            f'push_images_to_gallery scan_volume ({target}): ok={scan_ok} (rc={scan_res.returncode})'
+        )
+        return bool(scan_ok)
 
     def clear_gallery_dir(
         self,
@@ -890,9 +934,11 @@ class MuMu12IPC:
             ):
                 scan_ok += 1
             android_paths.append(android_path)
+        vol_scan_ok = self._scan_android_media_volume()
         logger.info(
             f'push_images_to_gallery: shared_dir={resolved_shared!r}, host_dir={host_dir!r}, '
-            f'pushed={len(android_paths)}, media_scan_ok={scan_ok}/{len(android_paths)}'
+            f'pushed={len(android_paths)}, media_scan_ok={scan_ok}/{len(android_paths)}, '
+            f'scan_volume_ok={vol_scan_ok}'
         )
         return android_paths
 

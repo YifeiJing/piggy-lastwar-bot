@@ -913,6 +913,9 @@ class VSRecordsTask:
             fn = getattr(self.logger, level, None)
             if callable(fn):
                 fn(msg)
+                return
+        if level in ('warning', 'error'):
+            print(f'[{level.upper()}] {msg}')
 
     def _now_jst(self) -> datetime:
         return to_jst(self._now_fn())
@@ -2510,10 +2513,10 @@ class VSRecordsTask:
             raise VSRecordsError("OCR target not found: '私聊'")
 
         self.driver.tap(tab_pos[0], tab_pos[1])
-        self._sleep(0.8)
+        self._sleep(1.0)
 
         # Tapping '私聊' can restore directly into the last-visited private/group chat room
-        # instead of showing the private chat list.
+        # instead of showing the private chat list, or on cold launch the tap / list load can lag.
         screen = self._check_safety(None, None, check_cutoff=False)
         already_in_room, title_txts = self._chat_title_matches(screen, chat_name)
         if already_in_room:
@@ -2529,24 +2532,44 @@ class VSRecordsTask:
 
         found = False
         last_list_txts: List[str] = []
-        for page_idx in range(4):
-            if page_idx > 0:
+        pos, last_list_txts = self._find_chat_room_in_list(screen, chat_name)
+        if pos is None:
+            # Retry tapping '私聊' once in case cold-launch tap was swallowed or list was still loading.
+            retry_tab = self._find_ocr_center(screen, '私聊', CHAT_TOP_TAB_AREA)
+            if retry_tab is not None:
+                self.driver.tap(retry_tab[0], retry_tab[1])
+                self._sleep(1.2)
                 screen = self._check_safety(None, None, check_cutoff=False)
-            pos, last_list_txts = self._find_chat_room_in_list(screen, chat_name)
-            if pos is not None:
-                self.driver.tap(pos[0], pos[1])
-                self._sleep(0.9)
-                found = True
-                break
-            self.driver.swipe(450, 1100, 450, 500, 400)
-            self._sleep(0.5)
+                already_in_room, title_txts = self._chat_title_matches(screen, chat_name)
+                if already_in_room:
+                    return
+                pos, last_list_txts = self._find_chat_room_in_list(screen, chat_name)
+
+        if pos is not None:
+            self.driver.tap(pos[0], pos[1])
+            self._sleep(0.9)
+            found = True
+        else:
+            for _ in range(3):
+                self.driver.swipe(450, 1100, 450, 500, 400)
+                self._sleep(0.6)
+                screen = self._check_safety(None, None, check_cutoff=False)
+                pos, last_list_txts = self._find_chat_room_in_list(screen, chat_name)
+                if pos is not None:
+                    self.driver.tap(pos[0], pos[1])
+                    self._sleep(0.9)
+                    found = True
+                    break
         if not found:
             self._log(
                 'warning',
                 f'[VS] Chat room {chat_name!r} not found '
                 f'(title_ocr={title_txts!r}, list_ocr={last_list_txts!r})',
             )
-            raise VSRecordsError(f'Chat room not found: {chat_name!r}')
+            raise VSRecordsError(
+                f'Chat room not found: {chat_name!r} '
+                f'(title_ocr={title_txts!r}, list_ocr={last_list_txts[:8]!r})'
+            )
 
         title_screen = self._check_safety(None, None, check_cutoff=False)
         matched_title, raw_txts = self._chat_title_matches(title_screen, chat_name)
